@@ -261,6 +261,15 @@ What `agentctl send` may do while a turn runs (`FollowupPolicy` in
   follow-up; the prompt waits in the queue.
 - **Headless**: not applicable — every send is a queued turn.
 
+An idle-gated slash or goal ahead of ordinary prompts doesn't hold them
+back (#3180 codex-goal-pending-retype, both editions): the drain probes
+the slash, records a `head_of_line_slash_held` reason when a working
+pane is the only thing holding it, and ordinary prompts behind it
+deliver under the policy above, while slash items keep their order
+among themselves. A dialog or any other refusal still stops the drain,
+and `status` names the block as `head_of_line_block` for as long as
+ordinary work waits behind it.
+
 ### Stuck-paste / Enter backstop
 
 The backstop for a prompt agentctl typed that the harness left
@@ -730,8 +739,11 @@ answers a recognised form, per harness in
   (`rs/agentctl/src/harness_tui/codex.rs`). The Replace-goal picker is
   recognised by strict recorded text (#1939; `CodexReplacement` in
   `rs/agentctl/src/goal_command.rs`), so `prompts` names it with both
-  options and `answer --option 1|2` can choose either; a near miss
-  stays an unanswerable menu. Nothing auto-answers it from here: only
+  options and `answer --option 1|2` can choose either, including the
+  narrow-pane drawing whose option descriptions wrap, are cut or are
+  dropped, with the goal status on a row of its own (#3180
+  codex-goal-pending-retype, both editions); a near miss, and a quoted
+  picker above a live composer, stay an unanswerable menu. Nothing auto-answers it from here: only
   a goal delivery flow may confirm its own offered goal (see Goal
   commands).
 - **Muse**: none — Muse forms are classified so status can say
@@ -1769,7 +1781,15 @@ are unchanged.
   objective is exactly the one they sent — a cut or wrapped showing
   must be its prefix — with Replace highlighted (#1939); an offered
   goal that differs, or with Cancel highlighted, cancels the question
-  instead, and no other path auto-answers the picker.
+  instead, and no other path auto-answers the picker. A pending
+  registered goal isn't retyped when the native goal already equals it
+  exactly, whatever its status (#3180 codex-goal-pending-retype, both
+  editions): the drain reads the native goal through the recorded
+  transport first, files the message delivered with `native_goal`
+  proof, and opens no picker over the queue behind it, while any doubt
+  (no session, a transport that can't answer, a different goal) types
+  as before. The working wait likewise looks for its own picker even
+  when a lane already pursuing a goal reports working at once.
 - **Unknown TUI**: none — no answer row is known, so no proof exists.
 - **Headless**: partial — goals ride as ordinary queued turns; there is
   no screen answer to prove them with.

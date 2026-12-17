@@ -11,7 +11,12 @@ def read_replace_goal_picker(screen: str) -> tuple[str, bool, int | None, str, s
     title, objective line, both options and the confirm footer, or None.
     Returns (objective as shown, whether it was cut, selected option,
     option 1 text, option 2 text). The objective wraps at the pane edge,
-    so a showing cut there (or ended with an ellipsis) counts as cut."""
+    so a showing cut there (or ended with an ellipsis) counts as cut.
+    A narrow pane wraps an option's description onto following rows, cuts
+    it with an ellipsis, or drops it altogether (#3180
+    codex-goal-pending-retype), so the exact option labels carry the
+    match and a description only has to agree with the recorded one as
+    far as it shows."""
     raw = screen.splitlines()
     lines = [line.rstrip() for line in raw]
     # The LAST title: a quoted picker in the transcript above a live
@@ -27,29 +32,60 @@ def read_replace_goal_picker(screen: str) -> tuple[str, bool, int | None, str, s
                if line.strip() == "Press enter to confirm or esc to go back"]
     if not footers:
         return None
-    # A composer row below the footer (prompt glyph first) means the
-    # block is quoted text above the live composer, never live.
-    if any(line.strip() and (line.strip().startswith("›") or " · " not in line)
-           for line in rest[footers[0] + 1:]):
+    footer_at = footers[0]
+
+    def status_row(line: str) -> bool:
+        # A composer row below the footer (prompt glyph first) means the
+        # block is quoted text above the live composer, never live. The
+        # status rows Codex draws under a picker name the model and path,
+        # the goal it is pursuing, the context left, or its hints; a
+        # narrow pane can leave any one of those on a row of its own,
+        # without the separator the full row carries (#3180).
+        trimmed = line.strip()
+        if not trimmed:
+            return True
+        if trimmed.startswith(("›", "❯")):
+            return False
+        lower = trimmed.lower()
+        return (" · " in trimmed or "pursuing goal" in lower
+                or "context left" in lower or "context remaining" in lower
+                or "? for shortcuts" in lower or "esc to interrupt" in lower
+                or "tab to queue" in lower or lower.startswith("gpt"))
+
+    if not all(status_row(line) for line in rest[footer_at + 1:]):
         return None
+    body_rows = rest[:footer_at]
     objective_at = next(
-        (i for i, line in enumerate(rest)
+        (i for i, line in enumerate(body_rows)
          if line.lstrip().startswith("New objective: ")),
         None,
     )
     if objective_at is None:
         return None
+
+    def option_row(line: str, number: int) -> tuple[str, bool] | None:
+        trimmed = line.strip()
+        selected = trimmed.startswith(("›", "❯"))
+        body = trimmed[1:].strip() if selected else trimmed
+        if body.startswith(f"{number}. "):
+            return body[len(f"{number}. "):].strip(), selected
+        return None
+
+    def any_option(line: str) -> bool:
+        return option_row(line, 1) is not None or option_row(line, 2) is not None
+
     rows: list[str] = []
-    for line in rest[objective_at:]:
-        body = line.strip().removeprefix("›").strip()
-        if body.startswith(("1. ", "2. ")):
+    for line in body_rows[objective_at:]:
+        if any_option(line):
             break
         rows.append(line)
     if not rows:
         return None
     shown = rows[0].lstrip().removeprefix("New objective:").strip()
     for row in rows[1:]:
-        shown += " " + row.strip()
+        if row.strip():
+            shown += " " + row.strip()
+    shown = shown.strip()
     # Only an ellipsis proves a cut (#1939 third review): pane-edge
     # inference from line widths misfires both ways (unpadded reads
     # make a complete longest-line objective look cut; ANSI reads
@@ -60,23 +96,47 @@ def read_replace_goal_picker(screen: str) -> tuple[str, bool, int | None, str, s
     if not shown:
         return None
 
-    def option(number: int) -> tuple[str, bool] | None:
-        for line in rest:
-            trimmed = line.strip()
-            selected = trimmed.startswith("›")
-            body = trimmed.removeprefix("›").strip() if selected else trimmed
-            if body.startswith(f"{number}. "):
-                return body[len(f"{number}. "):].strip(), selected
+    # Both options, in order, after the objective. A description that
+    # wraps continues on the rows under its option, up to the next
+    # option or the footer, so those rows join the option's text.
+    def option(number: int, after: int) -> tuple[str, bool, int] | None:
+        for at in range(after, len(body_rows)):
+            found = option_row(body_rows[at], number)
+            if found is None:
+                continue
+            label, selected = found
+            for row in body_rows[at + 1:]:
+                if any_option(row):
+                    break
+                if row.strip():
+                    label = f"{label} {row.strip()}".strip()
+            return label, selected, at
         return None
 
-    first, second = option(1), option(2)
-    if first is None or second is None:
+    first = option(1, objective_at + len(rows))
+    if first is None:
         return None
-    (replace_label, replace_selected), (cancel_label, cancel_selected) = first, second
-    if (not replace_label.startswith("Replace current goal")
-            or "Set the new objective and start it now" not in replace_label
-            or not cancel_label.startswith("Cancel")
-            or "Keep the current goal" not in cancel_label
+    second = option(2, first[2] + 1)
+    if second is None:
+        return None
+    (replace_label, replace_selected, _), (cancel_label, cancel_selected, _) = first, second
+
+    def names(label: str, base: str, description: str) -> bool:
+        # The exact label alone, or the label plus a description that
+        # agrees with the recorded one as far as the pane showed it: in
+        # full, wrapped back together above, or cut with an ellipsis. A
+        # different description, or words after a cut, name another
+        # picker and refuse.
+        if label == base:
+            return True
+        if not label.startswith(f"{base} "):
+            return False
+        shown_description = " ".join(label[len(base):].split()).removesuffix("…").rstrip()
+        return bool(shown_description) and description.startswith(shown_description)
+
+    if (not names(replace_label, "Replace current goal",
+                  "Set the new objective and start it now")
+            or not names(cancel_label, "Cancel", "Keep the current goal")
             or (replace_selected and cancel_selected)):
         return None
     selected = 1 if replace_selected else 2 if cancel_selected else None

@@ -505,7 +505,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ManagedAgent
     monkeypatch.delenv("HERDR_WORKSPACE_ID", raising=False)
     monkeypatch.setattr(subagents_module, "_proc_pids", own_process_tree)
     fake = FakeManagedClient()
-    def goal(_session: str, _command: object = None) -> dict[str, object] | None:
+    def goal(_session: str, _command: object = None, *, timeout: float = 30.0) -> dict[str, object] | None:
         objectives = [text[6:] for text in fake.submitted if text.startswith("/goal ")]
         return {"status": "active", "objective": objectives[-1]} if objectives else None
     monkeypatch.setattr(native_goal, "get_goal", goal)
@@ -2717,6 +2717,143 @@ def test_queued_goals_keep_confirmation_authority_across_restart(tmp_path: Path,
     with pytest.raises(AgentPossiblySubmitted):
         restarted.send("worker", "/goal second objective")
     assert confirmations == ["Enter", "Enter"]
+
+
+@pytest.mark.parametrize("native", ["equal", "paused", "different", "absent", "error"])
+def test_a_pending_goal_codex_already_holds_is_done_never_retyped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: str,
+) -> None:
+    # #3180: the drain asks Codex before it types a pending registered
+    # goal again. An exact native objective files it delivered with
+    # nothing typed, whatever its status; every doubt types as before.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    with pytest.raises(AgentPending):
+        manager.goal("worker", "finish this task", ready_timeout=0,
+                     goal_command=("codex", "app-server", "proxy"))
+    assert fake.submitted == []
+    commands: list[object] = []
+
+    def goal(_session: str, command: object = None, *, timeout: float = 30.0) -> dict[str, object] | None:
+        commands.append(command)
+        assert timeout == 10.0
+        if native == "error":
+            raise native_goal.CodexGoalError("transport unavailable")
+        if native == "absent":
+            return None
+        objective = "another task" if native == "different" else "finish this task"
+        return {"status": "paused" if native == "paused" else "active", "objective": objective}
+
+    monkeypatch.setattr(native_goal, "get_goal", goal)
+    keys: list[str] = []
+    monkeypatch.setattr(fake, "send_keys", lambda _pane, key, **_kw: keys.append(key))
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="idle")
+    assert len(manager.drain("worker").delivered) == 1
+    # The transport that queued the goal is the one the drain asked.
+    assert commands == [["codex", "app-server", "proxy"]]
+    if native in ("equal", "paused"):
+        assert fake.submitted == [] and keys == []
+        processed = list((manager.registry / "agents" / "worker" / "queue" / "processed").glob("*.json"))
+        assert len(processed) == 1
+        document = json.loads(processed[0].read_text())
+        assert document["delivery_evidence"] == f"goal unchanged (native {'paused' if native == 'paused' else 'active'})"
+        assert document["delivery_proof"] == "native_goal"
+    else:
+        assert fake.submitted == ["/goal finish this task"]
+    assert manager.status("worker")["goal_delivery"] == "delivered"
+
+
+def test_a_working_pane_still_gets_its_own_replace_picker_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3180: a lane already pursuing a goal reports working with the
+    # picker open, so the wait must look for its own picker even when
+    # the first working wait succeeded at once.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    keys: list[str] = []
+    monkeypatch.setattr(fake, "send_keys", lambda _pane, key, **_kw: keys.append(key))
+    picker = ("Replace goal?\nNew objective: finish this task\n"
+              "› 1. Replace current goal  Set the new objective and start it now\n"
+              "2. Cancel  Keep the current goal\n"
+              "Press enter to confirm or esc to go back\n  Pursuing goal (2h 3m)")
+    monkeypatch.setattr(
+        fake, "read",
+        lambda *_args, **_kwargs: picker if fake.submitted and not keys else "› Ask Codex to do anything")
+    assert manager.goal("worker", "finish this task")["delivery"] == "delivered"
+    assert fake.submitted == ["/goal finish this task"]
+    assert keys == ["Enter"]
+
+
+def test_ordinary_followups_pass_a_goal_a_working_pane_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3180: a goal that only needs an idle pane held ordinary Codex
+    # followups for thirty minutes. They pass it now, status names the
+    # head-of-line block, and the goal still waits for idle. A dialog
+    # stops the queue exactly as before.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    working = "• Working (2s • esc to interrupt)\n› Ask Codex to do anything\n  GPT · /work"
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: working)
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    with pytest.raises(AgentPending):
+        manager.goal("worker", "finish this task", ready_timeout=0)
+    manager.queue_only("worker", "meanwhile, check the logs", message_id="followup-1")
+    block = manager.status("worker")["head_of_line_block"]
+    assert isinstance(block, dict)
+    assert block["command"] == "/goal" and block["ordinary_behind"] == 1
+    assert "head_of_line_slash_held" in str(block["reason"])
+    assert "finish this task" not in str(block["reason"])
+    drained = manager.drain("worker", ready_timeout=30.0)
+    assert drained.delivered == ("followup-1",)
+    assert len(drained.pending) == 1
+    assert drained.blocked is not None and "head_of_line_slash_held" in drained.blocked
+    assert fake.submitted == ["meanwhile, check the logs"]
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="idle")
+    assert len(manager.drain("worker").delivered) == 1
+    assert fake.submitted[-1] == "/goal finish this task"
+
+    manager, fake = setup(tmp_path / "dialog", monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    picker = ("Replace goal?\nNew objective: another task\n"
+              "› 1. Replace current goal  Set the new objective and start it now\n"
+              "2. Cancel  Keep the current goal\nPress enter to confirm or esc to go back")
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: picker)
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="blocked")
+    with pytest.raises(AgentPending):
+        manager.goal("worker", "finish this task", ready_timeout=0)
+    manager.queue_only("worker", "meanwhile, check the logs", message_id="followup-2")
+    assert manager.drain("worker", ready_timeout=0).delivered == ()
+    assert fake.submitted == []
+
+
+def test_the_replace_picker_survives_a_narrow_pane() -> None:
+    # #3180: wrapped, cut and dropped option descriptions, and a status
+    # row on its own, still read as the live picker; a different
+    # description or a composer below it does not.
+    from agentctl.harness_tui import State
+    from agentctl.harness_tui.codex import CodexTui, read_replace_goal_picker
+
+    wrapped = ("Replace goal?\nNew objective: finish this task and\nreport back\n\n"
+               "› 1. Replace current goal  Set the new\n      objective and start it now\n"
+               "  2. Cancel  Keep the current\n      goal\n"
+               "Press enter to confirm or esc to go back\n  Pursuing goal (2h 3m)")
+    picker = read_replace_goal_picker(wrapped)
+    assert picker is not None
+    assert picker[0] == "finish this task and report back" and picker[2] == 1
+    assert CodexTui().classify(wrapped).state is State.QUESTION
+    for screen in (
+        wrapped.replace("Set the new\n      objective and start it now", "Set the new…")
+               .replace("Keep the current\n      goal", "Keep…"),
+        wrapped.replace("  Set the new\n      objective and start it now", "")
+               .replace("  Keep the current\n      goal", ""),
+    ):
+        assert read_replace_goal_picker(screen) is not None, screen
+    assert read_replace_goal_picker(wrapped.replace("Keep the current", "Delete the current")) is None
+    assert read_replace_goal_picker(wrapped + "\n› Ask Codex to do anything\n  GPT · /work") is None
+    assert read_replace_goal_picker(wrapped + "\nsome later prose") is None
 
 
 def test_session_resolution_uses_foreground_argv_when_no_session_is_reported() -> None:

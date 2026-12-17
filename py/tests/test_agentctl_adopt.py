@@ -47,7 +47,7 @@ def setup_foreign(
     )
     sessions = Sessions(cast(HerdrClient, fake), tmp_path / "registry")
 
-    def goal(session: str, _command: object = None) -> dict[str, object] | None:
+    def goal(session: str, _command: object = None, *, timeout: float = 30.0) -> dict[str, object] | None:
         assert session == "native-session"
         objectives = [text[6:] for text in fake.submitted if text.startswith("/goal ")]
         return {"status": "active", "objective": objectives[-1]} if objectives else None

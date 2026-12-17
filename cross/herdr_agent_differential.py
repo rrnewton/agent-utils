@@ -293,7 +293,10 @@ if args == ["goal-rpc"]:
             continue
         result = {}
         if request.get("method") == "thread/goal/get":
-            goals = [text[6:] for text in state.get("submitted", []) if text.startswith("/goal ")]
+            # A seeded native goal (#3180) is one Codex already holds
+            # without agentctl having typed it in this case.
+            goals = ([state["native_goal"]] if state.get("native_goal") else
+                     [text[6:] for text in state.get("submitted", []) if text.startswith("/goal ")])
             result = {"goal": None if not goals else {
                 "threadId": request["params"]["threadId"], "objective":goals[-1], "status":"active",
                 "tokensUsed":1, "timeUsedSeconds":1, "createdAt":1, "updatedAt":1, "tokenBudget":None,
@@ -3070,6 +3073,55 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
                        and isinstance(last, str) and bool(SENDER_HEADER.match(last))
                        and last.endswith("\n/goal finish this task"),
                        f"ordinary text incorrectly inherited goal confirmation: {raw!r} {submitted!r}")
+
+    for label, producer, consumer in (("python-rust", harness.python, harness.rust), ("rust-python", harness.rust, harness.python)):
+        # #3180: a pending registered goal Codex already holds drains
+        # as delivered in either edition, with nothing typed, and the
+        # processed proof names the native goal rather than a screen.
+        case = harness.case(f"pending-goal-already-held-{label}")
+        root = case.python_root
+        common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry", "--goal-command-json", '["<HERDR>","goal-rpc"]')
+        started = harness._invoke_one(producer, root, ("start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1", *common))
+        state = _state(root)
+        state["status"] = "working"
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        queued = harness._invoke_one(producer, root, ("goal", "finish this task", "--name", "worker", "--ready-timeout", "0", *common))
+        state = _state(root)
+        state.update({"status": "idle", "native_goal": "finish this task"})
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        drained = harness._invoke_one(consumer, root, ("drain", "--name", "worker", *common))
+        processed = list((root / "registry" / "agents" / "worker" / "queue" / "processed").glob("*.json"))
+        document = json.loads(processed[0].read_text(encoding="utf-8")) if len(processed) == 1 else {}
+        report.require(f"managed/pending-goal-already-held/{label}",
+                       started.returncode == drained.returncode == 0 and queued.returncode == 75
+                       and not _state(root).get("submitted")
+                       and document.get("delivery_proof") == "native_goal"
+                       and document.get("delivery_evidence") == "goal unchanged (native active)",
+                       f"a goal Codex already held was retyped or misproved: {started!r} {queued!r} {drained!r} {document!r}")
+
+    for label, producer, consumer in (("python-rust", harness.python, harness.rust), ("rust-python", harness.rust, harness.python)):
+        # #3180: an ordinary followup passes a goal a working pane
+        # holds, in either edition, and the goal stays pending with the
+        # head-of-line reason recorded on it.
+        case = harness.case(f"followup-passes-held-goal-{label}")
+        root = case.python_root
+        common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry", "--goal-command-json", '["<HERDR>","goal-rpc"]')
+        started = harness._invoke_one(producer, root, ("start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1", *common))
+        state = _state(root)
+        state["status"] = "working"
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        queued = harness._invoke_one(producer, root, ("goal", "finish this task", "--name", "worker", "--ready-timeout", "0", *common))
+        sent = harness._invoke_one(consumer, root, ("send", "meanwhile, check the logs", "--name", "worker", *common))
+        submitted = _state(root).get("submitted")
+        inbox = list((root / "registry" / "agents" / "worker" / "queue" / "inbox").glob("*.json"))
+        document = json.loads(inbox[0].read_text(encoding="utf-8")) if len(inbox) == 1 else {}
+        report.require(f"managed/followup-passes-held-goal/{label}",
+                       started.returncode == sent.returncode == 0 and queued.returncode == 75
+                       and isinstance(submitted, list) and len(submitted) == 1
+                       and str(submitted[0]).endswith("meanwhile, check the logs")
+                       and document.get("text") == "/goal finish this task"
+                       and "head_of_line_slash_held" in str(document.get("delivery_error")),
+                       f"a held goal stranded the followup behind it: {started!r} {queued!r} {sent!r} {submitted!r} {document!r}")
 
 
 def build_report(python_command: Sequence[str], rust_command: Sequence[str]) -> Report:

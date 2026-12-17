@@ -248,6 +248,11 @@ pub struct QueueStatus {
     /// not delivered, and every prompt queued after it waits. Empty for every other session.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_stalled: Vec<InputStalledPending>,
+    /// The idle-gated slash a working pane holds ahead of ordinary
+    /// prompts (#3180 codex-goal-pending-retype), from the live pane and
+    /// the queue order. Absent while no slash has ordinary work behind it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_of_line_block: Option<HeadOfLineBlock>,
     /// Prompt identifiers behind the durable injection-intent barrier.
     pub inflight: Vec<String>,
     /// Prompt identifiers retained after malformed or ambiguous delivery.
@@ -265,6 +270,19 @@ pub struct ComposerUnreadablePending {
     pub message_id: String,
     /// The recorded `delivery_error` detail (kind `composer_unreadable`).
     pub delivery_error: String,
+}
+
+/// The head-of-line block of [`QueueStatus::head_of_line_block`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HeadOfLineBlock {
+    /// The held slash prompt, also in `pending`.
+    pub message_id: String,
+    /// Its command word alone, never its arguments.
+    pub command: String,
+    /// Ordinary prompts queued behind it, which a drain passes it for.
+    pub ordinary_behind: usize,
+    /// The reason a drain recorded, or the same words composed here.
+    pub reason: String,
 }
 
 /// One pending prompt whose paste the pane has not drawn: see [`QueueStatus::input_stalled`].
@@ -1951,7 +1969,9 @@ fn recorded_proof_kind(proof: &str) -> &'static str {
 /// `harness_transcript` (the harness's own record names the prompt),
 /// `screen` (the composer was checked and the prompt left it, printed
 /// above it or settled without coming back, or a screen-proving working
-/// wait saw it taken), and `lifecycle` (the pane reported working after
+/// wait saw it taken), `native_goal` (Codex already held the exact
+/// registered goal, so nothing was typed, #3180
+/// codex-goal-pending-retype), and `lifecycle` (the pane reported working after
 /// an unconfirmed submission, which names no prompt at all). A missing
 /// transcript proof never downgrades the delivery: a prompt queued
 /// behind a running turn, a harness with no transcript adapter, and a
@@ -1969,6 +1989,17 @@ fn record_delivery_proof(
         .filter(|proof| !proof.is_empty())
     {
         Some(proof) => (recorded_proof_kind(proof), proof.to_owned()),
+        // Codex already held the exact registered goal, so nothing was
+        // typed (#3180): the harness's own goal state proved it, which
+        // is neither a screen look nor a transcript entry.
+        None if verified
+            && evidence.is_some_and(|evidence| evidence.starts_with("goal unchanged (native ")) =>
+        {
+            (
+                "native_goal",
+                evidence.expect("matched native-goal evidence").to_owned(),
+            )
+        }
         None if verified => (
             "screen",
             evidence
@@ -1993,6 +2024,7 @@ fn record_delivery_proof(
 fn delivery_proof_kind(document: &Map<String, Value>) -> Option<&'static str> {
     match document.get("delivery_proof").and_then(Value::as_str) {
         Some("harness_transcript") => return Some("harness_transcript"),
+        Some("native_goal") => return Some("native_goal"),
         Some("screen") => return Some("screen"),
         Some("lifecycle") => return Some("lifecycle"),
         _ => {}
@@ -3263,6 +3295,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     let mut blocked = None;
     // The prompt the drain stopped at, when one did (#2804): watch names it.
     let mut blocked_id: Option<String> = None;
+    // The first slash a working pane held while ordinary prompts passed
+    // it (#3180): the result names it when nothing later blocked it.
+    let mut held_slash: Option<(String, String)> = None;
     // Burst pacing (#731 agentctl-paste-tail-flush): deliveries the last
     // pace already followed, and when the last one confirmed.
     let mut burst_delivered_seen = 0usize;
@@ -3541,11 +3576,35 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // The target-lock and readiness waits run without the queue lock
             // (#1480); the item is still pending here, so nothing is claimed
             // yet and a crash or a concurrent drain loses nothing.
+            // A slash with ordinary prompts behind it gets a probe, not
+            // the drain's whole wait (#3180): those prompts don't need an
+            // idle pane, so they mustn't wait out its budget either. A
+            // slash with nothing ordinary behind it still waits as
+            // before, an `idle_only` drain passes nothing, and an owner's
+            // raw prompt keeps its place among the owner's requests.
+            let slash = slash_command(&document);
+            let ordinary_behind = slash.is_some()
+                && !options.idle_only
+                && priority_only.is_none()
+                && !(raw_prompt(&document) && owner_prompt(&identifier, &document))
+                && pending_paths
+                    .iter()
+                    .position(|later| later == &path)
+                    .is_some_and(|at| {
+                        pending_paths[at + 1..].iter().any(|later| {
+                            !batched.contains(later)
+                                && load_message(later).is_ok_and(|queued| ordinary_queued(&queued))
+                        })
+                    });
             drop(queue_lock);
             // The readiness budget the waits below have not spent yet.
             // Lock waits are not readiness, so they never eat it; the
             // drain's own deadline still ends every wait (#2640).
-            let mut ready_remaining = options.ready_timeout;
+            let mut ready_remaining = if ordinary_behind {
+                Duration::ZERO
+            } else {
+                options.ready_timeout
+            };
             let readiness_wait = |target_lock: &mut Option<TargetLock>,
                                   locked_pane_id: &mut Option<String>,
                                   initial_info: &mut Option<AgentPaneInfo>,
@@ -3693,6 +3752,33 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         let pane = locked_pane_id.clone().unwrap_or_default();
                         file_blocked(&directories, &path, document, &detail, &pane, attempts)?;
                         quarantined.push(identifier.clone());
+                        continue 'message;
+                    }
+                    let detail = if slash.is_some()
+                        && classify_blocked(&detail) == BlockedReason::Busy
+                        && detail.contains("last status=working")
+                    {
+                        // Only a working pane holds this slash (#3180).
+                        // The marker stands whether or not ordinary work
+                        // waits behind it now, because a slash that goes
+                        // stale after that work passed it is still the
+                        // block the watcher has to name. A dialog, a draft
+                        // or any other refusal keeps its own reason and
+                        // stops the drain below, exactly as before.
+                        format!(
+                            "{HEAD_OF_LINE_SLASH_HELD}: slash command {identifier} ({}) \
+                             waits for an idle pane; ordinary prompts behind it pass \
+                             it: {detail}",
+                            slash.as_deref().unwrap_or("/")
+                        )
+                    } else {
+                        detail
+                    };
+                    document.insert("delivery_error".to_owned(), json!(detail.clone()));
+                    note_blocked(&mut document, &detail, screen_hash.as_deref());
+                    if ordinary_behind && detail.contains(HEAD_OF_LINE_SLASH_HELD) {
+                        atomic_json(&path, &Value::Object(document))?;
+                        held_slash.get_or_insert((identifier.clone(), detail));
                         continue 'message;
                     }
                     atomic_json(&path, &Value::Object(document))?;
@@ -5004,6 +5090,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
 
     let mut pending = identifiers(&directories.inbox)?;
     pending.extend(identifiers_if_directory(&directories.inbox_v2)?);
+    if blocked.is_none() {
+        if let Some((identifier, detail)) =
+            held_slash.filter(|(identifier, _)| pending.contains(identifier))
+        {
+            blocked = Some(detail);
+            blocked_id = Some(identifier);
+        }
+    }
     let outcome = if blocked.is_some() {
         QueueOutcome::Pending
     } else if quarantined.is_empty() {
@@ -6480,6 +6574,61 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
             });
         }
     }
+    // The head-of-line block a working pane makes of an idle-gated slash
+    // (#3180), in the order a drain would take the queue.
+    let head_of_line_block = (info.status == "working")
+        .then(|| {
+            let queued: Vec<(String, Map<String, Value>)> =
+                drain_order(pending_in_queue_order(&directories).ok()?)
+                    .into_iter()
+                    .filter_map(|path| {
+                        let document = load_message(&path).ok()?;
+                        let filename_id = message_id_from_path(&path).ok()?;
+                        let identifier = document
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map_or(filename_id, str::to_owned);
+                        Some((identifier, document))
+                    })
+                    .collect();
+            queued
+                .iter()
+                .enumerate()
+                .find_map(|(at, (identifier, document))| {
+                    let command = slash_command(document)?;
+                    if raw_prompt(document) && owner_prompt(identifier, document) {
+                        return None;
+                    }
+                    let ordinary_behind = queued[at + 1..]
+                        .iter()
+                        .filter(|(_, later)| ordinary_queued(later))
+                        .count();
+                    if ordinary_behind == 0 {
+                        return None;
+                    }
+                    let reason = document
+                        .get("delivery_error")
+                        .and_then(Value::as_str)
+                        .filter(|recorded| recorded.contains(HEAD_OF_LINE_SLASH_HELD))
+                        .map_or_else(
+                            || {
+                                format!(
+                                    "{HEAD_OF_LINE_SLASH_HELD}: slash command {identifier} \
+                                 ({command}) waits for an idle pane; ordinary prompts \
+                                 behind it pass it"
+                                )
+                            },
+                            str::to_owned,
+                        );
+                    Some(HeadOfLineBlock {
+                        message_id: identifier.clone(),
+                        command,
+                        ordinary_behind,
+                        reason,
+                    })
+                })
+        })
+        .flatten();
     let now_millis = agent_queue::queue::now_millis();
     Ok(QueueStatus {
         pane_id: info.pane_id,
@@ -6507,6 +6656,7 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
         oldest_pending_queued_at_millis: oldest_queued,
         composer_unreadable,
         input_stalled,
+        head_of_line_block,
         inflight: identifiers_if_directory(&directories.inflight)?,
         // A digest item that itself landed in failed/ is not a failed
         // message: never list it as one (#903 follow-up).
@@ -6800,6 +6950,8 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["resend"] = json!(match proof {
                 Some("harness_transcript") =>
                     "no: it was delivered, and the harness transcript names the prompt",
+                Some("native_goal") =>
+                    "no: Codex already held this exact goal, so the drain typed nothing",
                 Some(_) =>
                     "no blind retype: it was delivered on the proof above, but no harness \
                      transcript proof names the prompt, so transcript presence is unproven \
@@ -8022,6 +8174,30 @@ impl BlockedReason {
 /// `pending_expiry_seconds`.
 pub(crate) const BLOCKED_PASS_BOUND: u64 = 3;
 
+/// A slash or goal item a working pane holds for an idle one (#3180
+/// codex-goal-pending-retype). The drain records it, ordinary prompts
+/// behind it pass it, and status and the watcher name it by this kind.
+pub(crate) const HEAD_OF_LINE_SLASH_HELD: &str = "head_of_line_slash_held";
+
+/// The command word of an idle-gated slash item, or `None`. The gate is
+/// the readiness one: stored text opening with `/`. Only the first word
+/// ever leaves the queue document, so a goal's objective doesn't ride
+/// into status or a watcher notice.
+fn slash_command(document: &Map<String, Value>) -> Option<String> {
+    let text = message_text(document).ok()?;
+    let text = text.trim_start();
+    if !text.starts_with('/') {
+        return None;
+    }
+    Some(text.split_whitespace().next()?.chars().take(64).collect())
+}
+
+/// Whether a queued document is an ordinary prompt a working pane may
+/// take behind a held slash (#3180).
+fn ordinary_queued(document: &Map<String, Value>) -> bool {
+    message_text(document).is_ok() && slash_command(document).is_none()
+}
+
 /// The blocked class a drain's recorded `detail` names. Order matters: the specific
 /// permanent refusals are recognised before the busy fallbacks their texts can also
 /// mention.
@@ -8080,6 +8256,7 @@ pub(crate) fn classify_blocked(detail: &str) -> BlockedReason {
         || lower.contains("admission hold bound")
         || lower.contains("composer read failed")
         || lower.contains("no composer model")
+        || lower.contains(HEAD_OF_LINE_SLASH_HELD)
     {
         return BlockedReason::Busy;
     }
@@ -13911,6 +14088,84 @@ exit 2
         );
         assert!(fake.screen.as_ref().unwrap().state().steered.is_empty());
         assert!(fake.runs().is_empty());
+    }
+
+    #[test]
+    fn ordinary_followups_pass_a_goal_a_working_pane_holds() {
+        // #3180: a goal that only needs an idle pane held ordinary Codex
+        // followups for thirty minutes. They pass it now, status names
+        // the head-of-line block, and an idle-only drain still stops.
+        let directory = TestDirectory::new("held-slash-pass");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "goal-1", 1.0, "/goal finish this task", 0);
+        write_item_2804(
+            &directory,
+            "followup-1",
+            2.0,
+            "meanwhile, check the logs",
+            0,
+        );
+        let screen = crate::submission::fake::FakeScreen::new("codex", true);
+        let fake = FakeAgent::with_screen(screen);
+        {
+            let mut state = fake.state.lock().expect("fake state");
+            state.states.clear();
+            state.last_state = "working".to_owned();
+        }
+        // Status names it from the live pane and queue order, before any
+        // drain has recorded a reason, and never quotes the objective.
+        let block = status(&fake, &target(), directory.path())
+            .unwrap()
+            .head_of_line_block
+            .expect("head-of-line block");
+        assert_eq!(block.message_id, "goal-1");
+        assert_eq!(block.command, "/goal");
+        assert_eq!(block.ordinary_behind, 1);
+        assert!(block.reason.contains(HEAD_OF_LINE_SLASH_HELD), "{block:?}");
+        assert!(!block.reason.contains("finish this task"), "{block:?}");
+        // An idle-only drain passes nothing: its ordinary prompts need an
+        // idle pane too.
+        let held = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                idle_only: true,
+                ..DrainOptions::default()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(held.delivered.is_empty(), "{held:?}");
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            DrainOptions::default(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["followup-1"], "{result:?}");
+        assert_eq!(result.pending, ["goal-1"], "{result:?}");
+        assert_eq!(result.blocked_id.as_deref(), Some("goal-1"));
+        assert!(
+            result
+                .blocked
+                .as_deref()
+                .is_some_and(|why| why.contains(HEAD_OF_LINE_SLASH_HELD)),
+            "{result:?}"
+        );
+        assert_eq!(
+            fake.screen.as_ref().unwrap().state().steered,
+            ["meanwhile, check the logs"]
+        );
+        // Nothing ordinary waits behind it any more, so status stops
+        // calling it a head-of-line block.
+        assert!(status(&fake, &target(), directory.path())
+            .unwrap()
+            .head_of_line_block
+            .is_none());
     }
 
     #[test]

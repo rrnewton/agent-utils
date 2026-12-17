@@ -3427,7 +3427,8 @@ def _record_delivery_proof(
     """Record what proved a delivery being filed processed (#3160).
 
     The kinds match the other edition's: ``harness_transcript`` when the
-    harness's own record names the prompt, ``screen`` when the composer
+    harness's own record names the prompt, ``native_goal`` when Codex already held the exact registered goal and
+    nothing was typed (#3180), ``screen`` when the composer
     was checked and the prompt left it, and ``lifecycle`` when the pane
     only reported working. This edition has no harness-transcript
     adapter, so its own drains record the last two; a record another
@@ -3439,6 +3440,11 @@ def _record_delivery_proof(
     proof = document.get("transcript_proof")
     if isinstance(proof, str) and proof:
         kind, shown = _recorded_proof_kind(proof), proof
+    elif verified and evidence is not None and evidence.startswith("goal unchanged (native "):
+        # Codex already held the exact registered goal, so nothing was
+        # typed (#3180): the harness's own goal state proved it, which
+        # is neither a screen look nor a transcript entry.
+        kind, shown = "native_goal", evidence
     elif verified:
         kind = "screen"
         shown = evidence or "a screen-proving working wait saw the prompt taken"
@@ -3455,7 +3461,7 @@ def _record_delivery_proof(
 def _delivery_proof_kind(document: dict[str, object]) -> str | None:
     """The proof kind a processed record carries, for its receipt (#3160)."""
     recorded = document.get("delivery_proof")
-    if recorded in ("harness_transcript", "screen", "lifecycle"):
+    if recorded in ("harness_transcript", "native_goal", "screen", "lifecycle"):
         return str(recorded)
     proof = document.get("transcript_proof")
     if isinstance(proof, str) and proof:
@@ -3543,6 +3549,8 @@ def receipt_document(
             "resend": (
                 "no: it was delivered, and the harness transcript names the prompt"
                 if proof_kind == "harness_transcript"
+                else "no: Codex already held this exact goal, so the drain typed nothing"
+                if proof_kind == "native_goal"
                 else "no blind retype: it was delivered on the proof above, but no harness "
                 "transcript proof names the prompt, so transcript presence is unproven "
                 "rather than disproved; read the agent's transcript before sending it "
@@ -3712,6 +3720,25 @@ _PERMANENT_BLOCKED = frozenset({
 })
 
 
+#: A slash or goal item a working pane holds for an idle one (#3180
+#: codex-goal-pending-retype). The drain records it, ordinary prompts
+#: behind it pass it, and status and the watcher name it by this kind.
+HEAD_OF_LINE_SLASH_HELD = "head_of_line_slash_held"
+
+
+def _slash_command(document: dict[str, object]) -> str | None:
+    """The command word of an idle-gated slash item, or ``None``.
+
+    The gate is the readiness one: stored text opening with ``/``. Only
+    the first word ever leaves the queue document, so a goal's objective
+    doesn't ride into status or a watcher notice.
+    """
+    text = document.get("text")
+    if not isinstance(text, str) or not text.lstrip().startswith("/"):
+        return None
+    return text.lstrip().split()[0][:64]
+
+
 def classify_blocked(detail: str) -> str:
     """The closed blocked-reason class a drain detail names (#2874)."""
     lower = detail.lower()
@@ -3740,7 +3767,7 @@ def classify_blocked(detail: str) -> str:
             "did not become idle/done within", "stayed held for the drain",
             "deadline passed", "cancelled before", "waits for the agent",
             "did not accept the prompt", "burst pacing", "admission hold bound",
-            "composer read failed", "no composer model")):
+            "composer read failed", "no composer model", HEAD_OF_LINE_SLASH_HELD)):
         return "busy"
     return "other"
 
@@ -4328,6 +4355,9 @@ def _drain(
     quarantined: list[str] = []
     cancelled: list[str] = []
     blocked: str | None = None
+    # The first slash a working pane held while ordinary prompts passed
+    # it (#3180): the result names it when nothing later blocked it.
+    held_slash: str | None = None
     descriptor = _open_private_lock(lock_path, "queue delivery lock")
     target_lock: _TargetLock | None = None
     locked_pane_id = ""
@@ -4424,10 +4454,11 @@ def _drain(
             # target or screen that cannot be read leaves filings as they
             # stand and never aborts the drain.
             pass
-        for path in sorted(
+        pending_paths = sorted(
             (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
             key=lambda path: _queue_order(path, max_artifact_bytes),
-        ):
+        )
+        for path in pending_paths:
             _check_artifact_size(path, max_artifact_bytes)
             try:
                 document = _load(path, max_artifact_bytes=max_artifact_bytes)
@@ -4489,7 +4520,27 @@ def _drain(
                 # Lock waits are not readiness, so they never eat it; the
                 # deadline still caps readiness and bounds the delivery
                 # and pane waits, the first pane lock included (#2640).
-                ready_remaining = ready_timeout
+                # A slash with ordinary prompts behind it gets a probe,
+                # not the drain's whole wait (#3180): those prompts don't
+                # need an idle pane, so they mustn't wait out its budget
+                # either. A slash with nothing ordinary behind it still
+                # waits as before, and an owner's raw prompt keeps its
+                # place among the owner's requests.
+                slash = _slash_command(document)
+                def _ordinary(later: str) -> bool:
+                    try:
+                        queued = _load(later, max_artifact_bytes=max_artifact_bytes)
+                    except (AgentDeliveryError, OSError):
+                        return False
+                    return isinstance(queued.get("text"), str) and _slash_command(queued) is None
+
+                ordinary_behind = slash is not None and not (
+                    document.get("raw") is True and _is_owner_prompt(identifier, document)
+                ) and any(
+                    _ordinary(later)
+                    for later in pending_paths[pending_paths.index(path) + 1:]
+                )
+                ready_remaining = 0.0 if ordinary_behind else ready_timeout
                 info: AgentPaneInfo | None = None
                 readiness_error: AgentDeliveryError | HerdrUnavailable | None = None
 
@@ -4595,6 +4646,30 @@ def _drain(
                     if changed or any(document.get(field) != value
                                        for field, value in blocked_before.items()):
                         _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+                    if (slash is not None and classify_blocked(blocked) == "busy"
+                            and "last status=working" in blocked):
+                        # Only a working pane holds this slash (#3180). The
+                        # marker stands whether or not ordinary work waits
+                        # behind it now, because a slash that goes stale
+                        # after that work passed it is still the block to
+                        # name. A dialog, a draft or any other refusal
+                        # keeps its own reason and stops the drain above.
+                        detail = _bounded_error(
+                            f"{HEAD_OF_LINE_SLASH_HELD}: slash command {identifier} "
+                            f"({slash}) waits for an idle pane; ordinary prompts "
+                            f"behind it pass it: {blocked}",
+                            max_artifact_bytes,
+                        )
+                        if document.get("delivery_error") != detail:
+                            document["delivery_error"] = detail
+                            document["delivery_blocked_at"] = time.time()
+                            _note_blocked(document, detail, screen_hash)
+                            _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+                        blocked = detail
+                        if ordinary_behind:
+                            if held_slash is None:
+                                held_slash = detail
+                            blocked = None
                     break
                 assert info is not None
                 # While the queue lock was released, a concurrent drain may have
@@ -4932,6 +5007,8 @@ def _drain(
             _release_flock(descriptor, False)
         os.close(descriptor)
     pending = tuple(name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json"))
+    if blocked is None and held_slash is not None and pending:
+        blocked = held_slash
     outcome = "pending" if blocked is not None else ("possibly_submitted" if quarantined else "delivered")
     return QueueResult("", tuple(delivered), tuple(quarantined), pending, blocked, outcome,
                        cancelled=tuple(cancelled))
@@ -5327,6 +5404,42 @@ def status(
             0, int(time.time() * 1000) - oldest_any) // 1000
     if info.reported_status is not None:
         result["herdr_agent_status"] = info.reported_status
+    # The head-of-line block a working pane makes of an idle-gated slash
+    # (#3180), from the live pane and the queue order rather than a
+    # drain's memory: the first slash with ordinary prompts behind it,
+    # which a drain passes, and the reason a drain left when one has.
+    if info.status == "working" and os.path.lexists(inbox):
+        waiting: list[tuple[str, dict[str, object]]] = []
+        for path in sorted(
+            (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
+            key=lambda path: _queue_order(path, None),
+        ):
+            try:
+                document = _load(path)
+            except (AgentDeliveryError, OSError):
+                continue
+            waiting.append((str(document.get("id", os.path.basename(path)[:-5])), document))
+        for at, (identifier, document) in enumerate(waiting):
+            command = _slash_command(document)
+            if command is None:
+                continue
+            behind = sum(1 for _, later in waiting[at + 1:]
+                         if isinstance(later.get("text"), str) and _slash_command(later) is None)
+            if not behind or (document.get("raw") is True
+                              and _is_owner_prompt(identifier, document)):
+                continue
+            recorded = document.get("delivery_error")
+            result["head_of_line_block"] = {
+                "message_id": identifier,
+                "command": command,
+                "ordinary_behind": behind,
+                "reason": (recorded if isinstance(recorded, str)
+                           and HEAD_OF_LINE_SLASH_HELD in recorded else
+                           f"{HEAD_OF_LINE_SLASH_HELD}: slash command {identifier} "
+                           f"({command}) waits for an idle pane; ordinary prompts "
+                           "behind it pass it"),
+            }
+            break
     return result
 
 

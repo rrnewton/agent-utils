@@ -7,6 +7,23 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-17
+
+### Fixed
+
+- A pending Codex goal the thread already holds exactly is filed
+  delivered with `native_goal` proof and never retyped, because a
+  redundant `/goal` opened the Replace picker over every prompt behind
+  it (#3180 codex-goal-pending-retype). Any doubt still types as
+  before, the working wait confirms its own picker even when a
+  pursuing lane reports working at once, and `prompts`/`answer` take
+  the narrow-pane picker whose option descriptions wrap or are cut,
+  while near misses and quoted pickers keep their refusals. Ordinary
+  followups behind an idle-gated goal deliver while the pane works
+  instead of waiting for it, with `status` naming the
+  `head_of_line_block` and the watcher reporting a stale held slash
+  once per hold. Both editions carry all of it.
+
 ## [0.39.1] - 2026-12-17
 
 ### Fixed

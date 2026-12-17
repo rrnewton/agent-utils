@@ -7565,7 +7565,13 @@ fn report_waiting_owner_prompts(
 /// `None` for a reason that is no fault of the pane (a busy agent, a lock wait) or not one of
 /// these refusals.
 fn held_kind(reason: &str) -> Option<&'static str> {
-    if crate::chat_service::owner_alarm::waiting_on_busy_agent(Some(reason)) {
+    if reason.contains(crate::agent::HEAD_OF_LINE_SLASH_HELD) {
+        // A busy pane isn't a fault, but a slash it has held past the
+        // stale bound is a head-of-line block worth one report (#3180):
+        // ordinary prompts pass it now, and the slash itself still waits
+        // for an idle pane nobody may have noticed it needs.
+        Some("slash-held")
+    } else if crate::chat_service::owner_alarm::waiting_on_busy_agent(Some(reason)) {
         None
     } else if crate::submission::is_composer_unreadable(reason)
         || reason.contains("composer_unreadable")
@@ -7651,6 +7657,12 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
              ready and types nothing. Run `agentctl doctor` and look at the pane (`agentctl \
              attach {agent}`) before reviving it: its harness may have exited, or may still be \
              alive outside the pane's foreground. "
+        ),
+        "slash-held" => format!(
+            "an idle-gated slash command waits for {agent}'s pane to go idle, and ordinary \
+             prompts behind it pass it, so only the slash itself is delayed. It is typed once \
+             the current turn ends; look at the pane (`agentctl attach {agent}`) if that turn \
+             should have ended by now. "
         ),
         "refused" => format!(
             "every attempt stops before typing for the reason above, a state of {agent}'s pane \
@@ -7785,11 +7797,19 @@ fn report_held_queues(
             }
         }
         // The coordinator, or about its own queue a --notice-fallback; never the held agent.
-        let general = format!(
-            "[agentctl daemon] messages to {agent} are held: {remaining} waiting, the \
-             oldest for {minutes} min, and every attempt types nothing.{held_by} Why: {reason}. \
-             {hint}"
-        );
+        let general = if kind == "slash-held" {
+            format!(
+                "[agentctl daemon] a slash command to {agent} is held for an idle pane: \
+                 {remaining} waiting, the oldest for {minutes} min.{held_by} Why: {reason}. \
+                 {hint}"
+            )
+        } else {
+            format!(
+                "[agentctl daemon] messages to {agent} are held: {remaining} waiting, the \
+                 oldest for {minutes} min, and every attempt types nothing.{held_by} Why: \
+                 {reason}. {hint}"
+            )
+        };
         let route = notice_route(&agent, &held_now, options).map(str::to_owned);
         if let Some(recipient) = &route {
             recipients.push((recipient.clone(), general.clone()));
@@ -11878,6 +11898,16 @@ mod tests {
         // #2804: a refusal of no known kind (a pane stopped in a menu) and a prompt stranded in
         // the editor were silent holds; the drain's own deadline, prompt limit, pacing and a
         // lock another holder kept are not the pane's fault.
+        // #3180: a stale slash a working pane holds is named, where a
+        // merely busy queue stays silent.
+        assert_eq!(
+            held_kind(
+                "head_of_line_slash_held: slash command goal-1 (/goal) waits for an idle \
+                 pane; ordinary prompts behind it pass it: pane w1:p1 did not become \
+                 idle/done within 0s; last status=working"
+            ),
+            Some("slash-held")
+        );
         assert_eq!(
             held_kind("pane w1:p2 is blocked; a menu is open; nothing was typed"),
             Some("refused")
@@ -12803,6 +12833,44 @@ mod tests {
         let mut fresh = WatchState::default();
         let report = watch_agents_once(&mut probe, &mut notifier, &mut fresh, 1_200.0, &check);
         assert_eq!(report["held"][0]["due"], true, "{report}");
+        assert_eq!(notifier.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_slash_a_working_pane_holds_is_named_once() {
+        // #3180: ordinary prompts pass the goal, so what stays stale is
+        // the slash itself. The watcher names that head-of-line block
+        // instead of treating every busy pass as silent.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HeldProbe {
+            agent: "mu-lane".to_owned(),
+            oldest_seconds: 1_800,
+            blocked: Some(
+                "head_of_line_slash_held: slash command goal-1 (/goal) waits for an idle \
+                 pane; ordinary prompts behind it pass it: pane w1:p1 did not become \
+                 idle/done within 0s; last status=working"
+                    .to_owned(),
+            ),
+            senders: vec![sender("goal-1", "coordinator", "agentctl")],
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(report["held"][0]["kind"], "slash-held", "{report}");
+        assert_eq!(report["queue_drains"][0]["held"], "slash-held", "{report}");
+        let (to, text, _) = &notifier.sent[0];
+        assert_eq!(to, "coordinator");
+        assert!(
+            text.contains("a slash command to mu-lane is held for an idle pane"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ordinary prompts behind it pass it"),
+            "{text}"
+        );
+        assert!(!text.contains("every attempt types nothing"), "{text}");
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+        assert_eq!(report["held"][0]["reported"], true, "{report}");
         assert_eq!(notifier.sent.len(), 1);
     }
 

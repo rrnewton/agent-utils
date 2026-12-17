@@ -4167,6 +4167,37 @@ class _WorkspaceClient:
         # uniqueness census on submission, though the raw client counts it.
         return self.client.foreground_session(pane_id, harness)
 
+    def _native_goal_unchanged(self) -> SubmissionReceipt | None:
+        """The receipt for a registered goal Codex already holds (#3180
+        codex-goal-pending-retype), or None to deliver it as before.
+
+        Only the exact inflight message ``agentctl goal`` registered is
+        ever checked, and only an objective the native goal equals
+        exactly counts, whatever its status: retyping it would open the
+        Replace picker over the whole queue behind it, and keeping it
+        preserves its progress, as Muse's Keep choice does. Any doubt
+        falls through to the ordinary delivery, because nothing has
+        proved the goal is already there: no session, a transport that
+        fails or times out, an absent goal, or a different objective.
+        """
+        objective = self.goal_objective
+        session = self.record.goal_session_id or self.record.session_value
+        if objective is None or self.record.harness != "codex" or not session:
+            return None
+        from agentctl.codex_goal import CodexGoalError, get_goal
+
+        try:
+            native = get_goal(session, self.record.goal_command, timeout=10.0)
+        except CodexGoalError:
+            return None
+        if native is None or native.get("objective") != objective:
+            return None
+        status = native.get("status")
+        self.goal_objective = self.goal_before = None
+        return SubmissionReceipt(
+            "Enter", 0, 0.0,
+            f"goal unchanged (native {status if isinstance(status, str) and status else 'set'})")
+
     def prompt_agent(self, pane_id: str, command: str) -> SubmissionReceipt | None:
         self.goal_objective = self.goal_before = None
         if self.queue is not None:
@@ -4199,6 +4230,12 @@ class _WorkspaceClient:
                 )
             if self.goal_objective is not None:
                 self.goal_before = screen
+                # The goal Codex already holds is done, never retyped
+                # (#3180): the receipt files the pending message
+                # delivered, so no picker opens over the queue behind it.
+                unchanged = self._native_goal_unchanged()
+                if unchanged is not None:
+                    return unchanged
         if self.record.adapter == "herdr-relay":
             if command.lstrip().startswith("/"):
                 raise HerdrUnavailable(
@@ -4346,20 +4383,30 @@ class _WorkspaceClient:
             self.client.wait_agent_status(pane_id, status, timeout_ms)
             return
         started = time.monotonic()
+        working = True
         try:
             self.client.wait_agent_status(pane_id, status, min(1000, timeout_ms))
-            return
         except HerdrUnavailable:
-            self.pane_info(pane_id)
-            screen = self.client.read(pane_id, source="visible", lines=200)
-            if _goal_replacement_selected(screen, self.goal_objective):
-                try:
-                    self._guarded().send_keys(pane_id, "Enter")
-                except ProbableMisroute as exc:
-                    self._countermand(pane_id, "Enter", "identity-changed-after-write",
-                                      f"goal confirmation: {exc}")
-            remaining = max(1, timeout_ms - int((time.monotonic() - started) * 1000))
-            self.client.wait_agent_status(pane_id, status, remaining)
+            working = False
+        # The picker is looked for either way (#3180): a lane already
+        # pursuing a goal reports working with its Replace picker
+        # standing open, and a wait that took that at face value left
+        # the picker blocking every prompt behind it. Only this
+        # delivery's own strict picker, Replace highlighted, is
+        # confirmed; anything else keeps the wait's own verdict.
+        self.pane_info(pane_id)
+        screen = self.client.read(pane_id, source="visible", lines=200)
+        if _goal_replacement_selected(screen, self.goal_objective):
+            try:
+                self._guarded().send_keys(pane_id, "Enter")
+            except ProbableMisroute as exc:
+                self._countermand(pane_id, "Enter", "identity-changed-after-write",
+                                  f"goal confirmation: {exc}")
+            working = False
+        if working:
+            return
+        remaining = max(1, timeout_ms - int((time.monotonic() - started) * 1000))
+        self.client.wait_agent_status(pane_id, status, remaining)
 
     def read(self, pane_id: str, *, source: str, lines: int) -> str:
         return self.client.read(pane_id, source=source, lines=lines)
@@ -10889,6 +10936,8 @@ class ManagedAgents:
             return self._goal_result(record, goal_command)
         if not text.strip() or "\n" in text or "\r" in text:
             raise AgentDeliveryError("goal must be a nonempty single line")
+        if goal_command is not None and (not goal_command or any(not item or "\0" in item for item in goal_command)):
+            raise AgentDeliveryError("goal command must be a nonempty argument vector")
         with self._lock(name):
             record = self._load(name)
             self._require_automation(record)
@@ -10904,6 +10953,11 @@ class ManagedAgents:
             record.goal_message_id = identifier
             if record.harness == "codex":
                 record.goal_messages[identifier] = text
+                if goal_command is not None:
+                    # A later drain has no transport option of its own
+                    # (#3180), so the one that queued the goal is the
+                    # one it asks whether Codex already holds it.
+                    record.goal_command = list(goal_command)
             self._save(record)
             prompt = f"/goal {text}" if record.harness == "codex" else f"Your ongoing goal: {text}\nWork toward this goal and report completion or blockers."
             try:

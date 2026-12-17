@@ -1850,6 +1850,18 @@ pub trait ManagedApi: AgentApi {
     fn muse_journal_path(&self, _pane: &str) -> Option<PathBuf> {
         None
     }
+    /// The native Codex goal `session` holds, read through `command`
+    /// with a ten-second bound, or `None` when it's absent or the
+    /// transport can't answer (#3180 codex-goal-pending-retype). A
+    /// drain asks before it retypes a pending registered goal, so the
+    /// bound is shorter than an operator's `agentctl goal` read: the
+    /// delivery locks stand while this runs. Test doubles answer from
+    /// their own state instead of running a transport.
+    fn native_codex_goal(&self, session: &str, command: &[String]) -> Option<Value> {
+        crate::codex_goal::get_goal(session, command, Duration::from_secs(10))
+            .ok()
+            .flatten()
+    }
     /// The workspace this client's own process runs in, when it knows one.
     fn inherited_workspace(&self) -> Option<String> {
         std::env::var("HERDR_WORKSPACE_ID")
@@ -6323,6 +6335,82 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             || crate::goal_command::taken(&before, &screen, &goal.objective).is_some()
     }
 
+    /// The submission for a registered goal Codex already holds
+    /// (#3180 codex-goal-pending-retype), or `None` to deliver it as
+    /// before. Only the exact inflight message `agentctl goal`
+    /// registered is ever checked, a raw slash item never is, and only
+    /// an objective the native goal equals exactly counts, whatever
+    /// its status: retyping it would open the Replace picker over the
+    /// whole queue behind it, and keeping it preserves its progress,
+    /// as Muse's Keep choice does. Any doubt falls through to the
+    /// ordinary delivery, because nothing has proved the goal is
+    /// already there: no session, a transport that can't answer, an
+    /// absent goal, or a different objective. A picker already open
+    /// falls through too, so the not-staged refusal below stands and
+    /// nothing types over it.
+    fn native_goal_unchanged(
+        &self,
+        pane_id: &str,
+        text: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> Option<Submission> {
+        if self.record.harness != "codex" || runtime.raw_slash().is_some() {
+            return None;
+        }
+        let queue = self.queue?;
+        let objective = self
+            .record
+            .goal_messages
+            .iter()
+            .find_map(|(identifier, objective)| {
+                let path = queue.join("inflight").join(format!("{identifier}.json"));
+                (text == format!("/goal {objective}")
+                    && fs::symlink_metadata(&path).is_ok()
+                    && agent::read_private_json(&path)
+                        .is_ok_and(|document| document["text"].as_str() == Some(text)))
+                .then(|| objective.clone())
+            })?;
+        let screen = self
+            .client
+            .read_with_runtime(pane_id, "visible", Some(200), runtime)
+            .ok()?;
+        if crate::goal_command::CodexReplacement::read(&crate::harness_tui::plain(&screen))
+            .is_some()
+        {
+            return None;
+        }
+        let session = self
+            .record
+            .goal_session_id
+            .as_deref()
+            .or(self.record.session_value.as_deref())
+            .filter(|session| !session.is_empty())?;
+        let default = [
+            "codex".to_owned(),
+            "app-server".to_owned(),
+            "proxy".to_owned(),
+        ];
+        let command = self.record.goal_command.as_deref().unwrap_or(&default);
+        let native = self.client.native_codex_goal(session, command)?;
+        if native.get("objective").and_then(Value::as_str) != Some(objective.as_str()) {
+            return None;
+        }
+        let status = native
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|status| !status.is_empty())
+            .unwrap_or("set");
+        Some(Submission::Verified(crate::submission::SubmissionReceipt {
+            key: "Enter",
+            key_presses: 0,
+            elapsed: Duration::ZERO,
+            evidence: format!("goal unchanged (native {status})"),
+            printed: false,
+            settled: true,
+            queued: false,
+        }))
+    }
+
     /// Record the picker-free screen a registered goal is about to be
     /// typed over, when this delivery registered one.
     fn note_goal_before(&self, screen: &str) {
@@ -7801,18 +7889,25 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             return self.client.wait_agent_status(pane_id, status, timeout_ms);
         };
         let start = Instant::now();
-        if self
+        let mut working = self
             .client
             .wait_agent_status(pane_id, status, timeout_ms.min(1000))
-            .is_ok()
-        {
-            return Ok(());
-        }
+            .is_ok();
+        // The picker is looked for either way (#3180): a lane already
+        // pursuing a goal reports working with its Replace picker
+        // standing open, and a wait that took that at face value left
+        // the picker blocking every prompt behind it. Only this
+        // delivery's own strict picker, Replace highlighted, is
+        // confirmed; anything else keeps the wait's own verdict.
         self.pane_info(pane_id)?;
         let screen = self.client.read(pane_id, "visible", Some(200))?;
         if goal_replacement_selected(&screen, &objective) {
             let runtime = agent::SystemRuntime::default();
             self.confirm_goal_replacement(pane_id, &runtime)?;
+            working = false;
+        }
+        if working {
+            return Ok(());
         }
         let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.client
@@ -7912,19 +8007,26 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 .wait_agent_status_with_runtime(pane_id, status, timeout_ms, runtime);
         };
         let start = Instant::now();
-        if self
+        let mut working = self
             .client
             .wait_agent_status_with_runtime(pane_id, status, timeout_ms.min(1000), runtime)
-            .is_ok()
-        {
-            return Ok(());
-        }
+            .is_ok();
+        // The picker is looked for either way (#3180): a lane already
+        // pursuing a goal reports working with its Replace picker
+        // standing open, and a wait that took that at face value left
+        // the picker blocking every prompt behind it. Only this
+        // delivery's own strict picker, Replace highlighted, is
+        // confirmed; anything else keeps the wait's own verdict.
         self.pane_info_with_runtime(pane_id, runtime)?;
         let screen = self
             .client
             .read_with_runtime(pane_id, "visible", Some(200), runtime)?;
         if goal_replacement_selected(&screen, &objective) {
             self.confirm_goal_replacement(pane_id, runtime)?;
+            working = false;
+        }
+        if working {
+            return Ok(());
         }
         let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.client.wait_agent_status_with_runtime(
@@ -8560,6 +8662,13 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         text: &str,
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<Submission> {
+        // The goal Codex already holds is done, never retyped (#3180).
+        // Nothing is typed, so there's no snapshot or read-back to make:
+        // the native goal itself is the proof, and the queue files the
+        // pending message delivered on it.
+        if let Some(unchanged) = self.native_goal_unchanged(pane_id, text, runtime) {
+            return Ok(unchanged);
+        }
         if !matches!(
             self.record.adapter.as_str(),
             "herdr" | "herdr-foreign" | "herdr-relay" | "tmux" | "tmux-foreign"
@@ -23126,6 +23235,14 @@ its drain would also type, so it was not queued",
         if text.trim().is_empty() || text.contains(['\n', '\r']) {
             return Err(fail("goal must be a nonempty single line"));
         }
+        if goal_command.is_some_and(|command| {
+            command.is_empty()
+                || command
+                    .iter()
+                    .any(|item| item.is_empty() || item.contains('\0'))
+        }) {
+            return Err(fail("goal command must be a nonempty argument vector"));
+        }
         // The lock and the delivery share the send deadline (#1075 agentctl-goal-wait-unbounded):
         // a goal never waits without bound behind a stop, an archive or another send.
         let (_lock, options) = self.delivery_lock(agent_name, options, None, false)?;
@@ -23151,6 +23268,12 @@ its drain would also type, so it was not queued",
             record
                 .goal_messages
                 .insert(identifier.clone(), text.to_owned());
+            if let Some(command) = goal_command {
+                // A later drain has no transport option of its own
+                // (#3180), so the one that queued the goal is the one
+                // it asks whether Codex already holds it.
+                record.goal_command = Some(command.to_vec());
+            }
         }
         self.save(&record)?;
         let prompt = if record.harness == "codex" {
@@ -25958,6 +26081,8 @@ pub(crate) mod tests {
                     panes_empty_before_call: AtomicU64::new(0),
                     pane_info_calls: AtomicU64::new(0),
                     runs: Mutex::new(Vec::new()),
+                    native_goal: Mutex::new(None),
+                    native_goal_commands: Mutex::new(Vec::new()),
                     slot_commands: Mutex::new(Vec::new()),
                     tab_cwds: Mutex::new(Vec::new()),
                     boxed_launches: Mutex::new(Vec::new()),
@@ -26551,6 +26676,11 @@ pub(crate) mod tests {
         /// Every text written to a pane with `run`, such as a prompt, in order, and a line for
         /// each agent state reported to herdr.
         pub(crate) runs: Mutex<Vec<String>>,
+        /// The native Codex goal a drain's check answers with (#3180),
+        /// and every transport it asked through. Absent by default, so
+        /// no test runs a real transport.
+        pub(crate) native_goal: Mutex<Option<Value>>,
+        pub(crate) native_goal_commands: Mutex<Vec<Vec<String>>>,
         slot_commands: Mutex<Vec<(String, String)>>,
         /// `(pane, cwd)` of every tab created, so a test can say where
         /// the pane actually landed rather than only what the record
@@ -27581,6 +27711,13 @@ pub(crate) mod tests {
                 Some(receipt) => Submission::Verified(receipt),
                 None => Submission::Unconfirmed,
             })
+        }
+        fn native_codex_goal(&self, _session: &str, command: &[String]) -> Option<Value> {
+            self.native_goal_commands
+                .lock()
+                .unwrap()
+                .push(command.to_vec());
+            self.native_goal.lock().unwrap().clone()
         }
         fn process_liveness(&self, expected: &CustomProcessIdentity) -> ProcessLiveness {
             if self.liveness_unknown.load(Ordering::Relaxed) {

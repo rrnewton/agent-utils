@@ -4853,7 +4853,7 @@ deadline cannot leave a prompt half-typed and filed possibly submitted.
 
 Every send ends in a definite state its sender can read (#2874
 agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` (Python:
-`agentctl status NAME --message ID`) says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `screen` or `lifecycle`, #3160 delivered-transcript-proof — its evidence words, and `transcript: proved` only for the first kind), pending
+`agentctl status NAME --message ID`) says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `native_goal`, `screen` or `lifecycle`, #3160 delivered-transcript-proof and #3180 codex-goal-pending-retype — its evidence words, and `transcript: proved` only for the first kind), pending
 (with its deadline and transmission details such as the recorded recipient
 generation), held, inflight, failed (with `reached_pane`: `yes`, `no`, or
 `unproven`) or cancelled, and a stopped agent's prompts answer from its
@@ -5418,10 +5418,24 @@ different things:
   submits a native `/goal` command for Codex or an ordinary goal instruction
   for other harnesses, through the same durable queue as `send`. A goal that
   cannot be typed yet stays `pending` in that queue; nothing was submitted to
-  the harness.
+  the harness. Before a drain types a pending Codex goal, it reads the
+  thread's native goal (#3180 codex-goal-pending-retype): an objective
+  Codex already holds exactly, whatever its status, is filed delivered
+  with `native_goal` proof and nothing typed, so no Replace-goal picker
+  opens over the prompts behind it. Any doubt — no session, a transport
+  that can't answer, a different goal — types the goal as before. A picker
+  that's already open is never typed over. A slash or goal a working
+  pane holds doesn't strand the queue behind it either: the drain probes
+  it rather than waiting out its budget, ordinary prompts behind it
+  deliver in their own order, and `agentctl status` names the
+  `head_of_line_block` while the watcher reports a stale held slash once.
+  A dialog or any other refusal still stops the drain, and `agentctl prompts` names it
+  at the widths panes draw it, wrapped option descriptions included, so
+  `agentctl answer --option 1|2` can choose either option.
 - **Confirmed delivery.** `delivery: delivered` in the `goal` result (and
   `goal_delivery` in `status`) proves only that the goal prompt was confirmed
-  in the exact pane. It does not prove the harness registered a native goal,
+  in the exact pane, apart from the `native_goal` case above, where Codex
+  already held the exact objective. Otherwise it does not prove the harness registered a native goal,
   and `possibly_submitted` does not even prove the prompt arrived.
 - **Native goal state.** Only the `goal` command reports whether native state
   is available: `agentctl goal NAME` with no text queries it, and a goal

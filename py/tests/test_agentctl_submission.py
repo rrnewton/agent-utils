@@ -1566,6 +1566,33 @@ def test_managed_answer_rechecks_process_and_uses_guarded_input(
     assert fake.expected_terminals == ["term-1"]
 
 
+def test_managed_answer_takes_a_narrow_replace_goal_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3180: prompts names the Replace picker a narrow pane draws, its
+    # option descriptions wrapped and its status row on its own, and
+    # answer chooses Cancel in it through the guarded input, re-reading
+    # before each key. Classify alone was the only proof before.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    sessions.start_session("worker", cwd=str(tmp_path))
+    terminal = FormTerminal()
+    terminal.screen = ("Replace goal?\nNew objective: finish this task and\nreport back\n\n"
+                       "› 1. Replace current goal  Set the new\n      objective and start it now\n"
+                       "  2. Cancel  Keep the current\n      goal\n"
+                       "Press enter to confirm or esc to go back\n  Pursuing goal (2h 3m)")
+    monkeypatch.setattr(fake, "read_screen", terminal.read_screen, raising=False)
+    def keys(pane: str, key: str, *, expect_terminal: str | None = None) -> None:
+        fake._effect(pane, expect_terminal)
+        terminal.send_keys(pane, key)
+    monkeypatch.setattr(fake, "send_keys", keys)
+    result = sessions.prompts("worker")
+    assert result["state"] == State.QUESTION
+    question = result["question"]
+    assert isinstance(question, dict) and "finish this task and report back" in str(question["text"])
+    assert sessions.prompts("worker", option=2, answering=True)["answered"] is True
+    assert terminal.keys == ["Down", "Enter"] and not terminal.texts
+
+
 def test_inspection_reveals_only_and_never_selects_or_submits() -> None:
     from agentctl.tui_prompts import inspect_question
     terminal = FormTerminal(collapsed=True)

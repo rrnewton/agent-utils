@@ -293,6 +293,158 @@ fn a_registered_codex_goal_is_proved_by_its_picker_or_answer() {
 }
 
 #[test]
+fn a_pending_goal_codex_already_holds_is_done_never_retyped() {
+    // #3180: the drain asks Codex before it types a pending registered
+    // goal again. An exact native objective files it delivered with
+    // nothing typed, whatever its status; every doubt types as before.
+    let command = vec!["goal-transport".to_owned()];
+    for (case, native) in [
+        (
+            "equal",
+            Some(json!({"status": "active", "objective": "finish this task"})),
+        ),
+        (
+            "paused",
+            Some(json!({"status": "paused", "objective": "finish this task"})),
+        ),
+        (
+            "different",
+            Some(json!({"status": "active", "objective": "another task"})),
+        ),
+        ("absent", None),
+    ] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("owned-3180-goal-{case}"));
+        fixture.start(None);
+        *fixture.client.screen.lock().unwrap() =
+            Some("› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+        *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+        let manager = fixture.manager();
+        let _ = manager.goal("worker", Some("finish this task"), quick(), Some(&command));
+        assert_eq!(
+            manager.pending_prompts("worker").unwrap().len(),
+            1,
+            "{case}: the working pane must leave the goal pending"
+        );
+        let identifier = manager
+            .load("worker")
+            .unwrap()
+            .goal_message_id
+            .expect("registered goal id");
+        *fixture.client.native_goal.lock().unwrap() = native;
+        *fixture.client.status.lock().unwrap() = None;
+        let drained = manager.drain("worker", quick()).unwrap();
+        assert_eq!(
+            drained.delivered,
+            std::slice::from_ref(&identifier),
+            "{case}"
+        );
+        // The transport that queued the goal is the one the drain asked.
+        assert_eq!(
+            *fixture.client.native_goal_commands.lock().unwrap(),
+            std::slice::from_ref(&command),
+            "{case}"
+        );
+        if matches!(case, "equal" | "paused") {
+            assert!(fixture.client.runs.lock().unwrap().is_empty(), "{case}");
+            assert!(keys(&fixture).is_empty(), "{case}");
+            let document = queue_document(&manager, "processed", &identifier);
+            assert_eq!(
+                document["delivery_proof"], "native_goal",
+                "{case}: {document}"
+            );
+            assert_eq!(
+                document["delivery_evidence"],
+                if case == "paused" {
+                    "goal unchanged (native paused)"
+                } else {
+                    "goal unchanged (native active)"
+                },
+                "{case}: {document}"
+            );
+        } else {
+            assert_eq!(
+                *fixture.client.runs.lock().unwrap(),
+                ["/goal finish this task"],
+                "{case}"
+            );
+        }
+        assert_eq!(
+            manager.status("worker").unwrap()["goal_delivery"],
+            "delivered",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_working_pane_still_gets_its_own_replace_picker_confirmed() {
+    // #3180: a lane already pursuing a goal reports working with the
+    // picker open, so the wait must look for its own picker even when
+    // the first working wait succeeded at once (`fail_first_wait` stays
+    // off, unlike the picker case above).
+    let fixture = Fixture::new();
+    fixture.use_pane("owned-3180-working-picker");
+    fixture.start(None);
+    *fixture.client.screen.lock().unwrap() =
+        Some("› Ask Codex to do anything\n  GPT · /work\n".to_owned());
+    *fixture.client.screen_after_run.lock().unwrap() = Some(format!(
+        "{}  Pursuing goal (2h 3m)\n",
+        codex_picker("finish this task")
+    ));
+    *fixture.client.screen_after_enter.lock().unwrap() = Some(
+        "• Goal active Objective: finish this task\n› Ask Codex to do anything\n  \
+         GPT · /work   Pursuing goal (3s)\n"
+            .to_owned(),
+    );
+    let command = vec!["goal-transport".to_owned()];
+    let result = fixture
+        .manager()
+        .goal("worker", Some("finish this task"), quick(), Some(&command))
+        .unwrap();
+    assert_eq!(result["delivery"], "delivered", "{result}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        ["/goal finish this task"]
+    );
+    assert_eq!(keys(&fixture), ["Enter"]);
+}
+
+#[test]
+fn answer_takes_a_narrow_replace_goal_picker() {
+    // #3180: prompts names the Replace picker a narrow pane draws, its
+    // option descriptions wrapped and its status row on its own, and
+    // answer chooses in it through the guarded input. Classify alone
+    // was the only proof before.
+    let fixture = Fixture::new();
+    fixture.use_pane("owned-3180-answer-picker");
+    fixture.start(None);
+    *fixture.client.screen.lock().unwrap() = Some(
+        "Replace goal?\nNew objective: finish this task and\nreport back\n\n\
+         › 1. Replace current goal  Set the new\n      objective and start it now\n  \
+         2. Cancel  Keep the current\n      goal\n\
+         Press enter to confirm or esc to go back\n  Pursuing goal (2h 3m)\n"
+            .to_owned(),
+    );
+    *fixture.client.screen_after_enter.lock().unwrap() =
+        Some("• Working (2s • esc to interrupt)\n»\n  GPT default · /work/project\n".to_owned());
+    let manager = fixture.manager();
+    let prompts = manager.prompts("worker", None, false).unwrap();
+    assert_eq!(prompts["state"], "blocking_question", "{prompts}");
+    assert!(
+        prompts["question"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("finish this task and report back")),
+        "{prompts}"
+    );
+    let answered = manager
+        .prompts("worker", Some((Some(1), None)), false)
+        .unwrap();
+    assert_eq!(answered["answered"], true, "{answered}");
+    assert_eq!(keys(&fixture), ["Enter"]);
+}
+
+#[test]
 fn the_registered_run_path_also_refuses_over_an_open_picker() {
     // #1939 (a): the non-runtime registered path (`run`, as opposed
     // to `run_with_runtime` above) refuses the same way, not staged.

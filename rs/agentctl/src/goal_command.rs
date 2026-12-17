@@ -325,7 +325,11 @@ impl MuseReplacement {
 /// Strict, like the hooks trust dialog: the exact title, objective line,
 /// both options and the confirm footer must all show, or this is not the
 /// picker. The objective wraps at the pane's right edge, so a showing cut
-/// there (or ended with `…`) is read as cut, as Muse's is.
+/// there (or ended with `…`) is read as cut, as Muse's is. A narrow pane
+/// wraps an option's description onto following rows, cuts it with an
+/// ellipsis, or drops it altogether (#3180 codex-goal-pending-retype), so
+/// the exact option labels carry the match and a description only has to
+/// agree with the recorded one as far as it shows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodexReplacement {
     /// The new objective as shown, wrapped rows joined, without a trailing `…`.
@@ -359,29 +363,54 @@ impl CodexReplacement {
             .position(|line| line.trim() == "Press enter to confirm or esc to go back")?;
         let status_row = |line: &str| {
             let line = line.trim();
+            if line.is_empty() {
+                return true;
+            }
             // A composer row below the footer (it starts with the
             // prompt glyph, draft or not) means this block is quoted
-            // text above the live composer, never a live picker.
-            !line.starts_with('›') && (line.is_empty() || line.contains(" · "))
+            // text above the live composer, never a live picker. The
+            // status rows Codex draws under a picker name the model and
+            // path, the goal it is pursuing, the context left, or its
+            // hints, and a narrow pane can leave any one of those on a
+            // row of its own, without the separator the full row
+            // carries (#3180).
+            if line.starts_with(['›', '❯']) {
+                return false;
+            }
+            let lower = line.to_lowercase();
+            line.contains(" · ")
+                || lower.contains("pursuing goal")
+                || lower.contains("context left")
+                || lower.contains("context remaining")
+                || lower.contains("? for shortcuts")
+                || lower.contains("esc to interrupt")
+                || lower.contains("tab to queue")
+                || lower.starts_with("gpt")
         };
         if !rest[footer_at + 1..].iter().all(|line| status_row(line)) {
             return None;
         }
-        // The pane-width proxy for a cut showing is computed with the
-        // objective rows, below (#1939 D3).
+        let body_rows = &rest[..footer_at];
+        let option_row = |line: &str, number: u8| -> Option<(String, bool)> {
+            let trimmed = line.trim();
+            let (selected, body) = match trimmed.strip_prefix(['›', '❯']) {
+                Some(rest) => (true, rest.trim_start()),
+                None => (false, trimmed),
+            };
+            let text = body.strip_prefix(&format!("{number}. "))?;
+            Some((text.trim().to_owned(), selected))
+        };
+        let any_option =
+            |line: &str| option_row(line, 1).is_some() || option_row(line, 2).is_some();
         // The objective line, plus any rows it wraps onto, up to option 1.
-        let objective_at = rest.iter().position(|line| {
+        let objective_at = body_rows.iter().position(|line| {
             line.trim_start()
                 .strip_prefix("New objective:")
                 .is_some_and(|text| text.starts_with(' '))
         })?;
         let mut objective_rows: Vec<&str> = Vec::new();
-        for line in &rest[objective_at..] {
-            let trimmed = line.trim();
-            let body = trimmed
-                .strip_prefix('›')
-                .map_or(trimmed, |rest| rest.trim_start());
-            if body.starts_with("1. ") || body.starts_with("2. ") {
+        for line in &body_rows[objective_at..] {
+            if any_option(line) {
                 break;
             }
             objective_rows.push(line);
@@ -394,9 +423,12 @@ impl CodexReplacement {
             .to_owned();
         let mut new = first;
         for row in &objective_rows[1..] {
-            new.push(' ');
-            new.push_str(row.trim());
+            if !row.trim().is_empty() {
+                new.push(' ');
+                new.push_str(row.trim());
+            }
         }
+        let mut new = new.trim().to_owned();
         objective_rows.last()?;
         // Only an ellipsis proves a cut (#1939 third review): pane-edge
         // inference from line widths misfires both ways — unpadded
@@ -410,24 +442,50 @@ impl CodexReplacement {
         if new.is_empty() {
             return None;
         }
-        // Both options, in order, with their exact descriptions.
-        let option = |number: u8| -> Option<(String, bool)> {
-            rest.iter().find_map(|line| {
-                let trimmed = line.trim();
-                let (selected, body) = match trimmed.strip_prefix('›') {
-                    Some(rest) => (true, rest.trim_start()),
-                    None => (false, trimmed),
-                };
-                let text = body.strip_prefix(&format!("{number}. "))?;
-                Some((text.trim().to_owned(), selected))
+        // Both options, in order, after the objective. A description
+        // that wraps continues on the rows under its option, up to the
+        // next option or the footer, so those rows join its text.
+        let option = |number: u8, after: usize| -> Option<(String, bool, usize)> {
+            (after..body_rows.len()).find_map(|at| {
+                let (mut label, selected) = option_row(body_rows[at], number)?;
+                for row in &body_rows[at + 1..] {
+                    if any_option(row) {
+                        break;
+                    }
+                    if !row.trim().is_empty() {
+                        label = format!("{label} {}", row.trim()).trim().to_owned();
+                    }
+                }
+                Some((label, selected, at))
             })
         };
-        let (replace_label, replace_selected) = option(1)?;
-        let (cancel_label, cancel_selected) = option(2)?;
-        if !replace_label.starts_with("Replace current goal")
-            || !replace_label.contains("Set the new objective and start it now")
-            || !cancel_label.starts_with("Cancel")
-            || !cancel_label.contains("Keep the current goal")
+        let (replace_label, replace_selected, replace_at) =
+            option(1, objective_at + objective_rows.len())?;
+        let (cancel_label, cancel_selected, _) = option(2, replace_at + 1)?;
+        let names = |label: &str, base: &str, description: &str| {
+            // The exact label alone, or the label plus a description
+            // that agrees with the recorded one as far as the pane
+            // showed it: in full, wrapped back together above, or cut.
+            // A different description, or words after a cut, name
+            // another picker and refuse.
+            if label == base {
+                return true;
+            }
+            let Some(shown) = label
+                .strip_prefix(base)
+                .filter(|rest| rest.starts_with(' '))
+            else {
+                return false;
+            };
+            let shown = words(shown);
+            let shown = shown.strip_suffix('…').unwrap_or(&shown).trim_end();
+            !shown.is_empty() && description.starts_with(shown)
+        };
+        if !names(
+            &replace_label,
+            "Replace current goal",
+            "Set the new objective and start it now",
+        ) || !names(&cancel_label, "Cancel", "Keep the current goal")
             || (replace_selected && cancel_selected)
         {
             return None;
@@ -959,5 +1017,43 @@ mod tests {
             question.choice("ship the release and report blue"),
             ReplacementChoice::Cancel(_)
         ));
+    }
+
+    #[test]
+    fn the_replace_picker_survives_a_narrow_pane() {
+        // #3180: wrapped, cut and dropped option descriptions, and a
+        // status row on its own, still read as the live picker; a
+        // different description or a composer below it does not.
+        let wrapped = "Replace goal?\nNew objective: finish this task and\nreport back\n\n\
+                       › 1. Replace current goal  Set the new\n      objective and start it now\n  \
+                       2. Cancel  Keep the current\n      goal\n\
+                       Press enter to confirm or esc to go back\n  Pursuing goal (2h 3m)\n";
+        let question = CodexReplacement::read(wrapped).expect("narrow picker");
+        assert_eq!(question.new, "finish this task and report back");
+        assert_eq!(question.selected, Some(1));
+        assert_eq!(
+            question.choice("finish this task and report back"),
+            ReplacementChoice::Replace
+        );
+        let cut = wrapped
+            .replace(
+                "Set the new\n      objective and start it now",
+                "Set the new…",
+            )
+            .replace("Keep the current\n      goal", "Keep…");
+        assert!(CodexReplacement::read(&cut).is_some(), "{cut}");
+        let dropped = wrapped
+            .replace("  Set the new\n      objective and start it now", "")
+            .replace("  Keep the current\n      goal", "");
+        assert!(CodexReplacement::read(&dropped).is_some(), "{dropped}");
+        assert!(
+            CodexReplacement::read(&wrapped.replace("Keep the current", "Delete the current"))
+                .is_none()
+        );
+        assert!(CodexReplacement::read(&format!(
+            "{wrapped}› Ask Codex to do anything\n  GPT · /work\n"
+        ))
+        .is_none());
+        assert!(CodexReplacement::read(&format!("{wrapped}some later prose\n")).is_none());
     }
 }
