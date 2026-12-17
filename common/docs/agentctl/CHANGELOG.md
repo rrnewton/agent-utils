@@ -7,6 +7,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-16
+
+### Added
+
+- Pacing telemetry rows carry the message id and queued time, so a
+  reader can join a held judgement to its delivery receipt.
+
 ## [0.34.0] - 2026-12-16
 
 ### Added

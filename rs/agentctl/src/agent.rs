@@ -9348,7 +9348,7 @@ pub(crate) fn pacing_due(
                 append_pacing_row(
                     directory,
                     "pacing-telemetry.jsonl",
-                    &json!({"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
+                    &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
                 );
                 let spent = processed
                     .iter()
@@ -9404,7 +9404,7 @@ pub(crate) fn pacing_due(
             append_pacing_row(
                 directory,
                 "pacing-telemetry.jsonl",
-                &json!({"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
+                &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
             );
         }
     }
@@ -10066,6 +10066,19 @@ exit 2
         assert_eq!(reminder["recipient"], "codex", "{reminder}");
         assert_eq!(reminder["spent"], 2, "{reminder}");
         assert!(!directory.path().join("pacing-reminders.jsonl").exists());
+        // Additive telemetry identity lets a reader join a held
+        // judgment to its receipt and measure the delay.
+        let telemetry: Vec<Value> = fs::read_to_string(state.path().join("pacing-telemetry.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let held = telemetry
+            .iter()
+            .find(|row| row["message_id"] == "update-1")
+            .expect("held judgment");
+        assert_eq!(held["delayed"], true, "{held}");
+        assert!(held["queued_at"].as_f64().is_some(), "{held}");
     }
 
     #[test]
@@ -10215,7 +10228,10 @@ exit 2
             pacing_state_dir: Some(Arc::from(state.path())),
             ..quick_2804()
         };
-        assert!(pacing_owner("slash-1", slash("slash-1", "/clear").as_object().unwrap()));
+        assert!(pacing_owner(
+            "slash-1",
+            slash("slash-1", "/clear").as_object().unwrap()
+        ));
         let busy = FakeAgent::new(&["working"]);
         let result = drain_with_runtime(
             &busy,

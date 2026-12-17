@@ -104,9 +104,9 @@ help text promises it:
   delivers together, and sender cooldown can't bind while both
   timestamps come from one recipient. A real digest needs
   cross-recipient state and receipt-preserving batching.
-- A telemetry reader. Rows are body-free and one per judgement,
-  with no rotation, delay, or burst size, so they can't show a rate
-  yet. The aggregate type has no caller.
+- A telemetry reader. Rows are body-free, one per judgement, and
+  carry the message id and queued time a reader needs to join them
+  to receipts, but rotation and the reader itself remain. The aggregate type has no caller.
 - Delivery-time accounting. The budget reminds on evaluation, a
   blocked prompt can spend the hour's reminder, and the calendar
   hour beside a rolling count can remind twice minutes apart.
