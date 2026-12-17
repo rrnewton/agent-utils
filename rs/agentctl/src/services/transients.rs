@@ -80,9 +80,12 @@ impl Transient {
 
     fn from_json(value: &Value) -> Result<Self, String> {
         // A field that is present and not null must have the type the tool writes, refused
-        // with the unit and field named. Missing and null stay `None` (0 for `main_pid`): a
-        // live unit with no recorded accounting is then lost by the verdict, which says more
-        // than a parse error would. Unknown fields keep today's reading.
+        // with the unit and field named. Missing and null accounting stays `None`: a live
+        // unit with no recorded accounting is then lost by the verdict, which says more
+        // than a parse error would. `main_pid` is part of systemd's view rather than the
+        // accounting, and the tool always writes it, so it is required below: a defaulted
+        // 0 must never be the evidence that an exited unit has nothing running (#3161
+        // transients-exited-lost). Unknown fields keep today's reading.
         let unit = value["unit"]
             .as_str()
             .map(str::to_owned)
@@ -123,7 +126,7 @@ impl Transient {
             ),
         };
         let main_pid = match count("main_pid")? {
-            None => 0,
+            None => return Err(format!("{unit}: a saved unit has no main_pid")),
             Some(pid) => u32::try_from(pid)
                 .map_err(|_| format!("{unit}: main_pid {pid} does not fit in a process id"))?,
         };
@@ -158,13 +161,36 @@ pub fn collect(host: &dyn Host, cgroup_root: &Path) -> Result<Vec<Transient>, St
         if fields.get("Transient").map(String::as_str) != Some("yes") {
             continue;
         }
-        let field = |name: &str| fields.get(name).cloned().unwrap_or_default();
-        let control_group = field("ControlGroup");
+        // The fields the verdict trusts must be there. An absent `ControlGroup` would
+        // otherwise read as the cleared cgroup of finished work, and an absent or
+        // unparseable `MainPID` as no main process, which is exactly the evidence an
+        // exited unit needs to count as ended (#3161 transients-exited-lost). A scope has
+        // no main process, so systemd may not name one for it.
+        let unit = fields.get("Id").cloned().unwrap_or_default();
+        if unit.is_empty() {
+            return Err("a transient unit: systemctl show gave no Id".to_owned());
+        }
+        let required = |name: &str| {
+            fields
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("{unit}: systemctl show gave no {name}"))
+        };
+        let control_group = required("ControlGroup")?;
+        let main_pid = match fields.get("MainPID") {
+            Some(value) => value
+                .parse::<u32>()
+                .map_err(|_| format!("{unit}: MainPID {value:?} is not a process id"))?,
+            None if unit.ends_with(".scope") => 0,
+            None => return Err(format!("{unit}: systemctl show gave no MainPID")),
+        };
+        let active_state = required("ActiveState")?;
+        let sub_state = required("SubState")?;
         let mut transient = Transient {
-            unit: field("Id"),
-            active_state: field("ActiveState"),
-            sub_state: field("SubState"),
-            main_pid: field("MainPID").parse().unwrap_or(0),
+            unit,
+            active_state,
+            sub_state,
+            main_pid,
             control_group: control_group.clone(),
             populated: None,
             processes: None,
@@ -1324,19 +1350,13 @@ mod tests {
         document["units"].as_array_mut().unwrap().push(row);
         let error = load(&write("duplicate", &document)).unwrap_err();
         assert!(error.contains("run.scope is recorded twice"), "{error}");
-        // Null and missing counts, and unknown fields, still load: the verdict judges a
-        // live unit with no recorded accounting, and a newer record is not refused.
+        // Null and missing accounting, and unknown fields, still load: the verdict judges
+        // a live unit with no recorded accounting, and a newer record is not refused.
         for label in ["null", "missing"] {
             let mut document = record(&saved, 1.0);
             document["future"] = json!(true);
             document["units"][0]["future"] = json!("later");
-            for field in [
-                "main_pid",
-                "populated",
-                "processes",
-                "cpu_usage_usec",
-                "memory_current",
-            ] {
+            for field in ["populated", "processes", "cpu_usage_usec", "memory_current"] {
                 if label == "null" {
                     document["units"][0][field] = Value::Null;
                 } else {
@@ -1349,6 +1369,22 @@ mod tests {
             assert_eq!(loaded[0].processes, None, "{label}");
             assert_eq!(loaded[0].cpu_usage_usec, None, "{label}");
             assert_eq!(loaded[0].memory_current, None, "{label}");
+        }
+        // `main_pid` does not load that way: an exited unit counts as finished partly
+        // because it is 0, so a missing or null one is not evidence and not a record
+        // the tool wrote.
+        for label in ["null-pid", "missing-pid"] {
+            let mut document = record(&saved, 1.0);
+            if label == "null-pid" {
+                document["units"][0]["main_pid"] = Value::Null;
+            } else {
+                document["units"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("main_pid");
+            }
+            let error = load(&write(label, &document)).unwrap_err();
+            assert!(error.contains("no main_pid"), "{label}: {error}");
         }
     }
 
@@ -1371,5 +1407,42 @@ mod tests {
             assert_eq!(collected[0].populated, None, "{control_group:?}");
             assert_eq!(collected[0].cpu_usage_usec, None, "{control_group:?}");
         }
+    }
+
+    #[test]
+    fn collect_needs_the_systemd_fields_the_verdict_trusts() {
+        let scratch = scratch_dir("fields");
+        let root = scratch.0.join("cgroup");
+        // Finished remain-after-exit work through the whole check, as the reload window
+        // recorded it: the record and the current view both come from `collect`, and
+        // the unit ends rather than failing the window.
+        let service = || {
+            let mut shown = fields("active");
+            shown.insert("Id".to_owned(), "done.service".to_owned());
+            shown.insert("SubState".to_owned(), "exited".to_owned());
+            shown.insert("ControlGroup".to_owned(), String::new());
+            shown
+        };
+        let saved = collect(&FakeHost(vec![service()]), &root).unwrap();
+        let report = check(&FakeHost(vec![service()]), &root, &saved).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert_eq!(report.document["units"][0]["verdict"], "ended");
+        // A scope has no main process for systemd to name, so it alone may lack one.
+        let mut scope = fields("active");
+        scope.remove("MainPID");
+        let collected = collect(&FakeHost(vec![scope]), &root).unwrap();
+        assert_eq!(collected[0].main_pid, 0);
+        // Anything else missing is not the cleared cgroup or the absent main process
+        // an exited unit needs, so the command says so instead of ending the unit.
+        for name in ["Id", "ActiveState", "SubState", "ControlGroup", "MainPID"] {
+            let mut shown = service();
+            shown.remove(name);
+            let error = collect(&FakeHost(vec![shown]), &root).unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        let mut shown = service();
+        shown.insert("MainPID".to_owned(), "4242x".to_owned());
+        let error = collect(&FakeHost(vec![shown]), &root).unwrap_err();
+        assert!(error.contains("not a process id"), "{error}");
     }
 }

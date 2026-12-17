@@ -7,6 +7,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-17
+
+### Fixed
+
+- `services transients` requires the systemd fields its verdict trusts
+  (#3161 transients-exited-lost). An absent `ControlGroup` used to read as
+  the cleared cgroup of finished work and an absent or unparseable
+  `MainPID` as no main process, while a saved record without `main_pid`
+  defaulted to 0, so the new exited rule could end a unit on values nobody
+  reported. A scope alone may lack a main pid, since it hasn't got one, and
+  the guide now scopes unreadable evidence to a unit that was live.
+
 ## [0.38.1] - 2026-12-17
 
 ### Fixed

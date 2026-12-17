@@ -396,10 +396,10 @@ reads both views again and judges each recorded unit:
   name in the same cgroup, and its CPU accounting read both times, not lower;
 - **LOST**: its cgroup still has processes, but systemd no longer lists it,
   no longer calls it alive, names another cgroup, or its `cpu.stat` stops
-  reading or goes backwards. Evidence that can't be read is LOST too, never
-  ended (#3023): a cgroup still there but unreadable, gone under a name
-  systemd still calls alive, never recorded for a live unit, or without
-  accounting that read both times hasn't shown that nothing was lost;
+  reading or goes backwards. Evidence that can't be read for a unit that was
+  live is LOST too, never ended (#3023): a cgroup still there but unreadable,
+  gone under a name systemd still calls alive, never recorded, or populated
+  without accounting that read both times hasn't shown that nothing was lost;
 - **ended**: it wasn't live when the record was taken, its cgroup has no
   processes now (its work finished or it was stopped), or its cgroup is gone
   while systemd lists it absent, inactive, failed or `active/exited` with
@@ -411,7 +411,9 @@ systemd usually clears the cgroup, so judging the active state alone called
 finished work LOST for having no cgroup — 84 of 272 units in one reload
 window, every one unchanged, while two of the same kind that kept an empty
 cgroup read ended. Nothing running still needs evidence beside the substate:
-no main pid, and either no cgroup named or one that read as empty. An exited
+systemd's own `MainPID=0`, and either no cgroup named or one that read as
+empty — a field systemd didn't give, or a record without one, isn't that
+evidence. An exited
 unit whose cgroup is populated or didn't read, or that still names a main
 pid, stays protected, and so do an activating unit with no processes yet and
 a running one with no cgroup recorded.
