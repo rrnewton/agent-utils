@@ -1021,7 +1021,15 @@ impl BoundReplyReaders {
             if control.stopped() {
                 break;
             }
-            match self.poll_one(&id, state, manager, delivery, routes, control, force) {
+            match self.poll_one(
+                &id,
+                state,
+                manager,
+                delivery.clone(),
+                routes,
+                control,
+                force,
+            ) {
                 Ok(found) => report.merge(found),
                 Err(error) => {
                     let agent = self
@@ -1213,7 +1221,7 @@ impl BoundReplyReaders {
                     &scope,
                     &capture.unknown_ids,
                     &capture.covered_ids,
-                    bounded_delivery(delivery, deadline),
+                    bounded_delivery(delivery.clone(), deadline),
                     control.stop,
                     Some(deadline),
                     &notes,
@@ -1382,7 +1390,7 @@ impl BoundReplyReaders {
                     state,
                     manager,
                     stop,
-                    bounded_delivery(delivery, deadline),
+                    bounded_delivery(delivery.clone(), deadline),
                     outbound(control.transport),
                     &scope,
                     &view,

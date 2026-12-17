@@ -5396,6 +5396,7 @@ mod tests {
             &host,
             &config(&registry),
             &crate::restore::WatchOptions {
+                agent_watch_state_dir: None,
                 interval: Duration::from_secs(60),
                 once: true,
                 check_only: false,

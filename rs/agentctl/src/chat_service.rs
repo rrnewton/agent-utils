@@ -344,7 +344,7 @@ impl From<OutboundFailure> for ChatServiceError {
 }
 
 /// Bounded delivery settings for one foreground service pass.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ServiceOptions {
     /// Coordinator prompt-delivery settings.
     pub delivery: DrainOptions,
@@ -2620,7 +2620,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
     let mut report = capture_recovery_snapshot(
         &state,
         manager,
-        options.delivery,
+        options.delivery.clone(),
         &mut routes,
         SnapshotInput {
             text: &snapshot,
@@ -2636,7 +2636,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
     report.merge(bound.poll(
         &state,
         manager,
-        options.delivery,
+        options.delivery.clone(),
         &mut routes,
         &mut control,
         true,
@@ -2645,7 +2645,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
     report.merge(recover_pass(
         &state,
         manager,
-        options.delivery,
+        options.delivery.clone(),
         &mut routes,
         &mut control,
     )?);
@@ -4501,7 +4501,12 @@ fn process_keys_with_delivery(
                         .spawn_scoped(scope, move || state.ensure_ack(key, transport))
                     {
                         Ok(worker) => Ok((
-                            chat_runtime::deliver_request_with(state, coordinator, key, delivery),
+                            chat_runtime::deliver_request_with(
+                                state,
+                                coordinator,
+                                key,
+                                delivery.clone(),
+                            ),
                             worker.join(),
                         )),
                         Err(error) => Err(error),
@@ -4525,7 +4530,7 @@ fn process_keys_with_delivery(
                      running synchronously: {spawn_error}"
                 ));
                 let delivery_result =
-                    chat_runtime::deliver_request_with(state, coordinator, key, delivery);
+                    chat_runtime::deliver_request_with(state, coordinator, key, delivery.clone());
                 let transport = control
                     .transport
                     .as_mut()
@@ -4534,7 +4539,7 @@ fn process_keys_with_delivery(
                 record_acknowledgement(&mut report, key, acknowledgement_result);
                 delivery_result
             }
-            None => chat_runtime::deliver_request_with(state, coordinator, key, delivery),
+            None => chat_runtime::deliver_request_with(state, coordinator, key, delivery.clone()),
         };
         match delivery_result {
             Ok(
@@ -4751,7 +4756,7 @@ with other text, so the oldest were not read",
             manager,
             &capture.unknown_ids,
             &capture.covered_ids,
-            delivery,
+            delivery.clone(),
             control.stop,
             &notes,
         );
@@ -5026,7 +5031,7 @@ fn capture_visible_current<A: ManagedApi + ?Sized>(
         report.merge(capture_direct(
             state,
             manager,
-            delivery,
+            delivery.clone(),
             routes,
             &identifier,
             SnapshotInput {
@@ -7204,7 +7209,7 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
             Ok(true) => headless_owner_loop_pass(
                 state,
                 manager,
-                options,
+                options.clone(),
                 stop,
                 cancellation,
                 overflowed,
@@ -7221,7 +7226,7 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
                 state,
                 client,
                 manager,
-                options,
+                options.clone(),
                 stop,
                 cancellation,
                 output_wake,
@@ -8089,7 +8094,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     let initial_report = capture_recovery_snapshot(
         state,
         manager,
-        options.delivery,
+        options.delivery.clone(),
         &mut routes,
         SnapshotInput {
             text: &initial,
@@ -8106,7 +8111,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
         let report = bound.poll(
             state,
             manager,
-            options.delivery,
+            options.delivery.clone(),
             &mut routes,
             &mut control,
             true,
@@ -8132,7 +8137,13 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             reminder_waiting = reminders.settle(state, manager, stop);
         }
     }
-    let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+    let recovery = recover_pass(
+        state,
+        manager,
+        options.delivery.clone(),
+        &mut routes,
+        &mut control,
+    )?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     notes.log(&recovery);
     turn.report(&recovery);
@@ -8231,7 +8242,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             let report = bound.poll(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut control,
                 false,
@@ -8346,7 +8357,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                     let report = capture_visible_current(
                         state,
                         manager,
-                        options.delivery,
+                        options.delivery.clone(),
                         &mut routes,
                         &snapshot,
                         &mut control,
@@ -8372,7 +8383,13 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
 
         if recover {
             let _step = SlowStep::new("recovery pass");
-            let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+            let report = recover_pass(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut control,
+            )?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
             turn.report(&report);
@@ -8382,7 +8399,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             let report = drain_immediate_backlog(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut direct_keys,
                 &mut control,
                 overflowed,
@@ -8415,7 +8432,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut stale_delivery = options.delivery;
+            let mut stale_delivery = options.delivery.clone();
             stale_delivery.deliver_while_working = true;
             let mut report = CycleReport::default();
             for key in &watch.retry_keys {
@@ -8423,9 +8440,9 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                     break;
                 }
                 let delivery = if stale_keys.contains(key) {
-                    stale_delivery
+                    stale_delivery.clone()
                 } else {
-                    options.delivery
+                    options.delivery.clone()
                 };
                 let pass = process_keys(
                     state,
@@ -8468,13 +8485,13 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 state,
                 manager,
                 stop,
-                options.delivery,
+                options.delivery.clone(),
                 outbound(control.transport),
             );
             let report = bound.poll(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut control,
                 true,
@@ -8482,7 +8499,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             );
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
-            bound.watch_step(state, manager, stop, options.delivery, &mut control);
+            bound.watch_step(state, manager, stop, options.delivery.clone(), &mut control);
         }
         if let Some(run) = stale_composer.as_mut().filter(|_| scanned) {
             let _step = SlowStep::new("stale composer check");
@@ -8504,7 +8521,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 state,
                 manager,
                 stop,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut control,
                 &mut turn,
@@ -8549,7 +8566,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 let report = capture_recovery_snapshot(
                     state,
                     manager,
-                    options.delivery,
+                    options.delivery.clone(),
                     &mut routes,
                     SnapshotInput {
                         text: &snapshot,
@@ -8564,7 +8581,13 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 poll_at = saturated_poll!(&snapshot);
             }
             bound.prepare_prompts(state, manager.registry());
-            let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+            let report = recover_pass(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut control,
+            )?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
             turn.report(&report);
@@ -8725,7 +8748,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                                 let report = capture_direct(
                                     state,
                                     manager,
-                                    options.delivery,
+                                    options.delivery.clone(),
                                     &mut routes,
                                     identifier,
                                     SnapshotInput {
@@ -8756,7 +8779,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                                 let report = capture_recovery_snapshot(
                                     state,
                                     manager,
-                                    options.delivery,
+                                    options.delivery.clone(),
                                     &mut routes,
                                     SnapshotInput {
                                         text: &snapshot,
@@ -8776,7 +8799,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                                 let recovery = recover_pass(
                                     state,
                                     manager,
-                                    options.delivery,
+                                    options.delivery.clone(),
                                     &mut routes,
                                     &mut control,
                                 )?;
@@ -8810,7 +8833,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                         let report = capture_recovery_snapshot(
                             state,
                             manager,
-                            options.delivery,
+                            options.delivery.clone(),
                             &mut routes,
                             SnapshotInput {
                                 text: &snapshot,
@@ -9404,7 +9427,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         let report = bound.poll(
             state,
             manager,
-            options.delivery,
+            options.delivery.clone(),
             &mut routes,
             &mut control,
             true,
@@ -9413,7 +9436,13 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         enqueue_report_backlog(&mut direct_keys, &report, overflowed);
         notes.log(&report);
     }
-    let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+    let recovery = recover_pass(
+        state,
+        manager,
+        options.delivery.clone(),
+        &mut routes,
+        &mut control,
+    )?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     starts.note(&recovery);
     notes.log(&recovery);
@@ -9452,7 +9481,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             if let Err(error) = capture_watch.tick(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut notes,
                 &mut control,
@@ -9468,7 +9497,8 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         if let Some(reminders) = reminders.as_mut() {
             if Instant::now() >= next_reminder_check {
                 next_reminder_check = Instant::now() + HEADLESS_REMINDER_CHECK_INTERVAL;
-                let check = reminders.check_headless(state, manager, stop, options.delivery);
+                let check =
+                    reminders.check_headless(state, manager, stop, options.delivery.clone());
                 notes.log(&check.report);
             }
         }
@@ -9483,7 +9513,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             let report = bound.poll(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut control,
                 false,
@@ -9512,7 +9542,13 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             !recover && !watch.retry_keys.is_empty()
         };
         if recover {
-            let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+            let report = recover_pass(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut control,
+            )?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             starts.note(&report);
             notes.log(&report);
@@ -9521,7 +9557,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             let report = drain_immediate_backlog(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut direct_keys,
                 &mut control,
                 overflowed,
@@ -9536,7 +9572,13 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         // pass records it delivered.
         let settled = starts.settled(state, &queue_reader);
         if !settled.is_empty() {
-            let report = process_keys(state, manager, options.delivery, &settled, &mut control)?;
+            let report = process_keys(
+                state,
+                manager,
+                options.delivery.clone(),
+                &settled,
+                &mut control,
+            )?;
             starts.note(&report);
             notes.log(&report);
             for key in &report.processed_keys {
@@ -9554,7 +9596,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
                 let pass = process_keys(
                     state,
                     manager,
-                    options.delivery,
+                    options.delivery.clone(),
                     std::slice::from_ref(key),
                     &mut control,
                 )?;
@@ -9594,7 +9636,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             if let Err(error) = capture_watch.tick(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut notes,
                 &mut control,
@@ -9608,13 +9650,13 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
                 state,
                 manager,
                 stop,
-                options.delivery,
+                options.delivery.clone(),
                 outbound(control.transport),
             );
             let report = bound.poll(
                 state,
                 manager,
-                options.delivery,
+                options.delivery.clone(),
                 &mut routes,
                 &mut control,
                 true,
@@ -9622,8 +9664,14 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             );
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
-            bound.watch_step(state, manager, stop, options.delivery, &mut control);
-            let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
+            bound.watch_step(state, manager, stop, options.delivery.clone(), &mut control);
+            let report = recover_pass(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut control,
+            )?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             starts.note(&report);
             notes.log(&report);
@@ -10362,7 +10410,8 @@ fn drain_immediate_backlog_with_delivery(
             break;
         }
         let keys = queued.take(MAX_KEYS_PER_PASS);
-        let report = process_keys_with_delivery(state, coordinator, delivery, &keys, control)?;
+        let report =
+            process_keys_with_delivery(state, coordinator, delivery.clone(), &keys, control)?;
         enqueue_report_backlog(queued, &report, overflowed);
         combined.merge(report);
     }
@@ -21127,7 +21176,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::default();
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert!(
             roots.posts[0]
@@ -21143,7 +21192,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         let record = state.reply_source_record().expect("recorded");
         assert_eq!(record["capture_misses"][0]["kind"], "screen-table-posted");
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -21202,7 +21251,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         // Both blocks posted (as replies 2 and 3), neither left to an owner warning.
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
@@ -21294,7 +21343,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
                 .as_array()
@@ -21360,7 +21409,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
                 .as_array()
@@ -21471,7 +21520,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             let state = following_blocks(state, blocks.clone());
             let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
             let mut roots = RecordingRoots::default();
-            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
             // Its own two blocks, and nothing the other bridge asked for.
             let bodies = [1, 2].map(|ordinal| state.reply_body(&key, ordinal).expect("stored"));
             assert!(bodies[0].contains(answer), "{bodies:?}");
@@ -21500,7 +21549,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             assert_eq!(misses[0]["key"], key.as_str(), "{record}");
             assert_eq!(misses[0]["reply_id"], own, "{record}");
             // A later scan of the same transcript warns nobody again.
-            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
             assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
             // Quiet in the watch is not acceptance: the reply command still
             // refuses the other bridge's ID, by lookup and by request key.
@@ -21576,7 +21625,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         // The one genuine miss is warned about; the rest earns no post and no
         // record, so health is degraded by this bridge's reply alone.
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
@@ -21680,7 +21729,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 7_200_000,
         );
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         // Warn-only (liaison 1539): not posted, one owner warning for the thread.
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
@@ -21761,7 +21810,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 7_200_000,
         );
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         // Nothing posted as a reply; one owner warning for the thread.
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
@@ -21795,7 +21844,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 10_800_000,
             &state,
         );
-        restarted.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        restarted.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -21852,7 +21901,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 7_200_000,
         );
         let mut roots = RecordingRoots::default();
-        first.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        first.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         // Restarted watch, seeded at creation; its first step early-returns
         // (headless log not appeared yet) and must keep the record.
@@ -21874,7 +21923,13 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .clone()
             .with_transcript_replies(Box::new(FollowedEmpty))
             .with_reply_source(no_log);
-        restarted.step(&resting, &manager, &stop, delivery, Some(&mut roots));
+        restarted.step(
+            &resting,
+            &manager,
+            &stop,
+            delivery.clone(),
+            Some(&mut roots),
+        );
         let record = state.reply_source_record().expect("record kept");
         assert!(
             record["capture_misses"]
@@ -21885,7 +21940,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{record}"
         );
         // The real step afterwards warns nobody again.
-        restarted.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        restarted.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -21942,7 +21997,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 7_200_000,
         );
         let mut roots = RecordingRoots::default();
-        first.step(&loaded, &manager, &stop, delivery, Some(&mut roots));
+        first.step(&loaded, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         // Restarted, seeded at creation; first step sees no blocks at all.
         let mut restarted = reply_source::ReplySourceWatch::seeded_with(
@@ -21954,8 +22009,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .clone()
             .with_transcript_replies(Box::new(FollowedEmpty))
             .with_reply_source(source.clone());
-        restarted.step(&empty, &manager, &stop, delivery, Some(&mut roots));
-        restarted.step(&loaded, &manager, &stop, delivery, Some(&mut roots));
+        restarted.step(&empty, &manager, &stop, delivery.clone(), Some(&mut roots));
+        restarted.step(&loaded, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -22009,7 +22064,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 7_200_000,
         );
         let mut roots = RecordingRoots::default();
-        first.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        first.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         // A watch seeded from that record, stepped on a state that retains no
         // requests at all: the entry expires out of that state's record.
@@ -22037,7 +22092,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             candidate.delivered_at_millis + 10_800_000,
             &state,
         );
-        seeded.step(&other, &manager, &stop, delivery, Some(&mut roots));
+        seeded.step(&other, &manager, &stop, delivery.clone(), Some(&mut roots));
         let record = other.reply_source_record().expect("recorded");
         assert!(
             record["capture_misses"]
@@ -22096,11 +22151,23 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
         let mut roots = RecordingRoots::default();
-        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(
+            &running,
+            &manager,
+            &stop,
+            delivery.clone(),
+            Some(&mut roots),
+        );
         assert!(roots.posts.is_empty(), "running turn: {:?}", roots.posts);
         // The turn ends; the next step warns once, and records the miss.
         marks.lock().unwrap().ends.push_back(delivered + 2_000);
-        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(
+            &running,
+            &manager,
+            &stop,
+            delivery.clone(),
+            Some(&mut roots),
+        );
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert!(
             roots.posts[0]
@@ -22113,7 +22180,13 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         let record = running.reply_source_record().expect("recorded");
         assert_eq!(record["capture_misses"][0]["kind"], "uncaptured");
         assert_eq!(record["capture_misses"][0]["reply_id"], candidate.reply_id);
-        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(
+            &running,
+            &manager,
+            &stop,
+            delivery.clone(),
+            Some(&mut roots),
+        );
         assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -22195,7 +22268,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert!(
             polls.load(AtomicOrdering::SeqCst) >= 5,
             "the recheck polled"
@@ -22275,7 +22348,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(polls.load(AtomicOrdering::SeqCst), 6, "the typing recheck");
         // The owner warning had already posted before the block existed here;
         // the coordinator notice is the part the second recheck can stop, and
@@ -22364,21 +22437,21 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // Past the turn-end grace: the untimed block defers, so nobody is told
         // a reply in the transcript was never printed yet.
         std::thread::sleep(Duration::from_millis(80));
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert!(roots.posts.is_empty(), "deferred: {:?}", roots.posts);
         let record = state.reply_source_record().expect("recorded");
         assert_eq!(record["capture_misses"], json!([]), "{record}");
         // Past the deferral, still unanswered: the warning goes out once,
         // because no capture will ever store the untimed transcript block.
         std::thread::sleep(Duration::from_millis(80));
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "warned: {:?}", roots.posts);
         assert!(
             roots.posts[0].1.contains("nothing was posted"),
             "{}",
             roots.posts[0].1
         );
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
@@ -22441,7 +22514,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             reply_source::ReplySourceWatch::with_grace_and_began(Duration::from_millis(50), 0);
         let mut roots = RecordingRoots::default();
         std::thread::sleep(Duration::from_millis(80));
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(polls.load(AtomicOrdering::SeqCst), 6, "the typing recheck");
         assert_eq!(roots.posts.len(), 1, "owner warning: {:?}", roots.posts);
         let record = state.reply_source_record().expect("recorded");
@@ -22453,7 +22526,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // notice this fixture cannot type is still recorded as given to the
         // queue, which is how the attempt shows here.
         std::thread::sleep(Duration::from_millis(80));
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "warned once: {:?}", roots.posts);
         let record = state.reply_source_record().expect("recorded");
         assert_eq!(
@@ -22503,7 +22576,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert!(
             roots.posts.is_empty(),
             "posted, not warned about: {:?}",
@@ -22520,7 +22593,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         assert!(stored.ends_with("| a | b |"), "{stored}");
         // Once, however many scans see it.
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert!(roots.posts.is_empty(), "{:?}", roots.posts);
         assert!(state.reply_body(&key, 2).is_err(), "not stored twice");
         fs::remove_dir_all(root).ok();
@@ -22567,7 +22640,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
         let mut roots = RecordingRoots::default();
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         // No store, no send of the block; one owner warning naming the forced mode.
         assert!(
             state.reply_body(&key, 1).is_err(),
@@ -22598,7 +22671,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{record}"
         );
         // A second step stores and warns nothing more.
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
         assert!(state.reply_body(&key, 1).is_err(), "still nothing stored");
         // The command path the coordinator was directed to still stores, once.
@@ -22672,7 +22745,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         let mut roots = RecordingRoots::default();
         // Two identical sends, two steps: no alarm, and status lists no hold.
         for _ in 0..2 {
-            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
             assert!(
                 roots.posts.is_empty(),
                 "two identical sends alarmed the owner: {:?}",
@@ -22689,7 +22762,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("third fixture answer")
             .is_some());
         assert!(state.publish_one(&keys[2], &mut transport).is_err());
-        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "one alarm: {:?}", roots.posts);
         assert!(
             roots.posts[0].1.contains("same reply repeatedly"),
@@ -22697,7 +22770,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             roots.posts[0].1
         );
         for _ in 0..2 {
-            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            watch.step(&state, &manager, &stop, delivery.clone(), Some(&mut roots));
             assert_eq!(
                 roots.posts.len(),
                 1,

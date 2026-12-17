@@ -1945,6 +1945,9 @@ struct Watch {
     /// Directory for health.json and pass-progress.json (default: $XDG_STATE_HOME/agentctl/watch)
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
+    /// The agent watcher's state directory, where this watch's drains write pacing reminders and telemetry for its digest; name it when watch-agents runs with a custom --state-dir (default: $XDG_STATE_HOME/agentctl/agent-watch)
+    #[arg(long, value_name = "DIR")]
+    agent_watch_state_dir: Option<PathBuf>,
     /// Minutes a queued prompt may stay pending before the pass reports it as stale, naming the agent and the age (default: queue_stale_seconds in the registry's settings.json, else 10 minutes)
     #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(1..=1440))]
     queue_stale_minutes: Option<u16>,
@@ -2746,6 +2749,12 @@ struct Send {
     /// Queue the prompt and return at once with outcome pending, without waiting for the agent's pane: for messages that must never block on a mid-turn agent, such as a coordinator's or a restore's. The prompt is durable in the queue; the running `agentctl watch` types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or `agentctl drain`. The JSON names the recipient (`agent`, `pane`) and `receipt`, the `agentctl receipt NAME ID` command that says where the prompt ended; the running watch-agents tells a registered sender once if it is filed failed. Interactive agents only (headless and cloud sends already return once journaled)
     #[arg(long, conflicts_with_all = ["urgent", "deadline"])]
     queue_only: bool,
+    /// Pacing tier for the watcher drain: an update waits 45 seconds after the recipient last took a prompt, a blocker 15 and needs --pacing-reason; owner directives proved by bridge or console provenance never wait, and no flag claims that standing. Spacing delays rather than coalesces, and a synchronous send is not paced. Interactive agents only
+    #[arg(long, value_parser = ["update", "blocker"])]
+    tier: Option<String>,
+    /// Why a blocker is time-sensitive
+    #[arg(long, requires = "tier")]
+    pacing_reason: Option<String>,
     /// Deliver the prompt as one harness slash command, bare, with no sender header (#2838 agentctl-model-failure-idle): the text must trim to a single slash line (a --file trailing newline is fine; anything else is refused and queues nothing), and the sender must be positively proved — the designated coordinator, a manager of the target at any depth, or an agent with a live direct report (live is the record's lifecycle, running or starting), proved by process ancestry or the host relay, or the owner at a console terminal. The environment and the text never prove anyone, and a proved agent without that standing is refused rather than falling through to the owner. A Muse, Claude Code or Codex pane only (headless, cloud, agy, unknown-harness and root-slot-relay targets are refused before anything is queued); delivery is idle-gated and proved taken by a new harness answer row (an error, unknown-command or intermediate row counts, so delivered never means the command succeeded or completed; the row is recorded as slash_answer), the delivering drain's --working-timeout (default 30 seconds) bounds the typing and answer wait except a /goal with an argument, which keeps the goal flow's fixed wait, and a command that proves nothing is filed possibly-submitted and never typed again. The provenance (sender, proof, and a proved agent's token) is recorded on the queue document. --ttl, --supersede-key, --message-id, --queue-only and --deadline still apply; every target is authorized before any copy is queued and again inside its delivery lock as each copy is sent (an ambiguous caller or an unreadable registry record refuses; authorization is at enqueue only, so a queued command is not reauthorized when a drain types it), and --to-manager/--to-children resolve as usual but carry no header fields (default: off, which delivers slash-shaped text as attributed ordinary text under the sender header)
     #[arg(long, conflicts_with_all = ["urgent", "deliver_while_working"])]
     raw_slash: bool,
@@ -7070,6 +7079,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     wrkslots: crate::subagents::project_wrkslots(&args.registry),
                     state_dir: value.state_dir,
                     queue_stale: queue_stale(&args.registry, value.queue_stale_minutes),
+                    agent_watch_state_dir: value.agent_watch_state_dir,
                 },
                 crate::tab_order::socket_for(&args.herdr_bin).as_deref(),
             );
@@ -9010,6 +9020,22 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             return run_console(&manager, &args.registry, value);
         }
         Commands::Send(value) => {
+            if value.tier.as_deref() == Some("blocker")
+                && value
+                    .pacing_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty())
+            {
+                return Err(Failure::Usage(
+                    "--tier blocker requires a nonempty --pacing-reason".into(),
+                ));
+            }
+            if value.tier.is_some() && value.raw_slash {
+                return Err(Failure::Usage(
+                    "--tier does not apply to --raw-slash, whose provenance decides pacing".into(),
+                ));
+            }
+            manager.set_pacing(value.tier.as_deref(), value.pacing_reason.as_deref());
             if value.model.is_some() {
                 return Err(Failure::Usage(
                     "--model on send requires a headless worker and an installation with the worker extension (the Python edition; for example DAGRUN_ENGINE=python)"
@@ -9170,6 +9196,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         )));
                     }
                     manager.authorize_raw_slash(target, owner_console.clone())?;
+                }
+            }
+            if value.tier.is_some() {
+                for (target, _, _) in &targets {
+                    if manager.is_headless(target)? || manager.is_cloud(target)? {
+                        return Err(Failure::Usage(format!(
+                            "--tier applies to interactive agents; {target:?} has no watcher drain, so nothing was queued"
+                        )));
+                    }
                 }
             }
             let headless_codes = std::cell::RefCell::new(Vec::new());

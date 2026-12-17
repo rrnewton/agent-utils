@@ -2201,6 +2201,11 @@ differential lockstep for the interactive core, but it is not identical:
   queueing anything, and refuses to drain `inbox.v2/` or a `raw_slash`
   document (`py/agentctl/cli.py`, `queue_lane_refusal` in
   `py/agentctl/agent.py`). See the proved-raw-slash row.
+- Message pacing (#3131) is Rust-only: the watcher drains space
+  updates and blockers for every interactive harness alike, the
+  Muse and Claude Code retry chooses a prompt pacing allows with
+  the owner's first, and owner provenance never waits. This edition
+  refuses `--tier` by name and paces nothing.
 - Relationship addressing (#1904: `send --to-manager`, `send
   --to-children`, and the `skip-level` sender-header field, all computed
   from `managed_by` in `rs/agentctl/src/subagents/control.rs`) is Rust-only,

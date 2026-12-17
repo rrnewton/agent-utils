@@ -443,6 +443,8 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--model", metavar="MODEL", help="model override for this headless turn only")
     send.add_argument("--queue-only", action="store_true",
         help="interactive only: queue the prompt and return at once with outcome pending, without waiting for the agent's pane; the running agentctl watch types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or drain (default: off)")
+    send.add_argument("--tier", choices=("update","blocker"), help="pacing tier for the Rust watcher drain; this edition refuses it, because it has no watcher and will not promise spacing it cannot deliver (default: no tier)")
+    send.add_argument("--pacing-reason", help="why a blocker is time-sensitive")
     send.add_argument("--raw-slash", action="store_true",
         help="deliver one trimmed slash line bare, without the sender header, only for a positively proven sender (the owner console proof, or a coordinator proved by registry identity, never the environment alone or the text), idle-gated and proved taken by a new harness answer row (an error or intermediate row counts, so delivered never means it succeeded or completed); the Rust edition only, so this edition refuses it before relaying, migrating or queueing anything (default: off; slash-shaped text is attributed text) (#2838)")
     drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions.",
@@ -842,6 +844,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         # control edges, so it can neither move the subset nor judge the
         # cap on the tree after the move.
         print("agentctl: --takes-reports is implemented only by the Rust edition of agentctl; "
+              "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)", file=sys.stderr)
+        return 2
+    if args.command == "send" and getattr(args, "tier", None) is not None or getattr(args, "pacing_reason", None) is not None:
+        # Rust-only (#3131): this edition has no watcher, so it can't
+        # space anything. Refusing beats parsing a tier and dropping it.
+        print("agentctl: --tier is implemented only by the Rust edition of agentctl; "
               "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)", file=sys.stderr)
         return 2
     if args.command == "send" and getattr(args, "raw_slash", False):

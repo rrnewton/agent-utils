@@ -871,7 +871,16 @@ impl ReplySourceWatch {
             AuthorOrigin::ReplyWarning,
         );
         if tell_agent {
-            self.tell_coordinator(state, manager, stop, delivery, now, scope, view, deadline);
+            self.tell_coordinator(
+                state,
+                manager,
+                stop,
+                delivery.clone(),
+                now,
+                scope,
+                view,
+                deadline,
+            );
             self.announce_held(state, manager, stop, delivery, now, scope, deadline);
         }
         if matches!(scope, ReplyScope::Target) {
@@ -1222,7 +1231,7 @@ impl ReplySourceWatch {
                 },
                 scope,
                 &notice,
-                delivery,
+                delivery.clone(),
             );
             told.coordinator = !matches!(outcome, ReminderOutcome::Withdrawn(_));
             service_log(format_args!(

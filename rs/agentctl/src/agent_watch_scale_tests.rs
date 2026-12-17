@@ -728,12 +728,14 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
     // state already past, never time this test waits out.
     let earlier = claude_idle("earlier output");
     let two_idle = claude_idle("two output");
+    let three_idle = claude_idle("three output");
     let members = vec![
         member("coordinator", "running", Some("idle"), IDLE_SCREEN),
         drainable(member("lane-one", "running", Some("idle"), &earlier)),
         drainable(member("lane-two", "running", Some("idle"), &two_idle)),
+        drainable(member("lane-three", "running", Some("idle"), &three_idle)),
     ];
-    let team = Team::new("drain-budget", &members, 3, 0.0);
+    let team = Team::new("drain-budget", &members, 4, 0.0);
     let observer = team.client();
     let drain_client = team.drain_client();
     let manager = ManagedAgents::new(&drain_client, &team.registry).unwrap();
@@ -757,7 +759,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         observer.read(&pane_of(1), "visible", Some(200)).unwrap(),
         earlier
     );
-    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
         (rows[0]["queued"].as_u64(), rows[0]["typed"].as_u64()),
@@ -770,7 +772,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         earlier,
         "a check-only drain reset the observer"
     );
-    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 1, "{rows:?} calls {:?}", team.calls());
     assert_eq!(rows[0]["typed"], rows[0]["queued"], "{rows:?}");
     assert_eq!(rows[0]["remaining"], 0, "{rows:?}");
@@ -783,10 +785,19 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
     // The spent budget itself: two idle lanes queued, the observer
     // deadline already past, and a check-only drain leaves that deadline
     // in force. The real drain still types both lanes, and reads after it
-    // are fresh rather than cancelled.
+    // are fresh rather than cancelled. These aren't lane-one, because the
+    // freshness drain above confirmed a delivery to it moments ago and
+    // pacing (#3131) rightly spaces its next update; a recipient with no
+    // confirmed delivery is due at once, which is the state this half
+    // needs, and it shouldn't wait out a spacing to get there.
     let prompts = [
-        (1, "lane-one", "one output", "budget prompt for lane one"),
         (2, "lane-two", "two output", "budget prompt for lane two"),
+        (
+            3,
+            "lane-three",
+            "three output",
+            "budget prompt for lane three",
+        ),
     ];
     for (index, name, output, prompt) in prompts {
         team.typing_screens(index, output, prompt);
@@ -796,7 +807,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
     ));
     team.clear_calls();
-    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(
         rows.iter()
@@ -804,14 +815,14 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         "{rows:?}"
     );
     let refused = observer
-        .read(&pane_of(1), "visible", Some(200))
+        .read(&pane_of(2), "visible", Some(200))
         .unwrap_err();
     assert!(
         refused.to_string().contains("cancelled"),
         "a check-only drain cleared the spent deadline: {refused}"
     );
 
-    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 2, "{rows:?} calls {:?}", team.calls());
     for (_, name, _, _) in prompts {
         let row = rows

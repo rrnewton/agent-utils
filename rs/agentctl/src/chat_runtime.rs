@@ -21414,7 +21414,7 @@ pub(crate) fn deliver_fence_feedback_scoped(
             delivery,
             &pending.unavailable,
             &pending.prompt,
-            options,
+            options.clone(),
         )?;
         if matches!(result, CoordinatorDeliveryResult::Pending(_)) {
             return Ok(result);

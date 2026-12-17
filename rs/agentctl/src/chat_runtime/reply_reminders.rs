@@ -1318,7 +1318,7 @@ mod tests {
                 matches!(outcome, ReminderOutcome::Withdrawn(_)),
                 "{queueing:?}: {outcome:?}"
             );
-            let options = queue.options.lock().expect("options")[0];
+            let options = queue.options.lock().expect("options")[0].clone();
             assert_eq!(options.ready_timeout, REPLY_REMINDER_READY_TIMEOUT);
             assert!(!options.deliver_while_working);
             let released = record_reminder_outcome(&state, &reminder, &outcome, now, None)

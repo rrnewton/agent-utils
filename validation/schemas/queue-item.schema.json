@@ -63,6 +63,26 @@
         "error"
       ],
       "type": "object"
+    },
+    "Tier": {
+      "description": "How urgently a queued message may interrupt its recipient.",
+      "oneOf": [
+        {
+          "const": "update",
+          "description": "Ordinary update, spaced by the watcher drain.",
+          "type": "string"
+        },
+        {
+          "const": "blocker",
+          "description": "Time-sensitive blocker with a reason.",
+          "type": "string"
+        },
+        {
+          "const": "owner",
+          "description": "Owner directive, never delayed by pacing.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -208,6 +228,24 @@
         "string",
         "null"
       ]
+    },
+    "pacing_reason": {
+      "description": "Why a blocker is time-sensitive.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pacing_tier": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tier"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Pacing tier; absent means update."
     },
     "paste_label": {
       "description": "The numbered placeholder the harness drew for the paste, without its blanks.",

@@ -837,6 +837,8 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
         recipient_token: Some("raw-token-value".to_owned()),
         sender_agent: Some("coordinator".to_owned()),
         raw_slash: None,
+        pacing_tier: Some("blocker".to_owned()),
+        pacing_reason: Some("gate red".to_owned()),
     };
     let enqueued = enqueue_internal(
         directory.path(),
@@ -854,6 +856,8 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
     let record = read_private_json(&directory.path().join("inbox/stamped-1.json")).unwrap();
     assert_eq!(record["recipient_agent"], "reviewer", "{record}");
     assert_eq!(record["sender_agent"], "coordinator", "{record}");
+    assert_eq!(record["pacing_tier"], "blocker", "{record}");
+    assert_eq!(record["pacing_reason"], "gate red", "{record}");
     let marker = record["recipient_token"].as_str().unwrap_or_default();
     assert!(marker.starts_with("sha256:"), "{marker}");
     assert_eq!(marker.len(), "sha256:".len() + 12, "{marker}");

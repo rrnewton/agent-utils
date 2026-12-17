@@ -42,6 +42,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1094,6 +1095,13 @@ struct PendingStatusPage {
 }
 
 impl PendingStatusPage {
+    /// A pacing reminder riding the digest, not a status-file
+    /// request: status pruning and rerouting must leave it alone,
+    /// and sending it records no status page.
+    fn is_pacing(&self) -> bool {
+        self.request.starts_with("pacing:")
+    }
+
     fn key(&self) -> String {
         format!("status-request:{}:{}", self.request, self.pages_before)
     }
@@ -1338,6 +1346,12 @@ struct WatchState {
     /// must never supersede the other lanes' notices beside it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     status_digests: BTreeMap<String, StatusDigest>,
+    /// Pacing reminders already taken into a digest, by their
+    /// hour-stable request key (#3131): the drain rewrites an
+    /// exhausted budget on every pass, so pending pages alone cannot
+    /// keep a sent reminder from returning inside the same hour.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pacing_reminded: BTreeMap<String, f64>,
     /// When the designated coordinator was first seen waiting at a prompt in its own
     /// TUI this episode (#1158 coordinator-never-blocks); cleared when a pass finds
     /// its screen unblocked.
@@ -1797,6 +1811,7 @@ pub trait Probe {
         _stale: Duration,
         _check_only: bool,
         _now_millis: u64,
+        _pacing_state_dir: Option<Arc<Path>>,
     ) -> Vec<Value> {
         Vec::new()
     }
@@ -4330,6 +4345,74 @@ fn claim_failed_batches_for_urgent(
     });
 }
 
+/// Take the pacing reminders the drains wrote under this watcher's
+/// state directory into the digest (#3131), one line per sender and
+/// recipient per hour. The file is renamed aside first, so a drain
+/// appending during the read starts a fresh file instead of losing
+/// its row to the removal, and a leftover from a killed pass is read
+/// on the next one. A sender the digest cannot message — owner
+/// console input, or a bridge request with no agent sender — routes
+/// the reminder to the recipient, who is the lane that can
+/// consolidate; a reminder for nobody registered redirects to the
+/// coordinator through the ordinary failed-batch path. Check-only
+/// passes never call this, so they consume nothing.
+fn ingest_pacing_reminders(state: &mut WatchState, directory: &Path, now: f64) {
+    let aside = directory.join("pacing-reminders.ingesting.jsonl");
+    if !aside.exists() {
+        let _ = fs::rename(directory.join("pacing-reminders.jsonl"), &aside);
+    }
+    let Ok(text) = fs::read_to_string(&aside) else {
+        return;
+    };
+    let _ = fs::remove_file(&aside);
+    state
+        .pacing_reminded
+        .retain(|_, at| now - *at < 2.0 * 3600.0);
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let (Some(sender), Some(recipient)) = (
+            row["sender"].as_str().filter(|name| !name.is_empty()),
+            row["recipient"].as_str().filter(|name| !name.is_empty()),
+        ) else {
+            continue;
+        };
+        let at = row["at"].as_f64().unwrap_or(now);
+        let request = format!("pacing:{sender}:{recipient}:{}", (at as u64) / 3600);
+        if state.pacing_reminded.contains_key(&request)
+            || state
+                .pending_status
+                .iter()
+                .any(|page| page.request == request)
+        {
+            continue;
+        }
+        let spent = row["spent"].as_u64().unwrap_or_default();
+        let budget = row["budget"].as_u64().unwrap_or_default();
+        let deliver_to = if sender.contains('@') || sender == "owner" {
+            recipient
+        } else {
+            sender
+        };
+        state.pacing_reminded.insert(request.clone(), now);
+        state.pending_status.push(PendingStatusPage {
+            request,
+            agent: recipient.to_owned(),
+            heading: "pacing".to_owned(),
+            detail: format!(
+                "pacing: the owner budget for {recipient} is exhausted \
+                 ({spent}/{budget} owner deliveries in an hour, latest from {sender}); \
+                 consolidate into a wide lane and send fewer, larger verdicts"
+            ),
+            pages_before: 0,
+            due_at: now,
+            recipient: Some(deliver_to.to_owned()),
+            redirected: false,
+        });
+    }
+}
+
 /// Send the pending notices and status pages, finishes included, as the
 /// interval allows (#3014). Every batch whose earlier send failed is tried
 /// again once its own backoff has passed, and the notices in no batch go
@@ -4706,7 +4789,7 @@ fn send_batch(
                     }
                 }
             }
-            for page in &pages {
+            for page in pages.iter().filter(|page| !page.is_pacing()) {
                 let record = state
                     .status_pages
                     .entry(page.request.clone())
@@ -5047,7 +5130,7 @@ fn report_status_requests(
                 "status-requests-unconfigured",
                 now,
                 options,
-                |_| true,
+                |page| !page.is_pacing(),
             );
             state.status_digests.clear();
             return Value::Null;
@@ -5090,7 +5173,7 @@ fn report_status_requests(
         .map(status_requests::OpenRequest::key)
         .collect();
     digest_ledger::withdraw_pages(state, "status-request-closed", now, options, |page| {
-        !open.contains(&page.request) && !unknown.contains(&page.agent)
+        !page.is_pacing() && !open.contains(&page.request) && !unknown.contains(&page.agent)
     });
     state.status_digests.retain(|request, _| {
         open.contains(request)
@@ -5105,7 +5188,7 @@ fn report_status_requests(
         let updates: Vec<(String, Option<String>, bool)> = state
             .pending_status
             .iter()
-            .filter(|page| !batched.contains(&page.key()))
+            .filter(|page| !page.is_pacing() && !batched.contains(&page.key()))
             .filter_map(|page| {
                 if let Some(episode) = digest_episode(state, &page.agent, &batched) {
                     Some((page.key(), episode.recipient, episode.redirected))
@@ -6372,6 +6455,10 @@ fn watch_agents_once(
             digest_ledger::withdraw_notices(state, "agent-unregistered", now, options, |notice| {
                 !registered.contains(&notice.agent)
             });
+            // A pacing page goes with its recipient lane on purpose:
+            // the reminder asks that lane to consolidate, and a lane
+            // that no longer exists owes nobody that advice. The
+            // hour key stays remembered, so no replacement follows.
             digest_ledger::withdraw_pages(state, "agent-unregistered", now, options, |page| {
                 !registered.contains(&page.agent)
             });
@@ -6574,6 +6661,7 @@ fn watch_agents_once(
             options.queue_stale,
             options.check_only,
             (now * 1000.0) as u64,
+            watch_agents_state_dir(&options.state_dir).map(Arc::from),
         )
     } else {
         Vec::new()
@@ -6663,6 +6751,14 @@ fn watch_agents_once(
     let team_notices = teams::report_team_notices(probe, notifier, now, options);
     let stranded_notices = teams::report_stranded_notices(probe, notifier, now, options);
     let team_pump = teams::drive_team_pump(probe, notifier, state, now, options);
+    // Pacing reminders ride the existing digest (#3131). The drains
+    // above wrote them under this same resolved state directory, so
+    // writer and reader cannot point at different roots.
+    if !options.check_only {
+        if let Some(directory) = watch_agents_state_dir(&options.state_dir) {
+            ingest_pacing_reminders(state, &directory, now);
+        }
+    }
     let finishes: Vec<PendingNotice> = state
         .pending
         .iter()
@@ -9079,11 +9175,20 @@ fn report_undelivered(
     rows
 }
 
-fn state_paths(options: &WatchAgentsOptions) -> Option<(PathBuf, PathBuf)> {
-    let directory = options.state_dir.clone().or_else(|| {
+/// The agent-watch state directory for `state_dir` (its default when
+/// `None`). Pacing reminders and telemetry live here beside the digest
+/// state, because this watcher is the one process that reads them back
+/// (#3131 message-pacing); the restore watcher's drain writes to the
+/// default directory for the same reason.
+pub(crate) fn watch_agents_state_dir(state_dir: &Option<PathBuf>) -> Option<PathBuf> {
+    state_dir.clone().or_else(|| {
         crate::restore::default_report_dir()
             .and_then(|dir| dir.parent().map(|parent| parent.join("agent-watch")))
-    })?;
+    })
+}
+
+fn state_paths(options: &WatchAgentsOptions) -> Option<(PathBuf, PathBuf)> {
+    let directory = watch_agents_state_dir(&options.state_dir)?;
     Some((
         directory.join("agent-watch-state.json"),
         directory.join("agent-watch.json"),
@@ -10592,7 +10697,13 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .count()
     }
 
-    fn drain_queues(&mut self, stale: Duration, check_only: bool, now_millis: u64) -> Vec<Value> {
+    fn drain_queues(
+        &mut self,
+        stale: Duration,
+        check_only: bool,
+        now_millis: u64,
+        pacing_state_dir: Option<Arc<Path>>,
+    ) -> Vec<Value> {
         // Never the observer (#2834 agentctl-delivery-lag): on a large
         // registry observation spent the whole pass budget first, and the
         // snapshotting client's deadline then cancelled every drain call,
@@ -10602,7 +10713,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         let Ok(manager) = ManagedAgents::new(self.drain_client, &self.registry) else {
             return Vec::new();
         };
-        let rows = manager.drain_pending(stale, check_only, now_millis);
+        let rows = manager.drain_pending(stale, check_only, now_millis, pacing_state_dir);
         if !check_only {
             // A real drain went around the observer, so its kept answers
             // may predate the typing and its deadline may be spent: later
@@ -12302,6 +12413,7 @@ mod tests {
             _stale: Duration,
             _check_only: bool,
             _now_millis: u64,
+            _pacing_state_dir: Option<Arc<Path>>,
         ) -> Vec<Value> {
             vec![json!({
                 "name": "lane", "queued": 2, "typed": 0, "remaining": 2,
@@ -12343,6 +12455,7 @@ mod tests {
             _stale: Duration,
             _check_only: bool,
             _now_millis: u64,
+            _pacing_state_dir: Option<Arc<Path>>,
         ) -> Vec<Value> {
             vec![json!({
                 "name": "lane", "queued": 0, "typed": 0, "remaining": 0,
@@ -12408,6 +12521,7 @@ mod tests {
             stale: Duration,
             _check_only: bool,
             _now_millis: u64,
+            _pacing_state_dir: Option<Arc<Path>>,
         ) -> Vec<Value> {
             vec![json!({
                 "name": self.agent, "queued": self.senders.len(), "typed": 0,

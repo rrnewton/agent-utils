@@ -175,6 +175,12 @@ pub struct QueueItem {
     /// Opening text recorded by a sender.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// Pacing tier; absent means update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_tier: Option<crate::pacing::Tier>,
+    /// Why a blocker is time-sensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_reason: Option<String>,
     /// Sender fields not defined here; readers ignore them.
     #[serde(flatten)]
     #[schemars(schema_with = "extra_fields_schema")]
@@ -223,6 +229,8 @@ impl QueueItem {
             cancelled_at: None,
             sent_at: None,
             opening: None,
+            pacing_tier: None,
+            pacing_reason: None,
             extra: Map::new(),
         }
     }

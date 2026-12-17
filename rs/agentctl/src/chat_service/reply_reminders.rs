@@ -1005,7 +1005,7 @@ seen working and is idle again, or for {}s if it is not seen working",
         let report = capture_recovery_snapshot(
             state,
             manager,
-            delivery,
+            delivery.clone(),
             routes,
             SnapshotInput {
                 text: &snapshot,
@@ -1179,7 +1179,13 @@ seen working and is idle again, or for {}s if it is not seen working",
             }
         };
         self.notice_mid_turn(
-            state, manager, stop, delivery, &record, &eligible, &mut check,
+            state,
+            manager,
+            stop,
+            delivery.clone(),
+            &record,
+            &eligible,
+            &mut check,
         );
         let due = headless::due(&eligible, &ends, now, self.headless.grace);
         if due.is_empty() {

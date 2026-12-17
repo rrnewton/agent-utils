@@ -182,6 +182,7 @@
 pub mod error;
 pub mod fsio;
 pub mod identity;
+pub mod pacing;
 pub mod pane;
 pub mod queue;
 pub mod registry;

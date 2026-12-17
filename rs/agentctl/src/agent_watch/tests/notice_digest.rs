@@ -1092,3 +1092,66 @@ fn a_stamp_flicker_is_retained_when_the_verdict_stops_being_recognised() {
         notifier.sent
     );
 }
+
+#[test]
+fn a_pacing_reminder_reaches_its_sender_once_an_hour() {
+    // #3131: the middle of the path. The writer the drain shares,
+    // the real ingest, and the real digest flush run here; the
+    // drain-level test in agent.rs proves receipts, sender, spend,
+    // and root from a queue, and neither test types into a pane.
+    // An agent sender is the stamped case; ordinary owner input
+    // routes to the recipient, which the second reminder pins.
+    let directory = landing_directory("pacing-reminders");
+    let now = 36_100.0;
+    crate::agent::record_pacing_budget(&directory, "lane", Some("coordinator"), 12, 12, now);
+    crate::agent::record_pacing_budget(&directory, "lane", Some("coordinator"), 13, 12, now + 60.0);
+    // Owner console input has no agent sender to message, so that
+    // reminder goes to the lane that can consolidate instead.
+    crate::agent::record_pacing_budget(&directory, "human@host-a", Some("wide-lane"), 4, 4, now);
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    ingest_pacing_reminders(&mut state, &directory, now);
+    assert_eq!(
+        state.pending_status.len(),
+        2,
+        "{:?}",
+        state.pending_status.len()
+    );
+    flush_notices(&mut state, &mut notifier, now, &options);
+    assert!(
+        notifier.sent.iter().any(|(to, text, _)| to == "lane"
+            && text.contains("owner budget for coordinator is exhausted (12/12")),
+        "{:?}",
+        notifier.sent
+    );
+    assert!(
+        notifier
+            .sent
+            .iter()
+            .any(|(to, text, _)| to == "wide-lane" && text.contains("latest from human@host-a")),
+        "{:?}",
+        notifier.sent
+    );
+    // A sent reminder must not return inside the hour, even though
+    // every drain pass rewrites the exhausted budget.
+    let sent = notifier.sent.len();
+    crate::agent::record_pacing_budget(
+        &directory,
+        "lane",
+        Some("coordinator"),
+        14,
+        12,
+        now + 120.0,
+    );
+    ingest_pacing_reminders(&mut state, &directory, now + 120.0);
+    flush_notices(&mut state, &mut notifier, now + 120.0, &options);
+    assert_eq!(notifier.sent.len(), sent, "{:?}", notifier.sent);
+    // Sending a pacing line records no status-file page.
+    assert!(
+        state.status_pages.is_empty(),
+        "{:?}",
+        state.status_pages.keys().collect::<Vec<_>>()
+    );
+    let _ = fs::remove_dir_all(&directory);
+}

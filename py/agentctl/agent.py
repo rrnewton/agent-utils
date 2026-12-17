@@ -4190,7 +4190,8 @@ def drain(
     allow_legacy_workspace_binding: bool = False,
     deliver_while_working: bool = False,
     deadline: float | None = None,
-    pending_expiry: float | None = None,
+    pending_expiry: float | None = None, pace_messages: bool = False,
+    pacing_budget: int = 12, pacing_state_dir: str | None = None,
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
@@ -4212,7 +4213,8 @@ def drain(
                       monotonic=monotonic,
                       allow_legacy_workspace_binding=allow_legacy_workspace_binding,
                       deliver_while_working=deliver_while_working,
-                      deadline=deadline, pending_expiry=pending_expiry)
+                      deadline=deadline, pending_expiry=pending_expiry, pace_messages=pace_messages,
+                      pacing_budget=pacing_budget, pacing_state_dir=pacing_state_dir)
 
 
 def _drain(
@@ -4221,6 +4223,8 @@ def _drain(
     sleep: Callable[[float], None], monotonic: Callable[[], float],
     allow_legacy_workspace_binding: bool, deliver_while_working: bool = False,
     deadline: float | None = None, pending_expiry: float | None = None,
+    pace_messages: bool = False, pacing_budget: int = 12,
+    pacing_state_dir: str | None = None,
 ) -> QueueResult:
     """Serialize and drain a FIFO; poison prompts are retained in ``failed``.
 
@@ -4365,6 +4369,17 @@ def _drain(
                 _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
                 cancelled.append(identifier)
                 continue
+            if pace_messages:
+                done_documents = []
+                for done in os.listdir(processed):
+                    try:
+                        done_documents.append(_load(os.path.join(processed, done), max_artifact_bytes=max_artifact_bytes))
+                    except Exception:
+                        continue
+                if not _pacing_due(identifier, document, done_documents, time.time(),
+                                   budget=pacing_budget, state_dir=pacing_state_dir,
+                                   recipient=target.session_agent):
+                    continue
             if attempts >= max_attempts:
                 blocked = _bounded_error(
                     f"message {identifier} reached the maximum delivery-attempt count "
@@ -5230,8 +5245,84 @@ def status(
     return result
 
 
+def _append_pacing_row(directory: str, file: str, row: dict[str, object]) -> None:
+    """Append one body-free pacing row; bookkeeping never holds a prompt."""
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        descriptor = os.open(os.path.join(directory, file), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(descriptor, (json.dumps(row, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(descriptor)
+    except OSError:
+        pass
+
+
+def _pacing_sender(document: dict[str, object]) -> str:
+    """The stamped sender, else the header sender, else ``owner``."""
+    sender = document.get("sender_agent")
+    if isinstance(sender, str) and sender.strip():
+        return sender
+    text = document.get("text")
+    if isinstance(text, str) and text.splitlines():
+        from agentctl import sender_header
+        header = sender_header.parse(text.splitlines()[0].strip())
+        if header is not None and header.sender.strip():
+            return header.sender
+    return "owner"
+
+
+def _pacing_due(identifier: str, document: dict[str, object],
+                processed: list[dict[str, object]], now: float, *,
+                budget: int = 12, state_dir: str | None = None,
+                recipient: str | None = None) -> bool:
+    """Whether pacing lets this prompt go now (#3131 library judgment; no Python watcher enables it).
+
+    Owner provenance and stranded recovery always pass. The budget
+    counts owner deliveries alone, and reminders and telemetry go
+    under the watcher state directory the digest reads, never a
+    queue root; with no such directory nothing is written.
+    """
+    if "stranded_at" in document:
+        return True
+    if _is_owner_prompt(identifier, document):
+        if state_dir is not None:
+            sender = _pacing_sender(document)
+            _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
+                               {"sender": sender, "recipient": recipient, "tier": "owner",
+                                "due": True, "delayed": False, "at": now})
+            spent = len([done for done in processed
+                        if isinstance(done.get("confirmed_at"), (int, float))
+                        and 0.0 <= now - float(done["confirmed_at"]) < 3600.0  # type: ignore[arg-type]
+                        and _is_owner_prompt(str(done.get("id", "")), done)])
+            if spent + 1 > budget:
+                _append_pacing_row(state_dir, "pacing-reminders.jsonl",
+                                   {"sender": sender, "recipient": recipient,
+                                    "spent": spent + 1, "budget": budget, "at": now})
+        return True
+    tier = document.get("pacing_tier")
+    blocker = tier == "blocker" and bool(str(document.get("pacing_reason", "")).strip())
+    spacing, cooldown = (15.0, 15.0) if blocker else (45.0, 30.0)
+    sender_value = document.get("sender_agent")
+    confirmed = [float(done["confirmed_at"]) for done in processed  # type: ignore[arg-type]
+                 if isinstance(done.get("confirmed_at"), (int, float))]
+    from_sender = [float(done["confirmed_at"]) for done in processed  # type: ignore[arg-type]
+                   if isinstance(done.get("confirmed_at"), (int, float))
+                   and sender_value is not None and done.get("sender_agent") == sender_value]
+    due = (not confirmed or now - max(confirmed) >= spacing) and \
+        (not from_sender or now - max(from_sender) >= cooldown)
+    if state_dir is not None:
+        _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
+                           {"sender": sender_value, "recipient": recipient,
+                            "tier": "blocker" if blocker else "update",
+                            "due": due, "delayed": not due, "at": now})
+    return due
+
+
 def _is_owner_prompt(identifier: str, document: dict[str, object]) -> bool:
     """Whether a queued prompt came from the owner (Rust `owner_prompt` parity)."""
+    if "raw_slash" in document:
+        return False
 
     def is_request(value: object) -> bool:
         if not isinstance(value, str) or not value.startswith("chat-"):
