@@ -1,6 +1,7 @@
 """Gate admission: the counting cap, the exclusive class, FIFO, and reaping."""
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import fcntl
 import gzip
@@ -748,15 +749,21 @@ def _local_env(tmp_path: Path) -> dict[str, str]:
 
 
 def test_a_full_gate_without_a_local_pass_is_refused(tmp_path: Path) -> None:
-    """#1262: a full gate with no fresh local pass for its tree never queues."""
+    """#1262: a full gate with no fresh local pass for its tree never queues.
+    #3142: its row names no tree either, even with a `--base` to resolve,
+    because a missing marker measured nothing."""
     fake = _fake_validate(tmp_path)
-    done = subprocess.run([PY, str(GATE), "--", PY, str(fake)],
+    done = subprocess.run([PY, str(GATE), "--", PY, str(fake), "--base", "HEAD"],
                           env=_local_env(tmp_path), capture_output=True, text=True, timeout=60)
     assert done.returncode == 65, done.stdout
     assert "local preflight FAILED" in done.stdout
     rows = [json.loads(line) for line in (tmp_path / "ledger.jsonl").read_text().splitlines()]
     assert rows[-1]["kind"] == "preflight-refused"
     assert rows[-1]["local_preflight"] == "missing"
+    assert rows[-1]["payload_started"] is False
+    for field in ("head_sha", "tree_sha", "tree_at_start", "base_sha",
+                  "base_ref_sha", "merge_base_sha"):
+        assert rows[-1][field] is None, field
 
 
 def test_a_full_gate_with_a_fresh_local_pass_or_the_escape_hatch_queues(tmp_path: Path) -> None:
@@ -1690,6 +1697,103 @@ def test_midrun_change_treats_an_unreadable_side_as_unknown() -> None:
     assert both is not None and "HEAD moved" in both and "working tree changed" in both
 
 
+def _gate_in_process(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path,
+        preflight: str) -> tuple[ModuleType, argparse.Namespace]:
+    """gate.py in-process with `_repo_root` at `root` and a hermetic
+    environment, because the preflight measures gate.py's own checkout
+    rather than the caller's cwd and a subprocess couldn't be pointed at
+    the test repository. Returns the module and ready-made arguments."""
+    gate = _gate_module()
+    for name, value in _env(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    for name in ("GATE_ADMISSION_RUN_ID", "GATE_PRIORITY", "GATE_PRIORITY_REASON",
+                 "GATE_PHASE_PRIORITY", "GATE_HOLD_NOW"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GATE_PREFLIGHT_COMMAND", preflight)
+    monkeypatch.setattr(gate, "_repo_root", lambda: root)
+    monkeypatch.setattr(gate, "_sweep_host_temp_roots", lambda: None)
+    return gate, argparse.Namespace(cls="shared", slots=2, slice=None, wait_timeout=0,
+                                    ledger=None, no_prune=True)
+
+
+def test_a_content_preflight_refusal_names_the_tree_it_measured(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3142: the refusal carries an admitted run's identity — head, dirty
+    tree, the base ref and the merge base separately, plus a run id of its
+    own — and says the gated command never started. A tree that moves
+    during a second preflight records invalid instead of naming one tree."""
+    root, _ = _gated_repo(tmp_path)
+    base = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "-b", "lane")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "lane")
+    _git(root, "checkout", "-q", "-b", "upstream", base)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "upstream moves")
+    ref = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "lane")
+    head = _git(root, "rev-parse", "HEAD").strip()
+    _write(root / "dirty.txt", "uncommitted\n")
+    gate = _gate_module()
+    tree = gate._working_tree_hash(root)
+    assert tree and tree != _git(root, "rev-parse", "HEAD^{tree}").strip()
+    command = [PY, "-c", "pass", "--base", "upstream", "--keep-going"]
+    for preflight in (FAILING_PREFLIGHT, "echo moved > dirty.txt; " + FAILING_PREFLIGHT):
+        runner, args = _gate_in_process(tmp_path, monkeypatch, root, preflight)
+        assert runner.run_admitted(args, command) == 65
+
+    refused, moved = _ledger_rows(tmp_path)
+    assert refused["kind"] == "preflight-refused" and refused["preflight"] == "failed"
+    assert refused["verdict"] == "fail" and refused["invalid_reason"] is None
+    assert refused["head_sha"] == head == refused["head_sha_at_start"]
+    assert refused["head_sha_at_end"] == head == refused["head_at_finish"]
+    assert refused["tree_sha"] == tree == refused["tree_at_start"] == refused["tree_at_end"]
+    assert refused["base"] == "upstream"
+    assert refused["base_ref_sha"] == ref and ref != base
+    assert refused["merge_base_sha"] == base == refused["base_sha"]
+    assert refused["payload_started"] is False
+    assert refused["run_id"] and str(refused["started_utc"]) <= str(refused["finished_utc"])
+    assert moved["verdict"] == "invalid" and moved["exit_code"] == 65
+    assert moved["tree_at_start"] == tree and moved["tree_at_end"] not in (None, tree)
+    assert "working tree changed" in str(moved["invalid_reason"])
+    assert moved["payload_started"] is False and moved["run_id"] != refused["run_id"]
+    assert gate._command_base(["validate.py", "--base"]) is None
+
+
+def test_the_ledger_says_whether_the_gated_command_started(tmp_path: Path) -> None:
+    """#3142: an admitted command is payload-started even when it fails, and
+    a command gate.py couldn't spawn at all isn't."""
+    env = _env(tmp_path)
+    ran = subprocess.run([PY, str(GATE), "--", PY, "-c", "raise SystemExit(3)"],
+                         env=env, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 3, ran.stdout
+    missing = subprocess.run(
+        [PY, str(GATE), "--", str(tmp_path / "no-such-command")],
+        env=env, capture_output=True, text=True, timeout=60)
+    assert missing.returncode != 0
+    started, never = _ledger_rows(tmp_path)
+    assert started["payload_started"] is True and started["exit_code"] == 3
+    assert never["payload_started"] is False and never["aborted"] is None
+
+
+def test_an_abort_before_the_spawn_is_not_a_payload_abort(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3142: the abort handlers go in just before the command does, so the
+    ledger has to tell a signal in that window from one that stopped a
+    running command. The custody start is that window."""
+    root, _ = _gated_repo(tmp_path)
+    gate, args = _gate_in_process(tmp_path, monkeypatch, root, "true")
+    monkeypatch.chdir(root)
+
+    def abort() -> object:
+        raise gate._Aborted(signal.SIGTERM)
+
+    monkeypatch.setattr(gate, "_orphan_custody", abort)
+    assert gate.run_admitted(args, [PY, "-c", "pass"]) == 128 + signal.SIGTERM
+    [row] = _ledger_rows(tmp_path)
+    assert row["verdict"] == "aborted" and "not started" in str(row["aborted"])
+    assert row["payload_started"] is False
+
+
 def _hold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = _env(tmp_path)
     env.pop("GATE_HOLD_NOW", None)
@@ -2464,6 +2568,8 @@ def test_a_stopped_gate_stops_its_whole_command_tree_and_records_the_abort(
     row = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
     assert row["verdict"] == "aborted"
     assert row["aborted"].startswith("SIGTERM")
+    # #3142: somebody stopped a command that had started measuring.
+    assert row["payload_started"] is True
     stats = subprocess.run([PY, str(GATE), "stats"], env=_env(tmp_path),
                            capture_output=True, text=True, timeout=30)
     assert "1 run(s) aborted by a signal" in stats.stdout
