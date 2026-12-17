@@ -1,0 +1,10 @@
+[
+  {
+    "id": "agent-utils-3109-c47936f539c",
+    "issue_id": "agent-utils-3109",
+    "author": "devbig030",
+    "body": "[galaxy vt-snippet030] First live helper carry failed on devbig030: the unit names bridge state through an old bridge symlink, and the durable writer followed it for the temporary and rename before refusing the directory sync with ENOTDIR, so the deploy rolled a healthy bridge back for a write that had landed. The writer now opens the directory the caller owns and checks the descriptor, while entries inside still are not followed, with a regression test in exactly that shape.",
+    "created_at": "2026-12-17T15:30:51.324634192Z",
+    "updated_at": "2026-12-17T15:30:51.324634192Z"
+  }
+]

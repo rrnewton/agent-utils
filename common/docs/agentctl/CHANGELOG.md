@@ -7,6 +7,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-17
+
+### Fixed
+
+- A bridge whose state a unit names through a symlink can be
+  deployed (#3109): the durable writer followed the link for its
+  temporary and rename, then refused the directory sync with
+  ENOTDIR, so the first live helper carry rolled a healthy bridge
+  back for a write that had landed. The writer opens the directory
+  the caller owns and checks the descriptor, while entries inside
+  still aren't followed.
+
 ## [0.38.0] - 2026-12-17
 
 ### Added

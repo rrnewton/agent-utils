@@ -807,10 +807,7 @@ pub fn is_atomic_json_temporary(path: &Path) -> Result<bool> {
             display_path(path)
         ))
     })?;
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent)
+    let directory = open_owned_directory_io(parent)
         .map_err(|error| io_error("open durable JSON temporary directory", parent, error))?;
     let Some(file) = open_atomic_temporary_at(&directory, name)? else {
         return Ok(false);
@@ -826,10 +823,7 @@ pub fn is_atomic_json_temporary(path: &Path) -> Result<bool> {
 /// prevents traversal and accidental foreign-artifact removal but cannot defeat a malicious
 /// same-UID process that swaps the pathname after that comparison.
 pub fn cleanup_atomic_json_temporaries(directory: &Path) -> Result<()> {
-    let directory_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(directory)
+    let directory_file = open_owned_directory_io(directory)
         .map_err(|error| io_error("open durable JSON temporary directory", directory, error))?;
     let mut removed = false;
     for entry in fs::read_dir(directory)
@@ -1018,15 +1012,33 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Open a directory the caller owns, following a link that names the
+/// directory itself (`#3109`). A unit may spell its state through an old
+/// symlink, and the temporary and rename already followed it, so refusing
+/// the sync only reported failure for a write that had landed and rolled a
+/// healthy bridge back. The descriptor is what gets checked: a real
+/// directory, owned by the caller. Entries inside keep `O_NOFOLLOW`, so a
+/// link planted in the directory still isn't followed.
+fn open_owned_directory_io(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_dir() || metadata.uid() != uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory is not owned by the calling user",
+        ));
+    }
+    Ok(file)
+}
+
 fn sync_directory_io(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     DIRECTORY_SYNC_HOOK
         .with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(path)))?;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)?
-        .sync_all()
+    open_owned_directory_io(path)?.sync_all()
 }
 
 #[cfg(test)]
@@ -1611,5 +1623,41 @@ mod tests {
             "the first lock was let go again"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_directory_named_through_a_symlink_still_writes() {
+        // `#3109`, exactly as the first live helper carry met it: the unit
+        // names `bridge` and that name is a symlink to the real state
+        // directory. The temporary and rename followed it, then the sync
+        // refused it with ENOTDIR and the deploy rolled a healthy bridge
+        // back for a write that had landed.
+        let root = ranked_scratch("symlinked-state");
+        let real = root.join("bridges/coordinator");
+        create_private_directory(&real, "test directory", true, false).unwrap();
+        let named = root.join("bridge");
+        std::os::unix::fs::symlink(&real, &named).unwrap();
+        atomic_json(
+            &named.join("bridge.json"),
+            &serde_json::json!({"config": {"outbound_command": {"executable": "/pinned/helper"}}}),
+        )
+        .unwrap();
+        let written = fs::read_to_string(real.join("bridge.json")).unwrap();
+        assert!(written.contains("/pinned/helper"), "{written}");
+        assert_eq!(
+            fs::metadata(real.join("bridge.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        cleanup_atomic_json_temporaries(&named).unwrap();
+        // A link inside the directory still is not followed.
+        let outside = root.join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("planted.json")).unwrap();
+        assert!(read_json(&named.join("planted.json")).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }
