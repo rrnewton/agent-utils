@@ -1565,35 +1565,89 @@ def test_preflight_selection_reads_committed_uncommitted_and_untracked_work(tmp_
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "base")
     _git(root, "branch", "upstream")
-    validate = ["python3", "scripts/validate.py", "--base", "upstream", "--keep-going"]
+    base = gate._command_base(["python3", "scripts/validate.py", "--base", "upstream", "--keep-going"])
 
-    steps, note = gate.preflight_selection(validate, root=root)
+    steps, note = gate.preflight_selection(base, root=root)
     assert steps == list(gate.PREFLIGHT_STEPS) and note is None
 
     _write(root / "README.md", "y\n")
     _git(root, "commit", "-qam", "docs")
-    assert gate.preflight_selection(validate, root=root) == (list(gate.PREFLIGHT_STEPS), None)
+    assert gate.preflight_selection(base, root=root) == (list(gate.PREFLIGHT_STEPS), None)
 
     _write(root / "rs" / "a.rs", "fn a()   {}\n")
     _git(root, "commit", "-qam", "committed rust change")
-    steps, _ = gate.preflight_selection(validate, root=root)
+    steps, _ = gate.preflight_selection(base, root=root)
     assert steps == [*gate.PREFLIGHT_STEPS, gate.PREFLIGHT_FMT_STEPS["rs"]]
 
     _write(root / "vibe-talk" / "src" / "b.rs", "fn b()   {}\n")  # uncommitted
     _write(root / ".minibeads" / "issues" / "agent-utils-9.md", "# Bogus\n")  # untracked
-    steps, note = gate.preflight_selection(validate, root=root)
+    steps, note = gate.preflight_selection(base, root=root)
     assert steps == [*gate.PREFLIGHT_STEPS, gate.PREFLIGHT_ISSUE_STEP,
                      gate.PREFLIGHT_FMT_STEPS["rs"], gate.PREFLIGHT_FMT_STEPS["vibe-talk"]]
     assert note is None
 
     # Against HEAD itself only the uncommitted and untracked work counts.
-    steps, _ = gate.preflight_selection(["validate.py", "--base", "HEAD"], root=root)
+    steps, _ = gate.preflight_selection("HEAD", root=root)
     assert steps == [*gate.PREFLIGHT_STEPS, gate.PREFLIGHT_ISSUE_STEP, gate.PREFLIGHT_FMT_STEPS["vibe-talk"]]
 
     # No --base: the default base, which this repository does not have.
-    steps, note = gate.preflight_selection(["validate.py", "--all"], root=root)
+    steps, note = gate.preflight_selection(None, root=root)
     assert steps == [*gate.PREFLIGHT_STEPS, *gate.preflight_touched_steps(None)]
     assert note is not None and gate.PREFLIGHT_DEFAULT_BASE in note and "unknown" in note
+
+
+def test_the_command_base_is_parsed_in_both_spellings() -> None:
+    """One parse, the way validate.py's argparse reads it: `--base REF` and
+    `--base=REF`, the last one winning, and a base with no value refused
+    rather than read as the default by one reader and dropped by another."""
+    gate = _gate_module()
+    assert gate._command_base(["validate.py", "--all"]) is None
+    assert gate._command_base(["validate.py", "--base", "origin/main"]) == "origin/main"
+    assert gate._command_base(["validate.py", "--base=origin/main"]) == "origin/main"
+    assert gate._command_base(["--base", "old", "--base=new"]) == "new"
+    assert gate._command_base(["--base=old", "--base", "new"]) == "new"
+    assert gate._command_base(["--base", "HEAD~2"]) == "HEAD~2"
+    for command in (["--base"], ["--base="], ["--base", ""], ["--base", "--all"]):
+        with pytest.raises(ValueError, match="--base"):
+            gate._command_base(command)
+
+
+def test_the_preflight_judges_the_commands_base_not_the_ambient_one(tmp_path: Path) -> None:
+    """#86 scrub-client-names, #2308: the name checkers in the preflight read
+    $VALIDATE_BASE, which validate.py sets for its own children but nobody
+    set for the preflight, so a stale or poisoned ambient value judged a
+    different commit range than the gate the lane asked for. The command's
+    base reaches the preflight and the ledger alike; no base clears it."""
+    root, env = _gated_repo(tmp_path)
+    _git(root, "branch", "upstream")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "lane work")
+    seen = tmp_path / "preflight-base"
+    env = {**env, "VALIDATE_BASE": "poisoned-ambient-base",
+           "GATE_PREFLIGHT_COMMAND": f'printf %s "${{VALIDATE_BASE-unset}}" > {seen}'}
+    done = subprocess.run(
+        [PY, str(GATE), "--", PY, "-c", "print('validate: OK')", "--base=upstream"],
+        cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout
+    assert seen.read_text() == "upstream"
+    [row] = _ledger_rows(tmp_path)
+    assert row["base"] == "upstream"
+    assert row["base_ref_sha"] == _git(root, "rev-parse", "upstream").strip()
+    assert row["merge_base_sha"] == row["base_ref_sha"]
+
+    # No base in the command: the checkers choose their own candidate, so
+    # the ambient value must not leak in and pose as the lane's choice.
+    done = subprocess.run([PY, str(GATE), "--", PY, "-c", "print('validate: OK')"],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout
+    assert seen.read_text() == "unset"
+    assert _ledger_rows(tmp_path)[-1]["base"] is None
+
+    # A base with no value refuses before the preflight, never queues.
+    seen.write_text("sentinel")
+    done = subprocess.run([PY, str(GATE), "--", PY, "-c", "pass", "--base="],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 2 and "--base" in done.stdout, done.stdout
+    assert seen.read_text() == "sentinel"
 
 
 def test_a_preflight_refusal_on_issue_parse_or_rustfmt_names_the_fix(tmp_path: Path) -> None:
@@ -1781,7 +1835,7 @@ def test_a_content_preflight_refusal_names_the_tree_it_measured(
     assert moved["tree_at_start"] == tree and moved["tree_at_end"] not in (None, tree)
     assert "working tree changed" in str(moved["invalid_reason"])
     assert moved["payload_started"] is False and moved["run_id"] != refused["run_id"]
-    assert gate._command_base(["validate.py", "--base"]) is None
+    # A trailing --base now refuses the start; see the spelling test above.
 
 
 def test_the_ledger_says_whether_the_gated_command_started(tmp_path: Path) -> None:

@@ -120,6 +120,9 @@ Older changes are in the git history. If your team went down, start with the
 **merge-queue**
 - merge-queue 0.2.0: an unstamped donor refuses with the stamped build command in the message, and `scripts/build_stamped.py` stamps hand builds while refusing a build that raced an edit; thirteen crates move provenance beside the binary in this change, with herdr-run 0.4.2, tick-hub 0.2.2, wrkviz 0.1.5, pr-landing-planner 0.1.2, agent-usage, change-classifier, dirsize, and gh-paced each at 0.1.2 (#3199 head-provenance-stamping).
 
+**gate**
+- The gate preflight judges the command's own `--base` (`--base REF` or `--base=REF`, parsed once and recorded in the ledger), and both name checkers print the base, merge base and commit count they read, pick a comparable remote main when nobody named one, and fail rather than skip commit messages when no base can be judged — a stale remote ref no longer turns already-landed messages into a lane's failures, and a bogus base no longer waves a new one through (#2308 gate-preflight-issue-parse-and-fmt, #2068 public-tree-confidential-name, #86 scrub-client-names).
+
 **docs**
 - A dreaming and wiki plan, [`ai_docs/plans/2026-12-14-dreaming-wiki.md`](ai_docs/plans/2026-12-14-dreaming-wiki.md), proposes four memory layers, markdown in git with owned FTS5 paragraph/section/article search, archived/ with the sliding window as an index, stable plus capped mutable AGENTS.md, and an eval before any claim it helps (#3101 dreaming-wiki).
 

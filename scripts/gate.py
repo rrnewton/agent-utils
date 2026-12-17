@@ -405,7 +405,15 @@ $GATE_PREFLIGHT_COMMAND (a shell command) replaces the checks, for tests.
 The preflight itself runs contained like a gate (#1370): the same per-gate
 CPU cap (default 48 CPUs) and nice 10, through `_contained_command`, with
 VALIDATE_MAX_CPUS/GOMAXPROCS capped the same way, so a lane's selected
-checks before queueing cannot burn the host either.
+checks before queueing cannot burn the host either. The command's --base
+(`--base REF` or `--base=REF`, the last one winning) is parsed once, at the
+start of the run: the touched set above reads it, the preflight gets it as
+$VALIDATE_BASE, and the ledger records the same value with its start-resolved
+shas. validate.py sets that variable for its own children, but nobody set it
+for the preflight, so the name checkers judged whatever stale remote ref or
+ambient value they found instead of the range the lane asked for. A command
+with no --base clears the variable for the preflight, leaving the checkers
+their own comparable candidate; a --base with no value refuses the start.
 
 Mid-run change (#2311): at admission, just before the command starts, the
 gate records HEAD and the working-tree hash (staged, unstaged and untracked,
@@ -2838,12 +2846,21 @@ def _utc(unix: float) -> str:
     return dt.datetime.fromtimestamp(unix, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _git_rev_parse(ref: str, root: Path | None = None) -> str | None:
+def _git_rev_parse(ref: str, root: Path | None = None, *, commit: bool = False) -> str | None:
+    """The object `ref` names in `root`, or None. `--base=--all` must
+    record no sha, not every ref in the repository, so a dash-led value
+    never reaches git; a base passes commit=True, because a tree isn't
+    a base either, while the spool's head-tree lookup stays general."""
+    if not ref or ref.startswith("-"):
+        return None
     try:
         done = subprocess.run(
-            ["git", "rev-parse", ref], cwd=root, capture_output=True, text=True, timeout=10
+            ["git", "rev-parse", "--verify", "--quiet",
+             f"{ref}^{{commit}}" if commit else ref],
+            cwd=root, capture_output=True, text=True, timeout=10
         )
-        return done.stdout.strip() if done.returncode == 0 else None
+        sha = done.stdout.strip()
+        return sha if done.returncode == 0 and sha else None
     except Exception:
         return None
 
@@ -2863,12 +2880,6 @@ def _command_options(command: list[str], name: str) -> list[str]:
     return values
 
 
-def _command_base(command: list[str]) -> str | None:
-    """The ref the command names with `--base`, or None when it names none
-    (a trailing `--base` names nothing either). The last one wins, on
-    argparse's terms; the spool names duplicates separately."""
-    values = _command_options(command, "--base")
-    return values[-1] if values else None
 
 
 def _alive(pid: object) -> bool:
@@ -4385,6 +4396,36 @@ def _selected_steps(command: list[str]) -> list[str]:
     return [step for step in selected if step]
 
 
+def _command_base(command: list[str]) -> str | None:
+    """The command's --base, parsed once for the whole run, or None.
+
+    The spellings validate.py's argparse accepts for a named option:
+    `--base REF` and `--base=REF`, with the last one winning when a caller
+    repeats it. Three readers used to scan for the first bare `--base`
+    themselves, so `--base=REF` selected the default touched set, recorded
+    no base in the ledger, and a trailing `--base` made the ledger writer
+    raise and drop the row in silence. A base with no value raises
+    ValueError here instead, before anything runs.
+    """
+
+    base: str | None = None
+    index = 0
+    while index < len(command):
+        word = command[index]
+        if word == "--base":
+            if index + 1 >= len(command) or command[index + 1].startswith("--"):
+                raise ValueError("--base needs a ref, as --base REF or --base=REF")
+            base = command[index + 1]
+            index += 2
+            continue
+        if word.startswith("--base="):
+            base = word.split("=", 1)[1]
+        index += 1
+    if base is not None and not base:
+        raise ValueError("--base needs a ref, as --base REF or --base=REF")
+    return base
+
+
 def _priority_request(
     args: argparse.Namespace,
 ) -> tuple[str | None, str | None, str | None]:
@@ -4536,10 +4577,11 @@ def midrun_change(start: tuple[str | None, str | None],
 
 
 def _identity_at_start(
-        root: Path, command: list[str],
+        root: Path, base_ref: str | None,
 ) -> tuple[tuple[str | None, str | None], str | None, str | None]:
-    """(tree identity, base ref SHA, merge-base SHA) for a run of `command`
-    in `root`, read before the run can move anything (#3142).
+    """(tree identity, base ref SHA, merge-base SHA) for a run whose
+    command named `base_ref`, in `root`, read before the run can move
+    anything (#3142). The caller parsed the base once for the whole run.
 
     Only an explicit `--base` gives the two base SHAs, on the same terms an
     admitted run has always recorded them: a default base gate.py guessed
@@ -4547,8 +4589,7 @@ def _identity_at_start(
     can't give is None, never an error, because identity is evidence beside
     the verdict and it mustn't change the verdict."""
     identity = _tree_identity(root)
-    base_ref = _command_base(command)
-    base_sha = _git_rev_parse(base_ref, root) if base_ref else None
+    base_sha = _git_rev_parse(base_ref, root, commit=True) if base_ref else None
     merge_base = None
     if identity[0] and base_sha:
         try:
@@ -4651,14 +4692,15 @@ def preflight_touched_steps(paths: list[str] | None) -> list[str]:
     return steps
 
 
-def preflight_selection(command: list[str], root: Path | None = None) -> tuple[list[str], str | None]:
-    """(the preflight's steps, a note to print or None) for a gate of `command`:
-    PREFLIGHT_STEPS plus the conditional steps for this checkout's change
-    against the command's --base (PREFLIGHT_DEFAULT_BASE when it names none)."""
+def preflight_selection(base_ref: str | None,
+                        root: Path | None = None) -> tuple[list[str], str | None]:
+    """(the preflight's steps, a note to print or None) for a gate whose
+    command named `base_ref`: PREFLIGHT_STEPS plus the conditional steps
+    for this checkout's change against it. PREFLIGHT_DEFAULT_BASE stands
+    in when the command named none, for step selection only; the name
+    checkers make their own comparable choice."""
 
-    base = PREFLIGHT_DEFAULT_BASE
-    if "--base" in command and command.index("--base") + 1 < len(command):
-        base = command[command.index("--base") + 1]
+    base = base_ref or PREFLIGHT_DEFAULT_BASE
     paths = preflight_changed_paths(root or _repo_root(), base)
     note = None
     if paths is None:
@@ -4682,11 +4724,15 @@ def preflight_command(steps: list[str] | tuple[str, ...] = PREFLIGHT_STEPS) -> l
 
 def run_preflight(slice_name: str | None = None,
                   steps: list[str] | tuple[str, ...] = PREFLIGHT_STEPS,
+                  base_ref: str | None = None,
                   ) -> tuple[bool, float, list[str], list[str]]:
     """Run the preflight in this checkout: (passed, seconds, failed steps, lines to show).
 
     Contained like a gate (#1370): the per-gate CPU cap and nice 10 through
-    `_contained_command`, with the scheduler widths capped the same way."""
+    `_contained_command`, with the scheduler widths capped the same way.
+    The command's base reaches the checks as $VALIDATE_BASE, exactly as
+    validate.py hands it to its own children, and no base clears an
+    ambient value rather than letting it pose as the lane's choice."""
 
     started = time.time()
     quota_cpus = host_cpu_quota_cpus()
@@ -4696,9 +4742,13 @@ def run_preflight(slice_name: str | None = None,
         print(f"gate: preflight containment: systemd scope agent-utils-gate-{run_id}, "
               f"CPUQuota={quota_cpus * 100}% ({quota_cpus} CPUs), "
               f"nice {CONTAINMENT_NICE} (#1370)", flush=True)
+    environment = _child_environment(**_capped_environment(quota_cpus))
+    if base_ref is None:
+        environment.pop("VALIDATE_BASE", None)
+    else:
+        environment["VALIDATE_BASE"] = base_ref
     try:
-        proc = subprocess.run(command, cwd=_repo_root(),
-                              env=_child_environment(**_capped_environment(quota_cpus)),
+        proc = subprocess.run(command, cwd=_repo_root(), env=environment,
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace")
         returncode, lines = proc.returncode, proc.stdout.splitlines()
@@ -4734,7 +4784,12 @@ def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
 
 
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
-    spool_facts = _validate_facts(command)
+    try:
+        base_ref = _command_base(command)
+    except ValueError as exc:
+        print(f"gate: {exc}", flush=True)
+        return 2
+    spool_facts = _validate_facts(command, base_ref)
     try:
         windows = load_blackout_windows(getattr(args, "blackout_config", None))
         now = blackout_now()
@@ -4968,14 +5023,14 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         preflight_started = time.time()
         preflight_root = _repo_root()
         preflight_identity, preflight_base, preflight_merge_base = _identity_at_start(
-            preflight_root, command)
+            preflight_root, base_ref)
         # $GATE_PREFLIGHT_COMMAND replaces the checks, so it needs no selection.
         steps, note = ((list(PREFLIGHT_STEPS), None) if os.environ.get("GATE_PREFLIGHT_COMMAND")
-                       else preflight_selection(command))
+                       else preflight_selection(base_ref))
         if note:
             print(note, flush=True)
         spool_facts = {**spool_facts, "preflight_steps": list(steps)}
-        passed, seconds, failed, shown = run_preflight(args.slice, steps)
+        passed, seconds, failed, shown = run_preflight(args.slice, steps, base_ref)
         if not passed:
             print(f"gate: preflight FAILED in {seconds:.0f}s, so this run was not queued; "
                   "fix these and run the gate again (--skip-preflight overrides, recorded):",
@@ -4999,7 +5054,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                            base_sha_at_start=preflight_base,
                            merge_base_sha=preflight_merge_base,
                            invalid_reason=midrun_change(preflight_identity, identity_at_end),
-                           spool_facts=spool_facts)
+                           base_ref=base_ref, spool_facts=spool_facts)
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
         preflight = "passed"
@@ -5025,7 +5080,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         # row that named one would read as a verdict on it.
         _record_ledger(args, command, now_s, now_s, PREFLIGHT_EXIT, set(), set(),
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
-                       local_preflight="missing", payload_started=False, spool_facts=spool_facts)
+                       local_preflight="missing", payload_started=False, base_ref=base_ref, spool_facts=spool_facts)
         return PREFLIGHT_EXIT
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
@@ -5170,7 +5225,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     rss_peak_gib = 0.0
     # #2311: the checkout this run tests, read again when it ends.
     identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
-        Path.cwd(), command)
+        Path.cwd(), base_ref)
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5290,7 +5345,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        log_path=str(log_dir), evidence_path=evidence_path,
                        memory_peak_gib=mem_peak_gib, memory_peak_source=mem_peak_source,
                        identity_at_start=identity_at_start, identity_at_end=identity_at_end,
-                       base_sha_at_start=base_sha_at_start, merge_base_sha=merge_base_sha, invalid_reason=invalid_reason,
+                       base_ref=base_ref, base_sha_at_start=base_sha_at_start, merge_base_sha=merge_base_sha, invalid_reason=invalid_reason,
                        # #3142: the process gate.py holds is the proof it
                        # has. An abort before the spawn leaves proc None,
                        # and so does a spawn that raised.
@@ -5538,7 +5593,7 @@ def _spool_root(args: argparse.Namespace) -> Path:
     return ledger_path(getattr(args, "ledger", None)).parent / "gate-spool"
 
 
-def _validate_facts(command: list[str]) -> dict[str, object]:
+def _validate_facts(command: list[str], base_ref: str | None) -> dict[str, object]:
     """Whether this is this checkout's validate.py, and its effective base.
 
     Recognition is by resolved script identity, and it runs before the
@@ -5553,8 +5608,8 @@ def _validate_facts(command: list[str]) -> dict[str, object]:
         return {}
     if named != script:
         return {}
-    base_ref = _command_base(command) or "origin/main"
-    base_sha = _git_rev_parse(base_ref, Path.cwd())
+    base_ref = base_ref or "origin/main"
+    base_sha = _git_rev_parse(base_ref, Path.cwd(), commit=True)
     merge_base = None
     if base_sha:
         try:
@@ -5583,7 +5638,7 @@ def _evidence_dir_for(
     of the same name never gains a flag it doesn't know. A command that
     already names one keeps it. Gate.py creates the directory itself first,
     so a full or unwritable disk costs the plan rather than the gate."""
-    facts = dict(facts if facts is not None else _validate_facts(command))
+    facts = dict(facts if facts is not None else _validate_facts(command, _command_base(command)))
     if facts.get("recognised_validate") is not True:
         return command, None, facts
     named_dirs = _command_options(command, "--evidence-dir")
@@ -5802,6 +5857,7 @@ def _record_ledger(
     run_id: str | None = None,
     identity_at_start: tuple[str | None, str | None] | None = None,
     identity_at_end: tuple[str | None, str | None] | None = None,
+    base_ref: str | None = None,
     base_sha_at_start: str | None = None,
     merge_base_sha: str | None = None,
     invalid_reason: str | None = None,
@@ -5822,7 +5878,7 @@ def _record_ledger(
     try:
         _known_red = known_red_decide(set(failed_steps),
                                       log_dir=Path(log_path) if log_path else None)
-        base = _command_base(command)
+        base = base_ref
         verdict = "aborted" if aborted else {"OK": "pass", "PASS": "pass", "PARTIAL": "partial", "FAILED": "fail", "FAIL": "fail"}.get(
             verdict_word or "", "pass" if rc == 0 else "fail"
         )
