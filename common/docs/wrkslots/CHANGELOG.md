@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.2] - 2026-12-16
+
+### Fixed
+
+- A validate owner that only moved between cgroups can still remove
+  its slot (#3141 wrkslots-validate-owner-cgroup). Owner authority
+  for present and absent validate rows, and for recovery of an
+  interrupted removal, now compares the process generation that
+  liveness already uses instead of the whole recorded identity.
+  Ancestry or pipe proof, the census, salvage, and the slot
+  generation check don't change, and agent slots keep exact
+  equality. The guide also gives the exact direct command, live
+  coordinator pid included.
+
 ## [0.14.1] - 2026-12-15
 
 ### Fixed
