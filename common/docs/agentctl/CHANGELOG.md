@@ -7,6 +7,21 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-17
+
+### Fixed
+
+- `services transients --check` no longer calls finished remain-after-exit
+  work LOST (#3161 transients-exited-lost). The checker judged `ActiveState`
+  alone, so an `active/exited` service whose main process was gone and whose
+  cgroup systemd had cleared counted as a live unit with no cgroup recorded:
+  84 of 272 units in one reload window, every one unchanged, which stopped
+  the window for an exception. Nothing running needs evidence beside the
+  substate — no main pid, and either no cgroup named or one that read as
+  empty — and the same rule covers a unit that finishes during the window.
+  A populated or unreadable cgroup, a named main pid, an activating unit
+  with no processes yet and a running one with no cgroup all stay protected.
+
 ## [0.38.0] - 2026-12-17
 
 ### Added

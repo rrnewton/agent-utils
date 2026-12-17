@@ -12,8 +12,9 @@
 //! Evidence that cannot be read is LOST too, never ended (#3023): exit 0 says no live unit was
 //! lost, and a cgroup that is still there but unreadable, gone under a name systemd still calls
 //! alive, never recorded, or without accounting that read both times has not shown that. A
-//! cgroup that is gone while systemd lists the unit absent, inactive or failed stays ended,
-//! because that is what a finished transient normally looks like.
+//! cgroup that is gone while systemd lists the unit absent, inactive, failed or `active/exited`
+//! with nothing running stays ended, because that is what a finished transient normally looks
+//! like (#3161 transients-exited-lost).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -362,6 +363,26 @@ fn alive_state(state: &str) -> bool {
     matches!(state, "active" | "reloading" | "activating" | "refreshing")
 }
 
+/// Finished work systemd keeps by name: a remain-after-exit service reads `active/exited`
+/// once its main process is gone, so the active state alone cannot say whether anything
+/// runs (#3161 transients-exited-lost). Nothing running needs positive evidence beside the
+/// substate: no main pid, and either no cgroup named or a cgroup that read as empty. An
+/// exited unit whose named cgroup did not read, whose cgroup is populated, or that still
+/// names a main pid stays protected, because unreadable evidence is lost, never ended.
+fn finished_exited(transient: &Transient) -> bool {
+    transient.active_state == "active"
+        && transient.sub_state == "exited"
+        && transient.main_pid == 0
+        && transient.populated != Some(true)
+        && (transient.control_group.is_empty() || transient.populated == Some(false))
+}
+
+/// Whether systemd's view of one unit still counts as alive: an alive state that is not
+/// finished remain-after-exit work.
+fn alive(transient: &Transient) -> bool {
+    alive_state(&transient.active_state) && !finished_exited(transient)
+}
+
 /// The verdict on one saved unit, in this order: a unit that was not live in the record is not
 /// lost by the reload; a cgroup that read as empty ended; evidence that did not read is lost
 /// unless the directory is gone and systemd no longer calls the unit alive, which is finished
@@ -374,10 +395,11 @@ fn verdict(
     presence: CgroupPresence,
 ) -> (&'static str, String) {
     // `kernel` is the saved unit's cgroup read now, whether or not systemd still names it.
-    // Live in the record means systemd reported an alive state then or the cgroup was
+    // Live in the record means systemd reported the unit alive then or the cgroup was
     // populated then, so a failed unit with processes lingering is still protected and an
-    // activating one with no processes yet is too.
-    if !alive_state(&before.active_state) && before.populated != Some(true) {
+    // activating one with no processes yet is too. Remain-after-exit work that had already
+    // finished was not live, whether systemd had cleared its cgroup or left an empty one.
+    if !alive(before) && before.populated != Some(true) {
         return (
             "ended",
             "it was not live when the record was taken".to_owned(),
@@ -402,7 +424,7 @@ fn verdict(
                     "the record names no cgroup for a unit that was live".to_owned(),
                 ),
                 CgroupPresence::Gone => match now {
-                    Some(now) if alive_state(&now.active_state) => (
+                    Some(now) if alive(now) => (
                         "lost",
                         format!(
                             "systemd reports it {}/{}, but its recorded cgroup is gone",
@@ -427,7 +449,7 @@ fn verdict(
                 .to_owned(),
         );
     };
-    if !alive_state(&now.active_state) {
+    if !alive(now) {
         return (
             "lost",
             format!(
@@ -888,6 +910,155 @@ mod tests {
         before.populated = Some(false);
         let (judged, detail) = verdict(&before, None, &kernel(None, None), CgroupPresence::Present);
         assert_eq!(judged, "lost", "{detail}");
+    }
+
+    /// Remain-after-exit work as a reload window records it (#3161 transients-exited-lost):
+    /// `active/exited`, no main pid, and systemd has cleared the cgroup. A caller that
+    /// wants the kept empty directory puts the path and its empty reading back.
+    fn exited() -> Transient {
+        let mut exited = unit("active");
+        exited.sub_state = "exited".to_owned();
+        exited.control_group = String::new();
+        exited.populated = None;
+        exited.processes = None;
+        exited.cpu_usage_usec = None;
+        exited.memory_current = None;
+        exited
+    }
+
+    #[test]
+    fn exited_work_with_nothing_running_is_ended_not_lost() {
+        // The 2026-12-17 reload window: 84 of 272 read LOST, and every one was this row,
+        // unchanged before and after. Two more of the same 86 kept an empty cgroup and
+        // read ended, so whether systemd cleared the directory decided the verdict.
+        for now in [Some(exited()), None, Some(unit("inactive"))] {
+            let (judged, detail) = verdict(
+                &exited(),
+                now.as_ref(),
+                &kernel(None, None),
+                CgroupPresence::NoPath,
+            );
+            assert_eq!(judged, "ended", "{detail}");
+            assert!(detail.contains("not live"), "{detail}");
+        }
+        let mut kept_directory = exited();
+        kept_directory.control_group = SCOPE.to_owned();
+        kept_directory.populated = Some(false);
+        kept_directory.processes = Some(0);
+        kept_directory.cpu_usage_usec = Some(1_000);
+        let (judged, detail) = verdict(
+            &kept_directory,
+            Some(&kept_directory.clone()),
+            &kernel(Some(false), Some(1_000)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "ended", "{detail}");
+        assert!(detail.contains("not live"), "{detail}");
+        // The same unit finishing during the window: live in the record, then
+        // `active/exited` with its cgroup gone is the normal end of remain-after-exit
+        // work, not a disagreement. systemd still naming the gone cgroup is one.
+        let (judged, detail) = verdict(
+            &unit("active"),
+            Some(&exited()),
+            &kernel(None, None),
+            CgroupPresence::Gone,
+        );
+        assert_eq!(judged, "ended", "{detail}");
+        assert!(detail.contains("recorded cgroup is gone"), "{detail}");
+        let mut naming_gone = exited();
+        naming_gone.control_group = SCOPE.to_owned();
+        let (judged, detail) = verdict(
+            &unit("active"),
+            Some(&naming_gone),
+            &kernel(None, None),
+            CgroupPresence::Gone,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("active/exited"), "{detail}");
+        // Processes still in the recorded cgroup stay the failure the check exists for,
+        // whatever substate systemd now prints.
+        let (judged, detail) = verdict(
+            &unit("active"),
+            Some(&exited()),
+            &kernel(Some(true), Some(5_000)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("still has processes"), "{detail}");
+        assert!(detail.contains("active/exited"), "{detail}");
+    }
+
+    #[test]
+    fn an_exited_substate_alone_does_not_drop_protection() {
+        // An exited unit whose cgroup is populated had processes lingering, so it was
+        // live: unlisted now it is lost, and still named in the same cgroup with
+        // accounting that read both times it is kept.
+        let mut lingering = unit("active");
+        lingering.sub_state = "exited".to_owned();
+        let (judged, detail) = verdict(
+            &lingering,
+            None,
+            &kernel(Some(true), Some(5_000)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("no longer lists"), "{detail}");
+        let (judged, detail) = verdict(
+            &lingering,
+            Some(&lingering.clone()),
+            &kernel(Some(true), Some(5_000)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "kept", "{detail}");
+        assert!(detail.starts_with("active/exited"), "{detail}");
+        // Nothing running needs evidence. A named cgroup that did not read, and a main
+        // pid systemd still names, both keep the unit protected.
+        let mut unreadable = exited();
+        unreadable.control_group = SCOPE.to_owned();
+        let (judged, detail) = verdict(
+            &unreadable,
+            Some(&unreadable.clone()),
+            &kernel(None, None),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("cannot be read"), "{detail}");
+        let mut main_pid = exited();
+        main_pid.main_pid = 4_242;
+        let (judged, detail) = verdict(
+            &main_pid,
+            Some(&main_pid.clone()),
+            &kernel(None, None),
+            CgroupPresence::NoPath,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("names no cgroup"), "{detail}");
+        // The rows beside exited keep their protection exactly: activating with no
+        // processes yet, and running with no cgroup recorded, are both lost.
+        let mut starting = unit("activating");
+        starting.control_group = String::new();
+        starting.populated = None;
+        starting.processes = None;
+        let (judged, detail) = verdict(
+            &starting,
+            Some(&starting.clone()),
+            &kernel(None, None),
+            CgroupPresence::NoPath,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("names no cgroup"), "{detail}");
+        let mut running = unit("active");
+        running.control_group = String::new();
+        running.populated = None;
+        running.processes = None;
+        let (judged, detail) = verdict(
+            &running,
+            Some(&running.clone()),
+            &kernel(None, None),
+            CgroupPresence::NoPath,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("names no cgroup"), "{detail}");
     }
 
     #[test]

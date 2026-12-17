@@ -392,13 +392,29 @@ stop-by-name meter depends on.
 `--save FILE` writes the record (it refuses an existing file); `--check FILE`
 reads both views again and judges each recorded unit:
 
-- **kept**: its cgroup still has processes, systemd still reports it active by
-  name in the same cgroup, and its CPU accounting still reads, not lower;
+- **kept**: its cgroup still has processes, systemd still reports it alive by
+  name in the same cgroup, and its CPU accounting read both times, not lower;
 - **LOST**: its cgroup still has processes, but systemd no longer lists it,
-  reports it inactive or failed, names another cgroup, or its `cpu.stat`
-  stops reading or goes backwards;
-- **ended**: its cgroup has no processes now (its work finished or it was
-  stopped).
+  no longer calls it alive, names another cgroup, or its `cpu.stat` stops
+  reading or goes backwards. Evidence that can't be read is LOST too, never
+  ended (#3023): a cgroup still there but unreadable, gone under a name
+  systemd still calls alive, never recorded for a live unit, or without
+  accounting that read both times hasn't shown that nothing was lost;
+- **ended**: it wasn't live when the record was taken, its cgroup has no
+  processes now (its work finished or it was stopped), or its cgroup is gone
+  while systemd lists it absent, inactive, failed or `active/exited` with
+  nothing running.
+
+`active/exited` needs that last clause (#3161 transients-exited-lost). A
+remain-after-exit service keeps its name after its main process is gone, and
+systemd usually clears the cgroup, so judging the active state alone called
+finished work LOST for having no cgroup — 84 of 272 units in one reload
+window, every one unchanged, while two of the same kind that kept an empty
+cgroup read ended. Nothing running still needs evidence beside the substate:
+no main pid, and either no cgroup named or one that read as empty. An exited
+unit whose cgroup is populated or didn't read, or that still names a main
+pid, stays protected, and so do an activating unit with no processes yet and
+a running one with no cgroup recorded.
 
 Units started since the record are listed. A consumer's own meters are its
 own: add their names to the runbook beside the unit names this prints.
