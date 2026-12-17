@@ -821,3 +821,236 @@ fn transfer_journal_refuses_incoherent_plans() {
     bad.lineage_names.clear();
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn transfer_queue_keeps_tombstones_failed_digest_and_failed_items() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let quick = DrainOptions {
+        ready_timeout: Duration::ZERO,
+        max_attempts: 1,
+        ..DrainOptions::default()
+    };
+    manager
+        .send_identified("worker", "real", quick, Some("real-one"), None)
+        .unwrap();
+    // A failed item with its sidecar, then the real digest state.
+    agent::enqueue(&queue, "doomed", Some("doomed-one")).unwrap();
+    let failed = queue.join("failed/doomed-one.json");
+    fs::rename(queue.join("inbox/doomed-one.json"), &failed).unwrap();
+    agent_queue::queue::failed_metadata(&failed, "possibly_submitted", "cancelled").unwrap();
+    crate::failed_digest::queue_digest(&queue).unwrap();
+    assert!(queue.join("failed-digest-shown.json").exists());
+    // A tombstone that survives: a drain holds the delivery lock, so
+    // cancel can't set the item aside and the tombstone stands.
+    agent::enqueue(&queue, "behind a drain", Some("held-one")).unwrap();
+    {
+        let lock = agent::open_private_lock(&queue.join(".delivery.lock"), "held").unwrap();
+        use fs2::FileExt as _;
+        lock.lock_exclusive().unwrap();
+        agent_queue::queue::cancel(&queue, "held-one", "test").unwrap();
+    }
+    assert!(queue.join("cancel/held-one.json").exists());
+
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let paths: Vec<&str> = plan["journal"]["manifest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    for wanted in [
+        "queue/target.json",
+        "queue/failed-digest-shown.json",
+        "queue/failed/doomed-one.json",
+        "queue/failed/doomed-one.json.error",
+        "queue/cancel/held-one.json",
+    ] {
+        assert!(paths.contains(&wanted), "{wanted} in {paths:?}");
+    }
+    // One identifier in two states refuses.
+    fs::copy(
+        queue.join("inbox/held-one.json"),
+        queue.join("inflight/held-one.json"),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("both"), "{error}");
+}
+
+#[test]
+fn transfer_sessions_walk_every_selector_and_every_owner() {
+    // A goal session bound in the destination, behind a same-seat
+    // archived generation that must not mask it.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let record_path = fixture.root.join("registry/agents/worker/agent.json");
+    let mut record = agent::read_private_json(&record_path).unwrap();
+    // The goal selector names the same conversation, as a coherent
+    // record has it; the destination squatter binds only that field.
+    let session = record["session_value"].clone();
+    assert!(session.is_string(), "{record}");
+    record["goal_session_id"] = session.clone();
+    record["session_agent"] = json!("codex");
+    agent::atomic_json(&record_path, &record).unwrap();
+    // Same-seat archive first in path order.
+    let archive = destination(&fixture).join("archive/worker-old");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&archive)
+        .unwrap();
+    agent::atomic_json(&archive.join("agent.json"), &record).unwrap();
+    put_destination(&fixture, "squatter");
+    edit_destination(&fixture, "squatter", |value| {
+        value["goal_session_id"] = session.clone();
+        value["session_agent"] = json!("codex");
+    });
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("session"), "{error}"); // the squatter binds it only as a goal session
+    assert!(error.contains("squatter"), "{error}");
+}
+
+#[test]
+fn transfer_lineage_follows_a_real_rename_and_stale_state_refuses() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture.manager().rename("worker", "reviewer").unwrap();
+    let lineage = fixture.root.join("registry/.lineage/worker");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&lineage)
+        .unwrap();
+    fs::write(lineage.join("entries.jsonl"), b"{}\n").unwrap();
+    fs::set_permissions(
+        lineage.join("entries.jsonl"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let plan = fixture
+        .manager()
+        .transfer_registration("reviewer", &options(&fixture))
+        .unwrap();
+    assert_eq!(
+        plan["journal"]["lineage_names"],
+        json!(["reviewer", "worker"]),
+        "{plan}"
+    );
+    assert!(plan["journal"]["carried"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == ".lineage/worker/entries.jsonl"));
+    // Stale destination progress refuses even with no source progress.
+    let progress = destination(&fixture).join(".progress");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&progress)
+        .unwrap();
+    agent::atomic_json(
+        &progress.join("reviewer.json"),
+        &json!({
+            "schema": "agentctl-progress/v1", "file": "/x", "hours": 1.0, "declared_at": 1.0,
+        }),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("reviewer", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stale state"), "{error}");
+}
+
+#[test]
+fn transfer_dry_run_never_prunes_an_expired_alias() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let record = fixture.manager().load("worker").unwrap();
+    let aliases = fixture.root.join("registry/aliases");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&aliases)
+        .unwrap();
+    // An expired alias bearing the agent's own name: resolving the
+    // queue through aliases used to prune exactly this file.
+    agent::atomic_json(
+        &aliases.join("worker.json"),
+        &json!({
+            "schema": ALIAS_SCHEMA, "old": "worker", "new": "reviewer",
+            "token": record.token, "created": 1.0, "expires": 2.0,
+        }),
+    )
+    .unwrap();
+    let before = tree(&fixture.root.join("registry"));
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture));
+    assert!(plan.is_ok(), "{plan:?}");
+    assert_eq!(tree(&fixture.root.join("registry")), before);
+}
+
+#[test]
+fn transfer_journal_names_a_bound_bridge_thread() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let bridges = fixture.root.join("registry/bridges");
+    fs::create_dir_all(&bridges).unwrap();
+    let state_dir = bridges.join("bridge-1");
+    let state = crate::chat_runtime::BridgeState::initialize(
+        &state_dir,
+        crate::chat_runtime::tests::config(),
+    )
+    .unwrap();
+    let token = fixture.manager().load("worker").unwrap().token;
+    state
+        .save_thread_bindings(&[crate::chat_runtime::bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/t1".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: token,
+            root_message_id: "spaces/example/messages/t1".to_owned(),
+            opened_at_millis: 1_000,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: crate::chat_runtime::bang::parent_notice_id(
+                "spaces/example/threads/t1",
+            ),
+            parent_notified: false,
+            replaced_by: None,
+            replaced_notice_body: None,
+            opened_by: Some("owner-bang".to_owned()),
+            pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
+        }])
+        .unwrap();
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    assert_eq!(
+        plan["journal"]["bindings"][0]["thread_id"], "spaces/example/threads/t1",
+        "{plan}"
+    );
+    assert!(!plan["journal"]["bridges_checked"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

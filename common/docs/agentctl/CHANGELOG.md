@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.1] - 2026-12-16
+
+### Fixed
+
+- The transfer dry run accepts ordinary real queues and binds its
+  plan to one moment (#3144 cold review). Tombstones, failed-digest
+  state, failed items, and duplicate identifiers are all modelled,
+  a closing recheck refuses anything that moved while the plan was
+  judged, every session selector and `name_history` are walked, the
+  queue is read by directory so no alias is pruned, and the journal
+  no longer digests its own directory or pins a device number.
+
 ## [0.32.0] - 2026-12-16
 
 ### Added

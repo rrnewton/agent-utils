@@ -199,3 +199,9 @@ archived only after destination proof, the pending-journal quiesce
 of drains, sends, and lifecycle verbs, rollback as a reverse
 transfer, the systemd unit census, and the crash-at-each-step tests
 above.
+
+A cold review of that slice found the dry run refusing ordinary real
+queues and approving plans it couldn't bind to one moment. The
+follow-up models the whole queue, rechecks everything it judged
+before printing, walks every session selector and `name_history`,
+and keeps the journal out of its own digest.

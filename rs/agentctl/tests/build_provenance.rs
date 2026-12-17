@@ -38,12 +38,12 @@ fn version_lines_are_unchanged() {
             .output()
             .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.starts_with("agentctl 0.28.0\ncommit "), "{text}");
+        assert!(text.starts_with("agentctl 0.32.1\ncommit "), "{text}");
         return;
     }
     for (binary, expected) in [
-        (env!("CARGO_BIN_EXE_agentctl"), "agentctl 0.28.0\n"),
-        (env!("CARGO_BIN_EXE_herdr-agent"), "herdr-agent 0.28.0\n"),
+        (env!("CARGO_BIN_EXE_agentctl"), "agentctl 0.32.1\n"),
+        (env!("CARGO_BIN_EXE_herdr-agent"), "herdr-agent 0.32.1\n"),
     ] {
         let output = Command::new(binary).arg("--version").output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");

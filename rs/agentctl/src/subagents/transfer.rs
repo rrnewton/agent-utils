@@ -57,12 +57,12 @@ pub struct TransferOptions {
 }
 
 /// One registry as a journal names it: canonical path plus the
-/// directory generation, so a replaced registry can't pass as the
-/// one the plan checked.
+/// directory inode, so a replaced registry can't pass as the one
+/// the plan checked. No device number: the revive journal already
+/// learned `st_dev` doesn't survive a reboot on some filesystems.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct RegistryIdentity {
     pub path: String,
-    pub device: u64,
     pub inode: u64,
 }
 
@@ -334,7 +334,10 @@ impl TransferJournal {
 /// the record and its artifacts, the queue target binding, queue
 /// items, and failed sidecars. Locks and atomic residue aren't state.
 fn known_agent_path(path: &str) -> bool {
-    if AGENT_FILES.contains(&path) || path == "queue/target.json" {
+    if AGENT_FILES.contains(&path)
+        || path == "queue/target.json"
+        || path == "queue/failed-digest-shown.json"
+    {
         return true;
     }
     let Some((lane, item)) = path
@@ -458,6 +461,18 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                     residue.push(format!("queue/{lane}"));
                     continue;
                 }
+                if lane == ".failed-digest.lock" {
+                    residue.push(format!("queue/{lane}"));
+                    continue;
+                }
+                if lane == crate::failed_digest::SHOWN_FILE {
+                    agent::read_private_json(&path.join(&lane))?;
+                    manifest.push(manifest_entry(
+                        &path.join(&lane),
+                        "queue/failed-digest-shown.json",
+                    )?);
+                    continue;
+                }
                 if lane == agent_queue::queue::TARGET_BINDING {
                     // The binding a real send wrote: without it the
                     // destination queue isn't the same queue.
@@ -503,7 +518,18 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                         // malformed item refuses here by name instead of
                         // arriving unreadable in the destination. Failed
                         // items stay raw: quarantine kept them as they were.
-                        if lane != "failed" {
+                        // A tombstone isn't a message and has no text.
+                        if lane == "cancel" {
+                            let tombstone = agent::read_private_json(&item_path)?;
+                            if tombstone["id"].as_str() != item.strip_suffix(".json")
+                                || !tombstone["cancelled_at"].is_number()
+                            {
+                                return Err(fail(format!(
+                                    "transfer refused: queue/cancel/{item} isn't a \
+                                     cancellation tombstone for its own identifier"
+                                )));
+                            }
+                        } else if lane != "failed" {
                             agent_queue::queue::load_message(&item_path).map_err(|error| {
                                 fail(format!(
                                     "transfer refused: queue/{lane}/{item} doesn't decode: {error}"
@@ -533,6 +559,28 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
             )));
         }
     }
+    // One identifier, one state: an item in two lanes is a queue a
+    // drain caught mid-move or a resurrection, and neither transfers.
+    // A tombstone may stand beside its item, which is its whole job.
+    let mut seen = BTreeMap::new();
+    for entry in &manifest {
+        let Some((lane, item)) = entry
+            .path
+            .strip_prefix("queue/")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if lane == "cancel" || !item.ends_with(".json") {
+            continue;
+        }
+        if let Some(held) = seen.insert(item.to_owned(), lane.to_owned()) {
+            return Err(fail(format!(
+                "transfer refused: queue item {item} stands in both {held}/ and \
+                 {lane}/; let a drain settle it first"
+            )));
+        }
+    }
     manifest.sort_by(|left, right| left.path.cmp(&right.path));
     residue.sort();
     Ok((manifest, residue))
@@ -542,9 +590,10 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
 fn lineage_names(record: &AgentRecord, aliases: &[CarriedAlias]) -> Vec<String> {
     let mut names = vec![record.name.clone()];
     for former in record
-        .former_names
+        .name_history
         .iter()
-        .cloned()
+        .map(|entry| entry.name.clone())
+        .chain(record.former_names.iter().cloned())
         .chain(aliases.iter().map(|alias| alias.old.clone()))
     {
         if name(&former).is_ok() && !names.contains(&former) {
@@ -570,13 +619,14 @@ fn carried_manifest(
 ) -> Result<Vec<ManifestEntry>> {
     let mut carried = Vec::new();
     let progress = crate::progress_metric::path(source, agent_name);
+    if fs::symlink_metadata(crate::progress_metric::path(destination, agent_name)).is_ok() {
+        return Err(fail(format!(
+            "transfer refused: the destination already holds a progress \
+             declaration for {agent_name:?}; stale state under the incoming \
+             name must not govern it"
+        )));
+    }
     if fs::symlink_metadata(&progress).is_ok() {
-        if fs::symlink_metadata(crate::progress_metric::path(destination, agent_name)).is_ok() {
-            return Err(fail(format!(
-                "transfer refused: the destination already holds a progress \
-                 declaration for {agent_name:?}"
-            )));
-        }
         crate::progress_metric::load(source, agent_name)?;
         carried.push(manifest_entry(
             &progress,
@@ -591,14 +641,14 @@ fn carried_manifest(
     }
     for name in lineage {
         let directory = source.join(crate::lineage::DIRECTORY).join(name);
-        if fs::symlink_metadata(&directory).is_err() {
-            continue;
-        }
         if fs::symlink_metadata(destination.join(crate::lineage::DIRECTORY).join(name)).is_ok() {
             return Err(fail(format!(
                 "transfer refused: the destination already holds lineage for \
                  {name:?}, and two histories don't merge under one name"
             )));
+        }
+        if fs::symlink_metadata(&directory).is_err() {
+            continue;
         }
         agent::validate_private_directory(&directory, "lineage directory", false)?;
         for entry in directory_entries(&directory, "the lineage")? {
@@ -670,7 +720,9 @@ fn registry_state_digest<A: ManagedApi + ?Sized>(
         }
     }
     let mut journals = Vec::new();
-    for collection in [TRANSFERS_DIRECTORY, ".restarts", ".revives", ".renames"] {
+    // Never .transfers itself: publishing this journal must not
+    // invalidate the digest the journal carries.
+    for collection in [".restarts", ".revives", ".renames"] {
         let directory = registry.join(collection);
         if fs::symlink_metadata(&directory).is_ok() {
             journals.push(json!({
@@ -709,7 +761,6 @@ fn registry_identity(registry: &Path, what: &str) -> Result<RegistryIdentity> {
     })?;
     Ok(RegistryIdentity {
         path: canonical.display().to_string(),
-        device: metadata.dev(),
         inode: metadata.ino(),
     })
 }
@@ -1033,6 +1084,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Liveness from the record and the live pane itself, never
         // from an absent probe error.
         let info = self.checked(&record)?;
+        // Adoption's proof, not merely a resolved name: the live
+        // terminal and tab are the record's, and a native record
+        // needs an anchor or an observed session behind it.
+        if record.terminal_id.is_some() && info.terminal_id != record.terminal_id {
+            return Err(fail(format!(
+                "transfer refused: pane {pane:?} holds terminal {:?}, not the \
+                 recorded {:?}",
+                info.terminal_id, record.terminal_id
+            )));
+        }
+        if record.tab_id.is_some() && info.tab_id.is_some() && info.tab_id != record.tab_id {
+            return Err(fail(format!(
+                "transfer refused: pane {pane:?} sits in tab {:?}, not the recorded {:?}",
+                info.tab_id, record.tab_id
+            )));
+        }
+        if record.harness_anchor().is_none() && record.observed_session_value().is_none() {
+            return Err(fail(format!(
+                "transfer refused: {agent_name:?} has neither a pinned harness \
+                 process nor an observed session, so name and directory are all \
+                 that would prove it live"
+            )));
+        }
+        if let Some(disagreement) = record.session_disagreement() {
+            return Err(fail(format!(
+                "transfer refused: the session selectors of {agent_name:?} disagree \
+                 ({}); no caller may choose between them",
+                disagreement
+                    .iter()
+                    .map(|(field, _)| *field)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         if record.harness_anchor().is_some_and(|anchor| {
             !self
                 .client
@@ -1092,9 +1177,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let restarts = pending_restarts(registry, agent_name)?;
             if !restarts.is_empty() {
                 return Err(refused(format!(
-                    "transfer refused: a restart journal for {agent_name:?} stands in \
-                     the {what} registry ({}); finish that restart first",
-                    restarts.join(", ")
+                    "transfer refused: {} restart journal(s) for {agent_name:?} stand \
+                     in the {what} registry; finish that restart first",
+                    restarts.len()
                 )));
             }
         }
@@ -1166,19 +1251,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  destination registry"
             )));
         }
-        if let (Some(session_agent), Some(session)) = (
-            record.session_agent.as_deref(),
-            record.observed_session_value(),
-        ) {
-            if let Some(owner) = other.identity_owner(session_agent, session, None)? {
-                // An archived generation of this same seat is its own
-                // history, not a duplicate.
-                if !owner.answers_to(&record.token) && !record.answers_to(&owner.token) {
-                    return Err(refused(format!(
-                        "transfer refused: native session of {session_agent:?} is \
-                         already bound to {:?} in the destination registry",
-                        owner.name
-                    )));
+        // Every session selector under its own provider, asserted
+        // included, against every live, pending-claim, and archived
+        // owner — never the first owner alone, which a same-seat
+        // archive could use to mask a second one.
+        {
+            let mut owners: Vec<AgentRecord> = destination_snapshot.records.clone();
+            owners.extend(revive::pending_claim_records(&other.registry)?);
+            owners.extend(other.archived_records());
+            let mut checked = BTreeSet::new();
+            for (field, value) in record.recorded_session_selectors() {
+                let Some(provider) = record.selector_provider(field) else {
+                    continue;
+                };
+                if !checked.insert((provider.to_owned(), value.to_owned())) {
+                    continue;
+                }
+                for owner in &owners {
+                    if owner.answers_to(&record.token) || record.answers_to(&owner.token) {
+                        continue;
+                    }
+                    if Self::record_binds_session(owner, provider, value) {
+                        return Err(refused(format!(
+                            "transfer refused: {field} names a {provider:?} session \
+                             already bound to {:?} in the destination registry",
+                            owner.name
+                        )));
+                    }
                 }
             }
         }
@@ -1233,11 +1332,43 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let profile = profile_check(
+        // Revive readiness in the destination, judged against the
+        // record: the profile refresh revive would plan, the launch
+        // environment its files must satisfy, and the slot it names.
+        let mut profile = profile_check(
             record,
             Path::new(&source.path),
             Path::new(&destination.path),
         )?;
+
+        if record.profile.is_some() {
+            let (_, changed) = other.refreshed_from_profile(record).map_err(|error| {
+                fail(format!(
+                    "transfer refused: a revive in the destination couldn't apply \
+                     the profile of {agent_name:?}: {error}"
+                ))
+            })?;
+            profile["drift_from_record"] = json!(changed);
+        }
+        let launch_env = other.project_launch_env().map_err(|error| {
+            fail(format!(
+                "transfer refused: the destination launch environment isn't ready: {error}"
+            ))
+        })?;
+        if let Some(slot) = record.slot.as_deref() {
+            let project = record.slot_project.as_deref().ok_or_else(|| {
+                fail(format!(
+                    "transfer refused: {agent_name:?} names slot {slot:?} with no slot project"
+                ))
+            })?;
+            if !Path::new(project).is_dir() || !Path::new(&record.cwd).is_dir() {
+                return Err(fail(format!(
+                    "transfer refused: slot {slot:?} or the recorded working \
+                     directory of {agent_name:?} doesn't exist any more"
+                )));
+            }
+        }
+        let launch_env_ready = launch_env.is_some();
 
         // Placement on the simulated destination tree. The cap warns,
         // as adoption does: this lane already exists.
@@ -1355,12 +1486,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
         // A queue bound to another target than the record's refuses
         // every send today; a transfer doesn't launder that.
-        if let Some(problem) = self.queue_binding_problem(record) {
-            return Err(refused(format!(
-                "transfer refused: the queue of {agent_name:?} is bound to another \
-                 target than the record's ({}); rebind it first",
-                problem["fix"].as_str().unwrap_or("agentctl anchor")
-            )));
+        // By directory, never through queue(): alias resolution there
+        // prunes an expired alias, and a dry run writes nothing.
+        {
+            let queue = self.directory(agent_name)?.join("queue");
+            if agent::queue_binding_mismatch(&queue, &self.target(record)?)?.is_some() {
+                return Err(refused(format!(
+                    "transfer refused: the queue of {agent_name:?} is bound to \
+                     another target than the record's; rebind it first"
+                )));
+            }
         }
         let (manifest, queue_residue) = agent_manifest(&self.directory(agent_name)?)?;
         let lineage = lineage_names(record, &aliases);
@@ -1448,6 +1583,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "children_left_behind": children_left,
             "expired_aliases_left_behind": expired_aliases,
             "profile": profile,
+            "destination_launch_env": launch_env_ready,
             "identity": {
                 "adapter": record.adapter,
                 "harness": record.harness,

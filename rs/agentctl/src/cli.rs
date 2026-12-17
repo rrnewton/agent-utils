@@ -6050,6 +6050,9 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::Revive(value) => !value.dry_run,
         Commands::Delegate(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
+        // The dry run is the only form #3144 implements, and a real
+        // run refuses before touching anything.
+        Commands::TransferRegistration(_) => false,
         // prune-index is host-wide, like services prune: preview or apply,
         // it must not auto-migrate the caller's registry as a side effect.
         Commands::Coordinator(value) => matches!(
@@ -15698,4 +15701,54 @@ fn coordinator_prune_index_parses_writes_no_registry_and_documents_its_proof() {
             assert!(flat.contains(needle), "help lacks {needle}: {flat}");
         }
     }
+}
+
+#[test]
+fn transfer_registration_parses_explicit_placement_and_writes_no_registry() {
+    let command = Cli::try_parse_from([
+        "agentctl",
+        "transfer-registration",
+        "worker",
+        "--to-registry",
+        "/other/.agentctl",
+        "--managed-by",
+        "lieutenant",
+        "--dry-run",
+    ])
+    .unwrap()
+    .command
+    .unwrap();
+    let Commands::TransferRegistration(value) = &command else {
+        panic!("transfer");
+    };
+    assert_eq!(value.agent.name, "worker");
+    assert!(value.dry_run);
+    assert!(!writes_registry(&command));
+    // Placement is explicit and singular.
+    assert!(Cli::try_parse_from([
+        "agentctl",
+        "transfer-registration",
+        "worker",
+        "--to-registry",
+        "/o",
+        "--dry-run",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "agentctl",
+        "transfer-registration",
+        "worker",
+        "--to-registry",
+        "/o",
+        "--managed-by",
+        "x",
+        "--clear-manager",
+        "--dry-run",
+    ])
+    .is_err());
+    let help = Cli::try_parse_from(["agentctl", "transfer-registration", "--help"])
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(help.contains("refuses by name"), "{help}");
 }
