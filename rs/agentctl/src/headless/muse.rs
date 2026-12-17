@@ -511,8 +511,10 @@ fn turn_failure(terminal: &str, params: &Value) -> Option<TurnFailure> {
 }
 
 /// The MSP error table's `retryable` default for one code, from the
-/// schema the installed binary exports (`errors` in
-/// `msp.schema.json`). `None` covers both the rows the table doesn't
+/// schema Muse 1.5.1 exports (`errors` in `msp.schema.json`,
+/// checked row for row; [`TESTED_VERSION`] and the schema
+/// fingerprint still name the older build the translation itself
+/// was tested against). `None` covers both the rows the table doesn't
 /// judge (`interrupted`, `cancelled`) and a code this adapter has
 /// never seen, because an open error domain grows: neither proves
 /// a retry can succeed, and neither proves it can't, so the wrapper

@@ -5317,6 +5317,12 @@ pub(crate) fn requeue_failed_id(
         "typed_as",
         "inflight_at",
         "transcript_baseline",
+        // #3154 review: a same-id requeue starts a fresh refusal
+        // budget rather than inheriting an exhausted one, and it
+        // carries no settled delivery group into its next claim.
+        "harness_refusal",
+        "harness_refusal_attempts",
+        "batch_id",
     ] {
         document.remove(field);
     }
@@ -6514,6 +6520,31 @@ pub const RECEIPT_SET_ASIDE: i32 = 65;
 /// `agentctl receipt` exit status for an identifier this queue never held.
 pub const RECEIPT_UNKNOWN: i32 = 1;
 
+/// Whether the filing at `path` is a harness refusal, as its
+/// `.error` sidecar beside it records (#3154 review). The sidecar
+/// is the proof, never the item's `harness_refusal` field: that
+/// field is history, and it rightly survives a refusal that
+/// returned the item to its lane. A later attempt the
+/// acknowledgement deadline files `possibly_submitted` still
+/// carries the stamp, so a receipt keyed on field presence would
+/// promise a fresh send can't duplicate a prompt the harness may
+/// well have queued. The sidecar travels with the item into a
+/// dated failed archive, so the path beside it answers there
+/// too. A missing, damaged, unsafe or mismatched sidecar proves
+/// nothing, and the caller keeps its ambiguous-filing guidance.
+pub(crate) fn harness_refused_filing(path: &Path) -> bool {
+    let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(".error");
+    let Ok(document) = agent_queue::fsio::read_json(&PathBuf::from(sidecar)) else {
+        return false;
+    };
+    document.get("outcome").and_then(Value::as_str) == Some("harness_refused")
+        && document.get("artifact").and_then(Value::as_str) == Some(filename)
+}
+
 /// Where the prompt `message_id` ended in the queue at `root`, as one definite state for its
 /// sender (#2874 agentctl-send-pending-no-recipient): `delivered` (with the pane it reached and
 /// what proved it), `pending` or `inflight` (still in transit), `failed` (with the reason and
@@ -6649,7 +6680,7 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["reached_other"] = json!(text_field("reached_other"));
             receipt["reached_pane_evidence"] = json!(text_field("reached_pane_evidence"));
             receipt["resend"] =
-                json!(if document.contains_key("harness_refusal") {
+                json!(if harness_refused_filing(&path) {
                     "only after the refusal is fixed, under a new message id: \
                  the harness never admitted it, so a fresh send won't \
                  duplicate it"

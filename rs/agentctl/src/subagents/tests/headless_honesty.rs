@@ -237,6 +237,12 @@ fn a_headless_receipt_carries_the_harness_refusal() {
         .to_string(),
     )
     .unwrap();
+    agent_queue::queue::failed_metadata(
+        &failed.join("m1.json"),
+        "harness_refused",
+        "the harness refused the input · code -32030",
+    )
+    .unwrap();
     let (receipt, code) = manager.receipt("lead", "m1").unwrap();
     assert_eq!(code, agent::RECEIPT_FAILED, "{receipt}");
     assert_eq!(receipt["state"], "failed");
@@ -251,6 +257,39 @@ fn a_headless_receipt_carries_the_harness_refusal() {
             .as_str()
             .unwrap()
             .contains("won't duplicate it"),
+        "{receipt}"
+    );
+    // #3154 review: the same stamp on an item a later attempt filed
+    // ambiguously decides nothing. Backpressure returned this one,
+    // and the acknowledgement deadline filed its next attempt, so
+    // the harness may well have queued it and the receipt must keep
+    // sending its sender to the transcript.
+    std::fs::write(
+        failed.join("m2.json"),
+        json!({"id": "m2", "text": "hi again", "queued_at": 1.0,
+               "delivery_attempts": 2, "harness_refusal_attempts": 1,
+               "possibly_submitted": true,
+               "harness_refusal": {"code": -32031, "kind": "backpressured",
+                   "retryable": true, "retryable_basis": "error_table",
+                   "message": "command admission is full"},
+               "delivery_error":
+                   "the harness did not acknowledge the input within 30 s"})
+        .to_string(),
+    )
+    .unwrap();
+    agent_queue::queue::failed_metadata(
+        &failed.join("m2.json"),
+        "possibly_submitted",
+        "the harness did not acknowledge the input within 30 s",
+    )
+    .unwrap();
+    let (receipt, code) = manager.receipt("lead", "m2").unwrap();
+    assert_eq!(code, agent::RECEIPT_FAILED, "{receipt}");
+    assert_eq!(receipt["harness_refusal"]["code"], -32031, "{receipt}");
+    let resend = receipt["resend"].as_str().unwrap();
+    assert!(!resend.contains("won't duplicate it"), "{receipt}");
+    assert!(
+        resend.contains("reading the agent's transcript"),
         "{receipt}"
     );
 }

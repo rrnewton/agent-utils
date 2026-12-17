@@ -5953,6 +5953,11 @@ fn refusal_budgets_are_per_item_and_a_tombstone_still_wins() {
     let group = wrapper.pending().unwrap();
     assert!(wrapper.deliver_batch(group, false).unwrap());
     let uuid = wrapper.current.as_ref().unwrap().uuid.clone();
+    for id in ["old", "new"] {
+        let inflight =
+            queue::load_message(&fixture.queue().join(format!("inflight/{id}.json"))).unwrap();
+        assert_eq!(inflight["batch_id"], uuid, "{id}: {inflight:?}");
+    }
     wrapper.input_refused(&uuid, &busy(true)).unwrap();
     assert!(wrapper.current.is_none());
     assert_eq!(fixture.state("old"), Some(queue::MessageState::Failed));
@@ -5963,6 +5968,10 @@ fn refusal_budgets_are_per_item_and_a_tombstone_still_wins() {
     assert_eq!(pending["harness_refusal_attempts"], 1, "{pending:?}");
     assert_eq!(pending["delivery_state"], "pending");
     assert!(pending.get("possibly_submitted").is_none());
+    // The refusal dissolved the group (#3154 review): neither the
+    // filed member nor the survivor names it any more.
+    assert!(filed.get("batch_id").is_none(), "{filed:?}");
+    assert!(pending.get("batch_id").is_none(), "{pending:?}");
     assert!(wrapper.pause_until.is_some(), "the harness rests");
     let dispositions: Vec<(String, String)> = fixture
         .events()
@@ -5991,6 +6000,30 @@ fn refusal_budgets_are_per_item_and_a_tombstone_still_wins() {
         data["class"] == "stale_input_refusal" && data["error"]["code"] == -32031
     }));
     assert_eq!(fixture.state("new"), Some(queue::MessageState::Pending));
+    // Through a recovery (#3154 review): the survivor goes alone,
+    // and its harness exits before queueing it — no queued stamp,
+    // and no transcript exists to record a turn. Recovery has to
+    // repend a provably unread input. It quarantined one instead
+    // while the survivor still named the group whose other member
+    // sits in `failed/`, because a settled group looks exactly
+    // like an interrupted Started settlement.
+    let (path, document) = wrapper.pending().unwrap().pop().unwrap();
+    assert!(wrapper.deliver(&path, document).unwrap());
+    let inflight = queue::load_message(&fixture.queue().join("inflight/new.json")).unwrap();
+    assert!(inflight.get("batch_id").is_none(), "{inflight:?}");
+    assert!(inflight.get("harness_queued_at").is_none(), "{inflight:?}");
+    assert!(inflight.get("paste_started_at").is_some(), "{inflight:?}");
+    // The dead generation holds nothing: its claim locks go with it.
+    wrapper.current = None;
+    wrapper.recover(true).unwrap();
+    assert_eq!(fixture.state("new"), Some(queue::MessageState::Pending));
+    assert!(fixture.has_event("input.repended", |data| data["queue_id"] == "new"));
+    assert!(!fixture.queue().join("failed/new.json").exists());
+    let returned = queue::load_message(&fixture.queue().join("inbox.v2/new.json")).unwrap();
+    assert_eq!(returned["delivery_state"], "pending", "{returned:?}");
+    assert_eq!(returned["harness_refusal_attempts"], 1, "{returned:?}");
+    assert!(returned.get("batch_id").is_none(), "{returned:?}");
+    assert_eq!(fixture.state("old"), Some(queue::MessageState::Failed));
 
     let fixture = Fixture::new("refused-tombstone", "normal");
     fixture.enqueue("m1", "retired in flight", json!({}));

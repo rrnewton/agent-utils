@@ -3460,12 +3460,54 @@ def test_reader_skew_new_fields_read_through_the_receipt(
                             "reason": "workspace_missing", "retryable": False},
         "delivery_error": "the harness refused the input",
     })
+    _write_item(queue / "failed" / "refused-1.json.error", {
+        "artifact": "refused-1.json", "outcome": "harness_refused",
+        "error": "the harness refused the input", "failed_at": 2.0,
+    })
     document, code = manager.receipt("worker", "refused-1")
     assert code == 76
     refusal = document["harness_refusal"]
     assert isinstance(refusal, dict) and refusal["code"] == -32030
     assert document["harness_refusal_attempts"] == 1
     assert "won't duplicate it" in str(document["resend"])
+    # #3154 review: the stamp alone decides nothing. Backpressure
+    # returned this item and the acknowledgement deadline filed its
+    # next attempt, so the harness may well have queued it and the
+    # receipt keeps the same-id recheck. No sidecar proves nothing
+    # either.
+    _write_item(queue / "failed" / "deadline-1.json", {
+        "text": "refused, then ambiguous", "id": "deadline-1", "queued_at": 1.0,
+        "delivery_attempts": 3, "harness_refusal_attempts": 2,
+        "possibly_submitted": True, "batch_id": "an-earlier-group",
+        "harness_refusal": {"code": -32031, "kind": "backpressured",
+                            "retryable": True},
+        "delivery_error": "the harness did not acknowledge the input within 30 s",
+    })
+    _write_item(queue / "failed" / "deadline-1.json.error", {
+        "artifact": "deadline-1.json", "outcome": "possibly_submitted",
+        "error": "the harness did not acknowledge the input within 30 s",
+        "failed_at": 3.0,
+    })
+    _write_item(queue / "failed" / "orphan-1.json", {
+        "text": "a stamp and no sidecar", "id": "orphan-1", "queued_at": 1.0,
+        "delivery_attempts": 1, "harness_refusal_attempts": 1,
+        "harness_refusal": {"code": -32030, "kind": "commandRejected",
+                            "retryable": False},
+        "delivery_error": "the harness refused the input",
+    })
+    for message_id in ("deadline-1", "orphan-1"):
+        document, code = manager.receipt("worker", message_id)
+        assert code == 76
+        assert "harness_refusal" in document
+        assert "won't duplicate it" not in str(document["resend"])
+        assert "same id, which rechecks arrival" in str(document["resend"])
+    # A same-id requeue starts a fresh refusal budget rather than
+    # inheriting the spent one, and carries no settled group.
+    delivery.requeue_failed_id(str(queue), "deadline-1")
+    requeued = json.loads((queue / "inbox" / "deadline-1.json").read_text(encoding="utf-8"))
+    assert requeued["delivery_attempts"] == 0
+    assert not {"harness_refusal", "harness_refusal_attempts", "batch_id"} & set(requeued)
+    assert not (queue / "failed" / "deadline-1.json.error").exists()
 
 
 def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_arrival(

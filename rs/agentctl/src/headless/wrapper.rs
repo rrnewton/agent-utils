@@ -16,8 +16,8 @@
 //! 4. `cancelled` before `started` returns the item to its lane, unseen. No `queued` within the
 //!    acknowledgement deadline moves it to `failed/` as `possibly_submitted`. A harness that
 //!    refuses to admit the input at all says why (#3154): the wrapper records the whole
-//!    refusal on the item and in the log, retries a refusal that can succeed at most
-//!    [`MAX_INPUT_REFUSALS`] times with backoff, and files the rest in `failed/` as
+//!    refusal on the item and in the log, offers one that can succeed at most
+//!    [`MAX_INPUT_REFUSALS`] times in all, with backoff, and files the rest in `failed/` as
 //!    `harness_refused`, where doctor, the failed digest and the sender's receipt can see
 //!    it. Nothing is offered forever.
 //!
@@ -1698,6 +1698,10 @@ impl Wrapper {
         document.insert("inflight_from".to_owned(), json!(lane));
         document.insert("harness_input_id".to_owned(), json!(uuid));
         document.insert("delivery_attempts".to_owned(), json!(attempts + 1));
+        // A single delivery has no group, whatever an earlier
+        // claim left on the item (#3154 review): `batch_id`
+        // describes the claim recovery is judging, not history.
+        document.remove("batch_id");
         document.remove("paste_started_at");
         atomic_json(&inflight, &Value::Object(document.clone()))?;
         document.insert("paste_started_at".to_owned(), json!(unix_seconds()));
@@ -2200,6 +2204,14 @@ impl Wrapper {
                 member.document.remove("possibly_submitted");
                 member.document.remove("inflight_at");
                 member.document.remove("harness_queued_at");
+                // The refusal dissolves the group (#3154 review),
+                // filed and returned members alike. This is the
+                // first settlement that can file one member while
+                // returning another, so a kept `batch_id` would
+                // leave the survivor naming a settled group, and
+                // recovery wouldn't repend it after a later crash
+                // proved the harness never queued it.
+                member.document.remove("batch_id");
                 let attempts = member
                     .document
                     .get("harness_refusal_attempts")

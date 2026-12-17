@@ -472,6 +472,107 @@ fn reader_skew_an_old_filing_reads_as_not_recorded() {
     );
 }
 
+#[test]
+fn a_stale_refusal_never_mislabels_a_later_ambiguous_filing() {
+    // #3154 review: backpressure on one attempt stamps the item and
+    // returns it, and the acknowledgement deadline can file the next
+    // attempt `possibly_submitted` with that stamp still riding it.
+    // Only the filing's sidecar proves the harness never admitted
+    // the prompt, so only a `harness_refused` sidecar may invite a
+    // fresh send under a new id.
+    let directory = TestDirectory::new("stale-refusal-receipt");
+    let root = directory.path();
+    prepare(root).unwrap();
+    let refusal = json!({"code": -32031, "kind": "backpressured", "retryable": true,
+                         "retryable_basis": "error_table",
+                         "message": "command admission is full"});
+    let file = |directory: &Path, id: &str, outcome: Option<&str>, extra: Value| {
+        fs::create_dir_all(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut document = json!({
+            "text": format!("prompt {id}"), "id": id, "queued_at": 1.0,
+            "harness_refusal": refusal.clone(), "harness_refusal_attempts": 1,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        let path = directory.join(format!("{id}.json"));
+        atomic_json(&path, &document).unwrap();
+        if let Some(outcome) = outcome {
+            failed_metadata(&path, outcome, "the filing's own error").unwrap();
+        }
+    };
+    let failed = root.join("failed");
+    file(
+        &failed,
+        "refused-1",
+        Some("harness_refused"),
+        json!({"delivery_attempts": 1,
+               "delivery_error": "the harness refused the input"}),
+    );
+    file(
+        &failed,
+        "deadline-1",
+        Some("possibly_submitted"),
+        json!({"delivery_attempts": 2, "possibly_submitted": true,
+               "batch_id": "an-earlier-group",
+               "delivery_error": "the harness did not acknowledge the input within 30 s"}),
+    );
+    // No sidecar at all proves nothing either, whatever the item says.
+    file(
+        &failed,
+        "orphan-1",
+        None,
+        json!({"delivery_attempts": 1,
+               "delivery_error": "the harness refused the input"}),
+    );
+    // The sidecar archives with the item, so an acknowledged refusal
+    // keeps its guidance in the dated archive.
+    file(
+        &root.join("failed-archive-2026-12-17"),
+        "archived-1",
+        Some("harness_refused"),
+        json!({"delivery_attempts": 1,
+               "delivery_error": "the harness refused the input"}),
+    );
+    for id in ["refused-1", "archived-1"] {
+        let (receipt, code) = receipt(root, id).unwrap();
+        assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+        assert_eq!(receipt["harness_refusal"]["code"], -32031, "{receipt}");
+        assert!(
+            receipt["resend"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("won't duplicate it"),
+            "{id}: {receipt}"
+        );
+    }
+    let (archived, _) = receipt(root, "archived-1").unwrap();
+    assert_eq!(archived["acknowledged"], true, "{archived}");
+    for id in ["deadline-1", "orphan-1"] {
+        let (receipt, code) = receipt(root, id).unwrap();
+        assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+        // The refusal stays visible as history; it just can't decide
+        // what a resend may do.
+        assert_eq!(receipt["harness_refusal_attempts"], 1, "{receipt}");
+        let resend = receipt["resend"].as_str().unwrap_or_default();
+        assert!(!resend.contains("won't duplicate it"), "{id}: {receipt}");
+        assert!(
+            resend.contains("same id, which rechecks arrival"),
+            "{id}: {receipt}"
+        );
+    }
+    // A same-id requeue of the ambiguous filing starts a fresh
+    // refusal budget and carries no settled group with it.
+    requeue_failed_id(root, "deadline-1", &FakeRuntime::default()).unwrap();
+    let requeued = read_json(&root.join("inbox/deadline-1.json")).unwrap();
+    assert_eq!(requeued["delivery_attempts"], 0, "{requeued}");
+    for field in ["harness_refusal", "harness_refusal_attempts", "batch_id"] {
+        assert!(requeued.get(field).is_none(), "{field}: {requeued}");
+    }
+    assert!(!root.join("failed/deadline-1.json.error").exists());
+}
+
 /// A failed filing for `id` under `root`, as a drain would file it.
 fn file_failed(root: &Path, id: &str, extra: Value) {
     prepare(root).unwrap();

@@ -5754,10 +5754,15 @@ while delivery rests 2 s and then 8 s; the third refusal, and any refusal
 that can't succeed, files it in `failed/` as `harness_refused`. That
 outcome is deliberately not `possibly_submitted`, because command intake
 never saw the prompt, so a fresh send under a new message id can't
-duplicate it once the cause is fixed. Refusals count per item in
+duplicate it once the cause is fixed. Only that filing outcome earns the
+receipt's fresh-send guidance, though: the refusal stamp stays on the item
+as history, so an item backpressure returned and a later acknowledgement
+deadline filed `possibly_submitted` keeps the ambiguous guidance, because
+the harness may well have queued it. Refusals count per item in
 `harness_refusal_attempts`, apart from `delivery_attempts`, so one member
-of a combined input can file while another returns, and an item retired
-while it was in flight is set aside instead. `agentctl receipt` carries the
+of a combined input can file while another returns — the refusal dissolves
+the group, so recovery won't read the survivor as half of a settled batch —
+and an item retired while it was in flight is set aside instead. `agentctl receipt` carries the
 refusal and the reason, doctor reports the quarantined input on a running
 lane, and the failed digest and watcher tell its sender — the lane that drew
 93 identical refusals in about three minutes, each logged as a cancellation

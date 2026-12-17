@@ -21447,9 +21447,14 @@ its drain would also type, so it was not queued",
                 if let Ok(queue) = self.queue(&record.name) {
                     let directories = agent_queue::queue::QueueDirectories::new(&queue);
                     let filename = format!("{message_id}.json");
-                    if let Some(item) = directories.states().iter().find_map(|(directory, _)| {
-                        agent_queue::queue::load_message(&directory.join(&filename)).ok()
-                    }) {
+                    if let Some((found, path, item)) =
+                        directories.states().iter().find_map(|(directory, found)| {
+                            let path = directory.join(&filename);
+                            agent_queue::queue::load_message(&path)
+                                .ok()
+                                .map(|item| (*found, path, item))
+                        })
+                    {
                         for key in [
                             "delivery_attempts",
                             "harness_refusal",
@@ -21465,7 +21470,13 @@ its drain would also type, so it was not queued",
                                 document["reason"] = json!(reason);
                             }
                         }
-                        if name == "failed" && item.contains_key("harness_refusal") {
+                        // The filing's sidecar decides, not the
+                        // refusal stamp a later ambiguous attempt
+                        // still carries (#3154 review).
+                        if name == "failed"
+                            && found == agent::QueueMessageState::Failed
+                            && agent::harness_refused_filing(&path)
+                        {
                             document["resend"] = json!(
                                 "only after the refusal is fixed, under a new message id: \
                                  the harness never admitted it, so a fresh send won't \

@@ -3409,6 +3409,31 @@ def _sender_of(document: dict[str, object]) -> str:
     return "unknown"
 
 
+def _harness_refused_filing(path: str, *, max_artifact_bytes: int | None = None) -> bool:
+    """Whether the filing at ``path`` is a harness refusal (#3154 review).
+
+    The ``.error`` sidecar beside it is the proof, never the item's
+    ``harness_refusal`` field. That field is history, and a later
+    attempt the acknowledgement deadline files ``possibly_submitted``
+    still carries it, so field presence would promise a fresh send
+    can't duplicate a prompt the harness may well have queued. The
+    sidecar travels with the item into a dated failed archive, and a
+    missing, damaged, unsafe or mismatched one proves nothing.
+    """
+    try:
+        sidecar = _read_queue_json(
+            path + ".error", "failed entry sidecar", require_private=False,
+            max_artifact_bytes=max_artifact_bytes,
+        )
+    except AgentDeliveryError:
+        return False
+    return (
+        isinstance(sidecar, dict)
+        and sidecar.get("outcome") == "harness_refused"
+        and sidecar.get("artifact") == os.path.basename(path)
+    )
+
+
 def receipt_document(
     root: str, message_id: str, *, pending_expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS,
     max_artifact_bytes: int | None = None,
@@ -3508,7 +3533,7 @@ def receipt_document(
                 "same id, which rechecks arrival before requeueing, never under a new id"
             )),
         })
-        if "harness_refusal" in document:
+        if _harness_refused_filing(path, max_artifact_bytes=max_artifact_bytes):
             receipt["resend"] = (
                 "only after the refusal is fixed, under a new message id: "
                 "the harness never admitted it, so a fresh send won't "
@@ -3555,6 +3580,9 @@ def requeue_failed_id(
         "stranded_at", "stranded_passes", "paste_label", "verified_submission",
         "transcript_proof", "typed_as", "inflight_at",
         "transcript_baseline",
+        # #3154 review: a fresh refusal budget, and no settled
+        # delivery group carried into the next claim.
+        "harness_refusal", "harness_refusal_attempts", "batch_id",
     ):
         document.pop(field, None)
     document["delivery_attempts"] = 0

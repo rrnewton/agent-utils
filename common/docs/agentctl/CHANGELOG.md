@@ -7,6 +7,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-17
+
+### Fixed
+
+- A stale refusal no longer mislabels a later ambiguous filing
+  (#3154 headless-muse-workspace-roots, cold review). The receipt
+  keys its fresh-send guidance on the filing's `harness_refused`
+  sidecar in both editions, not on the refusal stamp an item keeps
+  as history, so backpressure followed by an acknowledgement
+  deadline keeps the `possibly_submitted` guidance instead of
+  inviting a duplicate under a new id. A same-id requeue clears
+  the refusal and its count. A refusal also dissolves a combined
+  group, filed and returned members alike, so recovery won't read
+  a survivor as half of a settled batch and quarantine an input
+  the harness provably never queued.
+
 ## [0.39.0] - 2026-12-17
 
 ### Fixed
