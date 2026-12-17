@@ -199,6 +199,20 @@ def test_the_red_split_needs_proof_the_command_ran(tmp_path: Path) -> None:
     assert vr.compare_receipts(green, nameless)["outcome"] == "discordant_safe"
     # Both sides said no, with no step to wave through.
     assert vr.compare_receipts(local, nameless)["outcome"] == "discordant"
+    # The mirror of the loose case: a shadow that executed nothing and
+    # failed naming no step doesn't agree with a named local failure, and
+    # it doesn't relabel that failure's stratum either.
+    import copy as _mirror_copy
+    named = _receipt(tmp_path, "named", "local", verdict="fail", exit_code=1,
+                     failed_steps=["a.step"], passed_steps=[])
+    empty = _mirror_copy.deepcopy(nameless)
+    empty["steps"] = {tag: {"outcome": "not_executed"} for tag in empty["steps"]}
+    empty["cases"] = []
+    empty["receipt_sha256"] = vr._canonical_hash(
+        {k: v for k, v in empty.items() if k != "receipt_sha256"})
+    answer = vr.compare_receipts(named, empty)
+    assert answer["outcome"] == "discordant" and answer["reasons"]
+    assert answer["stratum"] is None
 
     import copy as _copy
     for change in ({"payload_started": False}, {"exit_code": 0},
