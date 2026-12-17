@@ -14,7 +14,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import offline_cache_browser as fixture
 from offline_cache_browser import TOKEN, Json, check, handler_for
@@ -85,7 +85,7 @@ FOOT_CLEAR_JS = """() => {
 
 class ChipApi(ColumnsApi):
     failed = True
-    def timeline(self, query):
+    def timeline(self, query: dict[str, list[str]]) -> Json:
         answer = super().timeline(query)
         if self.failed:
             answer["refresh_failed"] = "vibe-talk couldn't reach the chat service for this channel."
@@ -150,7 +150,7 @@ def open_channel(desk: Desk, touch: bool) -> None:
     desk.settled()
 
 
-def banner_walk(desk, api):
+def banner_walk(desk: Desk, api: ChipApi) -> None:
     page = desk.page
     desk.wait_for("() => document.getElementById('channel-freshness').textContent.includes('Refresh failed')",
                   "the failed refresh drew no pill")
@@ -176,7 +176,7 @@ def banner_walk(desk, api):
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int,
-         scale: float, touch: bool, stacked: bool, scheme: str = "dark") -> str:
+         scale: float, touch: bool, stacked: bool, scheme: Literal["dark", "light"] = "dark") -> str:
     api = ChipApi()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
     server.daemon_threads = True
