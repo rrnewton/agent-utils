@@ -52,6 +52,25 @@ the atomic write renames over the name itself, and `ROLLBACK.sh` copies
 with `--remove-destination`, so a leaf planted since the run is replaced
 rather than followed.
 
+The durable writer loses its half of the trap too, because discovery
+covers the bridge and not every caller. Its directory sync follows a link
+that names the directory, as the temporary, the rename, and the Python
+edition's `_fsync_dir` already do; refusing the sync protected nothing,
+since the write had landed. The boundaries don't move. Private directories
+are still proved without following links before a write, entries keep
+`O_NOFOLLOW`, and temporary cleanup, the one path that deletes, still
+refuses a linked directory. No ownership check goes on the sync either,
+because callers sync the unowned parent of a directory they just created.
+
+A parallel branch fixed only the writer for #3109
+team-pinned-agentctl, at `70eee6b0`, and this change retires it by
+reference rather than landing both. That branch would have carried the
+live bridge, whose state holds neither record directory, but a migrated
+bridge holding gap-retry or boundary records would still have blocked in
+the census, and a linked leaf still read through the census, the backup,
+and `ROLLBACK.sh`. Its writer regression is folded in here, with the
+cleanup case turned around to prove deletion keeps its boundary.
+
 # Acceptance Criteria
 
 - A team-pin apply carries the outbound helper and restarts a bridge whose
@@ -63,6 +82,12 @@ rather than followed.
 - A leaf swapped for a link between the census and the bridge's turn
   leaves the bridge untouched, holds `current`, and doesn't touch the
   outside document.
+- A linked state holding gap-retry records is inspected in the real
+  directory, so its digest authority is judged on the records rather than
+  refused at the link.
+- A durable write through a linked directory lands whole, a link planted
+  inside is neither read nor written through, and temporary cleanup still
+  refuses the linked directory.
 - No live unit is hand-edited and no apply is rerun as part of this change.
   The fix lives in the deployer, so pinning it isn't enough by itself:
   an old `current` running `--apply` would discover the state the old
@@ -76,11 +101,12 @@ rather than followed.
 
 # Notes
 
-The regression is
+The regressions are
 `a_pin_carries_the_helper_through_a_linked_bridge_state` in the services
-tests, against the fake user manager the other team-pin tests use. It
-wasn't run in this lane, because the host was below its disk floor and a
-cold agentctl test build is the heavy work that floor exists to stop.
-Formatting ran on the touched files. The focused test, the repository
-checkers that need a full tree, and the broad gate still owe a run before
-this lands, once the floors clear.
+tests, against the fake user manager the other team-pin tests use, and
+`a_state_directory_named_through_a_symlink_still_writes` beside the
+writer. They weren't run in this lane, because the host was below its disk
+floor and a cold agentctl test build is the heavy work that floor exists
+to stop. Formatting ran on the touched files. The focused tests, the
+repository checkers that need a full tree, and the broad gate still owe a
+run before this lands, once the floors clear.

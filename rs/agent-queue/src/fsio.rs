@@ -1022,9 +1022,21 @@ fn sync_directory_io(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     DIRECTORY_SYNC_HOOK
         .with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(path)))?;
+    // The sync follows a link that names the directory itself
+    // (#3158), exactly as the temporary and the rename already
+    // do. Refusing it here protected nothing: the write had
+    // landed, and the caller could only call that landed write a
+    // failure. No ownership
+    // check belongs here either, because callers also sync the
+    // unowned parent of a directory they just created. The
+    // boundaries stay where they were: private directories are
+    // proved without following links before anything is written,
+    // entries inside keep `O_NOFOLLOW`, and temporary cleanup,
+    // the one path here that deletes, still refuses a linked
+    // directory.
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)?
         .sync_all()
 }
@@ -1611,5 +1623,57 @@ mod tests {
             "the first lock was let go again"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_directory_named_through_a_symlink_still_writes() {
+        // #3158, in the shape the first live helper carry met:
+        // the unit names `bridge`, and that name is a symlink to
+        // the real state directory. The temporary and the rename
+        // followed it, then the sync refused it with ENOTDIR, so
+        // a landed write read as a failure. Discovery resolves
+        // the bridge's own link before the deploy writes, and
+        // the writer keeps no second copy of that trap for the
+        // callers discovery doesn't cover.
+        let root = ranked_scratch("symlinked-state");
+        let real = root.join("bridges/coordinator");
+        create_private_directory(&real, "test directory", true, false).unwrap();
+        let named = root.join("bridge");
+        std::os::unix::fs::symlink(&real, &named).unwrap();
+        atomic_json(
+            &named.join("bridge.json"),
+            &serde_json::json!({"config": {"outbound_command": {"executable": "/pinned/helper"}}}),
+        )
+        .unwrap();
+        let written = fs::read_to_string(real.join("bridge.json")).unwrap();
+        assert!(written.contains("/pinned/helper"), "{written}");
+        assert_eq!(
+            fs::metadata(real.join("bridge.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Entries keep their boundary, and so does deletion. A
+        // link planted inside isn't read through, a write over
+        // its name replaces the link rather than its target, and
+        // temporary cleanup still refuses the linked directory.
+        let outside = root.join("outside.json");
+        fs::write(&outside, "{}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("planted.json")).unwrap();
+        assert!(read_json(&named.join("planted.json")).is_err());
+        atomic_json(
+            &named.join("planted.json"),
+            &serde_json::json!({"replaced": true}),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}\n");
+        assert!(fs::symlink_metadata(real.join("planted.json"))
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert!(cleanup_atomic_json_temporaries(&named).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

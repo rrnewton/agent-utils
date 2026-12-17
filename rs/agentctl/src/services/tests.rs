@@ -7212,7 +7212,7 @@ fn a_pin_carries_the_helper_through_a_linked_bridge_state() {
         &canonical(&old_destination.join(snapshot::OUTBOUND)),
         &[],
     );
-    let linked = world._temporary.0.join("old-bridge-state");
+    let linked = world._temporary.0.join("bridge");
     std::os::unix::fs::symlink(&state, &linked).unwrap();
     add_pinned_bridge(&world, &linked, false);
     let pinned = canonical(&destination.join(snapshot::OUTBOUND));
@@ -7349,6 +7349,44 @@ fn a_pin_carries_the_helper_through_a_linked_bridge_state() {
     assert!(!team_dir(&world.root, &world.registry)
         .join("current")
         .exists());
+
+    // The link is resolved before the digest-authority check,
+    // not only before the write. The live bridge held neither
+    // record directory, so its run reached the write; a migrated
+    // bridge holding gap-retry records would have blocked in the
+    // census instead, because the runtime refuses a linked root
+    // outright. This fixture's state is incomplete inside, and
+    // the blocker has to say so: reaching the missing request
+    // directory proves the inspection ran in the real state.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("registry/bridges/coordinator");
+    let old_helper = canonical(&old_destination.join(snapshot::OUTBOUND));
+    write_bridge_json(&state, &old_helper, &[]);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(state.join("gap-retries")).unwrap();
+    let linked = world._temporary.0.join("bridge");
+    std::os::unix::fs::symlink(&state, &linked).unwrap();
+    add_pinned_bridge(&world, &linked, false);
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("pinned by digest cannot be proved")
+            && report.text.contains("chat request directory"),
+        "{}",
+        report.text
+    );
+    assert!(
+        !report.text.contains("unsafe chat state directory"),
+        "the census judged the link itself: {}",
+        report.text
+    );
+    assert_eq!(bridge_executable(&state), old_helper.display().to_string());
 }
 
 #[test]

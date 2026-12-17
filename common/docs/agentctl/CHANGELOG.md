@@ -7,6 +7,17 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-17
+
+### Fixed
+
+- The durable writer's directory sync follows a linked directory
+  (#3158 team-pin-symlinked-bridge-state), as its temporary and rename
+  always did, so the writer keeps no second copy of the trap that
+  0.38.1 fixed in discovery. Entries and temporary cleanup keep
+  refusing links, and no ownership check lands on a sync that callers
+  also use for an unowned parent.
+
 ## [0.38.1] - 2026-12-17
 
 ### Fixed
