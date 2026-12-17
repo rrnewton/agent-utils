@@ -309,3 +309,31 @@ def test_playwright_cases_reach_the_receipt_through_the_one_loader(tmp_path: Pat
                                journal_dir=_journal(tmp_path / "logs"))
     assert {"gate": "a.step", "case_id": "x.spec.js:3 opens",
             "outcome": "skip"} in receipt["cases"]  # type: ignore[operator]
+
+
+def test_truncation_refuses_and_context_filling_copies(tmp_path: Path) -> None:
+    import case_timings
+
+    directory = tmp_path / "timings"
+    directory.mkdir()
+    for index in range(3):
+        (directory / f"{index}.json").write_text("{}", encoding="utf-8")
+    monkey = case_timings.MAX_FILES
+    case_timings.MAX_FILES = 2
+    try:
+        problems: list[str] = []
+        case_timings.primary_cases(directory, problems)
+    finally:
+        case_timings.MAX_FILES = monkey
+    assert any("over the 2 bound" in problem for problem in problems)
+
+    local = _receipt(tmp_path, "local", "local")
+    shadow = _receipt(tmp_path, "shadow", "shadow")
+    local["context"] = {"cohort": None, "allowlist_id": None,
+                        "normalisation_id": None, "granted_cpus": 48}
+    local["receipt_sha256"] = vr._canonical_hash(
+        {k: v for k, v in local.items() if k != "receipt_sha256"})
+    before = json.dumps(local, sort_keys=True)
+    vr.compare_receipts(local, shadow, cohort="burn-in-1",
+                        allowlist_id="allow-1", normalisation_id="norm-1")
+    assert json.dumps(local, sort_keys=True) == before

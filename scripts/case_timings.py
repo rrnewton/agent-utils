@@ -540,13 +540,23 @@ def primary_cases(directory: Path, problems: list[str]) -> list[CaseRecord]:
     cases: list[CaseRecord] = []
     paths = [p for p in sorted(directory.glob("*.json")) if not p.is_symlink()]
     taps = [p for p in sorted(directory.glob("node-*.tap")) if not p.is_symlink()]
+    # Truncation is a problem, never a smaller inventory that looks complete.
+    if len(paths) > MAX_FILES:
+        problems.append(f"{len(paths)} timing record files, over the {MAX_FILES} bound")
+    if len(taps) > MAX_FILES:
+        problems.append(f"{len(taps)} TAP record files, over the {MAX_FILES} bound")
     for path in paths[:MAX_FILES]:
         run = _load_run_file(path, problems)
         if run is not None and not run.nested:
             cases.extend(run.cases)
-    for path in taps:
+    for path in taps[:MAX_FILES]:
         run = _load_tap_file(path, problems)
         if run is not None:
+            if len(run.cases) > MAX_CASES_PER_FILE:
+                problems.append(
+                    f"{path.name}: {len(run.cases)} cases, over the "
+                    f"{MAX_CASES_PER_FILE} per-file bound")
+                continue
             cases.extend(run.cases)
     return cases
 
