@@ -1799,6 +1799,10 @@ def prune_gate_logs(keep: int | None = None) -> int:
     except OSError:
         evidence = []
     for stale in evidence[max(keep, 0):]:
+        # Another gate may have just created its directory and not spawned
+        # validate yet. A young directory without a plan isn't stale.
+        if not (stale / "plan.json").exists() and time.time() - stale.stat().st_mtime < 3600:
+            continue
         shutil.rmtree(stale, ignore_errors=True)
     return removed
 
@@ -2828,10 +2832,27 @@ def _git_rev_parse(ref: str, root: Path | None = None) -> str | None:
         return None
 
 
+def _command_options(command: list[str], name: str) -> list[str]:
+    """Every value a command names for one option, both spellings.
+
+    Argparse accepts `--base REF` and `--base=REF` and lets the last one
+    win, so a reader that only knew the first spelling would record the
+    default for a lane that named something else entirely."""
+    values = []
+    for index, word in enumerate(command):
+        if word == name and index + 1 < len(command):
+            values.append(command[index + 1])
+        elif word.startswith(name + "="):
+            values.append(word.split("=", 1)[1])
+    return values
+
+
 def _command_base(command: list[str]) -> str | None:
     """The ref the command names with `--base`, or None when it names none
-    (a trailing `--base` names nothing either)."""
-    return command[command.index("--base") + 1] if "--base" in command[:-1] else None
+    (a trailing `--base` names nothing either). The last one wins, on
+    argparse's terms; the spool names duplicates separately."""
+    values = _command_options(command, "--base")
+    return values[-1] if values else None
 
 
 def _alive(pid: object) -> bool:
@@ -5426,6 +5447,7 @@ def _load_summary(log_dir: Path | None) -> dict[str, object]:
 SPOOL_SCHEMA = "agent-utils-gate-spool/v1"
 SPOOL_KEEP = 500
 SPOOL_MAX_BYTES = 64 * 1024 * 1024
+SPOOL_PLAN_MAX_BYTES = 1024 * 1024
 # Environment buckets from the #3146 design. Modelled variables travel by
 # value in the entry, relevant ones by presence, and admission machinery
 # doesn't appear at all.
@@ -5474,8 +5496,10 @@ def _modelled_environment() -> dict[str, object]:
         raw = os.environ.get(key)
         if raw is None:
             continue
-        if key.startswith("AGENT_UTILS_") or key == "GATE_MEMORY_CLASS":
-            ok = raw in ("0", "1", "heavy", "light")
+        if key == "GATE_MEMORY_CLASS":
+            ok = raw in ("heavy", "light")
+        elif key.startswith("AGENT_UTILS_"):
+            ok = raw in ("0", "1")
         else:
             try:
                 ok = 0 < float(raw) <= 100000
@@ -5517,14 +5541,19 @@ def _evidence_dir_for(
     if named != script:
         return command, None, {}
     base_ref = _command_base(command) or "origin/main"
+    duplicates = [name for name in ("--base", "--evidence-dir")
+                  if len(_command_options(command, name)) > 1]
     facts: dict[str, object] = {
         "recognised_validate": True,
         "effective_base": base_ref,
         "effective_base_ref_sha": _git_rev_parse(base_ref, Path.cwd()),
         "evidence_unavailable": None,
+        # The translator refuses these by name; argparse quietly took the last.
+        "duplicate_options": duplicates,
     }
-    if "--evidence-dir" in command[:-1]:
-        return command, Path(command[command.index("--evidence-dir") + 1]).expanduser(), facts
+    named_dirs = _command_options(command, "--evidence-dir")
+    if named_dirs:
+        return command, Path(named_dirs[-1]).expanduser(), facts
     directory = gate_log_root().parent / "gate-evidence" / run_id
     try:
         inside = directory.resolve().is_relative_to(_repo_root().resolve())
@@ -5551,15 +5580,23 @@ def _spool_run(
         return
     root = _spool_root(args)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root.chmod(0o700)
     run_id = row.get("run_id")
     spool_id = run_id if isinstance(run_id, str) and run_id else (
         f"{time.time_ns()}-{uuid.uuid4().hex[:8]}")
     plan: object = None
+    plan_unavailable: str | None = None
     if evidence_dir is not None:
+        plan_path = evidence_dir / "plan.json"
         try:
-            plan = json.loads((evidence_dir / "plan.json").read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            plan = None
+            size = plan_path.stat().st_size
+            if size > SPOOL_PLAN_MAX_BYTES:
+                # One huge plan mustn't prune itself, or the history beside it.
+                plan_unavailable = f"oversized:{size}"
+            else:
+                plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            plan_unavailable = f"unreadable:{error.__class__.__name__}"
     entry = {
         "schema": SPOOL_SCHEMA,
         "spool_id": spool_id,
@@ -5590,6 +5627,7 @@ def _spool_run(
         "log_path": row.get("log_path"),
         "gate_date": _known_red_today().isoformat(),
         "plan": plan,
+        "plan_unavailable": plan_unavailable,
         "spool_facts": facts or {},
         "ledger_row": row,
     }
@@ -5602,9 +5640,48 @@ def _spool_run(
         _prune_spool(root)
 
 
+def _counter_value(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _spool_counters(root: Path) -> dict[str, object]:
+    """Stored counters, sanitised: this file sits in a state directory,
+    so a hand-edited or torn value shouldn't crash every later gate."""
+    try:
+        raw = json.loads((root / "counters.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    counters: dict[str, object] = {}
+    for key, value in raw.items():
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**9:
+            counters[str(key)[:128]] = value
+        elif isinstance(value, dict):
+            counters[str(key)[:128]] = {
+                str(k)[:64]: v for k, v in list(value.items())[:64]
+                if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10**9}
+    return counters
+
+
+def _write_spool_counters(root: Path, counters: dict[str, object]) -> None:
+    temporary = root / f".counters.{os.getpid()}.tmp"
+    temporary.write_text(json.dumps(counters, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    os.replace(temporary, root / "counters.json")
+
+
+def _spool_stratum(kind: object, verdict: object) -> str:
+    kinds = {"gate", "exclusive-rerun", "preflight-refused"}
+    verdicts = {"pass", "fail", "partial", "aborted", "invalid"}
+    return (f"{kind if kind in kinds else 'other'}:"
+            f"{verdict if verdict in verdicts else 'other'}")
+
+
 def _prune_spool(root: Path) -> None:
     """Bounded retention with the drops counted, never silent."""
-    entries = sorted(root.glob("*.json"), key=lambda p: p.name, reverse=True)
+    entries = sorted(root.glob("*.json"),
+                     key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     entries = [p for p in entries if p.name != "counters.json"]
     keep: list[Path] = []
     dropped: list[Path] = []
@@ -5618,11 +5695,7 @@ def _prune_spool(root: Path) -> None:
             dropped.append(path)
     if not dropped:
         return
-    counters_path = root / "counters.json"
-    try:
-        counters = json.loads(counters_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        counters = {}
+    counters = _spool_counters(root)
     # Gate writers evict at the cap, under the same lock they wrote with.
     by_stratum = counters.get("dropped_bounds_by_stratum")
     by_stratum = dict(by_stratum) if isinstance(by_stratum, dict) else {}
@@ -5630,13 +5703,13 @@ def _prune_spool(root: Path) -> None:
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
             row = old.get("ledger_row") if isinstance(old, dict) else {}
-            stratum = f"{old.get('kind')}:{(row or {}).get('verdict')}"
+            stratum = _spool_stratum(old.get('kind'), (row or {}).get('verdict'))
         except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
             stratum = "unreadable"
         by_stratum[stratum] = int(by_stratum.get(stratum, 0)) + 1
     counters["dropped_bounds_by_stratum"] = by_stratum
-    counters["dropped_bounds"] = int(counters.get("dropped_bounds", 0)) + len(dropped)
-    counters_path.write_text(json.dumps(counters, sort_keys=True) + "\n", encoding="utf-8")
+    counters["dropped_bounds"] = _counter_value(counters.get("dropped_bounds")) + len(dropped)
+    _write_spool_counters(root, counters)
     for path in dropped:
         path.unlink(missing_ok=True)
 
@@ -5809,15 +5882,11 @@ def _record_ledger(
                 root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with (root / ".lock").open("a+") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    path = root / "counters.json"
-                    try:
-                        counters = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, UnicodeError, json.JSONDecodeError):
-                        counters = {}
-                    key = f"spool_failures:{line.get('kind')}:{line.get('verdict')}"
-                    counters[key] = int(counters.get(key, 0)) + 1
-                    path.write_text(json.dumps(counters, sort_keys=True) + "\n",
-                                    encoding="utf-8")
+                    counters = _spool_counters(root)
+                    key = "spool_failures:" + _spool_stratum(
+                        line.get('kind'), line.get('verdict'))
+                    counters[key] = _counter_value(counters.get(key)) + 1
+                    _write_spool_counters(root, counters)
             except Exception:
                 pass
     except Exception:

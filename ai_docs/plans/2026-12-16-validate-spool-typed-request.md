@@ -143,6 +143,11 @@ metadata, so the request treats them as such: they're bounded with the plan,
 they never leave for a venue that doesn't already hold the bundle, and a
 plan over the cap drops rather than truncating them.
 
+The local spool may hold free text, because it sits beside the ledger that
+already does. The translator contract is stricter: priority reasons,
+local-preflight skip reasons, and any other words a lane typed never travel.
+Each becomes a class beside a hash, or the entry refuses.
+
 Admission machinery stays out entirely. Blackout, deferral, holds, slots,
 and slice names describe the lane host's queue, and a worker has its own.
 What travels is what the job ran under — class, priority and its reason,

@@ -7,7 +7,7 @@ assignee: mu-shadow
 labels:
 - gate
 created_at: 2026-12-17T01:30:51.795063846+00:00
-updated_at: 2026-12-17T01:34:09.847247883+00:00
+updated_at: 2026-12-17T01:40:17.330585588+00:00
 ---
 
 # Description
@@ -33,3 +33,5 @@ Nothing reads the spool, nothing submits anything, and the local gate still deci
 # Notes
 
 [galaxy mu-shadow] Built stacked on the evidence slices and not landed, with the town hall contracts folded in first: the effective base resolves validate origin/main default before the spawn, gate writers evict at the cap with counters by stratum, spool failures count too, and gate.py creates the evidence directory itself so a full disk costs the plan rather than the gate. Nine focused spool, ledger and abort tests passed beside the earlier 21 neighbouring tests, strict mypy, and the name and issue-number checks. Stack review sits after vt-page.
+
+[galaxy mu-shadow] Review fixes: equals forms parse everywhere and duplicates get named, plans cap separately with the size recorded, pruning sorts by mtime with sanitised atomic counters and bounded strata, and the tests now cover a refusal, a spool failure, concurrent writers, and evidence failure.
