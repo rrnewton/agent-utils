@@ -37,6 +37,21 @@ commit, with what result.
 
 ## Delegate through the suite
 
+**Three rules carry no discretion.**
+
+- A sub-team or lane the owner names and will track directly always takes a
+  coordinator direct-report slot. It has the highest priority for that slot,
+  and it never sits under an intermediate manager. If the coordinator is at
+  its cap, retire or replace an idle lane to free one.
+- Lanes never work from folders in the home directory. That's true of
+  `~/agent_scratch` too, which is deprecated as a working location.
+  Worktrees live in wrkslots slots, and workers run in those slots. A
+  sub-coordinator may run in the harness root, such as `~/work/<harness>`,
+  because that's how it loads the coordinator skills.
+- Lane names don't carry a host suffix that then becomes a counter. A name
+  like `seats030` mustn't produce `seats031` and `seats033` for later seats
+  on the same host; name the role or the work instead.
+
 **Every task starts with an explicit write destination.** A dispatch names the repository, the
 slot, the branch, and whether the agent may write. "No slot" is not permission to write
 somewhere else, and nobody edits the primary checkout casually: it is the source that slots are
