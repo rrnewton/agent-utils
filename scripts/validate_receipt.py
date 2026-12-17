@@ -687,6 +687,13 @@ def compare_receipts(
         loose.append("overall verdict")
     if nameless[0] == "red" and not shadow_green:
         reasons.append("the shadow said no another way, with no step to wave through")
+    if nameless[1] == "red" and not local_green:
+        # The mirror, and the reason it's a guard rather than an outcome
+        # the step loop reaches: a verdict-only pair judges only steps both
+        # sides executed, so a shadow that executed nothing and failed
+        # naming no step would otherwise agree with a named local failure.
+        reasons.append("the shadow failed naming no step, so the named local "
+                       "failure has nothing to agree with")
     if local.get("verdict") != shadow.get("verdict") or local.get(
             "exit_code") != shadow.get("exit_code"):
         reasons.append(
@@ -707,4 +714,4 @@ def compare_receipts(
     return _answer(outcome, pair_kind, reasons, blockers=sorted(set(blockers)),
                    loose_steps=loose, discordant_steps=discordant,
                    measured_more=sorted(set(more)),
-                   stratum="failure-naming-no-step" if any(nameless) else None)
+                   stratum="failure-naming-no-step" if nameless[0] else None)
