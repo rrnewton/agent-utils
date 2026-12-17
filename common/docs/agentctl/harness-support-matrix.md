@@ -2204,8 +2204,10 @@ differential lockstep for the interactive core, but it is not identical:
 - Message pacing (#3131) is Rust-only: the watcher drains space
   updates and blockers for every interactive harness alike, the
   Muse and Claude Code retry chooses a prompt pacing allows with
-  the owner's first, and owner provenance never waits. This edition
-  refuses `--tier` by name and paces nothing.
+  the owner's first, and owner provenance never waits. `agentctl
+  pacing` reads the telemetry back for every harness alike, since it
+  only reads rows and queue receipts. This edition refuses `--tier`
+  and `pacing` by name and paces nothing.
 - Relationship addressing (#1904: `send --to-manager`, `send
   --to-children`, and the `skip-level` sender-header field, all computed
   from `managed_by` in `rs/agentctl/src/subagents/control.rs`) is Rust-only,

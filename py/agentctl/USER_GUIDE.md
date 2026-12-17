@@ -3995,6 +3995,38 @@ is reported or due, and no view is scrolled up, 1 otherwise (a finished child
 is news for the coordinator, not a fault); `--check-only` sends nothing and does not consume an episode's
 one report.
 
+#### Message pacing and its telemetry (Rust edition)
+
+Watcher drains space agent messages so a burst can't interrupt a lane
+faster than useful work advances (#3131 message-pacing). `send --tier
+update` is the default standing and waits 45 seconds after the
+recipient last took a prompt; `--tier blocker` waits 15 and needs
+`--pacing-reason`. Owner directives proved by bridge or console
+provenance never wait, and no flag claims that standing. Spacing
+delays rather than coalesces, a synchronous send isn't paced, and an
+exhausted owner budget only reminds through the watcher digest.
+
+Each judgement appends a body-free row to
+`pacing-telemetry/<UTC day>.jsonl` in the watcher state directory,
+pruned after 90 days, and `agentctl pacing [--days N] [--state-dir
+DIR]` reads those rows back. One held message is judged again on
+every drain, so the report groups rows by registered recipient and
+message id before it counts anything, then joins each held message
+to the processed receipt with that exact id in the live queue or an
+archived generation of the same name. Rows without that identity
+count as unjoinable, an id found in more than one place reads as
+ambiguous, and malformed lines count in `coverage` instead of
+vanishing.
+
+The delay fields are total queue delay, watcher cadence and a busy
+pane included, so they don't separate the part pacing caused. Burst
+size rolls over sixty seconds rather than following the clock
+minute. Only watcher-judged messages appear, which means the report
+isn't total recipient traffic, and it claims no coalescing,
+refusals, or cooldown hits, because the rows don't carry them. Name
+`--state-dir` when `watch-agents` runs with a custom one; the default
+state directory is shared by every registry that didn't choose one.
+
 #### The landing queue
 
 A coordinator that lands one child at a time tells the next ready child to

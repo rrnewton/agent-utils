@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**
+- agentctl 0.35.0: `agentctl pacing` joins held judgements to delivery receipts over day files, by exact recipient and message id, with ambiguous and unjoinable rows named rather than guessed at (#3131 message-pacing).
 - agentctl 0.34.2: pacing rows name the registered lane rather than its harness, and enqueue stamps take the pacing lock once because locking it twice inside one struct literal hung every managed enqueue (#3131 message-pacing).
 - agentctl 0.34.1: pacing telemetry names its message with an additive message id and queued time in both editions, while older rows without the fields are not joinable (#3131 message-pacing).
 - agentctl 0.34.0: Rust watcher drains pace agent messages and never pace the owner, with drain and retry sharing one order and judgement, held work keeping its pacing reason, and Python refusing `--tier` because that edition has no watcher; this commit must not land alone, since its managed enqueue deadlocks and the telemetry fix later in this stack removes that deadlock (#3131 message-pacing).

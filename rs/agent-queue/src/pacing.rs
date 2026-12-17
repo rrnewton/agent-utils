@@ -48,24 +48,6 @@ impl Tier {
         }
     }
 }
-/// Body-free pacing aggregate.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Telemetry {
-    /// Sender name.
-    pub sender: String,
-    /// Recipient name.
-    pub recipient: String,
-    /// Message tier.
-    pub tier: Tier,
-    /// Queued count.
-    pub queued: u64,
-    /// Delivered count.
-    pub delivered: u64,
-    /// Delayed count.
-    pub delayed: u64,
-    /// Coalesced count.
-    pub coalesced: u64,
-}
 #[cfg(test)]
 mod tests {
     use super::*;

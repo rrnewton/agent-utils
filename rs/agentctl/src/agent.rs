@@ -9351,10 +9351,10 @@ pub(crate) fn pacing_due(
                 .as_ref()
                 .map(|provenance| provenance.sender.clone())
                 .unwrap_or_else(|| pacing_sender(document));
-            append_pacing_row(
+            crate::pacing::append_telemetry(
                 directory,
-                "pacing-telemetry.jsonl",
                 &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
+                now,
             );
             let spent = processed
                 .iter()
@@ -9405,10 +9405,10 @@ pub(crate) fn pacing_due(
         .max_by(f64::total_cmp);
     let due = tier.due(last, last_sender, now);
     if let Some((directory, recipient)) = recording {
-        append_pacing_row(
+        crate::pacing::append_telemetry(
             directory,
-            "pacing-telemetry.jsonl",
             &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
+            now,
         );
     }
     due
@@ -10071,11 +10071,7 @@ exit 2
         assert!(!directory.path().join("pacing-reminders.jsonl").exists());
         // Additive telemetry identity lets a reader join a held
         // judgment to its receipt and measure the delay.
-        let telemetry: Vec<Value> = fs::read_to_string(state.path().join("pacing-telemetry.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let telemetry = crate::pacing::telemetry_rows(state.path());
         let held = telemetry
             .iter()
             .find(|row| row["message_id"] == "update-1")
@@ -10305,7 +10301,7 @@ exit 2
             )
             .unwrap();
             assert_eq!(result.pending, ["update-1"], "{result:?}");
-            assert!(!state.path().join("pacing-telemetry.jsonl").exists());
+            assert!(!state.path().join("pacing-telemetry").exists());
             assert!(!state.path().join("pacing-reminders.jsonl").exists());
         }
     }

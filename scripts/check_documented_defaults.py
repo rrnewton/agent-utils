@@ -581,9 +581,13 @@ PINS: tuple[Pin, ...] = (
                 r"(?m)^_MAX_COUNT = (?P<value>[\d_]+)$",
                 "the Python bound",
             ),
+            # Anchored on the field the attribute bounds, not on the range
+            # alone: `pacing --days` is a range of the same shape with a
+            # ceiling of its own (365), and it isn't a count.
             Site(
                 "rs/agentctl/src/cli.rs",
-                r"value_parser = clap::value_parser!\((?:u64|u32)\)\.range\(1\.\.=(?P<value>[\d_]+)\)",
+                r"value_parser = clap::value_parser!\((?:u64|u32)\)\.range\(1\.\.=(?P<value>[\d_]+)\)"
+                r"\)\]\s+(?:max_attempts|lines):",
                 "the canonical Rust CLI count bounds",
             ),
         ),

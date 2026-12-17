@@ -341,6 +341,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl history cl-foo\n  agentctl history cl-foo --all --json\n  agentctl history --session 10154bdf-b1c8-411a-80b2-55d024f32713\n\nLifecycle commands (start, adopt, attach-self, stop, retire-stale-registration, revive, rename,\nrestore, takeover, handback, bind-session, anchor) append to REGISTRY/.lineage/NAME/entries.jsonl after they run (schema agentctl-lineage/v1).\nThe lineage is advisory: routing never reads it, and generations nothing recorded (before this\nbuild, or by another build) are filled in from REGISTRY/archive/ and the live record, marked\nunrecorded. A line groups one continuous piece of work; start begins a new one. Times are\nlocal (set TZ to choose the zone). Exit 1 when the name has no entries, archived generations or\nlive record."
     )]
     History(History),
+    /// Read pacing telemetry back: held judgements joined to delivery receipts, with delay and burst size by sender, recipient and tier; read-only
+    #[command(
+        after_help = "Examples:\n  agentctl pacing\n  agentctl pacing --days 30\n  agentctl --registry ~/project/.agentctl pacing --state-dir ~/.local/state/agentctl/agent-watch\n\nWatcher drains append one body-free row per pacing judgement to pacing-telemetry/<UTC day>.jsonl in the agent watcher state directory, pruned after 90 days (#3131 message-pacing); the legacy pacing-telemetry.jsonl beside it still reads. One held message is judged again on every drain, so the report groups rows by registered recipient and message id before counting, then joins each held message to the processed receipt with that exact id in the live queue or an archived generation of the same name. An id found in more than one place reads as ambiguous, a receipt that doesn't fit the row reads as invalid_receipt, and rows without a valid recipient and message id count as unjoinable rather than being guessed at. Malformed lines, conflicting identities and unreadable archives count in coverage too.\n\nThe JSON (schema agentctl-pacing/v1) carries groups by sender, recipient and tier beside a rollup per recipient. queue_delay_seconds is total queue delay for held messages a valid receipt joined, watcher cadence and a busy pane included, so it isn't the part pacing caused; first_held_to_confirmed_seconds has the same limit after a prompt comes due. Burst size is the most distinct judged messages queued in any rolling 60 seconds, and the most joined held messages confirmed in any rolling 60, because a clock minute would split a real burst. Only watcher-judged messages appear, so this isn't total recipient traffic, and the rows carry no coalescing, refusal or held-by reason for the report to claim. Message bodies never reach the output. A state directory with no telemetry reports empty; a telemetry file that can't be read safely and whole is an error naming it. Exit 0 when the report is written."
+    )]
+    Pacing(Pacing),
     /// Continue a headless agent in a fresh harness session: ask it for one self-contained handoff, stop its wrapper at a turn boundary, switch the record to a new session, queue the handoff as the new session's first input, and start the wrapper again; same name, token, queue and slot
     #[command(
         after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
@@ -1521,6 +1526,16 @@ struct History {
     /// List the agents (name and generation token) that ran this harness conversation ID instead
     #[arg(long, value_name = "ID")]
     session: Option<String>,
+}
+
+#[derive(Args)]
+struct Pacing {
+    /// The agent watcher's state directory holding pacing-telemetry/; name it when watch-agents runs with a custom --state-dir, since the default state directory is shared by every registry that didn't choose one (default: $XDG_STATE_HOME/agentctl/agent-watch)
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Days of judgements to read, from 1 to 365 (default: 7). Day files keep 90 days whatever this says; the single file earlier builds wrote can be older
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=365), value_name = "N")]
+    days: u64,
 }
 
 #[derive(Args)]
@@ -5440,6 +5455,25 @@ fn run_lean_hook(registry: &Path, herdr_bin: &Path, value: &LeanHook) -> Result<
     Ok(0)
 }
 
+fn run_pacing(registry: &Path, value: &Pacing) -> Result<i32, Failure> {
+    let state_dir = crate::agent_watch::watch_agents_state_dir(&value.state_dir)
+        .ok_or_else(|| {
+            Failure::Usage(
+                "pacing needs --state-dir: neither $XDG_STATE_HOME nor $HOME names a state directory"
+                    .to_owned(),
+            )
+        })?;
+    let report = crate::pacing::report(
+        registry,
+        &state_dir,
+        value.days,
+        agent_queue::queue::unix_seconds(),
+    )
+    .map_err(Failure::Usage)?;
+    write_json(&report).map_err(Failure::Output)?;
+    Ok(0)
+}
+
 fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
     if let Some(session) = &value.session {
         let owners = crate::lineage::session_owners(registry, session).map_err(Failure::Usage)?;
@@ -6472,6 +6506,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             return Ok(0);
         }
         Commands::History(value) => return run_history(&args.registry, &value),
+        Commands::Pacing(value) => return run_pacing(&args.registry, &value),
         Commands::Requests(value) => {
             let client = HerdrClient::with_executable("direct", &args.herdr_bin)
                 .map_err(AgentError::from)?;
@@ -9760,6 +9795,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         | Commands::Hold(_)
         | Commands::Tail(_)
         | Commands::History(_)
+        | Commands::Pacing(_)
         | Commands::Recovery(_)
         | Commands::StartRecovery(_)
         | Commands::Requests(_) => {
@@ -16040,5 +16076,40 @@ fn coordinator_repair_reports_parses_audits_by_default_and_documents_its_proof()
                 "{arguments:?} help lacks {needle}: {flat}"
             );
         }
+    }
+}
+
+#[test]
+fn pacing_parses_reads_no_registry_writer_and_documents_its_limits() {
+    let parsed = Cli::try_parse_from(["agentctl", "pacing"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Pacing(Pacing {
+            state_dir: None,
+            days: 7
+        }))
+    ));
+    assert!(!writes_registry(parsed.command.as_ref().unwrap()));
+    assert!(Cli::try_parse_from(["agentctl", "pacing", "--days", "0"]).is_err());
+    assert!(Cli::try_parse_from(["agentctl", "pacing", "--days", "366"]).is_err());
+    assert!(
+        Cli::try_parse_from(["agentctl", "pacing", "--days", "30", "--state-dir", "/w"]).is_ok()
+    );
+    let help = Cli::try_parse_from(["agentctl", "pacing", "--help"])
+        .err()
+        .unwrap()
+        .to_string();
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "agentctl pacing --days 30",
+        "agentctl-pacing/v1",
+        "unjoinable",
+        "ambiguous",
+        "total queue delay",
+        "rolling 60 seconds",
+        "90 days",
+        "Exit 0",
+    ] {
+        assert!(flat.contains(needle), "pacing help lacks {needle}: {flat}");
     }
 }

@@ -97,18 +97,23 @@ They don't settle agent attention budgets, which stay measured here.
 The first slice spaces updates and blockers in the Rust watcher
 drains, never delays owner provenance, counts owner deliveries
 against a registry budget, and reminds through the digest once per
-calendar hour. Everything below is deliberately deferred, and no
-help text promises it:
+calendar hour. Telemetry lives in day files pruned after 90 days,
+and `agentctl pacing` groups repeated judgements by registered
+recipient and message id, joins held messages to live or archived
+receipts, and reports total queue delay and rolling-minute bursts
+with what it couldn't use counted beside them. Everything below is
+deliberately deferred, and no help text promises it:
 
 - Coalescing. Spacing delays, so everything due at one snapshot
   delivers together, and sender cooldown can't bind while both
   timestamps come from one recipient. A real digest needs
   cross-recipient state and receipt-preserving batching.
-- A telemetry reader. Rows are body-free, one per judgement, and
-  carry the message id, queued time, and registered recipient a
-  reader needs to join them to receipts, but rotation and the reader
-  itself remain. Rows from earlier stack builds may name a harness
-  instead of a lane, and a reader counts those as unjoined. The aggregate type has no caller.
+- Separating pacing's share of a delay. The reader reports total
+  queue delay, because watcher cadence and a busy pane sit in the
+  same interval, and a delayed row doesn't say whether spacing or
+  cooldown held it. Rows from earlier stack builds may name a
+  harness instead of a lane; those join only a lane actually
+  registered under that name.
 - Delivery-time accounting. The budget reminds on evaluation, a
   blocked prompt can spend the hour's reminder, and the calendar
   hour beside a rolling count can remind twice minutes apart.
