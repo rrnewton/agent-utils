@@ -221,8 +221,10 @@ and `journal.jsonl` even if an outer supervisor later kills the runner.
 
 Journal `step_start` records carry host load at launch (`load1_start`,
 `load5_start`); `step_end` records carry it at exit (`load1_end`,
-`load5_end`), the final cgroup CPU counters and `memory_peak_bytes`
-when the kernel measured them (absent, never zero, when it didn't),
+`load5_end`), the final cgroup CPU counters, `memory_peak_bytes`, the
+read-back ceiling it was measured under (`memory_max_bytes`) and the
+kernel's `memory_events_*` counters when the kernel measured them
+(absent, never zero, when it didn't),
 plus `load1_min`/`load1_max` and a `load1_hist` sample
 histogram over the step's samples (start, monitor ticks and end).
 Values are two-decimal strings, or null when the loadavg source is

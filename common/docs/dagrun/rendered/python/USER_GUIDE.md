@@ -463,6 +463,23 @@ recorded before they existed reads as unprovenanced, which keeps every authored
 hint. Combining the flag with `--no-profile-feedback` (which turns the store
 reader off) derives nothing, and says so.
 
+The journal carries the same provenance, because a hard kill destroys the
+profile flush and leaves the journal as the only record of the step. A boxed
+step's `step_end` record puts `memory_max_bytes` and the `memory_events_*`
+counters beside `memory_peak_bytes` whenever they were measured, under the
+names and from the readings the profile row uses. The ceiling is always the readback
+from cgroupfs — the tightest `memory.max` the runner can see in force over
+the step, which an outer scope can hold below what the hint asked for — and
+never the requested cap. A step that no visible level bounds reads `"max"`,
+while a cap nobody could read leaves the field absent, since unknown can't
+rule censoring out and `"max"` can. The counters are the step's owned view
+(`memory.events`, or the local view for a delegated step), so reclaim forced
+by an ancestor's limit isn't in them and a zero `memory_events_max` beside a
+peak at an outer ceiling isn't proof of a comfortable fit. Counters the
+kernel published keep their values, zeros included; one it didn't publish
+stays absent, and an unboxed or unreadable cgroup contributes none of the
+memory fields at all.
+
 `peak_bytes` is the step cgroup's `memory.peak`, and that counts page cache,
 which the kernel reclaims at the cap instead of killing the step. A step can
 therefore read as pinned at its cap with no OOM while its program used far

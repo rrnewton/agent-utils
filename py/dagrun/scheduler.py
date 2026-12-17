@@ -331,6 +331,43 @@ def _cpu_journal_fields(stats: Mapping[str, int] | None) -> list[tuple[str, str]
     ]
 
 
+#: cgroup memory event counters kept by the profile row and the journal alike, in kernel order.
+#: One list feeds both records, so their names and order can't drift apart.
+_MEMORY_EVENT_COUNTERS = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
+
+
+def _memory_journal_fields(
+    applied_memory_max: str | None, events: Mapping[str, int] | None
+) -> list[tuple[str, str]]:
+    """The applied memory cap and the memory event counters, for the durable step journal.
+
+    ``memory_peak_bytes`` on its own does not say what it measured: a peak at the ceiling is a
+    censored observation, and only the cap beside it, with the kernel's counters there, tells
+    a comfortable fit from reclaim at the cap or an OOM.  The profile row has carried both for
+    a while, but a hard kill destroys the profile flush, so the journal needs its own copy of
+    the same reading, under the same names the profile uses.
+
+    ``memory_max_bytes`` is the readback from cgroupfs, never the hint or the requested cap: the
+    tightest ``memory.max`` the runner can see in force over the step, as a decimal byte count
+    or the literal ``"max"`` when no visible level bounds it.  When that readback is unavailable
+    the field stays absent, because substituting what was asked for would record a ceiling the
+    kernel may never have accepted as though it had.  The counters are the step's owned view
+    (``memory.events``, or ``.local`` for a delegated step), so reclaim forced by an ancestor's
+    limit is not in them.  A counter the kernel published keeps its value, zero included, while
+    one it did not publish stays absent; an unreadable file contributes nothing at all.
+    """
+    fields: list[tuple[str, str]] = []
+    if applied_memory_max is not None:
+        fields.append(("memory_max_bytes", applied_memory_max))
+    if events is not None:
+        fields.extend(
+            (f"memory_events_{counter}", str(events[counter]))
+            for counter in _MEMORY_EVENT_COUNTERS
+            if counter in events
+        )
+    return fields
+
+
 def _load_journal_fields(
     suffix: str, sample: tuple[float, float, float] | None
 ) -> list[tuple[str, object]]:
@@ -2697,7 +2734,7 @@ class Runner:
         # memory.events counters, which need no subtraction to be per-step deltas (the child
         # cgroup lives exactly as long as the step). Left blank wholesale when the file could
         # not be read, so "the step had no such event" and "we never looked" stay distinct.
-        for counter in ("low", "high", "max", "oom", "oom_kill", "oom_group_kill"):
+        for counter in _MEMORY_EVENT_COUNTERS:
             row[f"memory_events_{counter}"] = (
                 "" if memory_events is None else memory_events.get(counter, 0)
             )
@@ -2973,6 +3010,10 @@ class Runner:
             # outlives the profile flush, so sizing history needs the peak here too.
             if peak is not None:
                 fields.append(("memory_peak_bytes", str(peak)))
+            # The ceiling that peak was measured under and the kernel's counters there, from
+            # the same readings the profile row above used. Absent when unmeasured; the
+            # requested cap never stands in for a readback that didn't happen.
+            fields.extend(_memory_journal_fields(applied_memory_max, memory_events))
             load_end = self._load_sample()
             _note_load1(load_end)
             load_snapshot = load_tracker.snapshot()

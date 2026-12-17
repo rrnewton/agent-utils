@@ -7,7 +7,9 @@ guaranteed to survive a kill could not be used to judge a budget.
 
 The cgroup CPU counters are already read before ``cleanup()`` removes the step's cgroup, so
 journalling them costs nothing.  A counter the kernel does not publish stays ABSENT rather than
-becoming a measured zero.
+becoming a measured zero. The memory peak needs the same treatment for its ceiling: alone it
+cannot tell a comfortable fit from reclaim at the cap, so the read-back cap and the kernel's
+memory counters ride beside it, absent when nobody measured them.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import shlex
 import time
 from pathlib import Path
 
-from dagrun import DagConfig, Runner, Step
+from dagrun import DagConfig, ResourceHint, Runner, Step
 from dagrun.attribution import LOG_DIR_ENV
 from dagrun.cgroup import NoopCgroups
 from dagrun.model import (
@@ -26,7 +28,7 @@ from dagrun.model import (
     ABORTED_BY_RUN_BUDGET_REASON,
     DEFAULT_SMALL_CPU_TIMEOUT,
 )
-from dagrun.scheduler import _cpu_journal_fields
+from dagrun.scheduler import _cpu_journal_fields, _memory_journal_fields
 
 JournalValue = str | bool
 
@@ -36,6 +38,14 @@ class _FullCounters(NoopCgroups):
 
     def peak_bytes(self, tag: str) -> int:
         return 1_234_567_890
+
+    def applied_memory_max(self, tag: str) -> str:
+        # Tighter than the 4 GiB the step's hint asks for, the way an outer scope's ceiling
+        # is: the journal has to carry this readback, not the request.
+        return "2147483648"
+
+    def memory_events(self, tag: str) -> dict[str, int]:
+        return {"low": 2, "high": 0, "max": 0, "oom": 0, "oom_kill": 0, "oom_group_kill": 0}
 
     def cpu_stats(self, tag: str) -> dict[str, int]:
         # Under the step's 30 s CPU budget: the runner's 1 Hz CPU monitor reads these
@@ -57,14 +67,40 @@ class _PartialCounters(NoopCgroups):
         return {"usage_usec": 7}
 
 
+class _PlantedMemory(NoopCgroups):
+    """A boxed step whose cap, peak and event counters the test plants."""
+
+    enabled = True
+
+    def __init__(self, cap: str, peak: int, events: dict[str, int]) -> None:
+        self.cap = cap
+        self.peak = peak
+        self.events = events
+
+    def applied_memory_max(self, tag: str) -> str:
+        return self.cap
+
+    def peak_bytes(self, tag: str) -> int:
+        return self.peak
+
+    def memory_events(self, tag: str) -> dict[str, int]:
+        return self.events
+
+
 def _step_end(
     log_dir: Path,
     cgroups: NoopCgroups,
     cpu_timeout: int,
     default_cpu_timeout: int = DEFAULT_SMALL_CPU_TIMEOUT,
+    hint: ResourceHint | None = None,
 ) -> dict[str, JournalValue]:
     cfg = DagConfig(
-        steps=(Step("g", "quick", "does a little", "true", timeout=45, cpu_timeout=cpu_timeout),),
+        steps=(
+            Step(
+                "g", "quick", "does a little", "true",
+                timeout=45, cpu_timeout=cpu_timeout, hint=hint or ResourceHint(),
+            ),
+        ),
         default_step_cpu_timeout=default_cpu_timeout,
     )
     previous = os.environ.get(LOG_DIR_ENV)
@@ -130,7 +166,10 @@ def test_absent_counters_stay_absent_and_present_ones_keep_their_units() -> None
 def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
     tmp_path: Path,
 ) -> None:
-    record = _step_end(tmp_path / "full", _FullCounters(), cpu_timeout=30)
+    record = _step_end(
+        tmp_path / "full", _FullCounters(), cpu_timeout=30,
+        hint=ResourceHint(hard_mem_max_bytes=4 * 1024**3),
+    )
 
     assert record["ok"] is True
     assert type(record["ok"]) is bool
@@ -143,6 +182,20 @@ def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
     # The kernel's memory high-water mark rides beside the CPU counters, because this
     # journal is what sizing history keeps after the profile flush is gone.
     assert record["memory_peak_bytes"] == "1234567890"
+    # The ceiling is the cgroupfs readback, which the outer scope held below the 4 GiB the
+    # hint asked for. Recording the request here would make a censored peak look roomy.
+    assert record["memory_max_bytes"] == "2147483648"
+    # Every counter the kernel published, zeros included: a measured zero is evidence, and
+    # it has to stay distinguishable from the absent fields the unmeasured runs below leave.
+    events = {k: v for k, v in record.items() if k.startswith("memory_events_")}
+    assert events == {
+        "memory_events_low": "2",
+        "memory_events_high": "0",
+        "memory_events_max": "0",
+        "memory_events_oom": "0",
+        "memory_events_oom_kill": "0",
+        "memory_events_oom_group_kill": "0",
+    }
     # The journal-facing split reconciles with the journal-facing total to within
     # 2 usec of per-field truncation (nice time is inside user, not a remainder;
     # see the function-level test for the retained-record sums).
@@ -175,6 +228,10 @@ def test_a_partially_reporting_kernel_contributes_only_what_it_reported(
     assert "cpu_nr_throttled" not in record
     assert "cpu_throttled_usec" not in record
     assert "memory_peak_bytes" not in record
+    # Boxed, but the cap and the counters couldn't be read. That's unknown, not unbounded
+    # and not zero events, so none of the memory fields appear.
+    assert "memory_max_bytes" not in record
+    assert not [k for k in record if k.startswith("memory_events_")]
 
 
 def test_an_unboxed_step_journals_no_cpu_counters_at_all(tmp_path: Path) -> None:
@@ -183,10 +240,75 @@ def test_an_unboxed_step_journals_no_cpu_counters_at_all(tmp_path: Path) -> None
     record = _step_end(tmp_path / "unboxed", NoopCgroups(), cpu_timeout=0)
     assert "cpu_usage_usec" not in record
     assert "memory_peak_bytes" not in record
+    assert "memory_max_bytes" not in record
+    assert not [k for k in record if k.startswith("memory_events_")]
     # The budget recorded is the one actually IN FORCE, so a step that declares none still shows
     # the DAG's small default rather than looking unbounded.
     assert record["cpu_limit_s"] == str(DEFAULT_SMALL_CPU_TIMEOUT)
     assert record["wall_limit_s"] == "45"
+
+
+def test_memory_journal_fields_keep_measured_zeros_and_drop_the_unmeasured() -> None:
+    assert _memory_journal_fields(None, None) == []
+    # An unreadable events file and a file with nothing parseable in it both contribute no
+    # counters; neither becomes six measured zeros.
+    assert _memory_journal_fields("max", {}) == [("memory_max_bytes", "max")]
+    fields = _memory_journal_fields(
+        "2147483648",
+        {
+            "low": 2, "high": 0, "max": 17, "oom": 0, "oom_kill": 0, "oom_group_kill": 0,
+            # A counter the journal doesn't keep: it contributes nothing.
+            "sock_throttled": 3,
+        },
+    )
+    assert fields == [
+        ("memory_max_bytes", "2147483648"),
+        ("memory_events_low", "2"),
+        ("memory_events_high", "0"),
+        ("memory_events_max", "17"),
+        ("memory_events_oom", "0"),
+        ("memory_events_oom_kill", "0"),
+        ("memory_events_oom_group_kill", "0"),
+    ]
+    # A kernel too old to publish some counters contributes only the ones it did, and a cap
+    # that couldn't be read doesn't block the counters that could.
+    assert _memory_journal_fields(None, {"max": 7}) == [("memory_events_max", "7")]
+
+
+def test_an_oom_killed_step_journals_the_cap_and_the_counters_that_killed_it(
+    tmp_path: Path,
+) -> None:
+    # The command itself exits cleanly — a surviving shell does that when the kernel kills
+    # its child — so the counters are the only thing that can explain the failure.
+    cap = 2 * 1024**3
+    record = _step_end(
+        tmp_path / "oom",
+        _PlantedMemory(
+            str(cap), cap,
+            {"low": 0, "high": 1, "max": 3, "oom": 2, "oom_kill": 2, "oom_group_kill": 1},
+        ),
+        cpu_timeout=30,
+    )
+    assert record["ok"] is False
+    assert "OOM" in str(record["reason"])
+    assert record["memory_peak_bytes"] == str(cap)
+    assert record["memory_max_bytes"] == str(cap)
+    assert record["memory_events_max"] == "3"
+    assert record["memory_events_oom"] == "2"
+    assert record["memory_events_oom_kill"] == "2"
+    assert record["memory_events_oom_group_kill"] == "1"
+
+
+def test_a_known_unbounded_step_says_max_rather_than_staying_silent(tmp_path: Path) -> None:
+    # "max" rules censoring out for every level the runner can see, while an absent field
+    # can't rule anything out. The two runs must not read the same.
+    record = _step_end(
+        tmp_path / "unbounded", _PlantedMemory("max", 1_234_567_890, {"max": 0}), cpu_timeout=30
+    )
+    assert record["ok"] is True
+    assert record["memory_max_bytes"] == "max"
+    assert record["memory_events_max"] == "0"
+    assert "memory_events_oom_kill" not in record
 
 
 def test_a_genuinely_disabled_cpu_budget_is_absent_not_zero(tmp_path: Path) -> None:

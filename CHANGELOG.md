@@ -37,6 +37,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
 **dagrun**
+- dagrun 0.21.0: journal `step_end` records carry the read-back memory ceiling and the kernel's memory counters beside the peak in both editions, with measured zeros kept and unmeasured cgroups contributing none of the fields rather than a requested cap or invented zeros.
 - dagrun 0.20.0: declared outputs are measured under one bounded, contained, byte-identical contract in both editions, with directory symlinks never followed and hashing timed (#3114 distributed-dag-partitioning).
 - dagrun 0.19.0: journals carry each boxed step's memory peak, steps stop inheriting the outer profile store, and gates point profiles beside the ledger while archiving every pruned run's journal gzipped first (#3114 distributed-dag-partitioning).
 - dagrun 0.18.0: time-series traces carry cgroup memory beside CPU in both editions, with unmeasured and after-exit anon cells blank rather than zeroed (#3114 distributed-dag-partitioning).

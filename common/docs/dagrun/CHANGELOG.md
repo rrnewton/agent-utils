@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.0] - 2026-12-16
+
+### Added
+
+- Journal `step_end` records carry the applied memory ceiling and the kernel's
+  memory counters beside the peak, in both editions. `memory_max_bytes` is the
+  cgroupfs readback, never the requested cap, and it reads `"max"` only when no
+  visible level bounds the step. The `memory_events_*` counters are the step's
+  owned view, with measured zeros kept and unpublished counters absent. An
+  unboxed or unreadable cgroup contributes none of these fields, so a missing
+  measurement can't read as a comfortable one.
+
 ## [0.20.0] - 2026-12-16
 
 ### Changed

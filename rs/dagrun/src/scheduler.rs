@@ -442,6 +442,54 @@ fn cpu_journal_fields(cpu_stats: Option<&BTreeMap<String, i64>>) -> Vec<(&'stati
     .collect()
 }
 
+/// cgroup memory event counters kept by the profile row and the journal alike, in kernel
+/// order, each beside the record key both use. One list feeds both records, so their names
+/// and order can't drift apart.
+const MEMORY_EVENT_COUNTERS: [(&str, &str); 6] = [
+    ("low", "memory_events_low"),
+    ("high", "memory_events_high"),
+    ("max", "memory_events_max"),
+    ("oom", "memory_events_oom"),
+    ("oom_kill", "memory_events_oom_kill"),
+    ("oom_group_kill", "memory_events_oom_group_kill"),
+];
+
+/// The applied memory cap and the memory event counters, for the durable step journal.
+///
+/// `memory_peak_bytes` on its own does not say what it measured: a peak at the ceiling is a
+/// censored observation, and only the cap beside it, with the kernel's counters there, tells
+/// a comfortable fit from reclaim at the cap or an OOM. The profile row has carried both for
+/// a while, but a hard kill destroys the profile flush, so the journal needs its own copy of
+/// the same reading, under the same names the profile uses.
+///
+/// `memory_max_bytes` is the readback from cgroupfs, never the hint or the requested cap: the
+/// tightest `memory.max` the runner can see in force over the step, as a decimal byte count
+/// or the literal `"max"` when no visible level bounds it. When that readback is unavailable
+/// the field stays absent, because substituting what was asked for would record a ceiling the
+/// kernel may never have accepted as though it had. The counters are the step's owned view
+/// (`memory.events`, or `.local` for a delegated step), so reclaim forced by an ancestor's
+/// limit is not in them. A counter the kernel published keeps its value, zero included, while
+/// one it did not publish stays absent; an unreadable file contributes nothing at all.
+fn memory_journal_fields(
+    applied_memory_max: Option<&str>,
+    events: Option<&BTreeMap<String, i64>>,
+) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    if let Some(cap) = applied_memory_max {
+        fields.push(("memory_max_bytes", cap.to_string()));
+    }
+    if let Some(events) = events {
+        fields.extend(
+            MEMORY_EVENT_COUNTERS
+                .into_iter()
+                .filter_map(|(source, key)| {
+                    events.get(source).map(|value| (key, value.to_string()))
+                }),
+        );
+    }
+    fields
+}
+
 /// Journal fields for one loadavg sample: `load1_<suffix>` / `load5_<suffix>`.
 ///
 /// A present sample is rendered with two decimals (the kernel's own
@@ -5018,9 +5066,9 @@ fn run_step(ctx: StepCtx) {
     // memory.events counters, which need no subtraction to be per-step deltas (the child cgroup
     // lives exactly as long as the step). Left blank wholesale when the file could not be read, so
     // "the step had no such event" and "we never looked" stay distinct.
-    for counter in ["low", "high", "max", "oom", "oom_kill", "oom_group_kill"] {
+    for (counter, key) in MEMORY_EVENT_COUNTERS {
         row.insert(
-            format!("memory_events_{counter}"),
+            key.into(),
             memory_events.as_ref().map_or_else(String::new, |events| {
                 events.get(counter).copied().unwrap_or(0).to_string()
             }),
@@ -5405,6 +5453,14 @@ fn run_step(ctx: StepCtx) {
         if let Some(peak) = peak {
             fields.push(("memory_peak_bytes", JournalValue::Text(peak.to_string())));
         }
+        // The ceiling that peak was measured under and the kernel's counters there, from
+        // the same readings the profile row above used. Absent when unmeasured; the
+        // requested cap never stands in for a readback that didn't happen.
+        fields.extend(
+            memory_journal_fields(applied_memory_max.as_deref(), memory_events.as_ref())
+                .into_iter()
+                .map(|(key, value)| (key, JournalValue::Text(value))),
+        );
         // WHY this step ended as it did. Without it the record says a step was not ok, or was
         // cancelled, and never what happened -- so a cancelled step could be COUNTED and never
         // NAMED, and an unknown nobody can name is an unknown nobody can drive down. Empty on a
@@ -11135,25 +11191,27 @@ int main(void) {
         assert!(journal.contains(r#""load1_end":null"#), "{journal}");
         assert!(journal.contains(r#""load1_min":null"#), "{journal}");
         assert!(journal.contains(r#""load1_hist":null"#), "{journal}");
-        // Unboxed there is no kernel peak to journal, and absent is the honest record.
+        // Unboxed there is no kernel peak to journal, and absent is the honest record. The
+        // cap and its counters go the same way: an invented ceiling or six zero counters
+        // would claim a containment this run never had.
         assert!(!journal.contains("memory_peak_bytes"), "{journal}");
+        assert!(!journal.contains("memory_max_bytes"), "{journal}");
+        assert!(!journal.contains("memory_events_"), "{journal}");
     }
 
-    #[test]
-    fn step_journal_records_the_measured_memory_peak() {
-        let dir = std::env::temp_dir().join(format!("dagrun-peak-journal-{}", std::process::id()));
+    /// One planted step run's verdict and its `step_end` record.
+    fn planted_journal_end(name: &str, node: Step, planted: &[PlantedStep<'_>]) -> (bool, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "dagrun-memory-journal-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = DagConfig {
-            steps: vec![step("g", "quick", "true", &[], 0.0, &[])],
+            steps: vec![node],
             ..Default::default()
         };
-        let manager = Arc::new(PlantedCgroups::new(&[(
-            "g.quick",
-            1_234_567_890,
-            "max",
-            &[],
-        )]));
+        let manager = Arc::new(PlantedCgroups::new(planted));
         let mut runner = Runner::new(
             &cfg,
             1,
@@ -11170,14 +11228,160 @@ int main(void) {
         let logs = dir.join("logs");
         runner.evidence = Some(Arc::new(RunEvidence::open(Some(logs.clone())).unwrap()));
         let (ok, _wall) = runner.run();
-        assert!(ok);
         let journal = std::fs::read_to_string(logs.join("journal.jsonl")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let end = journal
             .lines()
             .find(|line| line.contains(r#""event":"step_end""#))
-            .expect("step_end record");
+            .expect("step_end record")
+            .to_string();
+        (ok, end)
+    }
+
+    #[test]
+    fn step_journal_records_the_measured_memory_peak() {
+        let (ok, end) = planted_journal_end(
+            "peak",
+            step("g", "quick", "true", &[], 0.0, &[]),
+            &[("g.quick", 1_234_567_890, "max", &[("max", 0)])],
+        );
+        assert!(ok, "{end}");
         assert!(end.contains(r#""memory_peak_bytes":"1234567890""#), "{end}");
+        // "max" rules censoring out for every level the runner can see, while an absent
+        // field can't rule anything out. The two runs must not read the same, and a counter
+        // this kernel didn't publish stays out beside the one it did.
+        assert!(end.contains(r#""memory_max_bytes":"max""#), "{end}");
+        assert!(end.contains(r#""memory_events_max":"0""#), "{end}");
+        assert!(!end.contains("memory_events_oom_kill"), "{end}");
+    }
+
+    #[test]
+    fn a_capped_step_journals_the_readback_ceiling_and_every_counter() {
+        // The hint asks for 4 GiB and the outer scope held the step to 2 GiB. Recording the
+        // request would make a censored peak look roomy, so the readback is what's pinned.
+        let mut node = step("g", "quick", "true", &[], 0.0, &[]);
+        node.hint.hard_mem_max_bytes = Some(4 * 1024 * 1024 * 1024);
+        let (ok, end) = planted_journal_end(
+            "capped",
+            node,
+            &[(
+                "g.quick",
+                1_234_567_890,
+                "2147483648",
+                &[
+                    ("low", 2),
+                    ("high", 0),
+                    ("max", 0),
+                    ("oom", 0),
+                    ("oom_kill", 0),
+                    ("oom_group_kill", 0),
+                ],
+            )],
+        );
+        assert!(ok, "{end}");
+        assert!(end.contains(r#""memory_max_bytes":"2147483648""#), "{end}");
+        // Every counter the kernel published, zeros included: a measured zero is evidence,
+        // and it has to stay distinguishable from the absent fields an unmeasured run leaves.
+        for field in [
+            r#""memory_events_low":"2""#,
+            r#""memory_events_high":"0""#,
+            r#""memory_events_max":"0""#,
+            r#""memory_events_oom":"0""#,
+            r#""memory_events_oom_kill":"0""#,
+            r#""memory_events_oom_group_kill":"0""#,
+        ] {
+            assert!(end.contains(field), "missing {field}: {end}");
+        }
+        assert_eq!(end.matches("memory_events_").count(), 6, "{end}");
+    }
+
+    #[test]
+    fn an_oom_killed_step_journals_the_cap_and_the_counters_that_killed_it() {
+        // The command itself exits cleanly, the way a surviving shell does when the kernel
+        // kills its child, so the counters are the only thing that can explain the failure.
+        let cap = 2 * 1024 * 1024 * 1024;
+        let (ok, end) = planted_journal_end(
+            "oom",
+            step("g", "quick", "true", &[], 0.0, &[]),
+            &[(
+                "g.quick",
+                cap,
+                "2147483648",
+                &[
+                    ("low", 0),
+                    ("high", 1),
+                    ("max", 3),
+                    ("oom", 2),
+                    ("oom_kill", 2),
+                    ("oom_group_kill", 1),
+                ],
+            )],
+        );
+        assert!(!ok, "{end}");
+        assert!(end.contains(r#""ok":false"#), "{end}");
+        assert!(end.contains("OOM"), "{end}");
+        for field in [
+            r#""memory_peak_bytes":"2147483648""#,
+            r#""memory_max_bytes":"2147483648""#,
+            r#""memory_events_max":"3""#,
+            r#""memory_events_oom":"2""#,
+            r#""memory_events_oom_kill":"2""#,
+            r#""memory_events_oom_group_kill":"1""#,
+        ] {
+            assert!(end.contains(field), "missing {field}: {end}");
+        }
+    }
+
+    #[test]
+    fn a_boxed_step_whose_memory_files_were_unreadable_journals_none_of_it() {
+        // The manager is enabled but has nothing for this step, which is what an unreadable
+        // cgroup reads as. That's unknown, not unbounded and not zero events.
+        let (ok, end) =
+            planted_journal_end("unreadable", step("g", "quick", "true", &[], 0.0, &[]), &[]);
+        assert!(ok, "{end}");
+        assert!(!end.contains("memory_peak_bytes"), "{end}");
+        assert!(!end.contains("memory_max_bytes"), "{end}");
+        assert!(!end.contains("memory_events_"), "{end}");
+    }
+
+    #[test]
+    fn memory_journal_fields_keep_measured_zeros_and_drop_the_unmeasured() {
+        assert!(memory_journal_fields(None, None).is_empty());
+        // A file with nothing parseable in it contributes no counters; it doesn't become six
+        // measured zeros.
+        assert_eq!(
+            memory_journal_fields(Some("max"), Some(&BTreeMap::new())),
+            vec![("memory_max_bytes", "max".to_string())]
+        );
+        let full = BTreeMap::from([
+            ("low".to_string(), 2i64),
+            ("high".to_string(), 0),
+            ("max".to_string(), 17),
+            ("oom".to_string(), 0),
+            ("oom_kill".to_string(), 0),
+            ("oom_group_kill".to_string(), 0),
+            // A counter the journal doesn't keep: it contributes nothing.
+            ("sock_throttled".to_string(), 3),
+        ]);
+        assert_eq!(
+            memory_journal_fields(Some("2147483648"), Some(&full)),
+            vec![
+                ("memory_max_bytes", "2147483648".to_string()),
+                ("memory_events_low", "2".to_string()),
+                ("memory_events_high", "0".to_string()),
+                ("memory_events_max", "17".to_string()),
+                ("memory_events_oom", "0".to_string()),
+                ("memory_events_oom_kill", "0".to_string()),
+                ("memory_events_oom_group_kill", "0".to_string()),
+            ]
+        );
+        // A kernel too old to publish some counters contributes only the ones it did, and a
+        // cap that couldn't be read doesn't block the counters that could.
+        let partial = BTreeMap::from([("max".to_string(), 7i64)]);
+        assert_eq!(
+            memory_journal_fields(None, Some(&partial)),
+            vec![("memory_events_max", "7".to_string())]
+        );
     }
 
     /// The terminal step record must carry what the step actually consumed.
