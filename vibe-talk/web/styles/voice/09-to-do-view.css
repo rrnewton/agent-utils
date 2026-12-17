@@ -790,9 +790,9 @@ li[data-labels-below] > .meta > .label-chips {
    the other, and a newer notice draws again. */
 #channel-freshness-dismiss {
   flex: 0 0 auto;
-  width: 1.6rem;
-  height: 1.6rem;
-  margin-left: var(--float-gap);
+  width: 1.3rem;
+  height: 1.3rem;
+  margin-left: -1.7rem;
   padding: 0;
   border: 1px solid var(--edge);
   border-radius: 999px;
@@ -2330,3 +2330,11 @@ li[data-labels-below] > .meta > .label-chips {
   height: 0.9rem;
 }
 
+
+/* `#3235`: the dismiss control shares the line, so the pill's cap leaves
+   its room; at 360px the pair otherwise ran off the list's left edge. */
+#channel-freshness-anchor:has(> #channel-freshness-dismiss:not([hidden])) > #channel-freshness {
+  padding-right: 1.7rem;
+  font-size: 0.69rem;
+}
+#channel-freshness-anchor:has(> #channel-freshness-dismiss:not([hidden]))::before { flex-basis: 0; }

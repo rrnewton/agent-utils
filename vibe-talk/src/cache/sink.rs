@@ -4017,6 +4017,13 @@ impl Sink {
         } else {
             shadow::query(ask, shape, recent_via_flat)?.scope()?.clone()
         };
+        // `#3235`: the cursor carries a timestamp, while the cache orders
+        // by the id's own instant where that reads. Where they disagree,
+        // every held row looked older than the page and an unproven step
+        // handed back the same page for ever, so ask in the cache's order.
+        let at_ms = crate::model::MessageId(id.to_owned())
+            .created_at_ms()
+            .unwrap_or(at_ms);
         // One more than the step: the row that says whether the file holds more below it.
         let query = shadow::Query::Below {
             scope: scope.clone(),

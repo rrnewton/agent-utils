@@ -951,7 +951,15 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(names.run(fetcher));
     }
     let live_limit = config.chat.default_fetch_limit;
-    let refresh_seconds = config.ingest.refresh_seconds;
+    // `#3235`: a fake server has no quota to protect, and hourly
+    // reconciliation left browser walks waiting for a copy that would
+    // never fill. Test servers refresh at once; real ones keep the
+    // configured cadence.
+    let refresh_seconds = if args.fake_discord {
+        1
+    } else {
+        config.ingest.refresh_seconds
+    };
     // remote-ops-audit W5: at most one thread-naming read per channel per this many seconds.
     let thread_names = Arc::new(vibe_talk::summarize::threads::ThreadNames::with_interval(
         std::time::Duration::from_secs(config.summaries.thread_naming_interval_seconds),

@@ -80,7 +80,7 @@ a finger:
   the search empties the list, which says "Searched 10 messages in this browser: every top-level message
   back to …", and the step back says "Search before <day>, <time>" -> pressed, the reads held: it says
   "Fetching older messages… · Stop" -> let go: the control names an earlier time of the same day, the note
-  under it "None of the 50 older messages fetched from Slack, back to …, match.", the sentence "Searched 60
+  under it "None of the 50 older messages from vibe-talk, back to …, match.", the sentence "Searched 60
   messages …" -> pressed again: an earlier time again, and 110 searched. Before, both presses left "Search
   before <day>" and said nothing.
 
@@ -1380,7 +1380,7 @@ def replies_walk(desk: Desk, api: RepliesApi, touch: bool) -> None:
                f"a found card does not say where: {hints}")
     desk.check(api.older_all_reads() == 3, f"the walk read {api.older_all_reads()} of All's older pages, not 3")
     said_text = str(found["said"])
-    desk.check(said_text.startswith("Found 3 threads in 30 older messages fetched from Discord, back to "),
+    desk.check(said_text.startswith("Found 3 threads in 30 older messages from vibe-talk, back to "),
                f"the note says {said_text!r}")
     note, first = found["note"], found["first"]
     desk.check(edge(note, "top") >= edge(found["chip"], "bottom") - 0.5 and edge(note, "bottom") <= edge(first, "top") + 0.5,
@@ -1486,7 +1486,7 @@ def replies_place(desk: Desk) -> None:
     wanted = sorted(roots + [f"spaces/A/threads/r{t}" for t in (11, 12, 13)])
     desk.check(shown == wanted, f"the cards' walk showed {shown}, not {wanted}")
     said_text = str(found["said"])
-    desk.check(said_text.startswith("Found 3 threads in 40 older messages fetched from Discord, back to "),
+    desk.check(said_text.startswith("Found 3 threads in 40 older messages from vibe-talk, back to "),
                f"the note says {said_text!r}")
     after = page.evaluate(script)
     moved = float(after["top"]) - float(before["top"])
@@ -1660,7 +1660,7 @@ def advance_walk(desk: Desk, api: AdvanceApi, touch: bool) -> None:
         labels.append(label)
         said_text = str(found["said"])
         back = label.removeprefix("Search before ")
-        desk.check(said_text == f"None of the 50 older messages fetched from Slack, back to {back}, match.",
+        desk.check(said_text == f"None of the 50 older messages from vibe-talk, back to {back}, match.",
                    f"press {press}: the note says {said_text!r}")
         sentence = str(found["sentence"])
         desk.check(sentence.startswith(f"Searched {10 + 50 * press} messages in this browser: every top-level message "

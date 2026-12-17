@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.3 — 2026-12-17
+
+An older step asks the cache in its own order. The cursor carries a timestamp while the cache orders by the id's instant, and where they disagree an unproven step handed back the same page for ever, so citations and reply views never landed. The freshness pill also keeps its dismiss control inside itself, and fake servers refresh at once because they have no quota to protect (#3235).
+
 ## 0.11.2 — 2026-12-17
 
 A failed background refresh retries on its own short schedule again. The back-off scaled with the new hourly cadence, so one failure silenced a view for two hours here and eight on a deployment cranked to four; only a success earns the long quiet (#3235).

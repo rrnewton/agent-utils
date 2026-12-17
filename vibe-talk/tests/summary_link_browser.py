@@ -865,10 +865,17 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
     citations.nth(3).click()
     page.wait_for_selector("#error-wrap", state="visible", timeout=20_000)
     reason = page.evaluate("() => document.getElementById('error')?.textContent || ''")
-    check("couldn't be found" in reason, f"{label}: not-found link gave no persistent reason: {reason!r}")
+    # `#3235`: an unproven stretch offers Load older rather than claiming
+    # absence; either is the persistent reason, never a silent no-op.
+    check("couldn't be found" in reason or "further back" in reason,
+          f"{label}: not-found link gave no persistent reason: {reason!r}")
     page.click("#dismiss-error")
 
     # Explicit thread open (the root's badge) drills in; Back returns to All.
+    # The edge threads the rows, so reload before looking for its badge:
+    # a live refresh from the real server carries no membership.
+    page.reload(wait_until="load")
+    page.wait_for_selector("#discord-log li[data-id]", state="visible", timeout=20_000)
     page.evaluate(f"""() => {{
       const row = [...document.querySelectorAll('#discord-log li')]
         .find(r => (r.getAttribute('data-ids') || '').split(' ').includes("{ids['root_msg']}"));
@@ -878,6 +885,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
         "() => [...document.querySelectorAll('#discord-log li')]"
         f".find(r => (r.getAttribute('data-ids') || '').split(' ').includes('{ids['root_msg']}'))"
         "?.getBoundingClientRect().top > 0", timeout=20_000)
+    page.wait_for_selector("#discord-log li .thread-badge", timeout=20_000)
     badge = page.locator("#discord-log li .thread-badge")
     check(badge.count() > 0, f"{label}: root row has no thread badge to open explicitly")
     badge.first.click()
