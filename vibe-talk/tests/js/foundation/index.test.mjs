@@ -17,7 +17,8 @@ test("`#2859 vibe-talk-composer-at-autocomplete`: the @ token at the caret, and 
     ["@", 1, ""],
     ["hi @ada", 7, "ada"],
     ["hi @ada lov", 11, "ada lov"],
-    ["(@ada", 5, "ada"],
+    ["(@ada", 5, null],
+    ["!@kvm-score2", 12, null],
     ["@ada\n@bo", 8, "bo"],
     ["mail a@b", 8, null],
     ["!@ada", 5, null],
@@ -56,6 +57,12 @@ test("`#2859 vibe-talk-composer-at-autocomplete`: a pick converts once, in order
     { text: "<@U1> <@U2>", converted: 2 }, "same-name picks went out of order");
   assert.deepStrictEqual(convertMentions("@Adam", [{ id: "U1", name: "Ada" }]),
     { text: "@Adam", converted: 0 }, "a longer word converted by its prefix");
+  assert.deepStrictEqual(convertMentions("!@kvm-score2 -- hi", [{ id: "U9", name: "kvm" }]),
+    { text: "!@kvm-score2 -- hi", converted: 0 }, "a binding word was mangled");
+  assert.deepStrictEqual(convertMentions("hi @kvm-score2", [{ id: "U9", name: "kvm" }]),
+    { text: "hi @kvm-score2", converted: 0 }, "a hyphen continued a person");
+  assert.deepStrictEqual(convertMentions("hi @Ada, yes", [{ id: "U1", name: "Ada" }]),
+    { text: "hi <@U1>, yes", converted: 1 });
   assert.deepStrictEqual(convertMentions("thanks @Ada.", [{ id: "U1", name: "Ada" }]),
     { text: "thanks <@U1>.", converted: 1 });
   assert.deepStrictEqual(convertMentions("@Ada Lovelace", [{ id: "U9", name: "Ada" }, ada]),

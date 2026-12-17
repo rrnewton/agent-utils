@@ -62,7 +62,10 @@ const NAME_CONTINUES = /[\p{L}\p{N}_-]/u;
 
 /** Whether `ch` directly before an `@` makes it part of a word, an address, a run, or a binding word. */
 function joinsPrevious(ch: string | undefined): boolean {
-  return ch !== undefined && (LETTER.test(ch) || /[0-9_.@!]/u.test(ch));
+  // `#3320`: only the start of the text or whitespace may precede a mention.
+  // Anything else - a letter, punctuation, the `!` of a binding word - means
+  // the @ belongs to what stands before it, as in `!@kvm-score2`.
+  return ch !== undefined && !/\s/u.test(ch);
 }
 
 /** The line of `text` the caret at `caret` stands in, as [start, end) offsets. */
@@ -265,7 +268,9 @@ export function convertMentions(text: string, picks: readonly MentionPick[]): Me
           const name = names.find((one) => {
             if (!rest.startsWith(one)) return false;
             const after = rest[one.length];
-            return after === undefined || !NAME_CONTINUES.test(after);
+            // `#3320`: a name ends at whitespace, a comma, a period or the end.
+            // A hyphen continues a word, so `@kvm-score2` is never a person.
+            return after === undefined || /[\s,.]/u.test(after);
           });
           const queue = name === undefined ? undefined : byName.get(name);
           if (name !== undefined && queue !== undefined && queue.length > 0) {

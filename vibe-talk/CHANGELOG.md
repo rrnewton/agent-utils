@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.10 — 2026-12-17
+
+A binding word stays unmolested. The composer had expanded `@kvm` inside `!@kvm-score2` into a person link; a mention now needs whitespace before it and whitespace, a comma, a period or the end after the name (#3320).
+
 ## 0.11.9 — 2026-12-17
 
 Discuss Send answers the press itself: it says Sending, the question stands in Latest, and a second press can't double-send while the model thinks. Follow-up entries pack from the top like normal text, with no blank before Latest (#3319).
