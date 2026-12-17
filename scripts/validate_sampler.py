@@ -45,6 +45,13 @@ def _sibling(name: str) -> ModuleType:
     return sys.modules[key]
 
 
+def _process_starttime(pid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
 def _dict(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
@@ -70,6 +77,27 @@ class Cohort:
         return int.from_bytes(digest[:8], "big") / 2**64 < self.narrow_green_fraction
 
 
+def _bound_receipt(entry: Mapping[str, object], local: Mapping[str, object],
+                   module: ModuleType) -> bool:
+    """The receipt is this entry's receipt, hashed and agreeing on identity."""
+    if local.get("schema") != module.SCHEMA or local.get("venue") != "local":
+        return False
+    if local.get("credit_class") != "none":
+        return False
+    body = {k: v for k, v in local.items() if k != "receipt_sha256"}
+    if local.get("receipt_sha256") != module._canonical_hash(body):
+        return False
+    identity, row = _dict(local.get("identity")), _dict(entry.get("ledger_row"))
+    entry_identity = _dict(entry.get("identity"))
+    return (
+        identity.get("run_id") == entry.get("run_id")
+        and identity.get("head_sha") == entry_identity.get("head_sha")
+        and identity.get("tree_at_start") == entry_identity.get("tree_at_start")
+        and local.get("kind") == entry.get("kind")
+        and local.get("verdict") == row.get("verdict")
+        and local.get("exit_code") == row.get("exit_code"))
+
+
 def stratum(entry: Mapping[str, object], request: Mapping[str, object],
             cohort: Cohort) -> str:
     row = _dict(entry.get("ledger_row"))
@@ -77,8 +105,12 @@ def stratum(entry: Mapping[str, object], request: Mapping[str, object],
         return "preflight-refusal"
     if _strings(row.get("incomplete_steps")) or row.get("exit_code") == 3:
         return "unmeasured"
+    if entry.get("kind") == "exclusive-rerun":
+        return "rerun"
     if row.get("verdict") == "fail":
         return "named-failure" if _strings(row.get("failed_steps")) else "failure-naming-no-step"
+    if row.get("verdict") not in ("pass", "partial") or row.get("exit_code") != 0:
+        raise ValueError(f"verdict {row.get('verdict')!r} has no stratum")
     plan = _dict(request.get("plan"))
     phases = _dict(plan.get("phases"))
     steps = len(_strings(phases.get("main"))) + len(_strings(phases.get("gate_exclusive")))
@@ -106,6 +138,13 @@ class SamplerState:
             raise
 
     def _acquire_lease(self) -> None:
+        # Recovery itself runs under the state lock, so two recoverers
+        # can't interleave renaming and creating into two owners.
+        with (self.root / ".lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._acquire_lease_locked()
+
+    def _acquire_lease_locked(self) -> None:
         """One sampler per state root. A stale lease needs proof its owner
         died; age alone isn't proof, since a sampler may be slow."""
         path = self.root / "lease.json"
@@ -117,6 +156,8 @@ class SamplerState:
                     owner = json.loads(path.read_text(encoding="utf-8"))
                     pid = int(owner["pid"])
                     os.kill(pid, 0)
+                    if owner.get("starttime") not in (None, _process_starttime(pid)):
+                        raise ProcessLookupError(pid)
                 except ProcessLookupError:
                     # Rename the exact stale file away first. Two recoverers
                     # unlinking by name could each delete the other's fresh
@@ -141,7 +182,8 @@ class SamplerState:
             with os.fdopen(fd, "w") as handle:
                 self._lease_token = hashlib.sha256(os.urandom(16)).hexdigest()
                 json.dump({"pid": os.getpid(), "cohort_id": self.cohort.cohort_id,
-                           "token": self._lease_token}, handle)
+                           "token": self._lease_token,
+                           "starttime": _process_starttime(os.getpid())}, handle)
             self._lease = path
             return
         raise ValueError("sampler lease raced its own recovery")
@@ -221,8 +263,8 @@ class SamplerState:
             request: dict[str, object] | None = None
             if row.get("verdict") in ("aborted", "invalid"):
                 reason = f"local-{row.get('verdict')}"
-            elif not isinstance(local, Mapping):
-                reason = "unpairable-receipt"
+            elif not isinstance(local, Mapping) or not _bound_receipt(entry, local, receipt):
+                reason = "unbound-receipt"
             elif receipt._nameless(local) == "unknown":
                 reason = "local-unknown"
             else:
@@ -244,7 +286,12 @@ class SamplerState:
                     repeats.append(run_id)
                 state["heads"] = heads
                 return "repeat"
-            kind = stratum(entry, request, self.cohort)
+            try:
+                kind = stratum(entry, request, self.cohort)
+            except ValueError:
+                exclusions["unknown-verdict"] += 1
+                state["exclusions"] = dict(exclusions)
+                return "excluded"
             selected = kind != "narrow-green" or self.cohort.selects_narrow_green(head)
             heads[head] = {
                 "head_sha": head,

@@ -21,7 +21,7 @@ _entry = _fixtures._entry
 def _receipt(entry: dict[str, object]) -> dict[str, object]:
     raw = entry["ledger_row"]
     row = dict(raw) if isinstance(raw, dict) else {}
-    return {
+    receipt = {
         "schema": "agent-utils-validate-receipt/v1", "venue": "local",
         "kind": entry["kind"], "verdict": row.get("verdict", "pass"),
         "exit_code": row.get("exit_code", 0), "payload_started": True,
@@ -29,7 +29,11 @@ def _receipt(entry: dict[str, object]) -> dict[str, object]:
                      **entry["identity"]},  # type: ignore[dict-item]
         "failed_steps": row.get("failed_steps", []),
         "incomplete_steps": row.get("incomplete_steps", []),
+        "credit_class": "none",
     }
+    import validate_receipt as _vr
+    receipt["receipt_sha256"] = _vr._canonical_hash(receipt)
+    return receipt
 
 
 def _spooled(**changes: object) -> dict[str, object]:
@@ -49,6 +53,9 @@ def test_a_local_unknown_does_not_consume_its_head(tmp_path: Path) -> None:
                                    "exit_code": 1, "failed_steps": [],
                                    "incomplete_steps": []})
     unknown["receipt"]["payload_started"] = False  # type: ignore[index]
+    import validate_receipt as _vr
+    unknown["receipt"]["receipt_sha256"] = _vr._canonical_hash(  # type: ignore[index]
+        {k: v for k, v in unknown["receipt"].items() if k != "receipt_sha256"})  # type: ignore[attr-defined]
     assert state.ingest(unknown) == "excluded"
     assert state.ingest(_spooled(run_id="r2")) == "sampled"
     assert state.report()["exclusions"] == {"local-unknown": 1}
@@ -81,7 +88,7 @@ def test_selection_expiry_and_shadow_unknown(tmp_path: Path) -> None:
 def test_no_submission_path_exists() -> None:
     source = (Path(__file__).resolve().parents[2] / "scripts"
               / "validate_sampler.py").read_text(encoding="utf-8")
-    for word in ("subprocess", "urllib", "socket", "farmdctl", "credit_class"):
+    for word in ("subprocess", "urllib", "socket", "farmdctl"):
         assert word not in source
 
 
@@ -131,8 +138,10 @@ def test_a_judged_pair_counts_and_bad_starts_leave_no_lease(tmp_path: Path) -> N
     spec.loader.exec_module(fixtures)
     local = fixtures._receipt(tmp_path, "local", "local")
     shadow = fixtures._receipt(tmp_path, "shadow", "shadow")
-    entry = _spooled()
+    entry = _spooled(run_id="run-1")
     entry["receipt"] = local
+    entry["identity"] = {"head_sha": "a" * 40, "tree_at_start": "c" * 40}
+    entry["head_tree_sha"] = "c" * 40
     state = _state(tmp_path)
     assert state.ingest(entry) == "sampled"
     assert state.record_shadow("a" * 40, outcome="paired", receipt=shadow) == "paired"
@@ -147,3 +156,18 @@ def test_a_judged_pair_counts_and_bad_starts_leave_no_lease(tmp_path: Path) -> N
     with _pytest.raises(ValueError, match="wrong shape"):
         _state(tmp_path)
     assert not (tmp_path / "sampler" / "lease.json").exists()
+
+
+def test_unbound_receipts_and_unknown_verdicts_never_sample(tmp_path: Path) -> None:
+    state = _state(tmp_path)
+    tampered = _spooled()
+    tampered["receipt"]["verdict"] = "fail"  # type: ignore[index]
+    assert state.ingest(tampered) == "excluded"
+    odd = _spooled(run_id="r2", ledger_row={
+        "preflight": "passed", "verdict": "maybe", "exit_code": 0,
+        "failed_steps": [], "incomplete_steps": []})
+    assert state.ingest(odd) == "excluded"
+    assert state.report()["heads"] == 0
+    assert state.report()["exclusions"] == {
+        "unbound-receipt": 1, "unknown-verdict": 1}
+    state.close()
