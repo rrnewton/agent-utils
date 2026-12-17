@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.33.2] - 2026-12-16
+
+### Fixed
+
+- The transfer tests name the proof directory and report shape the
+  flip actually writes (#3144), which is what compile, clippy, and
+  the focused suite were owed.
+
 ## [0.33.1] - 2026-12-16
 
 ### Fixed

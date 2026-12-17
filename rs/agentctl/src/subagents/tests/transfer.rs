@@ -1140,12 +1140,7 @@ fn assert_transferred(fixture: &Fixture, token: &str) {
     let archive = fs::read_dir(fixture.root.join("registry/.transfer-proof"))
         .unwrap()
         .flatten()
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .contains("worker-transfer-")
-        })
+        .next()
         .expect("source archive proof");
     assert!(archive.path().join("transfer.json").exists());
     assert!(
@@ -1227,15 +1222,31 @@ fn transfer_crash_at_each_step_reruns_to_one_end_state() {
         // progress, and an inflight item, not an unmanaged worker.
         put_destination(&fixture, "lieutenant");
         let progress = fixture.root.join("registry/.progress");
-        DirBuilder::new().mode(0o700).recursive(true).create(&progress).unwrap();
-        agent::atomic_json(&progress.join("worker.json"), &json!({
-            "schema": "agentctl-progress/v1", "file": fixture.root.join("s.md"),
-            "hours": 1.0, "declared_at": 1.0,
-        })).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&progress)
+            .unwrap();
+        agent::atomic_json(
+            &progress.join("worker.json"),
+            &json!({
+                "schema": "agentctl-progress/v1", "file": fixture.root.join("s.md"),
+                "hours": 1.0, "declared_at": 1.0,
+            }),
+        )
+        .unwrap();
         let queue = fixture.root.join("registry/agents/worker/queue");
         agent::enqueue(&queue, "in flight", Some("flight-one")).unwrap();
-        DirBuilder::new().mode(0o700).recursive(true).create(queue.join("inflight")).unwrap();
-        fs::rename(queue.join("inbox/flight-one.json"), queue.join("inflight/flight-one.json")).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(queue.join("inflight"))
+            .unwrap();
+        fs::rename(
+            queue.join("inbox/flight-one.json"),
+            queue.join("inflight/flight-one.json"),
+        )
+        .unwrap();
         let token = fixture.manager().load("worker").unwrap().token;
         super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some(step));
         let mut options = real_options(&fixture);
@@ -1246,13 +1257,24 @@ fn transfer_crash_at_each_step_reruns_to_one_end_state() {
         assert!(crashed.is_err(), "{step} must crash");
         // While the journal stands, neither side drains or sends.
         let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
-        assert!(fixture.manager().load("worker").is_err(), "{step}: source quiesced");
+        assert!(
+            fixture.manager().load("worker").is_err(),
+            "{step}: source quiesced"
+        );
         if step != "between-journals" {
-            assert!(other.load("worker").is_err(), "{step}: destination quiesced");
+            assert!(
+                other.load("worker").is_err(),
+                "{step}: destination quiesced"
+            );
         }
         // Quiesce through the real seams, not load alone.
-        assert!(fixture.manager().revive("worker", true, None, Duration::from_secs(1)).is_err());
-        fixture.manager().transfer_registration("worker", &options)
+        assert!(fixture
+            .manager()
+            .revive("worker", true, None, Duration::from_secs(1))
+            .is_err());
+        fixture
+            .manager()
+            .transfer_registration("worker", &options)
             .unwrap_or_else(|error| panic!("{step} rerun: {error}"));
         assert_transferred(&fixture, &token);
     }
@@ -1284,7 +1306,7 @@ fn transfer_coordinator_flip_designates_the_incoming_agent() {
         .manager()
         .transfer_registration("worker", &options)
         .unwrap();
-    assert_eq!(result["as_coordinator"], true, "{result}");
+    assert_eq!(result["placement"]["as_coordinator"], true, "{result}");
     assert_transferred(&fixture, &token);
     let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
     assert_eq!(

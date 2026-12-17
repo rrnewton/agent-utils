@@ -11189,9 +11189,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // a second drainable record for one pane.
         if let Some(journal) = transfer::transfer_journals(&self.registry)?
             .into_iter()
-            .find(|journal| {
-                journal.pane_id == pane_id && Some(journal.agent.as_str()) != exclude
-            })
+            .find(|journal| journal.pane_id == pane_id && Some(journal.agent.as_str()) != exclude)
         {
             return Ok(Some(journal.agent));
         }

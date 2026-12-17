@@ -1533,7 +1533,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         serde_json::to_value(edge).map_err(|error| fail(error.to_string()))?;
                 }
                 None => {
-                    document.as_object_mut().map(|object| object.remove("managed_by"));
+                    document
+                        .as_object_mut()
+                        .map(|object| object.remove("managed_by"));
                 }
             }
             digest(
@@ -1656,7 +1658,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let read_back: TransferJournal = serde_json::from_value(document.clone())
             .map_err(|error| fail(format!("transfer journal doesn't decode: {error}")))?;
         if read_back != journal {
-            return Err(fail("transfer journal doesn't round-trip through its schema"));
+            return Err(fail(
+                "transfer journal doesn't round-trip through its schema",
+            ));
         }
         self.closing_recheck(&journal, other)?;
         let mut plan = report;
@@ -1878,7 +1882,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // 2. Stage outside the active namespace, from the source while
         // it stands. The staged record differs only in its manager edge.
         if fs::symlink_metadata(&active).is_err() {
-            for entry in journal.manifest.iter().filter(|entry| entry.path != "agent.json") {
+            for entry in journal
+                .manifest
+                .iter()
+                .filter(|entry| entry.path != "agent.json")
+            {
                 copy_manifested(
                     &source_agent.join(&entry.path),
                     &staged_agent.join(&entry.path),
@@ -1889,8 +1897,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // The record exactly once, with its edge: a rerun whose
             // staged bytes already hash to the journal keeps them.
             let record_path = staged_agent.join("agent.json");
-            if fs::read(&record_path).map_or(true, |bytes| digest(&bytes) != journal.staged_record_sha256) {
-                let source_entry = journal.manifest.iter().find(|e| e.path == "agent.json").expect("validated");
+            if fs::read(&record_path)
+                .map_or(true, |bytes| digest(&bytes) != journal.staged_record_sha256)
+            {
+                let source_entry = journal
+                    .manifest
+                    .iter()
+                    .find(|e| e.path == "agent.json")
+                    .expect("validated");
                 copy_manifested(&source_agent.join("agent.json"), &record_path, source_entry)?;
             }
             let record_path = staged_agent.join("agent.json");
@@ -1929,7 +1943,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if digest(&fs::read(proof_root.join("agent.json")).unwrap_or_default())
             != journal.staged_record_sha256
         {
-            return Err(fail("transfer proof failed: the staged record isn't the planned bytes"));
+            return Err(fail(
+                "transfer proof failed: the staged record isn't the planned bytes",
+            ));
         }
         {
             let (fresh, _) = agent_manifest(&proof_root)?;
@@ -1938,7 +1954,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .iter()
                 .map(|entry| {
                     if entry.path == "agent.json" {
-                        ManifestEntry { sha256: journal.staged_record_sha256.clone(), ..entry.clone() }
+                        ManifestEntry {
+                            sha256: journal.staged_record_sha256.clone(),
+                            ..entry.clone()
+                        }
                     } else {
                         entry.clone()
                     }
@@ -1946,10 +1965,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .collect();
             // Bytes lengths of the record may differ with the edge.
             let shape = |entries: &[ManifestEntry]| {
-                entries.iter().map(|e| (e.path.clone(), e.sha256.clone())).collect::<Vec<_>>()
+                entries
+                    .iter()
+                    .map(|e| (e.path.clone(), e.sha256.clone()))
+                    .collect::<Vec<_>>()
             };
             if shape(&fresh) != shape(&planned) {
-                return Err(fail("transfer proof failed: the staged directory isn't the planned manifest"));
+                return Err(fail(
+                    "transfer proof failed: the staged directory isn't the planned manifest",
+                ));
             }
         }
         let staged_record: AgentRecord =
@@ -2005,9 +2029,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
         // 6. The source becomes proof, not a second copy: the journal,
         // the record as it stood, and no queue items at all.
-        let archive = source
-            .join(".transfer-proof")
-            .join(&journal.transfer_id);
+        let archive = source.join(".transfer-proof").join(&journal.transfer_id);
         if fs::symlink_metadata(&source_agent).is_ok() {
             ensure_private(&archive)?;
             let proof = archive.join("transfer.json");
@@ -2110,14 +2132,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // the order an acknowledgement already uses. Admission plans
         // the manifest under them, never before them.
         let queue = self.directory(agent_name)?.join("queue");
-        let digest_lock = if fs::symlink_metadata(&queue).is_ok() {
-            Some(
-                crate::failed_digest::digest_lock(&queue)
-                    .map_err(|error| fail(format!("cannot take the failed digest lock: {error}")))?,
-            )
-        } else {
-            None
-        };
+        let digest_lock =
+            if fs::symlink_metadata(&queue).is_ok() {
+                Some(crate::failed_digest::digest_lock(&queue).map_err(|error| {
+                    fail(format!("cannot take the failed digest lock: {error}"))
+                })?)
+            } else {
+                None
+            };
         let queue_locks = self.queue_locks(agent_name)?;
         let standing = transfer_journals(Path::new(&source.path))?
             .into_iter()
@@ -2155,47 +2177,78 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // stand still across the flip's own writes, so the checks run
         // again by name instead of by digest.
         if journal.source.inode != source.inode || journal.destination.inode != destination.inode {
-            return Err(refused("transfer refused: a registry was replaced since the journal was planned"));
+            return Err(refused(
+                "transfer refused: a registry was replaced since the journal was planned",
+            ));
         }
-        if options.expected_token.as_deref().is_some_and(|expected| !token_matches(expected, &journal.token)) {
-            return Err(refused("transfer refused: the journal names another generation"));
+        if options
+            .expected_token
+            .as_deref()
+            .is_some_and(|expected| !token_matches(expected, &journal.token))
+        {
+            return Err(refused(
+                "transfer refused: the journal names another generation",
+            ));
         }
         {
             let record = self
                 .read_record(agent_name)
                 .or_else(|_| other.read_record(agent_name))?;
-            if record.token != journal.token || record.pane_id.as_deref() != Some(journal.pane_id.as_str()) {
-                return Err(refused("transfer refused: the live record isn't the journal's agent"));
+            if record.token != journal.token
+                || record.pane_id.as_deref() != Some(journal.pane_id.as_str())
+            {
+                return Err(refused(
+                    "transfer refused: the live record isn't the journal's agent",
+                ));
             }
             let _ = self.checked(&record)?;
             if let Some(policy) = other.project_workspace()? {
                 let info = self.checked(&record)?;
                 if self.client.workspace_label(&info.workspace_id)? != policy {
-                    return Err(refused("transfer refused: the destination workspace policy changed"));
+                    return Err(refused(
+                        "transfer refused: the destination workspace policy changed",
+                    ));
                 }
             }
-            let _ = profile_check(&record, Path::new(&source.path), Path::new(&destination.path))?;
+            let _ = profile_check(
+                &record,
+                Path::new(&source.path),
+                Path::new(&destination.path),
+            )?;
             for registry in [Path::new(&source.path), Path::new(&destination.path)] {
                 let queue = crate::landing_queue::load(&crate::landing_queue::path(registry))?;
-                if queue.holds.iter().any(|hold| hold.released_at.is_none() && (hold.name == agent_name || hold.after == agent_name)) {
+                if queue.holds.iter().any(|hold| {
+                    hold.released_at.is_none()
+                        && (hold.name == agent_name || hold.after == agent_name)
+                }) {
                     return Err(refused("transfer refused: an active landing hold appeared"));
                 }
             }
             let snapshot = other.direct_snapshot()?;
             if !snapshot.unreadable.is_empty() {
-                return Err(refused("transfer refused: unreadable destination records appeared"));
+                return Err(refused(
+                    "transfer refused: unreadable destination records appeared",
+                ));
             }
             if journal.as_coordinator
                 && snapshot.designated.as_deref() != journal.previous_coordinator.as_deref()
                 && snapshot.designated.as_deref() != Some(agent_name)
             {
-                return Err(refused("transfer refused: the destination designation changed"));
+                return Err(refused(
+                    "transfer refused: the destination designation changed",
+                ));
             }
-            for neighbor in snapshot.records.iter().filter(|held| held.name != agent_name) {
+            for neighbor in snapshot
+                .records
+                .iter()
+                .filter(|held| held.name != agent_name)
+            {
                 if neighbor.pane_id.as_deref() == Some(journal.pane_id.as_str())
                     || neighbor.answers_to(&journal.token)
                 {
-                    return Err(refused("transfer refused: a destination neighbor now claims the pane or token"));
+                    return Err(refused(
+                        "transfer refused: a destination neighbor now claims the pane or token",
+                    ));
                 }
             }
         }
