@@ -7,6 +7,32 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-18
+
+### Added
+
+- The headless wrapper wakes the bridge for the turn it just wrote in
+  Rust (#3178 headless-push-events), so a bound or headless agent's
+  delivery and reply usually don't wait for the ten-second scan or the
+  bound-reader round-robin. The typed event log stays the one durable
+  output queue: after a chat prompt starts, a reply block lands, or an
+  approval event is appended, the wrapper sends a datagram naming only
+  the agent to each discovered bridge of its registry, and the bridge
+  runs its delivery scan before it captures the target log and the
+  woken bound reader in that round. A lost wake, a bridge that was down,
+  or one discovery can't see still delivers and captures through
+  startup replay, reconciliation, and the retained polls, and neither
+  path can store a reply or save a receipt twice. A headless loop
+  notices a wake within its 250 millisecond provider wait, a pane target
+  without an output stream within a second, and
+  `AGENTCTL_HEADLESS_PUSH=off` turns the notification off without
+  touching the log. It lands after the capture fix it needed (#3321
+  headless-reply-capture), because a wake that only forced a broken
+  scan to run sooner would've earned nobody an emoji; hermetic tests
+  cover the events, datagram, coalescing, and named capture, while a
+  disposable bound lane's live proof still remains before deploy. The
+  Python edition keeps the version and doesn't gain the wake.
+
 ## [0.41.1] - 2026-12-17
 
 ### Fixed

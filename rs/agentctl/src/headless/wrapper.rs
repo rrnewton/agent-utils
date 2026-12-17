@@ -985,13 +985,48 @@ struct Wrapper {
     normal_seen_at: HashMap<String, u64>,
     /// Urgent inputs started mid-turn in the running turn (in-turn backstop).
     turn_mid_urgent_starts: u32,
+    /// Bridge states a chat event wakes, and when discovery last proved them
+    /// (`#3178 headless-push-events`). A bridge that starts meanwhile waits
+    /// for the next refresh or its own polls, whichever comes first.
+    push_states: Vec<PathBuf>,
+    push_refreshed: Option<Instant>,
 }
+
+/// How often the wrapper re-proves which bridges serve its registry. The
+/// scan reads the registry's bridges and the per-user index, which no event
+/// should pay for on its own.
+const PUSH_REFRESH: Duration = Duration::from_secs(30);
 
 impl Wrapper {
     fn emit(&mut self, kind: &str, causation: Option<&str>, data: Value) -> Result<u64> {
-        self.writer
+        let notify = super::push::should_notify(kind, causation, &data);
+        let seq = self
+            .writer
             .append(kind, causation, data)
-            .map_err(|error| io_fail("write event log", error))
+            .map_err(|error| io_fail("write event log", error))?;
+        if notify {
+            self.wake_bridges();
+        }
+        Ok(seq)
+    }
+
+    /// Wake each discovered bridge for the event just appended (`#3178`).
+    /// The append comes first and the datagram second, so a bridge that runs
+    /// at once reads the event that woke it. Nothing here may fail the
+    /// wrapper: discovery that finds no bridge, and a socket that takes no
+    /// datagram, both leave the bridge's replay and polls to find the log.
+    fn wake_bridges(&mut self) {
+        if !super::push::enabled() {
+            return;
+        }
+        if self
+            .push_refreshed
+            .is_none_or(|at| at.elapsed() >= PUSH_REFRESH)
+        {
+            self.push_refreshed = Some(Instant::now());
+            self.push_states = super::push::bridge_states(&self.config.agent_directory);
+        }
+        let _ = super::push::notify_states(&self.push_states, &self.config.agent);
     }
 
     fn set_status(&mut self, status: &'static str) -> Result<()> {
@@ -4453,6 +4488,8 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         urgent_only_boundaries: 0,
         normal_seen_at: HashMap::new(),
         turn_mid_urgent_starts: 0,
+        push_states: Vec::new(),
+        push_refreshed: None,
         config,
     };
     let settings_digest = settings_digest(&wrapper.config.arguments);

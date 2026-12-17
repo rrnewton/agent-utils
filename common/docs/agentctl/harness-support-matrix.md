@@ -1432,7 +1432,13 @@ there a previous prompt earns one only from proof its record carries.
   bridge raw messages keep their raw mark there (#1223
   bridge-raw-headless). A request still unanswered 20 s after the turn
   that took it ends, by the event log, is reminded once at the next turn
-  boundary (#2331, `chat_service/headless_reminders.rs`). While that turn
+  boundary (#2331, `chat_service/headless_reminders.rs`). The wrapper
+  wakes each discovered bridge after a chat prompt starts, a reply block
+  lands, or an approval event is appended (#3178 headless-push-events),
+  for a headless Muse lane exactly as for Claude Code, since both run
+  under the one wrapper; the bridge scans delivery before it captures in
+  that round, and replay plus the retained polls remain the backstop for
+  a lost wake or a bridge discovery can't see. While that turn
   still runs, a request with no reply after 3 tool calls spread over at
   least 2 minutes (by the event log's timestamps) gets one mid-turn notice,
   recorded in `reply-notices.json` (#2386, `--reply-notice-tools`,

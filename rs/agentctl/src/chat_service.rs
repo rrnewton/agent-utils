@@ -120,6 +120,16 @@ const SYSTEMD_GRACEFUL_STOP_DIAGNOSTIC_DEADLINE: Duration = Duration::from_secs(
 const REPLY_WAKE_SOCKET: &str = ".wake.sock";
 const REPLY_WAKE_CAPACITY: usize = 64;
 const REPLY_WAKE_PREFIX: &str = "reply:";
+// The text before the agent name in a headless wrapper's wake (`#3178
+// headless-push-events`), and most agents one round may be woken for. The
+// cap is the bound-reader cap: more names than that cannot each have a
+// reader, and the retained polls cover whatever a flood crowded out.
+const HEADLESS_WAKE_PREFIX: &str = "headless:";
+const MAX_HEADLESS_WAKES: usize = 64;
+
+/// Headless agents whose wrapper appended a chat-relevant event since the
+/// owner loop last looked, coalesced by name (`#3178`).
+type HeadlessWakes = Arc<Mutex<BTreeSet<String>>>;
 // The longest path a Unix socket address holds on Linux: 108 bytes, less the terminating NUL.
 const MAX_SOCKET_PATH_BYTES: usize = 107;
 // How often `chat run` scans the request records for prompts not typed and tries again to type
@@ -2248,6 +2258,39 @@ fn wake_service(root: &Path, key: &str) -> bool {
     wake_service_with(root, &format!("{REPLY_WAKE_PREFIX}{key}"))
 }
 
+/// Tell a service running on `root` that headless agent `agent` appended a
+/// chat-relevant event to its log (`#3178 headless-push-events`), without
+/// waiting. Whether the datagram was sent, on the same terms as
+/// [`wake_service`]. The datagram carries a name and nothing else: the log
+/// is the queue, so a wake can only bring a read forward and can never
+/// invent a delivery or a reply.
+pub(crate) fn wake_headless(root: &Path, agent: &str) -> bool {
+    headless_wake_name(format!("{HEADLESS_WAKE_PREFIX}{agent}").as_bytes()).is_some()
+        && wake_service_with(root, &format!("{HEADLESS_WAKE_PREFIX}{agent}"))
+}
+
+/// The agent one headless wake names, when it is well formed: the registry
+/// name shape, bounded well inside the listener's buffer.
+fn headless_wake_name(datagram: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(datagram.strip_prefix(HEADLESS_WAKE_PREFIX.as_bytes())?).ok()?;
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && !name.starts_with('.'))
+    .then(|| name.to_owned())
+}
+
+/// Take the headless wakes waiting for the owner loop, leaving none behind.
+fn take_headless_wakes(wakes: &HeadlessWakes) -> BTreeSet<String> {
+    std::mem::take(
+        &mut *wakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// Send the datagram `payload` to the wake socket of a service running on `root`, as
 /// [`wake_service`] does for a reply.
 fn wake_service_with(root: &Path, payload: &str) -> bool {
@@ -2317,10 +2360,19 @@ impl ReplyWakeListener {
         output_wake: SharedWake,
         overflowed: Arc<AtomicBool>,
         repoint: Arc<AtomicBool>,
+        headless: HeadlessWakes,
     ) -> Option<Self> {
-        match reply_wake_socket(root)
-            .and_then(|path| Self::bind(path, wakes, sends, output_wake, overflowed, repoint))
-        {
+        match reply_wake_socket(root).and_then(|path| {
+            Self::bind(
+                path,
+                wakes,
+                sends,
+                output_wake,
+                overflowed,
+                repoint,
+                headless,
+            )
+        }) {
             Ok(listener) => Some(listener),
             Err(error) => {
                 service_log(format_args!(
@@ -2339,6 +2391,7 @@ impl ReplyWakeListener {
         output_wake: SharedWake,
         overflowed: Arc<AtomicBool>,
         repoint: Arc<AtomicBool>,
+        headless: HeadlessWakes,
     ) -> io::Result<Self> {
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -2382,6 +2435,7 @@ impl ReplyWakeListener {
                         &output_wake,
                         &overflowed,
                         &repoint,
+                        &headless,
                     );
                     let _ = done_sender.send(());
                 })
@@ -2430,6 +2484,7 @@ fn listens_for_reply_wakes(config: &BridgeConfiguration) -> bool {
 /// the loop for a recovery pass instead, which finds every request with a reply to send. A
 /// repoint wake sets `repoint`, which ends the owner loop's pass so that it applies the waiting
 /// request (#677 chat-bridge-repoint).
+#[allow(clippy::too_many_arguments)]
 fn receive_reply_wakes(
     socket: &UnixDatagram,
     stopping: &AtomicBool,
@@ -2438,8 +2493,9 @@ fn receive_reply_wakes(
     output_wake: &SharedWake,
     overflowed: &AtomicBool,
     repoint: &AtomicBool,
+    headless: &HeadlessWakes,
 ) {
-    // A well-formed datagram is 70 bytes, so one cut to this length is refused.
+    // A well-formed datagram is at most 73 bytes, so one cut to this length is refused.
     let mut buffer = [0_u8; 128];
     while !stopping.load(Ordering::SeqCst) {
         match socket.recv(&mut buffer) {
@@ -2448,6 +2504,20 @@ fn receive_reply_wakes(
                     || &buffer[..length] == rebind::REBIND_WAKE.as_bytes()
                 {
                     repoint.store(true, Ordering::SeqCst);
+                    wake_output(output_wake);
+                    continue;
+                }
+                if let Some(agent) = headless_wake_name(&buffer[..length]) {
+                    // Coalesced by name and capped: a wrapper that appends
+                    // three chat events in one round still drives one scan,
+                    // and a flood of names cannot grow the set without bound.
+                    let mut waiting = headless
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if waiting.len() < MAX_HEADLESS_WAKES || waiting.contains(&agent) {
+                        waiting.insert(agent);
+                    }
+                    drop(waiting);
                     wake_output(output_wake);
                     continue;
                 }
@@ -3286,6 +3356,7 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
             Arc::clone(&output_wake),
             Arc::clone(&overflowed),
             Arc::clone(&stop.repoint),
+            Arc::clone(&stop.headless_wakes),
         )
     } else {
         None
@@ -5394,6 +5465,9 @@ struct StopState {
     // Set when a repoint request waits: it ends the owner loop's pass, not the service, so that
     // `run_owner_loop` applies the request between passes (#677 chat-bridge-repoint).
     repoint: Arc<AtomicBool>,
+    // Headless agents a wrapper woke this bridge for (`#3178`), taken by
+    // the owner loop at the top of a round.
+    headless_wakes: HeadlessWakes,
     // Held while replies are published, by the owner loop's passes and by the reply sender, so
     // that one process sends a request's replies one at a time and in order (#858
     // chat-reply-wake-latency).
@@ -8235,6 +8309,15 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             take_provider_notices(notices, stop, &mut direct_keys, overflowed)?;
             take_reply_wakes(state, reply_wakes, &mut direct_keys, overflowed);
         }
+        // A headless wrapper appended a chat event (#3178): the delivery
+        // scan runs this round, and the woken bound reader is captured
+        // after it below, so delivery and reply come from the same turn
+        // record instead of a block waiting for the next poll to become
+        // answerable.
+        let headless_woken = take_headless_wakes(&stop.headless_wakes);
+        if !headless_woken.is_empty() {
+            watch.next_scan = Instant::now();
+        }
         send_parent_notices(state, manager);
         end_dead_bindings(state, manager, sweep_deferral);
         {
@@ -8500,6 +8583,18 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
             bound.watch_step(state, manager, stop, options.delivery.clone(), &mut control);
+            if !headless_woken.is_empty() {
+                let report = bound.poll_woken(
+                    state,
+                    manager,
+                    options.delivery.clone(),
+                    &mut routes,
+                    &mut control,
+                    &headless_woken,
+                );
+                enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+                notes.log(&report);
+            }
         }
         if let Some(run) = stale_composer.as_mut().filter(|_| scanned) {
             let _step = SlowStep::new("stale composer check");
@@ -9474,6 +9569,16 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             return Ok(());
         }
         health.tick(state);
+        // #3178: a wake makes the scan, the started-prompt look and the
+        // approval relay due now. Capture runs again after the scan below,
+        // because a fast turn's block is only answerable once delivery is
+        // recorded.
+        let headless_woken = take_headless_wakes(&stop.headless_wakes);
+        if !headless_woken.is_empty() {
+            watch.next_scan = Instant::now();
+            starts.next_look = None;
+            approvals.next_look = Instant::now();
+        }
         approvals.relay(state, outbound(control.transport));
         if Instant::now() >= next_capture {
             next_capture = Instant::now() + HEADLESS_CAPTURE_INTERVAL;
@@ -9620,6 +9725,36 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
                 &mut routes,
                 &mut notes,
             );
+        }
+        if !headless_woken.is_empty() {
+            // Delivery first, capture second, same round and same turn
+            // record (#3178). The forced tick also covers a block the
+            // capture at the top of this round found unanswerable.
+            capture_watch.force();
+            if let Err(error) = capture_watch.tick(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut notes,
+                &mut control,
+            ) {
+                service_log(format_args!(
+                    "agentctl: headless reply capture failed (a later tick tries again): \
+                     {error}"
+                ));
+            }
+            next_capture = Instant::now() + HEADLESS_CAPTURE_INTERVAL;
+            let report = bound.poll_woken(
+                state,
+                manager,
+                options.delivery.clone(),
+                &mut routes,
+                &mut control,
+                &headless_woken,
+            );
+            enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+            notes.log(&report);
         }
         // Reply windows: sweep, tell about closed unanswered requests, and warn about a full
         // request store (#2338).
@@ -19199,6 +19334,7 @@ esac
                 Arc::clone(&output_wake),
                 Arc::clone(&overflowed),
                 Arc::default(),
+                Arc::default(),
             )
             .expect("listen for reply wakes")
         });
@@ -27134,6 +27270,7 @@ request. No open chat request has been sent to you."]
             Arc::default(),
             Arc::clone(&overflowed),
             Arc::default(),
+            Arc::default(),
         )
         .expect("bind the reply wake socket");
         (listener, wakes, overflowed)
@@ -27148,6 +27285,7 @@ request. No open chat request has been sent to you."]
             None,
             Arc::default(),
             Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         ) {
             Ok(listener) => {
@@ -27178,6 +27316,62 @@ request. No open chat request has been sent to you."]
         ] {
             assert_eq!(reply_wake_key(&datagram), None, "{datagram:?}");
         }
+    }
+
+    #[test]
+    fn a_headless_wake_names_one_agent_and_coalesces_by_name() {
+        // #3178: the datagram carries a name and nothing else, so it can
+        // only bring a read of the log forward. Malformed names are
+        // dropped by the parser and never sent by the wrapper.
+        assert_eq!(
+            headless_wake_name(b"headless:quiet-1"),
+            Some("quiet-1".to_owned())
+        );
+        for datagram in [
+            b"headless:".to_vec(),
+            b"headless:../quiet".to_vec(),
+            b"headless:a b".to_vec(),
+            b"headless:quiet\n".to_vec(),
+            format!("headless:{}", "a".repeat(65)).into_bytes(),
+            b"reply:quiet".to_vec(),
+        ] {
+            assert_eq!(headless_wake_name(&datagram), None, "{datagram:?}");
+        }
+        let root = wake_root();
+        let (sender, _wakes) = mpsc::sync_channel(REPLY_WAKE_CAPACITY);
+        let headless: HeadlessWakes = Arc::default();
+        let listener = ReplyWakeListener::bind(
+            root.join(REPLY_WAKE_SOCKET),
+            sender,
+            None,
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
+            Arc::clone(&headless),
+        )
+        .expect("bind the wake socket");
+        assert!(wake_headless(&root, "quiet"));
+        assert!(wake_headless(&root, "quiet"));
+        assert!(wake_headless(&root, "worker"));
+        assert!(!wake_headless(&root, "../quiet"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiting = headless.lock().expect("wakes").clone();
+            if waiting.len() == 2 || Instant::now() >= deadline {
+                assert_eq!(
+                    waiting,
+                    BTreeSet::from(["quiet".to_owned(), "worker".to_owned()])
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(take_headless_wakes(&headless).len(), 2);
+        assert!(take_headless_wakes(&headless).is_empty());
+        listener
+            .stop(Instant::now() + Duration::from_secs(5))
+            .expect("stop the listener");
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
@@ -27315,6 +27509,7 @@ request. No open chat request has been sent to you."]
             Arc::default(),
             Arc::clone(&overflowed),
             Arc::default(),
+            Arc::default(),
         )
         .is_none());
         assert!(!wake_service(&too_long, &key));
@@ -27324,6 +27519,7 @@ request. No open chat request has been sent to you."]
             None,
             Arc::default(),
             overflowed,
+            Arc::default(),
             Arc::default(),
         )
         .expect("listen in a directory of 96 bytes");
@@ -27402,6 +27598,7 @@ request. No open chat request has been sent to you."]
             None,
             Arc::default(),
             Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         )
         .expect("listen in a directory of 96 bytes");
@@ -27680,6 +27877,7 @@ request. No open chat request has been sent to you."]
             None,
             Arc::default(),
             Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         )
         .expect("listen on the wake socket");
@@ -28214,6 +28412,133 @@ request. No open chat request has been sent to you."]
         assert_eq!(record["reply_count"], 1);
     }
 
+    #[test]
+    fn a_woken_bound_reader_is_captured_by_name_while_its_poll_is_not_due() {
+        // #3178: the wrapper's wake, not the two-second round-robin, is
+        // what captures a bound headless reply. The same log read again
+        // stores nothing twice, and a name this bridge doesn't serve
+        // captures nothing at all.
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        fixture
+            .manager()
+            .start_headless(
+                "quiet",
+                &fixture.root,
+                crate::subagents::HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    ..crate::subagents::HeadlessStart::default()
+                },
+            )
+            .expect("register bound headless agent");
+        let (_root, state) = worker_bridge_state(&fixture, true);
+        let state =
+            state.with_latency_profile(Some(fixture.manager().registry().to_path_buf()), false);
+        let message = InboundMessage::new(
+            ChannelId::new("spaces/example").expect("channel"),
+            MessageId::new("spaces/example/messages/b".to_owned()).expect("message"),
+            ThreadId::new("spaces/example/threads/b".to_owned()).expect("thread"),
+            SenderId::new("users/owner").expect("sender"),
+            "!@quiet hello quiet",
+            "2026-09-21T12:00:00Z",
+            false,
+        )
+        .expect("message");
+        let key = state
+            .admit_batch(
+                &DeliveryBatch::new(
+                    EventSequence::new(1).expect("sequence"),
+                    ProviderCursor::new("cursor-b".to_owned()).expect("cursor"),
+                    DeliveryId::new("delivery-b".to_owned()).expect("delivery"),
+                    vec![CommittableEvent::message_created(message)],
+                )
+                .expect("batch"),
+            )
+            .expect("bind headless")
+            .new_request_keys[0]
+            .clone();
+        let manager = fixture.manager();
+        let mut bound = bound_readers::BoundReplyReaders::new(&state);
+        bound.prepare_prompts(&state, manager.registry());
+        let delivery = RecordingDelivery::default();
+        chat_runtime::deliver_request_with(&state, &delivery, &key, DrainOptions::default())
+            .expect("deliver bound");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        // One ordinary poll, so the next one isn't due for two seconds.
+        let first = bound.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            true,
+            true,
+        );
+        assert!(first.captured.is_empty(), "{first:?}");
+        let events =
+            crate::headless::events::directory(&fixture.manager().agent_directory("quiet"));
+        let mut writer = crate::headless::events::EventWriter::open(&events, "quiet").expect("log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nWoken.\n</CHAT_REPLY_001>"}),
+            )
+            .expect("append");
+        drop(writer);
+        let not_due = bound.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            false,
+            false,
+        );
+        assert!(
+            not_due.captured.is_empty(),
+            "the poll was not due: {not_due:?}"
+        );
+        assert!(!state.has_unsent_reply(&key));
+        let nobody = bound.poll_woken(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            &BTreeSet::from(["nobody".to_owned()]),
+        );
+        assert!(nobody.captured.is_empty(), "{nobody:?}");
+        let woken = bound.poll_woken(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            &BTreeSet::from(["quiet".to_owned()]),
+        );
+        assert_eq!(woken.captured.len(), 1, "{woken:?}");
+        assert!(state.has_unsent_reply(&key));
+        let again = bound.poll_woken(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            &BTreeSet::from(["quiet".to_owned()]),
+        );
+        assert!(
+            again.captured.is_empty(),
+            "wake plus replay stored it twice: {again:?}"
+        );
+    }
+
     /// What the driver of `a_service_that_offers_chat_reply_sends_each_reply_it_stores_at_once`
     /// found at each step, kept to be checked after the owner loop stops, since a panic in the
     /// driver would leave the loop running.
@@ -28562,6 +28887,7 @@ printf '%s\n' "$request" >> "$1" || exit 4
             Some(send_keys),
             Arc::default(),
             Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         )
         .expect("listen for reply wakes");

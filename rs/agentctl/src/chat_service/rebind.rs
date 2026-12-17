@@ -309,6 +309,7 @@ mod tests {
             Arc::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&flag),
+            Arc::default(),
         )
         .expect("bind the wake socket");
         assert!(wake_service_with(&root, REBIND_WAKE));

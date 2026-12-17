@@ -13,6 +13,7 @@
 //! - [`adapter`]: the harness-adapter seam every headless harness implements (`#1232`).
 //! - [`claude`]: Claude Code's stream-json protocol, translated.
 //! - [`muse`]: Muse's MSP protocol (`muse serve`), translated (`#1234`).
+//! - [`push`]: the wake a chat-relevant event sends each discovered bridge (`#3178`).
 //! - [`wrapper`]: the Claude Code wrapper, the queue's only drainer (M2).
 //!
 //! A headless agent's record has `adapter: harness-wrapper` and `mode: headless`. Its files sit
@@ -33,6 +34,7 @@ pub mod control;
 pub mod events;
 pub mod muse;
 pub mod pi;
+pub mod push;
 pub mod render;
 pub mod reply;
 pub mod stderr_tail;

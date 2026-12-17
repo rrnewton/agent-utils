@@ -1581,6 +1581,8 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         urgent_only_boundaries: 0,
         normal_seen_at: HashMap::new(),
         turn_mid_urgent_starts: 0,
+        push_states: Vec::new(),
+        push_refreshed: None,
     }
 }
 

@@ -3012,6 +3012,23 @@ fallback a reminder, a notice or `chat help` gives; a marker prompt never
 names it.
 `--stale-composer-clear-after` is off for a headless agent.
 
+The wrapper also wakes the bridge (#3178 headless-push-events), so those
+intervals aren't usually what you wait for. After it appends a chat prompt
+starting, a reply block, or an approval event to the log, it sends one
+datagram to the wake socket of each bridge discovery proves for the
+registry. The bridge runs its delivery scan first in that round and only
+then captures the target's log and the woken bound reader, which matters
+when a turn is fast enough that its block lands before delivery would
+otherwise be recorded. The log stays the only queue — the datagram carries
+an agent name and nothing else — so a lost wake, a bridge that was down, or
+a bridge discovery can't see (an unregistered state, or the index turned
+off) still delivers and captures through startup replay, reconciliation,
+and the polls above, and neither path can store a reply or save a receipt
+twice. Two waits remain. A headless loop notices a wake within its 250
+millisecond provider wait, and a pane target without an output stream
+within a second. `AGENTCTL_HEADLESS_PUSH=off` in the wrapper's environment
+turns the notification off without changing the log.
+
 Reply reminders work from the event log instead of a pane (#2331). A
 request's input starts in a turn. If the request still holds no reply 20 s
 after that turn ends (`turn.completed`, or the harness exiting), the bridge

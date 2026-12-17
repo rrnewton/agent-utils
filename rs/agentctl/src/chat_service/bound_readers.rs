@@ -1013,10 +1013,60 @@ impl BoundReplyReaders {
         let more = chosen.len() > POLL_SLICE;
         chosen.truncate(POLL_SLICE);
         self.poll_cursor = chosen.last().map(|id| reader_id(id));
-        let mut report = CycleReport {
-            more_work: more,
-            ..CycleReport::default()
-        };
+        let mut report =
+            self.capture_chosen(state, manager, delivery, routes, control, chosen, force);
+        report.more_work |= more;
+        report
+    }
+
+    /// Capture the bound readers a headless wrapper woke this bridge for
+    /// (`#3178 headless-push-events`), by current agent name and outside the
+    /// round-robin slice. The caller runs the delivery scan first, so a
+    /// block written by a fast turn is answerable by the time this reads
+    /// it. A wake moves no ordinary poll time and no cursor: everyone the
+    /// wake didn't name keeps the cadence they had, and a name with no
+    /// proved reader — another bridge's bound agent, or one this bridge
+    /// doesn't serve — captures nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll_woken<A: ManagedApi + ?Sized>(
+        &mut self,
+        state: &BridgeState,
+        manager: &ManagedAgents<'_, A>,
+        delivery: DrainOptions,
+        routes: &mut RouteCache,
+        control: &mut PassControl<'_>,
+        agents: &BTreeSet<String>,
+    ) -> CycleReport {
+        if agents.is_empty() {
+            return CycleReport::default();
+        }
+        self.sync(state, manager.registry(), false);
+        let chosen: Vec<String> = self
+            .readers
+            .values()
+            .filter(|reader| agents.contains(&reader.record.name))
+            .map(|reader| reader.id.clone())
+            .collect();
+        if chosen.is_empty() {
+            return CycleReport::default();
+        }
+        // Forced, because delivery may have been recorded moments ago for
+        // a log and a request set that haven't changed since the last look.
+        self.capture_chosen(state, manager, delivery, routes, control, chosen, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_chosen<A: ManagedApi + ?Sized>(
+        &mut self,
+        state: &BridgeState,
+        manager: &ManagedAgents<'_, A>,
+        delivery: DrainOptions,
+        routes: &mut RouteCache,
+        control: &mut PassControl<'_>,
+        chosen: Vec<String>,
+        force: bool,
+    ) -> CycleReport {
+        let mut report = CycleReport::default();
         for id in chosen {
             if control.stopped() {
                 break;
