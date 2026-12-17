@@ -7,6 +7,20 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.3] - 2026-12-17
+
+### Fixed
+
+- The watch hooks-trust sweep skips records that have no pane (#3159
+  hooks-trust-pane-only). `watch` runs the sweep over every registered
+  name and the sweep judged only the harness, so a headless Muse lane
+  passed the check and then failed with "it has no pane", which put a
+  `hooks_trust` problem in every pass for a healthy lane. The sweep
+  now asks for a Muse pane before it takes the lifecycle lock, and
+  again under it: headless, cloud and turn-runner records are silent,
+  adopted foreign panes stay excluded, and a malformed record still
+  reports. This is Rust-only, since the watch sweep is.
+
 ## [0.38.2] - 2026-12-17
 
 ### Fixed

@@ -776,7 +776,10 @@ managed send checks for it before typing into an idle pane.
   `muse_hooks_trust_dialog`) is also answered
   automatically: a launch (`start`, `revive`, `restart`, `restore`,
   including a revive candidate already parked at it) and the watchers
-  (`watch-agents`, `watch`) select an option explicitly and confirm,
+  (`watch-agents`, `watch`, in Muse panes only since #3159
+  hooks-trust-pane-only: a headless, cloud or turn-runner record has no
+  pane to answer in and the sweep passes over it silently) select an
+  option explicitly and confirm,
   verify the dialog is gone, and log the decision with its source. The
   answer is the `muse_hooks_trust` setting in `.agentctl/profiles.json`
   — per-profile `profiles.<name>.muse_hooks_trust`, then the top-level

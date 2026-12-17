@@ -401,3 +401,66 @@ fn a_lane_stopped_while_the_answer_waits_for_its_lock_gets_no_keypress() {
         "no key reached the pane"
     );
 }
+
+#[test]
+fn headless_and_cloud_records_are_silent_while_a_muse_pane_is_answered() {
+    // #3159 hooks-trust-pane-only: `watch` runs this sweep over every
+    // registered name, and a headless Muse record says harness "muse"
+    // while having no pane, so the harness alone let it through to an
+    // "it has no pane" error every pass. The genuine pane beside it in
+    // the same registry still gets its exact dialog answered, which is
+    // what keeps this from becoming a blanket Muse skip.
+    let fixture = Fixture::new();
+    let manager = start_muse(&fixture);
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let headless = manager.load("lead").unwrap();
+    assert_eq!(headless.harness, "muse");
+    assert!(headless.is_headless() && headless.pane_id.is_none());
+    show_dialog(&fixture);
+    assert_eq!(manager.answer_hooks_trust_if_dialog("lead").unwrap(), None);
+    assert!(fixture.client.hooks_answers.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.client.screen.lock().unwrap().as_deref(),
+        Some(DIALOG),
+        "no key reached any pane for the headless record"
+    );
+    let line = manager
+        .answer_hooks_trust_if_dialog("coord")
+        .unwrap()
+        .expect("the genuine Muse pane at the exact dialog is answered");
+    assert!(
+        line.contains("declined hook trust (39 hooks) per built-in default"),
+        "{line}"
+    );
+    assert_eq!(fixture.client.hooks_answers.lock().unwrap().len(), 1);
+
+    // A cloud record has no pane this sweep may type into either. Its
+    // harness already kept it out, and the regression pins that down
+    // beside the explicit transport rule.
+    let cloud = Fixture::new();
+    cloud.start(None);
+    cloud.make_cloud();
+    let manager = cloud.manager();
+    assert!(manager.load("worker").unwrap().is_cloud());
+    show_dialog(&cloud);
+    assert_eq!(
+        manager.answer_hooks_trust_if_dialog("worker").unwrap(),
+        None
+    );
+    assert!(cloud.client.hooks_answers.lock().unwrap().is_empty());
+    assert_eq!(
+        cloud.client.screen.lock().unwrap().as_deref(),
+        Some(DIALOG),
+        "no key reached any pane for the cloud record"
+    );
+}

@@ -19681,8 +19681,8 @@ its drain would also type, so it was not queued",
             Err(error) => return Err(fail(error.to_string())),
         }
         // The watch sweep calls this for every registered name: only a
-        // Muse lane can show the dialog, so the lifecycle lock is taken
-        // only once the record proves this one is Muse. A record that
+        // Muse pane can show the dialog, so the lifecycle lock is taken
+        // only once the record proves this one is such a pane. A record that
         // vanishes between the listing above and either load — archived
         // by a stop mid-pass — is nothing to do, silent (#2222); a record
         // that still exists but cannot be read keeps its error.
@@ -19695,7 +19695,20 @@ its drain would also type, so it was not queued",
             Err(_) if gone() => return Ok(None),
             Err(error) => return Err(error),
         };
-        if first.harness != "muse" {
+        // #3159 hooks-trust-pane-only: the dialog is a pane state, and a
+        // headless Muse record carries harness "muse" with no pane, so
+        // judging the harness alone sent it into `input_allowed` and the
+        // watch sweep reported "it has no pane" as a hooks_trust problem
+        // every pass. Cloud records were already out by their harness;
+        // the transport is named anyway so the rule reads as one rule.
+        // A turn runner has no pane this agentctl drives either.
+        let muse_pane = |record: &AgentRecord| {
+            record.harness == "muse"
+                && !record.is_headless()
+                && !record.is_cloud()
+                && record.adapter != turn_runner::ADAPTER
+        };
+        if !muse_pane(&first) {
             return Ok(None);
         }
         let _lock = self.lock(agent_name)?;
@@ -19704,9 +19717,11 @@ its drain would also type, so it was not queued",
             Err(_) if gone() => return Ok(None),
             Err(error) => return Err(error),
         };
-        // Adopted foreign panes are someone else's agent in this
-        // registry's bookkeeping, never a lane to type into (#1932).
-        if record.harness != "muse" || record.is_foreign() {
+        // Read again under the lock, because the record may have changed
+        // transport since the first load. Adopted foreign panes are
+        // someone else's agent in this registry's bookkeeping, never a
+        // lane to type into (#1932).
+        if !muse_pane(&record) || record.is_foreign() {
             return Ok(None);
         }
         record.input_allowed()?;
