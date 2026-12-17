@@ -324,7 +324,7 @@ def classify_input(text: str, names: Iterable[str], sweep_marker: str | None) ->
         return "sweep", None
     if head.startswith(_TASK_NOTIFICATION):
         return "task-notification", None
-    if head.startswith("[agentctl watch-agents]"):
+    if head.startswith(("[agentctl daemon]", "[agentctl watch-agents]")):
         listed = watch_agents(text)
         return "watch", listed[0] if listed else None
     author = message_author(text, names)

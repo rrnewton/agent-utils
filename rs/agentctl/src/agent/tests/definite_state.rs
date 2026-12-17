@@ -839,6 +839,8 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
         raw_slash: None,
         pacing_tier: Some("blocker".to_owned()),
         pacing_reason: Some("gate red".to_owned()),
+        pacing_owed_since: None,
+        pacing_entry_count: None,
     };
     let enqueued = enqueue_internal(
         directory.path(),

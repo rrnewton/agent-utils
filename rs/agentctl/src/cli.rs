@@ -7273,6 +7273,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 bridge_check_budget: Duration::from_secs(value.bridge_check_budget_seconds),
                 owner_alarm_bridge: value.owner_alarm_bridge.clone(),
                 health_turnover_profile: value.health_turnover,
+                pacing: crate::profiles::pacing_policy(&args.registry).0,
             };
             let mut probe = crate::agent_watch::ManagedProbe::new(
                 &observer,

@@ -181,6 +181,9 @@ pub struct QueueItem {
     /// Why a blocker is time-sensitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pacing_reason: Option<String>,
+    /// When a tier0 digest's oldest entry became owed (#3131).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_owed_since: Option<f64>,
     /// Sender fields not defined here; readers ignore them.
     #[serde(flatten)]
     #[schemars(schema_with = "extra_fields_schema")]
@@ -231,6 +234,7 @@ impl QueueItem {
             opening: None,
             pacing_tier: None,
             pacing_reason: None,
+            pacing_owed_since: None,
             extra: Map::new(),
         }
     }

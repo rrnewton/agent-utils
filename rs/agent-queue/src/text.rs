@@ -27,6 +27,21 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
+/// The opening every daemon notice carries (#3131). Writers use
+/// only this; parsers also accept [`LEGACY_DAEMON_PREFIX`], because
+/// queued and historical messages still carry it.
+pub const DAEMON_PREFIX: &str = "[agentctl daemon] ";
+
+/// The daemon opening builds before #3131 wrote.
+pub const LEGACY_DAEMON_PREFIX: &str = "[agentctl watch-agents] ";
+
+/// The text after a daemon opening, current or legacy.
+#[must_use]
+pub fn strip_daemon_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix(DAEMON_PREFIX)
+        .or_else(|| text.strip_prefix(LEGACY_DAEMON_PREFIX))
+}
+
 /// Item field holding the exact original text of an item whose stored `text` was changed by
 /// [`show_controls`].
 pub const RAW_TEXT: &str = "raw_text";

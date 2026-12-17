@@ -1148,3 +1148,152 @@ fn a_pacing_reminder_reaches_its_sender_once_an_hour() {
     );
     let _ = fs::remove_dir_all(&directory);
 }
+
+fn tier0_options() -> WatchAgentsOptions {
+    WatchAgentsOptions {
+        pacing: agent_queue::pacing::Policy::default(),
+        ..options()
+    }
+}
+
+fn idle_coordinator(state: &mut WatchState) {
+    state
+        .agents
+        .entry("coordinator".to_owned())
+        .or_default()
+        .last_status = Some("idle".to_owned());
+}
+
+#[test]
+fn tier0_coalesces_and_never_sinks_actionable_kinds() {
+    let options = tier0_options();
+    for kind in [
+        EpisodeKind::ApprovalPrompt,
+        EpisodeKind::ApiError,
+        EpisodeKind::Dead,
+    ] {
+        assert!(!tier0::is_tier0(
+            &digest_notice("a", kind, "x", 0.0),
+            &options
+        ));
+    }
+    assert!(!tier0::is_tier0(
+        &digest_notice("a", EpisodeKind::ChildDone, "BLOCKED: no", 0.0),
+        &options
+    ));
+    let mut red = digest_notice("a", EpisodeKind::IdleNoVerdict, "x", 0.0);
+    red.idle_level = Some(1);
+    assert!(!tier0::is_tier0(&red, &options));
+    let mut state = WatchState::default();
+    idle_coordinator(&mut state);
+    state.pending = vec![
+        digest_notice("lane-a", EpisodeKind::ChildDone, "DONE: a", 0.0),
+        digest_notice("lane-b", EpisodeKind::IdleNoVerdict, "idle", 10.0),
+        digest_notice("lane-c", EpisodeKind::ApprovalPrompt, "approve", 20.0),
+    ];
+    let mut notifier = RecordingNotifier::default();
+    flush_notices(&mut state, &mut notifier, 100.0, &options);
+    // Urgent overtook tier0, and tier0's two lines rode one digest.
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("lane-c") && !notifier.sent[0].1.contains("lane-a"));
+    assert!(notifier.sent[1].1.contains("lane-a") && notifier.sent[1].1.contains("lane-b"));
+    assert!(notifier.sent[1].1.starts_with("[agentctl daemon] "));
+    assert_eq!(state.tier0_live.len(), 1);
+}
+
+#[test]
+fn tier0_waits_for_idle_then_the_cap_releases_it() {
+    let options = tier0_options();
+    let mut state = WatchState::default();
+    state.pending.push(digest_notice(
+        "lane-a",
+        EpisodeKind::ChildDone,
+        "DONE: a",
+        0.0,
+    ));
+    let mut notifier = RecordingNotifier::default();
+    flush_notices(&mut state, &mut notifier, 5000.0, &options);
+    assert!(notifier.sent.is_empty(), "busy or unknown recipient");
+    idle_coordinator(&mut state);
+    let sends = tier0::flush(&mut state, &mut notifier, 5000.0, &options);
+    assert_eq!(sends[0].row["gate"], "cap");
+}
+
+#[test]
+fn dispatched_before_drain_sends_nothing_and_latest_verdict_wins() {
+    let options = tier0_options();
+    let mut state = WatchState::default();
+    idle_coordinator(&mut state);
+    state.pending = vec![digest_notice(
+        "lane-a",
+        EpisodeKind::ChildDone,
+        "DONE: old",
+        0.0,
+    )];
+    let mut notifier = RecordingNotifier::default();
+    tier0::flush(&mut state, &mut notifier, 100.0, &options);
+    let live = notifier.sent[0].2.clone();
+    notifier.waiting.push(live.clone());
+    // The coordinator dispatched it: pending input invalidates the copy.
+    let mut row = observation("lane-a", "idle", Some(IDLE_SCREEN));
+    row.has_pending = true;
+    tier0::revalidate(&mut state, &mut notifier, &[row], &options);
+    assert_eq!(notifier.withdrawn.len(), 1);
+    assert!(state.tier0_live.is_empty());
+    // A newer verdict is the only one the next digest carries.
+    state.pending = vec![digest_notice(
+        "lane-a",
+        EpisodeKind::ChildDone,
+        "DONE: new",
+        200.0,
+    )];
+    tier0::flush(&mut state, &mut notifier, 300.0, &options);
+    assert!(notifier.sent.last().unwrap().1.contains("DONE: new"));
+    assert!(!notifier.sent.last().unwrap().1.contains("DONE: old"));
+}
+
+#[test]
+fn the_cap_flushes_every_valid_tier0_entry_in_one_digest() {
+    let options = tier0_options();
+    let mut state = WatchState::default();
+    idle_coordinator(&mut state);
+    let mut rows = Vec::new();
+    for (index, age) in [1800.0, 1200.0, 600.0, 60.0, 10.0].into_iter().enumerate() {
+        let name = format!("lane-{index}");
+        let notice = digest_notice(
+            &name,
+            EpisodeKind::ChildDone,
+            &format!("DONE: {index}"),
+            5000.0 - age,
+        );
+        state.agents.entry(name.clone()).or_default().episode = Some(Episode {
+            kind: EpisodeKind::ChildDone,
+            since: notice.since,
+            notified: false,
+            notified_at: None,
+            turn: None,
+            turn_stamp: None,
+            window: None,
+        });
+        state.pending.push(notice);
+        // The youngest subject went back to work, so it isn't valid.
+        rows.push(observation(
+            &name,
+            if index == 4 { "working" } else { "idle" },
+            Some(IDLE_SCREEN),
+        ));
+    }
+    let mut notifier = RecordingNotifier::default();
+    tier0::revalidate(&mut state, &mut notifier, &rows, &options);
+    let sends = tier0::flush(&mut state, &mut notifier, 5000.0, &options);
+    assert_eq!(sends.len(), 1);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert_eq!(sends[0].row["gate"], "cap");
+    assert_eq!(sends[0].row["entry_count"], 4);
+    assert_eq!(sends[0].row["oldest_age_seconds"], 1800.0);
+    for index in 0..4 {
+        assert!(notifier.sent[0].1.contains(&format!("DONE: {index}")));
+    }
+    assert!(!notifier.sent[0].1.contains("DONE: 4"));
+    assert!(state.pending.is_empty(), "their timers are cleared");
+}

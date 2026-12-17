@@ -85,7 +85,7 @@ pub(super) fn recover_due(
                 &serde_json::to_value(&receipt).map_err(|e| fail(e.to_string()))?,
             )?;
             let notice = format!(
-                "[agentctl watch-agents] {agent}: recovery attempt {}: {outcome}",
+                "[agentctl daemon] {agent}: recovery attempt {}: {outcome}",
                 receipt.attempts
             );
             let notice_id = format!(

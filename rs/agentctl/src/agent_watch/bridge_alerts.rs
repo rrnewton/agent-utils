@@ -1191,7 +1191,7 @@ fn alert_text(
         .map(|path| format!("{path:?}"))
         .unwrap_or_else(|| "an unknown destination".to_owned());
     let mut text = format!(
-        "[agentctl watch-agents] {}: chat bridge {:?} ({}) is down: {words}.",
+        "[agentctl daemon] {}: chat bridge {:?} ({}) is down: {words}.",
         crate::chat_trace::et_clock(now),
         fact.bridge,
         fact.bridge_id

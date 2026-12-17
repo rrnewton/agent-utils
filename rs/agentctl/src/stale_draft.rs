@@ -235,7 +235,7 @@ fn without_sent_fields(compacted: &str) -> String {
 }
 
 /// Whether a recorded prompt is one agentctl framed: its first line is a sender header, one of
-/// agentctl's own notices (the `[agentctl watch-agents]`, `[agentctl restore]` and
+/// agentctl's own notices (the `[agentctl daemon]`, `[agentctl restore]` and
 /// `[agentctl watch]` prompts the suite queues without a sender header), or it is
 /// a batch of queued messages, each of which opens with one.
 fn framed(text: &str) -> bool {
@@ -1287,7 +1287,7 @@ message number {index:02}"
         // every later prompt behind an unattributed draft.
         let directory = Scratch::new("notice");
         let queue = directory.0.as_path();
-        let text = "[agentctl watch-agents] probe finished its turn:\n- probe: finished its turn with a verdict (DONE: ok)\nRead its reply, then give it its next task or stop it.";
+        let text = "[agentctl daemon] probe finished its turn:\n- probe: finished its turn with a verdict (DONE: ok)\nRead its reply, then give it its next task or stop it.";
         record(
             queue,
             "failed",
@@ -1306,7 +1306,7 @@ message number {index:02}"
         // A draft that merely opens like a notice agentctl never queued is not.
         assert!(find(
             queue,
-            &Draft::Text("[agentctl watch-agents] a notice nobody sent".into()),
+            &Draft::Text("[agentctl daemon] a notice nobody sent".into()),
             Vouching::Unproven,
             now
         )

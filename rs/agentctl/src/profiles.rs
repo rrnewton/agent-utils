@@ -3002,6 +3002,68 @@ fn seconds_setting(
     }
 }
 
+/// The registry's pacing policy (#3131): the `pacing` object of
+/// `settings.json`, with `tier0` as the switch and positive whole
+/// seconds for `tier0_quiet_seconds`, `tier0_deadline_seconds`,
+/// `tier1_deadline_seconds` and `tier2_deadline_seconds`. Absent
+/// fields keep the calibrated defaults; an unusable object or field
+/// keeps them all, with a warning, because pacing must never stop a
+/// watcher from starting.
+pub(crate) fn pacing_policy(registry: &Path) -> (agent_queue::pacing::Policy, Option<String>) {
+    let default = agent_queue::pacing::Policy::default();
+    let value = match setting_value(registry, "pacing") {
+        SettingValue::Absent => return (default, None),
+        SettingValue::Problem(problem) => {
+            return (
+                default,
+                Some(format!("{problem}; using the default pacing policy")),
+            );
+        }
+        SettingValue::Value(value) => value,
+    };
+    let Some(object) = value.as_object() else {
+        return (
+            default,
+            Some(
+                "pacing in settings.json must be an object; using the default pacing policy"
+                    .to_owned(),
+            ),
+        );
+    };
+    let mut policy = default;
+    let mut valid = true;
+    if let Some(tier0) = object.get("tier0") {
+        match tier0.as_bool() {
+            Some(value) => policy.tier0 = value,
+            None => valid = false,
+        }
+    }
+    for (key, field) in [
+        ("tier0_quiet_seconds", &mut policy.tier0_quiet_seconds),
+        ("tier0_deadline_seconds", &mut policy.tier0_deadline_seconds),
+        ("tier1_deadline_seconds", &mut policy.tier1_deadline_seconds),
+        ("tier2_deadline_seconds", &mut policy.tier2_deadline_seconds),
+    ] {
+        if let Some(value) = object.get(key) {
+            match value.as_u64().filter(|s| (1..=86_400).contains(s)) {
+                Some(seconds) => *field = seconds,
+                None => valid = false,
+            }
+        }
+    }
+    if valid {
+        (policy, None)
+    } else {
+        (
+            default,
+            Some(
+                "pacing in settings.json has an unusable field; using the default pacing policy"
+                    .to_owned(),
+            ),
+        )
+    }
+}
+
 /// One key of `registry/settings.json`, read tolerantly: a missing file,
 /// key, or `null` is absent; an unreadable, oversized, non-JSON, or
 /// non-object file is a problem for the caller to warn about.

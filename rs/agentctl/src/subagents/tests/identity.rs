@@ -3142,7 +3142,7 @@ fn prompts_a_busy_claude_takes_into_its_queue_are_delivered_before_they_show() {
     let prompts = [
         "[from liaison via agentctl] a long enough first status for the busy coordinator",
         "[from liaison via agentctl] a long enough second status for the busy coordinator",
-        "[agentctl watch-agents] a long enough notice that one lane finished its turn",
+        "[agentctl daemon] a long enough notice that one lane finished its turn",
     ];
     for prompt in prompts {
         send(&fixture, "worker", prompt).expect("delivered into the queue");

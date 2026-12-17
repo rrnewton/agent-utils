@@ -52,6 +52,7 @@ use crate::agent::{AgentError, DrainOptions, QueueMessageState};
 
 mod bridge_alerts;
 mod digest_ledger;
+mod tier0;
 pub use bridge_alerts::{
     BridgeAlertFacts, BridgeAlertRequest, BridgeAlertSettings, BridgeDiscoveryFact, BridgeFact,
     BridgeRead, BridgeRecordFact, BridgeRequestFact, BridgeRosterFact, BridgeStateFact,
@@ -205,6 +206,8 @@ pub struct WatchAgentsOptions {
     pub owner_alarm_bridge: Option<PathBuf>,
     /// Profile for automatic rechecked-coordinator turnover; None is off.
     pub health_turnover_profile: Option<String>,
+    /// Registry pacing policy (#3131): tier0 and its deadlines.
+    pub pacing: agent_queue::pacing::Policy,
 }
 
 /// The auto-interrupt policy (#574 harness-adapters): the watcher interrupts an agent's turn
@@ -1352,6 +1355,11 @@ struct WatchState {
     /// keep a sent reminder from returning inside the same hour.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pacing_reminded: BTreeMap<String, f64>,
+    /// The live queued tier0 digest per recipient (#3131), with the
+    /// entries it rendered, so a pass can withdraw it before a drain
+    /// types news its subjects have moved past.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tier0_live: BTreeMap<String, tier0::LiveTier0>,
     /// When the designated coordinator was first seen waiting at a prompt in its own
     /// TUI this episode (#1158 coordinator-never-blocks); cleared when a pass finds
     /// its screen unblocked.
@@ -2041,6 +2049,27 @@ pub trait Notifier {
         Err(fail(
             "no owner alarm route: start the watcher with --owner-alarm-bridge DIR",
         ))
+    }
+    /// Queue one tier0 digest without typing it (#3131); the drain
+    /// proves the recipient idle again. The default queues it as an
+    /// expiring notice, which is what recording tests observe.
+    fn notify_tier0(
+        &mut self,
+        recipient: &str,
+        text: &str,
+        message_id: &str,
+        owed_since: f64,
+        entry_count: usize,
+        supersede_key: &str,
+    ) -> Result<String> {
+        let _ = (owed_since, entry_count);
+        self.notify_expiring(recipient, text, message_id, None, Some(supersede_key))
+    }
+    /// When the recipient last took inbound work, for tier0's quiet
+    /// bound. The default proves no recent inbound.
+    fn last_inbound(&mut self, recipient: &str) -> Option<f64> {
+        let _ = recipient;
+        None
     }
     /// Withdraw an earlier notice from `recipient`'s queue so a newer one replaces it (#840
     /// watch-notice-backoff): a copy still waiting there is never typed, and one already
@@ -4471,6 +4500,11 @@ fn flush_notices(
         let send = send_batch(state, notifier, &message_id, now, options);
         record(send, &mut rows);
     }
+    // Urgent and ordinary work overtook it; tier0 goes last, and
+    // only to a recipient its gate opened for.
+    for send in tier0::flush(state, notifier, now, options) {
+        record(Some(send), &mut rows);
+    }
     if rows.is_empty() {
         let batched = batched_keys(state);
         if state
@@ -4541,7 +4575,9 @@ fn rate_limited(
 /// now.
 fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) -> Option<String> {
     let batched = batched_keys(state);
-    let open = |notice: &PendingNotice| !batched.contains(&notice.key());
+    let open = |notice: &PendingNotice| {
+        !batched.contains(&notice.key()) && !tier0::is_tier0(notice, options)
+    };
     let open_page = |page: &PendingStatusPage| !batched.contains(&page.key());
     let mut recipients: Vec<Option<String>> = Vec::new();
     for recipient in state
@@ -4734,7 +4770,7 @@ fn send_batch(
     }
     let lines = digest_lines(&notices, &pages, now, options);
     let text = format!(
-        "[agentctl watch-agents] {} agent(s) need attention:\n{}\nInspect with `agentctl status NAME` and `agentctl read NAME`. The watcher never answers prompts itself.",
+        "[agentctl daemon] {} agent(s) need attention:\n{}\nInspect with `agentctl status NAME` and `agentctl read NAME`.",
         lines.len(),
         lines.join("\n")
     );
@@ -5781,7 +5817,7 @@ fn health_sweep(
             let name = row["agent"].as_str().unwrap_or_default().to_owned();
             if !state.health_notices.contains_key(&name) {
                 let text = format!(
-                    "[agentctl watch-agents] health sweep: {name} is {} (proof {}); \
+                    "[agentctl daemon] health sweep: {name} is {} (proof {}); \
                  dry-run only, nothing was restarted.",
                     row["verdict"].as_str().unwrap_or_default(),
                     row["proof"]
@@ -5999,14 +6035,14 @@ fn report_coordinator_blocked(
     }
     let text = match kind {
         EpisodeKind::Stuck(_) => format!(
-            "[agentctl watch-agents] {coordinator} has a typed harness failure \
+            "[agentctl daemon] {coordinator} has a typed harness failure \
              in its TUI (blocked {}): {detail}. The designated coordinator may not \
              be able to read its queue, so this notice bypasses it. Inspect its pane \
              and transcript; nothing was restarted.",
             ago(now, since)
         ),
         _ => format!(
-            "[agentctl watch-agents] {coordinator} is waiting at a question or permission \
+            "[agentctl daemon] {coordinator} is waiting at a question or permission \
              prompt in its TUI (blocked {}): {detail}. The designated coordinator cannot \
              read its queue while blocked, so this notice bypasses it. Answer the prompt \
              at its pane (agentctl prompts {coordinator}; agentctl answer {coordinator} \
@@ -6109,7 +6145,7 @@ fn denial_fingerprint(denial: &crate::harness_tui::Denial) -> String {
 fn denial_note(agent: &str, denial: &crate::harness_tui::Denial, waited: f64) -> String {
     let waited = crate::turn_state::format_age(waited.max(0.0));
     format!(
-        "[agentctl watch-agents] {agent}: your harness asked a person to approve a call and nobody \
+        "[agentctl daemon] {agent}: your harness asked a person to approve a call and nobody \
          answers approval prompts for managed agents, so agentctl refused it after {waited} \
          (policy: never wait on an approval prompt; never approve one). Refused: {}. Nothing ran. \
          Do not retry the same call. Carry on another way that needs no approval (for rm: literal \
@@ -6233,7 +6269,7 @@ fn sweep_permission_denials(
                     .unwrap_or_else(|| options.coordinator.clone());
                 if manager != *agent && !manager.is_empty() {
                     let line = format!(
-                        "[agentctl watch-agents] FYI {agent}: refused a {} after {} (never approved; nothing ran): {}",
+                        "[agentctl daemon] FYI {agent}: refused a {} after {} (never approved; nothing ran): {}",
                         denial.kind,
                         crate::turn_state::format_age((now - since).max(0.0)),
                         denial.prompt.chars().take(200).collect::<String>()
@@ -6335,7 +6371,7 @@ fn report_hook_confirmations(
             continue;
         }
         let text = format!(
-            "[agentctl watch-agents] {agent} (pane {pane}) is waiting at an owner-only \
+            "[agentctl daemon] {agent} (pane {pane}) is waiting at an owner-only \
              hook confirmation: {detail}. Only you can answer this in that pane — \
              answer it there; agentctl will not answer it."
         );
@@ -6656,6 +6692,11 @@ fn watch_agents_once(
     // the pass not-ok with the agent and the oldest prompt's age named. So does
     // a claim past the inflight bound, or one the pass couldn't judge (#1434),
     // while a young live claim is ordinary concurrent delivery and stays ok.
+    // A queued tier0 copy must still be true before this pass
+    // drains anything (#3131).
+    if probe_error.is_null() {
+        tier0::revalidate(state, notifier, &observations, options);
+    }
     let mut queue_drains = if probe_error.is_null() {
         probe.drain_queues(
             options.queue_stale,
@@ -7066,7 +7107,7 @@ fn report_delivery_jams(
                 row["due"] = json!(true);
             } else {
                 let text = format!(
-                    "[agentctl watch-agents] deliveries to {agent} are waiting: {sentence}. Every \
+                    "[agentctl daemon] deliveries to {agent} are waiting: {sentence}. Every \
                      managed send holds that lock until its delivery is confirmed, so these \
                      messages are typed one at a time; a chat bridge's requests go first. \
                      `agentctl chat status --registry REGISTRY --bridge-state DIR` shows which \
@@ -7213,7 +7254,7 @@ fn report_masked_processes(
             still_present.insert(key, now);
         } else {
             let text = format!(
-                "[agentctl watch-agents] process {} of agent {} is working inside a masked path:                  its working directory {} is under {}. Masking is not enabled for this session yet,                  so this is the interim guard (#2163): stop that process or move the session's work                  out of the masked path.",
+                "[agentctl daemon] process {} of agent {} is working inside a masked path:                  its working directory {} is under {}. Masking is not enabled for this session yet,                  so this is the interim guard (#2163): stop that process or move the session's work                  out of the masked path.",
                 hit.pid, hit.agent, hit.cwd, hit.masked_path
             );
             let message_id = format!(
@@ -7445,7 +7486,7 @@ fn report_waiting_owner_prompts(
                 .to_owned()
         };
         let text = format!(
-            "[agentctl watch-agents] {}: the owner's chat messages to {agent} are not being \
+            "[agentctl daemon] {}: the owner's chat messages to {agent} are not being \
              delivered: {} request(s) waiting, the oldest for {held_minutes:.0} min (since {}). \
              Why: {reason}. {}{next}",
             crate::chat_trace::et_clock(now),
@@ -7734,7 +7775,7 @@ fn report_held_queues(
                 recipients.push((
                     sender,
                     format!(
-                        "[agentctl watch-agents] {count} to {agent} {verb} not reached it: its \
+                        "[agentctl daemon] {count} to {agent} {verb} not reached it: its \
                          queue holds {remaining}, the oldest for {minutes} min, and every attempt \
                          types nothing. Why: {reason}. {hint}{agent} has not seen them and is \
                          not told; they are typed once its pane recovers. If yours cannot wait, \
@@ -7745,7 +7786,7 @@ fn report_held_queues(
         }
         // The coordinator, or about its own queue a --notice-fallback; never the held agent.
         let general = format!(
-            "[agentctl watch-agents] messages to {agent} are held: {remaining} waiting, the \
+            "[agentctl daemon] messages to {agent} are held: {remaining} waiting, the \
              oldest for {minutes} min, and every attempt types nothing.{held_by} Why: {reason}. \
              {hint}"
         );
@@ -8514,7 +8555,7 @@ fn quarantine_notices<'a>(
         return vec![(
             prompts,
             format!(
-                "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
+                "[agentctl daemon] a message to {agent} was quarantined as a PROBABLE \
                  MISROUTE and will not be retried: {}, beginning \"{}\". {}",
                 prompt.id,
                 prompt.excerpt,
@@ -8558,13 +8599,13 @@ fn quarantine_notices<'a>(
         .map(|(index, (from, to))| {
             let mut text = if parts == 1 {
                 format!(
-                    "[agentctl watch-agents] {} messages to {agent} were quarantined as PROBABLE \
+                    "[agentctl daemon] {} messages to {agent} were quarantined as PROBABLE \
                      MISROUTEs and will not be retried:",
                     prompts.len()
                 )
             } else {
                 format!(
-                    "[agentctl watch-agents] {} messages to {agent} were quarantined as PROBABLE \
+                    "[agentctl daemon] {} messages to {agent} were quarantined as PROBABLE \
                      MISROUTEs and will not be retried (part {} of {parts}):",
                     prompts.len(),
                     index + 1
@@ -8826,7 +8867,7 @@ fn report_sender_states(
             }
             continue;
         }
-        let mut text = "[agentctl watch-agents] where your messages stand:".to_owned();
+        let mut text = "[agentctl daemon] where your messages stand:".to_owned();
         for (_, line) in &items {
             text.push_str("\n- ");
             text.push_str(line);
@@ -8866,7 +8907,7 @@ fn possibly_submitted_notice(
     reached_pane: Option<&(String, String)>,
 ) -> String {
     let opening = format!(
-        "[agentctl watch-agents] your message to {agent} was filed failed and will not be \
+        "[agentctl daemon] your message to {agent} was filed failed and will not be \
          retried: {id}, filed {age} min ago, beginning \"{excerpt}\". Why: {error}."
     );
     let decision = match reached_pane {
@@ -9094,7 +9135,7 @@ fn report_undelivered(
             );
             let outcome = if recipient == "coordinator" {
                 let text = format!(
-                    "[agentctl watch-agents] a message from {sender} to {agent} {what} {kept}{}",
+                    "[agentctl daemon] a message from {sender} to {agent} {what} {kept}{}",
                     if *owner {
                         " It is one of the owner's chat requests; the chat bridge tells the owner too."
                     } else {
@@ -9111,7 +9152,7 @@ fn report_undelivered(
                 )
                 .map(|_| ())
             } else {
-                let text = format!("[agentctl watch-agents] your message to {agent} {what} {kept}");
+                let text = format!("[agentctl daemon] your message to {agent} {what} {kept}");
                 notifier
                     .notify_urgent(recipient, &text, &message_id)
                     .map(|_| ())
@@ -9143,7 +9184,7 @@ fn report_undelivered(
             items[0].1.clone()
         } else {
             let mut text = format!(
-                "[agentctl watch-agents] {} of your messages were filed failed and will not \
+                "[agentctl daemon] {} of your messages were filed failed and will not \
                  be retried:",
                 items.len()
             );
@@ -11285,6 +11326,37 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         )
     }
 
+    fn notify_tier0(
+        &mut self,
+        recipient: &str,
+        text: &str,
+        message_id: &str,
+        owed_since: f64,
+        entry_count: usize,
+        supersede_key: &str,
+    ) -> Result<String> {
+        let manager = ManagedAgents::new(self.client, &self.registry)?;
+        manager.set_pacing_status(owed_since, entry_count);
+        let result = manager.queue_identified(
+            recipient,
+            text,
+            None,
+            Some(supersede_key),
+            Some(message_id),
+        )?;
+        Ok(result.outcome.as_str().to_owned())
+    }
+    fn last_inbound(&mut self, recipient: &str) -> Option<f64> {
+        let queue = agent_queue::registry::directory(&self.registry, recipient).ok()?.join("queue");
+        std::fs::read_dir(queue.join("processed"))
+            .ok()?
+            .flatten()
+            .filter_map(|entry| agent_queue::queue::load_message(&entry.path()).ok())
+            .filter_map(|doc| doc.get("confirmed_at").and_then(Value::as_f64))
+            .fold(None, |best: Option<f64>, at| {
+                Some(best.map_or(at, |b| b.max(at)))
+            })
+    }
     fn owner_alarm(&mut self, text: &str, alarm_id: &str) -> Result<String> {
         let Some(bridge) = self.owner_alarm_bridge.as_deref() else {
             return Err(fail(
@@ -11975,6 +12047,11 @@ mod tests {
             bridge_check_budget: Duration::from_secs(20),
             owner_alarm_bridge: None,
             health_turnover_profile: None,
+            // Ordinary digest tests keep their meaning; tier0 tests opt in.
+            pacing: agent_queue::pacing::Policy {
+                tier0: false,
+                ..Default::default()
+            },
         }
     }
 
@@ -12606,7 +12683,7 @@ mod tests {
         let text = &notifier.sent[1].1;
         assert!(
             text.starts_with(
-                "[agentctl watch-agents] 2 of your messages to coordinator have not reached it: \
+                "[agentctl daemon] 2 of your messages to coordinator have not reached it: \
                  its queue holds 5, the oldest for 11 min"
             ),
             "{text}"
@@ -12706,7 +12783,7 @@ mod tests {
         assert_eq!(to, "coordinator");
         assert!(
             text.starts_with(
-                "[agentctl watch-agents] messages to cl-mq are held: 1 waiting, the oldest for \
+                "[agentctl daemon] messages to cl-mq are held: 1 waiting, the oldest for \
                  30 min, and every attempt types nothing."
             ),
             "{text}"
@@ -13027,7 +13104,7 @@ mod tests {
         let first = &notifier.sent[0].1;
         assert!(
             first.starts_with(
-                "[agentctl watch-agents] 19:05 ET: the owner's chat messages to lane are not \
+                "[agentctl daemon] 19:05 ET: the owner's chat messages to lane are not \
                  being delivered: 1 request(s) waiting, the oldest for 5 min (since 19:00 ET)."
             ),
             "{first}"
@@ -13039,7 +13116,7 @@ mod tests {
         assert!(
             notifier.sent[4]
                 .1
-                .starts_with("[agentctl watch-agents] 20:55 ET:"),
+                .starts_with("[agentctl daemon] 20:55 ET:"),
             "{}",
             notifier.sent[4].1
         );
@@ -14420,7 +14497,7 @@ mod tests {
             .expect("one FYI line to the manager");
         assert!(
             fyi.1
-                .starts_with("[agentctl watch-agents] FYI lane: refused a hook-confirmation"),
+                .starts_with("[agentctl daemon] FYI lane: refused a hook-confirmation"),
             "{}",
             fyi.1
         );
@@ -15495,7 +15572,7 @@ mod tests {
         let mut notifier = ManagedNotifier::new(&client, &fixture.join("registry"))
             .with_owner_alarm_bridge(Some(root.clone()));
         let outcome = notifier
-            .owner_alarm("[agentctl watch-agents] jammed", "alarm-1")
+            .owner_alarm("[agentctl daemon] jammed", "alarm-1")
             .expect("owner alarm posts");
         assert!(
             outcome.contains("spaces/example/messages/alarm"),
