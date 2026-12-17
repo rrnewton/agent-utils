@@ -25,7 +25,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import ModuleType
 
@@ -89,22 +89,72 @@ def stratum(entry: Mapping[str, object], request: Mapping[str, object],
 class SamplerState:
     """Durable selection state under one lock, replaced atomically."""
 
-    def __init__(self, root: Path, cohort: Cohort) -> None:
+    def __init__(self, root: Path, cohort: Cohort, *, lease: bool = True) -> None:
         self.root = root
         self.cohort = cohort
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)
+        self._lease: Path | None = None
+        if lease:
+            self._acquire_lease()
+        # Freeze the cohort before any selection can happen under it.
+        self._update(lambda state: None)
+
+    def _acquire_lease(self) -> None:
+        """One sampler per state root. A stale lease needs proof its owner
+        died; age alone isn't proof, since a sampler may be slow."""
+        path = self.root / "lease.json"
+        for _attempt in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                try:
+                    owner = json.loads(path.read_text(encoding="utf-8"))
+                    pid = int(owner["pid"])
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    path.unlink(missing_ok=True)
+                    continue
+                except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+                    raise ValueError(f"sampler lease can't be proved stale: {e}") from e
+                raise ValueError(f"sampler state is leased by pid {pid}")
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"pid": os.getpid(), "cohort_id": self.cohort.cohort_id}, handle)
+            self._lease = path
+            return
+        raise ValueError("sampler lease raced its own recovery")
+
+    def close(self) -> None:
+        if self._lease is not None:
+            try:
+                if json.loads(self._lease.read_text()).get("pid") == os.getpid():
+                    self._lease.unlink(missing_ok=True)
+            except (OSError, json.JSONDecodeError, AttributeError):
+                pass
+            self._lease = None
+
+    def __enter__(self) -> SamplerState:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _load(self) -> dict[str, object]:
-        try:
-            state: object = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            state = {}
-        if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+        path = self.root / "state.json"
+        if not path.exists():
             return {"schema": SCHEMA, "cohort_id": self.cohort.cohort_id,
+                    "cohort": asdict(self.cohort),
                     "heads": {}, "exclusions": {}, "seen_runs": []}
-        if state.get("cohort_id") != self.cohort.cohort_id:
-            raise ValueError("sampler state belongs to another cohort")
+        try:
+            state: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            # Corrupt state is evidence about a bad week. Resetting it
+            # would restart the cohort with the denominators gone.
+            raise ValueError(f"sampler state is corrupt and preserved: {error}") from error
+        if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+            raise ValueError("sampler state has an unknown schema and is preserved")
+        if state.get("cohort") != asdict(self.cohort):
+            raise ValueError("the cohort is frozen; these rules aren't the ones it froze")
         return state
 
     def _save(self, state: Mapping[str, object]) -> None:
@@ -213,11 +263,20 @@ class SamplerState:
                 record["drop_cause"] = cause or "infrastructure"
             elif outcome == "paired":
                 comparator = _sibling("validate_receipt")
-                record["state"] = "paired"
-                record["comparison"] = comparator.compare_receipts(
+                comparison = comparator.compare_receipts(
                     _dict(record.get("local_receipt")), dict(receipt or {}),
                     cohort=self.cohort.cohort_id, allowlist_id=self.cohort.allowlist_id,
                     normalisation_id=self.cohort.normalisation_id)
+                record["comparison"] = comparison
+                judged = {"agree", "loose_candidate", "discordant",
+                          "discordant_safe", "measured_more"}
+                if comparison.get("outcome") in judged:
+                    record["state"] = "paired"
+                else:
+                    # A blocker, unknown, invalid, or declined comparison
+                    # isn't a pair. It drops in the stratum that sampled it.
+                    record["state"] = "dropped"
+                    record["drop_cause"] = f"comparison-{comparison.get('outcome')}"
             else:
                 raise ValueError(f"unknown shadow outcome {outcome!r}")
             heads[head_sha] = record
@@ -240,4 +299,9 @@ class SamplerState:
             "exclusions": _dict(state.get("exclusions")),
             "drops": dict(Counter(str(r.get("drop_cause")) for r in heads
                                   if r.get("state") == "dropped")),
+            "comparisons_by_stratum": {
+                kind: dict(Counter(
+                    str(_dict(r.get("comparison")).get("outcome"))
+                    for r in heads if r.get("stratum") == kind and r.get("comparison")))
+                for kind in sorted({str(r.get("stratum")) for r in heads})},
         }
