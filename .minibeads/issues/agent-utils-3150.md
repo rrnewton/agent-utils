@@ -7,7 +7,7 @@ assignee: mu-shadow
 labels:
 - dagrun
 created_at: 2026-12-17T02:12:43.457362056+00:00
-updated_at: 2026-12-17T02:12:43.457362056+00:00
+updated_at: 2026-12-17T06:17:56.349133564+00:00
 ---
 
 # Description
@@ -24,3 +24,7 @@ updated_at: 2026-12-17T02:12:43.457362056+00:00
 
 - A lane can staff both editions from this document.
 - No code while the gate owns the heavy work.
+
+# Notes
+
+[galaxy mu-shadow] Implementation prep stacked: Python fields tested with fixture cgroups, Rust mirrored with its own unit test but cargo has not run, because the gate owns the heavy work. Dagrun 0.17.0 in both editions.

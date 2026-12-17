@@ -385,6 +385,45 @@ fn cpu_journal_fields(cpu_stats: Option<&BTreeMap<String, i64>>) -> Vec<(&'stati
     .collect()
 }
 
+/// The profile row's memory readings, in the journal a receipt binds (#3150).
+///
+/// Names match the profile row, because a second vocabulary for one
+/// measurement is how a reader ends up querying a column nobody wrote.
+/// Absent stays absent: a missing cgroup isn't a peak of zero, and an
+/// unreadable events file isn't a step without events. The learned flag
+/// always rides, since it's what makes two venues' caps comparable.
+fn memory_journal_fields(
+    peak: Option<i64>,
+    applied_memory_max: Option<&str>,
+    cap_is_learned: bool,
+    memory_events: Option<&BTreeMap<String, i64>>,
+    thread_peak: Option<i64>,
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("cap_is_learned", cap_is_learned.to_string())];
+    if let Some(peak) = peak {
+        fields.push(("peak_bytes", peak.to_string()));
+    }
+    if let Some(max) = applied_memory_max {
+        fields.push(("memory_max_bytes", max.to_string()));
+    }
+    if let Some(threads) = thread_peak {
+        fields.push(("thread_peak", threads.to_string()));
+    }
+    if let Some(events) = memory_events {
+        for (counter, key) in [
+            ("low", "memory_events_low"),
+            ("high", "memory_events_high"),
+            ("max", "memory_events_max"),
+            ("oom", "memory_events_oom"),
+            ("oom_kill", "memory_events_oom_kill"),
+            ("oom_group_kill", "memory_events_oom_group_kill"),
+        ] {
+            fields.push((key, events.get(counter).copied().unwrap_or(0).to_string()));
+        }
+    }
+    fields
+}
+
 /// Journal fields for one loadavg sample: `load1_<suffix>` / `load5_<suffix>`.
 ///
 /// A present sample is rendered with two decimals (the kernel's own
@@ -4820,6 +4859,8 @@ fn run_step(ctx: StepCtx) {
         }
     }
     let thread_peak = *thread_peak.lock().unwrap();
+    let cap_is_learned = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
+        && matches!(step.hint.rss_baseline_bytes, Some(base) if base > 0);
     let sampled_memory = *sampled_memory
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -5062,8 +5103,6 @@ fn run_step(ctx: StepCtx) {
         // never a failure. No retry; the profile row stays ok=false (censored), so
         // the next learned cap rises; mirrored in the other edition.
         {
-            let cap_is_learned = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
-                && matches!(step.hint.rss_baseline_bytes, Some(base) if base > 0);
             let (ev_oom, ev_kill, ev_group) = match &memory_events {
                 Some(events) => (
                     events.get("oom").copied().unwrap_or(0),
@@ -5312,6 +5351,17 @@ fn run_step(ctx: StepCtx) {
             cpu_journal_fields(cpu_stats.as_ref())
                 .into_iter()
                 .map(|(key, value)| (key, JournalValue::Text(value))),
+        );
+        fields.extend(
+            memory_journal_fields(
+                peak,
+                applied_memory_max.as_deref(),
+                cap_is_learned,
+                memory_events.as_ref(),
+                thread_peak,
+            )
+            .into_iter()
+            .map(|(key, value)| (key, JournalValue::Text(value))),
         );
         // WHY this step ended as it did. Without it the record says a step was not ok, or was
         // cancelled, and never what happened -- so a cancelled step could be COUNTED and never
@@ -10829,6 +10879,19 @@ int main(void) {
     /// `step_end` exists so the journal alone can answer "what was this run doing" without the
     /// end-of-run profile rows, which a hard kill destroys. A counter the kernel does not publish
     /// stays ABSENT rather than becoming a measured zero.
+    #[test]
+    fn memory_journal_fields_keep_absent_absent() {
+        assert_eq!(
+            memory_journal_fields(None, None, false, None, None),
+            vec![("cap_is_learned", "false".to_string())]
+        );
+        let events = BTreeMap::from([("max".to_string(), 3i64), ("oom_kill".to_string(), 1)]);
+        let fields = memory_journal_fields(Some(10), Some("20"), true, Some(&events), Some(4));
+        assert!(fields.contains(&("peak_bytes", "10".to_string())));
+        assert!(fields.contains(&("memory_events_max", "3".to_string())));
+        assert!(fields.contains(&("memory_events_low", "0".to_string())));
+    }
+
     #[test]
     fn cpu_journal_fields_name_their_units_and_never_invent_a_zero() {
         let full = BTreeMap::from([

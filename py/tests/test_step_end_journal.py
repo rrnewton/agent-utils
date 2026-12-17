@@ -32,6 +32,15 @@ JournalValue = str | bool
 
 
 class _FullCounters(NoopCgroups):
+    def peak_bytes(self, tag: str) -> int:
+        return 10_000
+
+    def applied_memory_max(self, tag: str) -> str:
+        return "20000"
+
+    def memory_events(self, tag: str) -> dict[str, int]:
+        return {"max": 3, "oom_kill": 0}
+
     enabled = True
 
     def cpu_stats(self, tag: str) -> dict[str, int]:
@@ -151,6 +160,11 @@ def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
 
     # Both ceilings, each named for the quantity it bounds. Without them the consumption figures
     # above are unjudgeable: a number with no bound beside it is not evidence about a budget.
+    assert record["peak_bytes"] == "10000"
+    assert record["memory_max_bytes"] == "20000"
+    assert record["memory_events_max"] == "3"
+    assert record["memory_events_low"] == "0"
+    assert record["cap_is_learned"] in ("true", "false")
     assert record["cpu_limit_s"] == "30"
     assert record["wall_limit_s"] == "45"
 
@@ -175,6 +189,7 @@ def test_an_unboxed_step_journals_no_cpu_counters_at_all(tmp_path: Path) -> None
     # a claim that the step consumed nothing.
     record = _step_end(tmp_path / "unboxed", NoopCgroups(), cpu_timeout=0)
     assert "cpu_usage_usec" not in record
+    assert "peak_bytes" not in record and "memory_events_max" not in record
     # The budget recorded is the one actually IN FORCE, so a step that declares none still shows
     # the DAG's small default rather than looking unbounded.
     assert record["cpu_limit_s"] == str(DEFAULT_SMALL_CPU_TIMEOUT)

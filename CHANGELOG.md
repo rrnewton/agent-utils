@@ -24,6 +24,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
 **dagrun**
+- dagrun 0.17.0: the journal's `step_end` carries per-step memory peaks, applied caps, learned-cap flags, and `memory.events` counters in both editions; the Rust half still owes a cargo run (#3150 dagrun-journal-memory-design).
 - dagrun 0.16.0: published artifacts can carry measured bytes, and validation adapter bundles declare theirs across 25 edges (#3114 distributed-dag-partitioning).
 
 **farmd**

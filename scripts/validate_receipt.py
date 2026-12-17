@@ -216,6 +216,15 @@ def _journal(directory: Path, reasons: list[str]) -> dict[str, object] | None:
                 "skipped_tests": _int_or_none(event.get("skipped_tests")),
                 "diagnostic_test_failures": _int_or_none(
                     event.get("diagnostic_test_failures")),
+                "peak_bytes": _int_or_none(event.get("peak_bytes")),
+                "memory_max_bytes": event.get("memory_max_bytes"),
+                "cap_is_learned": event.get("cap_is_learned"),
+                "memory_events": {
+                    counter: _int_or_none(event.get(f"memory_events_{counter}"))
+                    for counter in ("low", "high", "max", "oom", "oom_kill",
+                                    "oom_group_kill")
+                    if event.get(f"memory_events_{counter}") is not None
+                },
             }
         elif event.get("event") == "step_skip" and tag not in steps:
             steps[tag] = {"outcome": "skipped", "reason": event.get("reason")}

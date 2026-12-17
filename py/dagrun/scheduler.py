@@ -329,6 +329,35 @@ def _cpu_journal_fields(stats: Mapping[str, int] | None) -> list[tuple[str, str]
     ]
 
 
+def _memory_journal_fields(
+    *,
+    peak: int | None,
+    applied_memory_max: str | None,
+    cap_is_learned: bool,
+    memory_events: Mapping[str, int] | None,
+    thread_peak: int | None,
+) -> list[tuple[str, str]]:
+    """The profile row's memory readings, in the journal a receipt binds (#3150).
+
+    Names match the profile row, because a second vocabulary for one
+    measurement is how a reader ends up querying a column nobody wrote.
+    Absent stays absent: a missing cgroup isn't a peak of zero, and an
+    unreadable events file isn't a step without events. The learned flag
+    always rides, since it's what makes two venues' caps comparable."""
+    fields = [("cap_is_learned", str(cap_is_learned).lower())]
+    if peak is not None:
+        fields.append(("peak_bytes", str(peak)))
+    if applied_memory_max is not None:
+        fields.append(("memory_max_bytes", applied_memory_max))
+    if thread_peak is not None:
+        fields.append(("thread_peak", str(thread_peak)))
+    if memory_events is not None:
+        fields.extend(
+            (f"memory_events_{counter}", str(memory_events.get(counter, 0)))
+            for counter in ("low", "high", "max", "oom", "oom_kill", "oom_group_kill"))
+    return fields
+
+
 def _load_journal_fields(
     suffix: str, sample: tuple[float, float, float] | None
 ) -> list[tuple[str, object]]:
@@ -2564,6 +2593,11 @@ class Runner:
         # limit or the host's global OOM killer, not by this step's own memory.max.
         oom_cap_reached = (not oomed) or oom_reached_step_cap(memory_events, peak, applied_memory_max)
         cpu_stats = self.cgroups.cpu_stats(step.tag)
+        cap_is_learned = not (
+            step.hint.hard_mem_max_bytes is not None and step.hint.hard_mem_max_bytes > 0
+        ) and (
+            step.hint.rss_baseline_bytes is not None and step.hint.rss_baseline_bytes > 0
+        )
         step_pressure_end = _psi_reading(self.cgroups.cpu_pressure(step.tag)) if boxed else None
         ambient_end: AmbientSnapshot | None = capture_ambient_snapshot(()) if boxed else None
         # The leader is waited and teardown has killed the subtree; reap the
@@ -2710,13 +2744,6 @@ class Runner:
                 # would mint the same kill. The profile row above stays ok=False, so
                 # the sample stays censored and the next learned cap rises. An OOM
                 # at an authored hard cap still fails through the normal path.
-                cap_is_learned = not (
-                    step.hint.hard_mem_max_bytes is not None
-                    and step.hint.hard_mem_max_bytes > 0
-                ) and (
-                    step.hint.rss_baseline_bytes is not None
-                    and step.hint.rss_baseline_bytes > 0
-                )
                 # #2207: NO_RESULT only when the step delivered no failure
                 # signal of its own. A real exit failure, a timeout, or a
                 # structured failure stays FAILED (named OOM-killed by the
@@ -2888,6 +2915,10 @@ class Runner:
             if wall_budget > 0:
                 fields.append(("wall_limit_s", str(wall_budget)))
             fields.extend(_cpu_journal_fields(cpu_stats))
+            fields.extend(_memory_journal_fields(
+                peak=peak, applied_memory_max=applied_memory_max,
+                cap_is_learned=cap_is_learned, memory_events=memory_events,
+                thread_peak=thread_peak))
             load_end = self._load_sample()
             _note_load1(load_end)
             load_snapshot = load_tracker.snapshot()
