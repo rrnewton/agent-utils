@@ -116,3 +116,34 @@ def test_only_judged_comparisons_pair_and_state_is_frozen(tmp_path: Path) -> Non
     corrupt.unlink()
     recovered = _state(tmp_path)
     recovered.close()
+
+
+def test_a_judged_pair_counts_and_bad_starts_leave_no_lease(tmp_path: Path) -> None:
+    import importlib.util as ilu
+    import json as _json
+
+    import pytest as _pytest
+
+    spec = ilu.spec_from_file_location(
+        "receipt_fixtures", Path(__file__).with_name("test_validate_receipt.py"))
+    assert spec is not None and spec.loader is not None
+    fixtures = ilu.module_from_spec(spec)
+    spec.loader.exec_module(fixtures)
+    local = fixtures._receipt(tmp_path, "local", "local")
+    shadow = fixtures._receipt(tmp_path, "shadow", "shadow")
+    entry = _spooled()
+    entry["receipt"] = local
+    state = _state(tmp_path)
+    assert state.ingest(entry) == "sampled"
+    assert state.record_shadow("a" * 40, outcome="paired", receipt=shadow) == "paired"
+    assert state.report()["comparisons_by_stratum"]["narrow-green"] == {"agree": 1}  # type: ignore[index]
+    state.close()
+
+    # A failed start releases its lease, and wrong-shape state refuses.
+    path = tmp_path / "sampler" / "state.json"
+    state_data = _json.loads(path.read_text())
+    state_data["heads"] = []
+    path.write_text(_json.dumps(state_data), encoding="utf-8")
+    with _pytest.raises(ValueError, match="wrong shape"):
+        _state(tmp_path)
+    assert not (tmp_path / "sampler" / "lease.json").exists()

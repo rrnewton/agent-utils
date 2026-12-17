@@ -95,10 +95,15 @@ class SamplerState:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)
         self._lease: Path | None = None
+        self._lease_token: str | None = None
         if lease:
             self._acquire_lease()
-        # Freeze the cohort before any selection can happen under it.
-        self._update(lambda state: None)
+        try:
+            # Freeze the cohort before any selection can happen under it.
+            self._update(lambda state: None)
+        except BaseException:
+            self.close()
+            raise
 
     def _acquire_lease(self) -> None:
         """One sampler per state root. A stale lease needs proof its owner
@@ -113,13 +118,30 @@ class SamplerState:
                     pid = int(owner["pid"])
                     os.kill(pid, 0)
                 except ProcessLookupError:
-                    path.unlink(missing_ok=True)
+                    # Rename the exact stale file away first. Two recoverers
+                    # unlinking by name could each delete the other's fresh
+                    # lease and both believe they owned the root.
+                    stale = self.root / f".lease-stale.{os.getpid()}"
+                    try:
+                        os.rename(path, stale)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        moved = json.loads(stale.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        moved = {}
+                    if moved.get("pid") != pid:
+                        os.rename(stale, path)
+                        raise ValueError("sampler lease changed during recovery")
+                    stale.unlink(missing_ok=True)
                     continue
                 except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
                     raise ValueError(f"sampler lease can't be proved stale: {e}") from e
                 raise ValueError(f"sampler state is leased by pid {pid}")
             with os.fdopen(fd, "w") as handle:
-                json.dump({"pid": os.getpid(), "cohort_id": self.cohort.cohort_id}, handle)
+                self._lease_token = hashlib.sha256(os.urandom(16)).hexdigest()
+                json.dump({"pid": os.getpid(), "cohort_id": self.cohort.cohort_id,
+                           "token": self._lease_token}, handle)
             self._lease = path
             return
         raise ValueError("sampler lease raced its own recovery")
@@ -127,7 +149,8 @@ class SamplerState:
     def close(self) -> None:
         if self._lease is not None:
             try:
-                if json.loads(self._lease.read_text()).get("pid") == os.getpid():
+                owner = json.loads(self._lease.read_text())
+                if owner.get("pid") == os.getpid() and owner.get("token") == self._lease_token:
                     self._lease.unlink(missing_ok=True)
             except (OSError, json.JSONDecodeError, AttributeError):
                 pass
@@ -153,6 +176,13 @@ class SamplerState:
             raise ValueError(f"sampler state is corrupt and preserved: {error}") from error
         if not isinstance(state, dict) or state.get("schema") != SCHEMA:
             raise ValueError("sampler state has an unknown schema and is preserved")
+        heads, exclusions, seen = (state.get("heads"), state.get("exclusions"),
+                                   state.get("seen_runs"))
+        if (not isinstance(heads, dict) or not isinstance(exclusions, dict)
+                or not isinstance(seen, list)
+                or any(not isinstance(r, dict) for r in heads.values())
+                or any(not isinstance(x, str) for x in seen)):
+            raise ValueError("sampler state has the wrong shape and is preserved")
         if state.get("cohort") != asdict(self.cohort):
             raise ValueError("the cohort is frozen; these rules aren't the ones it froze")
         return state
