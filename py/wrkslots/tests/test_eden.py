@@ -6079,3 +6079,40 @@ def test_nfs_protocol_refuses_a_fuse_mount(
     with pytest.raises(wrkslots_cli._EdenProvisionFailure, match="not NFS"):
         wrkslots_cli._provision_eden_slot(config, args, slot_path)
     assert not slot_path.exists()
+
+
+def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3195 hermetic: cgroup lands in the mount, userns may take an
+    alias, and direct run shares the one-checkout guard. No Eden runs."""
+    from types import SimpleNamespace
+
+    from wrkslots import imagecmd
+
+    slot = tmp_path / "slots" / "lane-a"; slot.mkdir(parents=True)
+    mount = tmp_path / "mounts" / "agent" / "lane-a"; mount.mkdir(parents=True)
+    alias = tmp_path / "checkout"; alias.mkdir()
+    monkeypatch.setattr(wrkslots_cli, "_record_slot_directory", lambda _c, _r: slot)
+    monkeypatch.setattr(wrkslots_cli, "_stored_path", lambda _c, raw, _l: Path(raw))
+
+    def record(*kinds: str, slot_type: str = "agent") -> SimpleNamespace:
+        return SimpleNamespace(slot="lane-a", slot_type=slot_type, checkouts=[
+            SimpleNamespace(vcs=kind, path=str(mount)) for kind in kinds])
+
+    assert imagecmd._shell_launch(None, record("eden"), "cgroup", None) == (slot, mount, mount)
+    assert imagecmd._shell_launch(None, record("eden"), "userns", str(alias)) == (slot, mount, alias)
+    # Root stays printable: agentctl refuses it after coercion.
+    assert imagecmd._shell_launch(None, record("eden"), "root", None)[2] == mount
+    assert imagecmd._shell_launch(None, record("git"), "cgroup", None) == (slot, None, slot)
+    for held, isolation, given in [
+        (record("eden"), "cgroup", str(alias)),
+        (record("git"), "userns", str(alias)),
+        (record("eden", "eden"), "cgroup", None),
+        (record("eden", "git"), "cgroup", None),
+        (record("eden"), "userns", str(tmp_path / "missing")),
+    ]:
+        with pytest.raises(wrkslots_cli.Refusal):
+            imagecmd._shell_launch(None, held, isolation, given)
+    # Direct run shares the guard through slot_view.
+    with pytest.raises(wrkslots_cli.Refusal, match="one checkout"):
+        imagecmd._assert_one_eden_checkout(record("eden", "git"))
+    imagecmd._assert_one_eden_checkout(record("git", "git"))

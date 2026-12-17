@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**
+- agentctl 0.29.0: an Eden slot lane works in its mount, with the slot path and any checkout alias recorded for revive, restart and restore; cgroup is the monorepo candidate, userns keeps the view and the alias, root refuses in agentctl after coercion, and an old slot manager refuses rather than starting a lane in its slot (#3195 agentctl-eden-slot-launch, first slice; no live Eden lane has run through it yet).
 - agentctl 0.28.0: `services team-pin` moves a bridge's outbound helper inside the bridge's own transaction and counts only the pinned snapshot's canonical file as on the pin, because the census and guide had pointed `bridge.json` at the team's `current` link, which the runtime refuses at startup, so a bridge could read converged and not restart; skips write nothing, failures restore a real old helper, digest-pinned authority blocks the move, prune keeps the snapshot a helper names, and the report's outbound fields change as its changelog names (#3109 team-pinned-agentctl).
 - agentctl 0.27.0: `services team-pin` deploys one registry from its committed submodule gitlink and flips that team's `current` last, while a marker makes host-wide turnover skip the registry and watch repair keeps working; the snapshot still carries agentctl and Slack only, with the rest named uncovered (#3109 team-pinned-agentctl, first slice).
 - agentctl 0.26.0: a lane can switch harness in place in the Rust edition, keeping its name, pane, tab, queue, slot and chat bindings while the target starts fresh with a handoff; fresh sessions are captured from what the harness reports or holds, never invented, target profiles with environment variables refuse, and agy directions are fake-tested only (#3090 agentctl-harness-switch-in-place).
@@ -21,6 +22,7 @@ Older changes are in the git history. If your team went down, start with the
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 
 **wrkslots**
+- wrkslots 0.15.0: `shell-command` names an Eden slot's checkout and where its pane lands, validates the alias before printing, refuses a slot-type mismatch, and a direct `run` shares the one-Eden-checkout guard (#3195 agentctl-eden-slot-launch, first slice).
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
 **dagrun**

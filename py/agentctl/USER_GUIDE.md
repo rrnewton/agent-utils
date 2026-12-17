@@ -4543,10 +4543,27 @@ slot's box (see the wrkslots user guide). agentctl asks
 or `--cwd`), runs it in the new pane, and waits until the pane's own shell PID
 is once more the sole foreground process, is a shell, and sits in a wrkslots
 slice. Only then does it start the harness. The agent's recorded working
-directory is the slot directory. The box is the same whether the slot is plain
+directory is the slot directory, or an Eden slot's mount. The box is the same whether the slot is plain
 worktrees or a disk image: per-slot limits, and a file-system view in which
 only the slot, its Git directories, the project's blessed outputs, and the
 shared harness state are writable.
+
+An **Eden slot** works in its checkout, not its slot directory (#3195).
+Wrkslots names the mount and the landing directory in its `shell-command`
+reply, and agentctl records that directory as the cwd with the slot path and
+any alias beside it, so revive, restart and restore replay the same launch
+and refuse a moved mount instead of launching somewhere else. Cgroup is the
+monorepo candidate: it gives limits and the host's own view, so Sapling can
+take its store lock, and a lane can also read the rest of the host. Userns
+keeps the confined view, where Sapling against a host backing still can't
+take that lock. `--slot-checkout-alias DIR` binds the checkout at an existing
+empty host directory inside a userns box and works there; cgroup has no view
+to bind into, and a `/tmp` alias isn't supported for a lane, since the pane
+and every relaunch need the recorded directory on the host. Root isolation
+refuses an Eden slot before a record or tab stands, an old slot manager that
+names no landing directory refuses rather than starting a lane in its slot,
+and the Eden daemon still runs outside the slot's caps (#1423).
+Mount-sandboxed monorepo work isn't supported in any mode yet.
 
 `--slot-isolation userns|cgroup|root` overrides the project's
 `configuration.sandbox.isolation` for this agent: `userns` builds the view in an

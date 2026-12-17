@@ -1118,10 +1118,10 @@ def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Pa
     """A stand-in wrkslots that records its cwd and argv, then answers shell-command."""
     script = tmp_path / f"fake-wrkslots-{behaviour}"
     answers = {
-        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path)})),
+        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path)})),
         "fail": "echo 'unknown slot s9' >&2; exit 3",
         "root": "printf '%s\\n' " + repr(json.dumps(
-            {"command": "exec boxed-shell", "slot_path": str(slot_path), "isolation": "root"})),
+            {"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path), "isolation": "root"})),
         "junk": "echo 'not json'",
     }
     # `status` and `transfer-owner` (the owner binding after a slot launch) append to
@@ -1290,7 +1290,7 @@ def test_slot_start_leaves_isolation_to_the_project_configuration(tmp_path: Path
     from agentctl.subagents import _slot_shell_command
 
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path / "slot")))
-    line, slot_path, isolation = _slot_shell_command("s2", isolation=None, project=str(tmp_path))
+    line, slot_path, isolation, cwd, eden = _slot_shell_command("s2", isolation=None, project=str(tmp_path))
     assert (line, slot_path, isolation) == ("exec boxed-shell", str(tmp_path / "slot"), "userns")
     argv = (tmp_path / "argv-ok").read_text(encoding="utf-8").splitlines()
     assert argv[1:] == ["shell-command", "s2", "--format", "json"]
@@ -1705,10 +1705,11 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
     def slot_shell(
         slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
         registry: object = None,
-    ) -> tuple[str, str, str]:
+        checkout_alias: str | None = None,
+    ) -> tuple[str, str, str, str, bool]:
         assert slot == "worker-slot" and isolation == "userns"
         assert project == str(tmp_path) and explicit_project
-        return "exec boxed-shell", str(slot_path), "userns"
+        return "exec boxed-shell", str(slot_path), "userns", str(slot_path), False
 
     def enter(pane_id: str, command_line: str, *, timeout: float) -> int:
         assert fake.launched == [] and timeout > 0

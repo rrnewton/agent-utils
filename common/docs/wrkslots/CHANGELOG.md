@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.0] - 2026-12-16
+
+### Added
+
+- `shell-command` names where a slot pane lands (#3195
+  agentctl-eden-slot-launch, first slice). Its JSON gains `cwd` for
+  every slot and `checkout` with `checkout_alias` for an Eden one,
+  and the printed line carries `run --cwd`, so a launcher doesn't
+  guess the mount from the slot directory. Alias validation moves
+  forward into `shell-command` in both editions, reusing the view's
+  own rules, so a bad alias refuses before a tab exists rather than
+  inside the pane. A direct `run` shares the guard that an Eden slot
+  holds one checkout alone, since the view keeps one mount and a
+  second would silently lose a checkout, and `shell-command` now
+  refuses a slot-type mismatch as `run` always did. Root stays
+  printable here: agentctl may coerce a write-sandbox root launch to
+  userns after this call, and it refuses the rest itself. The Rust
+  loader's Eden backing handling isn't in this change.
+
 ## [0.14.1] - 2026-12-15
 
 ### Fixed

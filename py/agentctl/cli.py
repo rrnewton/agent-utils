@@ -235,6 +235,8 @@ def parser() -> argparse.ArgumentParser:
              "configuration.sandbox.isolation, else userns)")
     start.add_argument("--slot-project", metavar="DIR",
         help="with --slot: wrkslots project root (default: --cwd, searched upward for .wrkslots.yml)")
+    start.add_argument("--slot-checkout-alias", metavar="DIR",
+        help="with --slot on an Eden slot: bind its checkout at this existing empty host directory inside the box, and work there (userns only; cgroup works at the mount). Recorded for revive, restart and restore")
     start.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive startup deadline, greater than 0 and at most 300 (default: 30)")
     start.add_argument("--takes-reports", metavar="A,B,C",
@@ -917,8 +919,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     profile = available[args.profile]
                 except KeyError as exc:
                     raise ValueError(f"unknown profile {args.profile!r}; run agentctl profiles --cwd {args.cwd}") from exc
-            if args.slot is None and (args.slot_isolation is not None or args.slot_project is not None):
-                raise ValueError("--slot-isolation and --slot-project need --slot")
+            if args.slot is None and (args.slot_isolation is not None or args.slot_project is not None or args.slot_checkout_alias is not None):
+                raise ValueError("--slot-isolation, --slot-project and --slot-checkout-alias need --slot")
             harness = profile.harness if profile else (args.harness or "codex")
             if harness == AGENTCLOUD_HARNESS:
                 selected = f"profile {profile.name!r}" if profile else "--harness agentcloud"
@@ -1014,7 +1016,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 startup_timeout=args.startup_timeout, ready_timeout=args.ready_timeout,
                 working_timeout=args.working_timeout, max_attempts=args.max_attempts,
                 slot=args.slot, slot_isolation=args.slot_isolation,
-                slot_project=args.slot_project, profile=args.profile,
+                slot_project=args.slot_project, slot_checkout_alias=args.slot_checkout_alias, profile=args.profile,
                 deliver_while_working=args.deliver_while_working)
             # #2996: this edition records no control edges, but an
             # unproved caller is named exactly as the Rust edition names it.

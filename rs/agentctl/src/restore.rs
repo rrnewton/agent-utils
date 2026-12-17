@@ -2730,6 +2730,9 @@ fn eden_slot_dir(
 ) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for agent in agents {
+        if let Some(slot_path) = agent.slot_path.as_deref() {
+            candidates.push(slot_path.to_path_buf());
+        }
         if let Some(cwd) = agent.cwd.as_deref() {
             for ancestor in cwd.ancestors() {
                 if ancestor.file_name().and_then(|name| name.to_str()) == Some(slot) {
@@ -4204,6 +4207,8 @@ struct SlotAgent {
     /// The recorded working directory, checked against the slot's mounted
     /// location before a revive (#1130 D3), never used to resolve the slot.
     cwd: Option<PathBuf>,
+    /// The slot directory (#3195); an Eden cwd is its mount outside it.
+    slot_path: Option<PathBuf>,
     /// A running record whose harness may have died; a failed launch is not held.
     running: bool,
 }
@@ -4237,6 +4242,7 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
                 slot: record["slot"].as_str()?.to_owned(),
                 project,
                 cwd: record["cwd"].as_str().map(PathBuf::from),
+                slot_path: record["slot_path"].as_str().map(PathBuf::from),
                 running: lifecycle == "running",
             })
         })
@@ -4597,7 +4603,7 @@ fn verify_slot_bind(
             "wrkslots image status reports the slot's bind at {location} as {phase}"
         )));
     }
-    if let Some(cwd) = agent.cwd.as_deref() {
+    if let Some(cwd) = agent.slot_path.as_deref().or(agent.cwd.as_deref()) {
         if !cwd.starts_with(Path::new(location)) {
             return Err(refuse(format!(
                 "the recorded working directory {} is not the mounted slot at {location}",
@@ -13673,6 +13679,7 @@ mod tests {
             slot: "slot-b".to_owned(),
             project: PathBuf::from("/projects/b"),
             cwd: None,
+            slot_path: None,
             running: true,
         };
         let missing = verify_slot_bind(&host, &agent, None).unwrap_err();
@@ -13708,6 +13715,7 @@ mod tests {
             slot: "slot-b".to_owned(),
             project: PathBuf::from("/projects/b"),
             cwd: None,
+            slot_path: None,
             running: true,
         };
         let covered =

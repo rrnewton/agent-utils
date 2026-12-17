@@ -94,6 +94,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | n/a |
+| Eden slot launch (`--slot`, #3195) | none (unproven) | none (unproven) | partial (cgroup; userns alias) | none | n/a |
 | Stop keeping the slot (`--keep-slot`, #3000) | supported | supported | supported | supported | none (refuses by name) |
 | Send from a slot box (host relay, #2935) | supported | supported | supported | supported | supported |
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
@@ -1821,6 +1822,29 @@ harness without that step — the box is the sandbox.
   failing boxed command takes its exec'd pane with it; the relay
   launch now names that instead of a bare pane refusal.
 - **Unknown TUI**: none — no boxed form is declared.
+
+### Eden slot launch (`--slot`, #3195)
+
+Launching into a wrkslots Eden slot, whose mount lives outside the slot.
+Wrkslots names the checkout and the landing directory, and agentctl records
+that directory with the slot path and any alias, so revive, restart and
+restore replay it and refuse a moved mount.
+
+- **Muse**: partial, and hermetic tests are the evidence so far; no live
+  Eden lane has run through this route. Cgroup works at the mount with
+  limits and no file-system confinement at all, which is why Sapling can
+  take its store lock and why a lane can read the rest of the host. Userns
+  keeps the view and may take an existing empty host directory as a checkout
+  alias, while Sapling against a host backing still can't take that lock
+  (#1567). Root refuses before a record or pane stands, after the
+  write-sandbox coercion to userns has had its chance.
+- **Claude Code and Codex**: none, because nobody has run either through it.
+  The code doesn't treat them differently under cgroup, and that isn't proof.
+- **Unknown TUI and headless**: none and n/a; neither takes a slot.
+
+Mount-sandboxed monorepo work isn't supported in any mode, a build tool or
+watcher through the alias isn't proven (#1685), and the Eden daemon runs
+outside the slot's caps (#1423).
 
 ### Masked paths (`masked_paths`, #2163)
 

@@ -3090,6 +3090,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             || spec["slot"].as_str() != record.slot.as_deref()
             || spec["slot_project"].as_str() != record.slot_project.as_deref()
             || spec["slot_isolation"].as_str() != record.slot_isolation.as_deref()
+            || (spec.get("slot_path").is_some()
+                && spec["slot_path"].as_str() != record.slot_path.as_deref())
+            || (spec.get("slot_checkout_alias").is_some()
+                && spec["slot_checkout_alias"].as_str() != record.slot_checkout_alias.as_deref())
             || names
                 != record
                     .environment_names
@@ -3236,6 +3240,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         .ok_or_else(|| fail("recorded slot project is unknown"))?,
                 )),
                 executable: slot_executable.clone(),
+                checkout_alias: record.slot_checkout_alias.clone().map(PathBuf::from),
                 ..SlotLaunch::default()
             })
         } else if let Some(boxed) = record.extra.get("project_box") {
@@ -3269,6 +3274,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 box_cwd: Some(cwd.clone()),
                 executable: slot_executable,
                 write_sandbox: false,
+                checkout_alias: None,
             })
         } else {
             None
@@ -3282,17 +3288,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // slot, letting the slot manager discover the real root, and
             // record that root in the new generation. The exact cwd and
             // isolation checks below still decide acceptance.
-            let heal_root =
-                if !slot.project_box && fs::canonicalize(&recorded).ok().as_ref() == Some(&cwd) {
-                    discovered_slot_project(&cwd)
-                } else {
-                    None
-                };
+            // #3195: an Eden cwd is its mount, so the slot directory is
+            // the recorded slot path where one stands.
+            let slot_dir = record
+                .slot_path
+                .as_deref()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .unwrap_or_else(|| cwd.clone());
+            let heal_root = if !slot.project_box
+                && fs::canonicalize(&recorded).ok().as_ref() == Some(&slot_dir)
+            {
+                discovered_slot_project(&slot_dir)
+            } else {
+                None
+            };
             let working;
             let project: &Path = if let Some(root) = &heal_root {
                 slot.project = None;
                 healed_slot_project = Some(root.display().to_string());
-                working = cwd.clone();
+                working = slot_dir.clone();
                 &working
             } else {
                 let canonical = fs::canonicalize(&recorded)
@@ -3302,11 +3316,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 &recorded
             };
-            let (line, slot_path, isolation) = slot_shell_command(slot, project, &[])?;
-            if fs::canonicalize(slot_path).ok().as_ref() != Some(&cwd)
+            let shell = slot_shell_command(slot, project, &[])?;
+            let (line, isolation) = (shell.line.clone(), shell.isolation.clone());
+            // An older record's cwd is its slot, and a project box's
+            // slot_path is its cwd; both land here unchanged (#3195).
+            let recorded_slot = if slot.project_box { &cwd } else { &slot_dir };
+            if fs::canonicalize(&shell.slot_path).ok().as_ref() != Some(recorded_slot)
+                || fs::canonicalize(&shell.cwd).ok().as_ref() != Some(&cwd)
                 || Some(&isolation) != slot.isolation.as_ref()
             {
-                return Err(fail("recorded slot directory or isolation changed"));
+                return Err(fail(
+                    "recorded slot directory, landing directory, or isolation changed",
+                ));
+            }
+            if shell.eden && isolation == "root" {
+                return Err(fail(
+                    "the recorded slot is an Eden slot under root isolation, which can't enter one (#3195); start it again with cgroup or userns isolation",
+                ));
             }
             if isolation == "root" {
                 if !RELAY_HARNESSES.contains(&record.harness.as_str())
@@ -3320,8 +3346,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .display()
                     .to_string()];
                 argv.extend(arguments.iter().cloned());
-                let (line, path, mode) = slot_shell_command(slot, project, &argv)?;
-                if fs::canonicalize(path).ok().as_ref() != Some(&cwd) || mode != isolation {
+                let relay = slot_shell_command(slot, project, &argv)?;
+                let line = relay.line.clone();
+                if fs::canonicalize(&relay.cwd).ok().as_ref() != Some(&cwd)
+                    || relay.isolation != isolation
+                {
                     return Err(fail("recorded slot policy changed during preflight"));
                 }
                 relay_executable = Some(argv[0].clone());
@@ -6851,6 +6880,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: candidate.slot.as_deref(),
             slot_project: candidate.slot_project.as_deref(),
             slot_isolation: candidate.slot_isolation.as_deref(),
+            slot_path: candidate.slot_path.as_deref(),
+            slot_checkout_alias: candidate.slot_checkout_alias.as_deref(),
             workspace_label: previous_label.as_deref(),
             native_session: (!observed_fresh).then_some((&plan.native.value, "asserted")),
         })?);
@@ -8065,6 +8096,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: refreshed.slot.as_deref(),
             slot_project: refreshed.slot_project.as_deref(),
             slot_isolation: refreshed.slot_isolation.as_deref(),
+            slot_path: refreshed.slot_path.as_deref(),
+            slot_checkout_alias: refreshed.slot_checkout_alias.as_deref(),
             workspace_label: label,
             native_session: session
                 .as_ref()
@@ -8670,6 +8703,8 @@ mod discovery_tests {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            slot_path: None,
+            slot_checkout_alias: None,
             masked_paths: Vec::new(),
             masked_paths_override: None,
             reasoning_effort: None,

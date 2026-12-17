@@ -3382,7 +3382,7 @@ def test_revive_rechecks_slot_mapping_and_reuses_recorded_boxing(
     manager._save(old)
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns"))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns", str(tmp_path / "changed") if changed else str(tmp_path), False))
 
     def sandbox(pane: str, command: str, *, timeout: float) -> None:
         assert timeout == 30
@@ -3418,7 +3418,7 @@ def _prepare_slotted_revive(
                          "slot_isolation": old.slot_isolation})
     manager._save(old)
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns"))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns", str(tmp_path), False))
     monkeypatch.setattr(fake, "enter_slot_sandbox",
         lambda _pane, _command, *, timeout: None, raising=False)
     return manager, fake, old
@@ -3533,11 +3533,12 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     manager._save(old)
     seen: list[bool] = []
 
-    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str]:
+    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str, str, bool]:
         explicit = bool(kwargs.get("explicit_project"))
         seen.append(explicit)
         nested = slot_dir / "worktrees/slots/worker-slot"
-        return "boxed-shell-command", str(nested if explicit else slot_dir), "userns"
+        held = str(nested if explicit else slot_dir)
+        return "boxed-shell-command", held, "userns", held, False
 
     monkeypatch.setattr(recovery, "_slot_shell_command", shell_command)
     policy = recovery._policy(manager, old)

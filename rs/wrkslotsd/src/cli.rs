@@ -540,7 +540,10 @@ pub(crate) enum Readers {
         /// Interactive shell (default: $SHELL, else /bin/bash)
         #[arg(long, value_name = "PATH")]
         shell: Option<String>,
-        /// Output format: text prints the command line; json prints {command, slot_path, isolation}
+        /// Passed to run: also bind an Eden slot's checkout at this absolute path inside the box
+        #[arg(long, value_name = "PATH")]
+        checkout_alias: Option<String>,
+        /// Output format: text prints the command line; json prints {command, slot_path, isolation, cwd}, plus checkout for an Eden slot
         #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
         format: String,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
@@ -3099,6 +3102,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 cwd,
                 isolation,
                 shell,
+                checkout_alias,
                 format,
                 root,
                 machine,
@@ -3114,6 +3118,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 cwd.as_deref(),
                 isolation.as_deref(),
                 shell.as_deref(),
+                checkout_alias.as_deref(),
                 format == "json",
                 &command,
                 &after_separator(),

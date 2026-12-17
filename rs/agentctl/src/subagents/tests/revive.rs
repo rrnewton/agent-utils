@@ -4338,7 +4338,7 @@ fn revive_checks_recorded_slot_path_and_isolation_in_read_only_preflight() {
         } else {
             fixture.root.clone()
         };
-        let output = json!({"command":"exec owner-policy", "slot_path":output_path, "isolation":if field == "path" { "userns" } else { "cgroup" }}).to_string();
+        let output = json!({"command":"exec owner-policy", "slot_path":output_path, "cwd":output_path, "isolation":if field == "path" { "userns" } else { "cgroup" }}).to_string();
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' '{}'\n",
             output.replace('\'', "'\\''")
@@ -4354,7 +4354,7 @@ fn revive_checks_recorded_slot_path_and_isolation_in_read_only_preflight() {
             plan["reason"]
                 .as_str()
                 .unwrap()
-                .contains("recorded slot directory or isolation changed"),
+                .contains("landing directory"),
             "{plan}"
         );
         assert_eq!(files(&fixture.root.join("registry")), before);
@@ -4405,8 +4405,8 @@ fn revive_heals_a_slot_project_recorded_as_the_slot_itself() {
     let bin = fixture.root.join("wrkslots-test");
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncase \"$*\" in *--project-root*) \
-         printf '%s\\n' '{{\"command\":\"exec nested\",\"slot_path\":\"{}\",\"isolation\":\"userns\"}}' ;;\n\
-         *) printf '%s\\n' '{{\"command\":\"exec healed\",\"slot_path\":\"{}\",\"isolation\":\"userns\"}}' ;;\nesac\n",
+         printf '%s\\n' '{{\"command\":\"exec nested\",\"slot_path\":\"{1}\",\"cwd\":\"{1}\",\"isolation\":\"userns\"}}' ;;\n\
+         *) printf '%s\\n' '{{\"command\":\"exec healed\",\"slot_path\":\"{2}\",\"cwd\":\"{2}\",\"isolation\":\"userns\"}}' ;;\nesac\n",
         argv_log.display(),
         nested.display(),
         slot_dir.display(),
@@ -4435,7 +4435,7 @@ fn revive_reuses_the_recorded_slot_without_allocation_or_rebinding() {
     spec["slot_project"] = json!(old.slot_project);
     spec["slot_isolation"] = json!(old.slot_isolation);
     fixture.manager().save(&old).unwrap();
-    let output = json!({"command":"exec preserved-owner-policy", "slot_path":fixture.root, "isolation":"userns"}).to_string();
+    let output = json!({"command":"exec preserved-owner-policy", "slot_path":fixture.root, "cwd":fixture.root, "isolation":"userns"}).to_string();
     let bin = fixture.root.join("wrkslots-test");
     fs::write(
         &bin,
@@ -4514,7 +4514,7 @@ fn revive_fake_wrkslots(fixture: &Fixture, owner_pid: u64, refuse: bool) -> (Pat
     .to_string();
     let shell = json!({
         "command": "exec preserved-owner-policy",
-        "slot_path": fixture.root, "isolation": "userns",
+        "slot_path": fixture.root, "cwd": fixture.root, "isolation": "userns",
     })
     .to_string();
     let script = format!(
@@ -5183,6 +5183,8 @@ fn set_spec_session_source(record: &mut AgentRecord, session: &str, source: &str
         slot: record.slot.as_deref(),
         slot_project: record.slot_project.as_deref(),
         slot_isolation: record.slot_isolation.as_deref(),
+        slot_path: record.slot_path.as_deref(),
+        slot_checkout_alias: record.slot_checkout_alias.as_deref(),
         workspace_label: None,
         native_session: Some((session, source)),
     })

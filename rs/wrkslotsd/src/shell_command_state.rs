@@ -183,6 +183,102 @@ fn record_slot_path(cfg: &crate::active_state::Cfg, record: &Value) -> Result<Pa
     )
 }
 
+/// Where a slot pane lands: (slot path, Eden checkout, cwd) (#3195),
+/// mirroring Python `_shell_launch`. Root stays printable, because
+/// agentctl may coerce a write-sandbox root launch to userns after this
+/// call and refuses the rest itself.
+fn shell_launch(
+    cfg: &crate::active_state::Cfg,
+    record: &Value,
+    isolation: &str,
+    alias: Option<&str>,
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf)> {
+    let slot_path = record_slot_path(cfg, record)?;
+    let checkouts = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let eden: Vec<&Value> = checkouts
+        .iter()
+        .filter(|c| c.get("vcs").and_then(Value::as_str) == Some("eden"))
+        .collect();
+    if !eden.is_empty() && checkouts.len() != 1 {
+        return Err(format!(
+            "an Eden slot with one checkout is what a launch supports; this slot holds {} checkouts, so no one of them is the landing directory",
+            checkouts.len()
+        ));
+    }
+    let checkout = match eden.first() {
+        Some(held) => Some(crate::active_state::stored_path_reference(
+            cfg,
+            held.get("path").and_then(Value::as_str).unwrap_or_default(),
+            "checkout path",
+        )?),
+        None => None,
+    };
+    let Some(target) = alias else {
+        let cwd = checkout.clone().unwrap_or_else(|| slot_path.clone());
+        return Ok((slot_path, checkout, cwd));
+    };
+    let Some(held) = checkout.clone() else {
+        return Err("--checkout-alias binds an Eden checkout; this slot has none".to_owned());
+    };
+    if isolation == "cgroup" {
+        return Err(
+            "--checkout-alias needs a file-system view; isolation cgroup has none".to_owned(),
+        );
+    }
+    let target = PathBuf::from(target);
+    if !target.is_absolute()
+        || crate::storage_state::py_normpath(&target.to_string_lossy()) != target.to_string_lossy()
+        || target == Path::new("/")
+    {
+        return Err(format!(
+            "--checkout-alias must be an absolute path below /, not {}",
+            target.display()
+        ));
+    }
+    if target == held || target.starts_with(&held) || held.starts_with(&target) {
+        return Err(format!(
+            "--checkout-alias {} must not overlap the Eden checkout {}",
+            target.display(),
+            held.display()
+        ));
+    }
+    if target == slot_path || target.starts_with(&slot_path) {
+        return Err(format!(
+            "--checkout-alias {} must not overlap the slot {}",
+            target.display(),
+            slot_path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "--checkout-alias {} is not a real directory; remove it and retry",
+                    target.display()
+                ));
+            }
+            if std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some()) {
+                return Err(format!(
+                    "--checkout-alias {} is not empty; the alias bind needs an empty mount point",
+                    target.display()
+                ));
+            }
+        }
+        Err(_) if target.parent() != Some(Path::new("/tmp")) => {
+            return Err(format!(
+                "--checkout-alias {0} does not exist: create the mount point once on the host with `sudo mkdir {0}` (an empty root-owned directory), then retry",
+                target.display()
+            ));
+        }
+        Err(_) => {}
+    }
+    Ok((slot_path, checkout, target))
+}
+
 /// The Python `shell-command` output: one exec line, or its JSON form.
 ///
 /// `command` is the boxed program after the literal `--`; empty means
@@ -200,6 +296,7 @@ pub(crate) fn shell_command_cli(
     cwd: Option<&Path>,
     isolation: Option<&str>,
     shell: Option<&str>,
+    checkout_alias: Option<&str>,
     format_json: bool,
     command: &[String],
     after_separator: &[String],
@@ -217,6 +314,9 @@ pub(crate) fn shell_command_cli(
                 COORDINATOR_SCOPES.join(", ")
             ));
         }
+    }
+    if box_mode && checkout_alias.is_some() {
+        return Err("shell-command --checkout-alias applies to a slot's box, not --box".to_owned());
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
@@ -267,7 +367,30 @@ pub(crate) fn shell_command_cli(
         if active_record.is_none() {
             return Err(format!("slot '{slot}' is not active on machine {selected}"));
         }
+        let held = active_record
+            .as_ref()
+            .and_then(|record| record.get("slot_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        if held != slot_type {
+            return Err(format!("slot '{slot}' is a {held} slot, not {slot_type}"));
+        }
         None
+    };
+    let config = crate::config_validate::load_config(root, machine_override)?;
+    let isolation_out = isolation
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .get("sandbox")
+                .and_then(|sandbox| sandbox.get("isolation"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "userns".to_owned());
+    let launch = match &active_record {
+        Some(record) => Some(shell_launch(&cfg, record, &isolation_out, checkout_alias)?),
+        None => None,
     };
     if !scope_in_place_available() {
         return Err(
@@ -313,6 +436,14 @@ pub(crate) fn shell_command_cli(
         argv.push(slot.unwrap_or_default().to_owned());
         argv.push("--slot-type".to_owned());
         argv.push(slot_type.to_owned());
+        if let Some((_, _, cwd)) = &launch {
+            argv.push("--cwd".to_owned());
+            argv.push(cwd.to_string_lossy().into_owned());
+        }
+        if let Some(alias) = checkout_alias {
+            argv.push("--checkout-alias".to_owned());
+            argv.push(alias.to_owned());
+        }
     }
     if let Some(value) = isolation {
         argv.push("--isolation".to_owned());
@@ -334,17 +465,6 @@ pub(crate) fn shell_command_cli(
     if !format_json {
         return Ok(format!("{line}\n"));
     }
-    let config = crate::config_validate::load_config(root, machine_override)?;
-    let isolation_out = isolation
-        .map(str::to_owned)
-        .or_else(|| {
-            config
-                .get("sandbox")
-                .and_then(|sandbox| sandbox.get("isolation"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "userns".to_owned());
     let payload = if box_mode {
         json!({
             "command": line,
@@ -353,12 +473,18 @@ pub(crate) fn shell_command_cli(
             "box": name,
         })
     } else {
-        let slot_path = record_slot_path(&cfg, active_record.as_ref().unwrap_or(&Value::Null))?;
-        json!({
+        let (slot_path, checkout, cwd) = launch.expect("a slot launch");
+        let mut payload = json!({
             "command": line,
             "slot_path": slot_path.to_string_lossy(),
             "isolation": isolation_out,
-        })
+            "cwd": cwd.to_string_lossy(),
+        });
+        if let Some(checkout) = checkout {
+            payload["checkout"] = json!({"kind": "eden", "path": checkout.to_string_lossy()});
+            payload["checkout_alias"] = json!(checkout_alias);
+        }
+        payload
     };
     Ok(format!(
         "{}\n",
@@ -389,5 +515,43 @@ mod validate_root_tests {
             record_slot_path(&cfg, &scratch_row).expect("scratch"),
             scratch.join("v2")
         );
+    }
+
+    /// #3195 hermetic: cgroup lands in the mount, userns may take an
+    /// alias, and a second checkout refuses. No Eden runs.
+    #[test]
+    fn eden_launch_landing_and_guards() {
+        let base = std::env::temp_dir().join(format!("wrkslots-eden-3195-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        let mounts = base.join("mounts");
+        let mount = mounts.join("agent/lane-a");
+        let alias = base.join("checkout");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::create_dir_all(root.join("worktrees")).unwrap();
+        let mut cfg = crate::active_state::test_cfg(root.clone());
+        cfg.eden_mount_root = Some(mounts);
+        let eden = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "main", "vcs": "eden", "path": mount.to_string_lossy()}]});
+        let (slot, checkout, cwd) = shell_launch(&cfg, &eden, "cgroup", None).unwrap();
+        assert_eq!(checkout.as_deref(), Some(mount.as_path()));
+        assert_eq!(cwd, mount);
+        assert!(slot.starts_with(&root));
+        assert_eq!(
+            shell_launch(&cfg, &eden, "userns", alias.to_str()).unwrap().2,
+            alias
+        );
+        assert!(shell_launch(&cfg, &eden, "root", None).is_ok(), "root stays printable");
+        assert!(shell_launch(&cfg, &eden, "cgroup", alias.to_str()).is_err());
+        let mixed = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "main", "vcs": "eden", "path": mount.to_string_lossy()},
+            {"name": "repo", "vcs": "git", "path": "worktrees/lane-a/repo"}]});
+        assert!(shell_launch(&cfg, &mixed, "cgroup", None).is_err());
+        let git = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "repo", "vcs": "git", "path": "worktrees/lane-a/repo"}]});
+        assert_eq!(shell_launch(&cfg, &git, "cgroup", None).unwrap().1, None);
+        assert!(shell_launch(&cfg, &git, "userns", alias.to_str()).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

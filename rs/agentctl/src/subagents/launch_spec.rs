@@ -60,6 +60,8 @@ pub(super) struct SpecFields<'a> {
     pub slot: Option<&'a str>,
     pub slot_project: Option<&'a str>,
     pub slot_isolation: Option<&'a str>,
+    pub slot_path: Option<&'a str>,
+    pub slot_checkout_alias: Option<&'a str>,
     pub workspace_label: Option<&'a str>,
     pub native_session: Option<(&'a str, &'a str)>,
 }
@@ -166,7 +168,24 @@ pub(super) fn validate(value: &Value, harness: &str, label: &str) -> Result<()> 
     {
         return Err(refuse("slot isolation"));
     }
-    if slot.is_null() && !(spec["slot_project"].is_null() && spec["slot_isolation"].is_null()) {
+    // #3195 fields stay optional, so a spec an older agentctl wrote
+    // still reads; where they stand they're judged like the project.
+    for key in ["slot_path", "slot_checkout_alias"] {
+        if !(spec.get(key).is_none()
+            || spec[key].is_null()
+            || spec[key]
+                .as_str()
+                .is_some_and(|path| valid_metadata_text(path) && Path::new(path).is_absolute()))
+        {
+            return Err(refuse("slot path or checkout alias"));
+        }
+    }
+    if slot.is_null()
+        && !(spec["slot_project"].is_null()
+            && spec["slot_isolation"].is_null()
+            && spec.get("slot_path").is_none_or(Value::is_null)
+            && spec.get("slot_checkout_alias").is_none_or(Value::is_null))
+    {
         return Err(refuse("slot policy without a slot"));
     }
     if !(spec["workspace_label"].is_null()
@@ -215,6 +234,8 @@ pub(super) fn build(fields: SpecFields<'_>) -> Result<Value> {
         "slot": fields.slot,
         "slot_project": fields.slot_project,
         "slot_isolation": fields.slot_isolation,
+        "slot_path": fields.slot_path,
+        "slot_checkout_alias": fields.slot_checkout_alias,
         "workspace_label": fields.workspace_label,
         "native_session": fields.native_session.map(|(value, source)| json!({
             "agent": fields.harness,
@@ -566,6 +587,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            slot_path: record.slot_path.as_deref(),
+            slot_checkout_alias: record.slot_checkout_alias.as_deref(),
             workspace_label,
             native_session: native,
         })
@@ -653,6 +676,8 @@ mod tests {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            slot_path: None,
+            slot_checkout_alias: None,
             workspace_label: Some("project"),
             native_session: Some(("conversation", "argv")),
         })

@@ -4778,7 +4778,14 @@ exit 77 before this view existed. With `--checkout-alias PATH` (`run` and `shell
 slot's own Eden checkout is bound a second time at `PATH`, writable, for tools that expect the
 checkout at a fixed location; `PATH` must be an existing empty directory on the host (created
 once by the host owner) or a path below the box's fresh `/tmp`, and a missing host directory is
-refused naming the `sudo mkdir` that creates it.
+refused naming the `sudo mkdir` that creates it. `shell-command` validates
+the alias before it prints, refuses a slot-type mismatch, and its JSON names
+`cwd` for every slot plus `checkout` and `checkout_alias` for an Eden one,
+with `run --cwd` in the printed line (#3195); a direct `run` shares the
+one-Eden-checkout guard, since the view keeps one mount and a second would
+silently lose a checkout. Root stays printable here, because agentctl may
+coerce a write-sandbox root launch to userns after this call, and it refuses
+the rest itself.
 
 `env` adds variables to COMMAND's environment (a leading `~` in a value is your `$HOME`). The
 network is not changed. Commands that need a path this view hides should list it in `read_write`

@@ -1180,7 +1180,9 @@ def prepare_state(view: SlotView, settings: SandboxSettings, home: Path) -> None
 EDEN_SHARED_CONFIG_DIRS = ("local/.eden", ".eden")
 
 
-def _checkout_alias_bind(view: SlotView, settings: SandboxSettings) -> tuple[Path, Path] | None:
+def checkout_alias_bind(
+    slot_path: Path, eden_checkout: Path | None, target: Path | None, isolation: str
+) -> tuple[Path, Path] | None:
     """Validate ``view.checkout_alias``; return its (checkout, target) bind.
 
     The alias target is a caller-chosen absolute path. It must already be an
@@ -1191,20 +1193,19 @@ def _checkout_alias_bind(view: SlotView, settings: SandboxSettings) -> tuple[Pat
     creates it; the box never creates a directory on the host root.
     """
 
-    target = view.checkout_alias
     if target is None:
         return None
-    if view.eden_checkout is None:
+    if eden_checkout is None:
         raise SandboxError("--checkout-alias binds an Eden checkout; this slot has none")
-    if settings.isolation == "cgroup":
+    if isolation == "cgroup":
         raise SandboxError("--checkout-alias needs a file-system view; isolation cgroup has none")
     if not target.is_absolute() or os.path.normpath(target) != str(target) or str(target) == "/":
         raise SandboxError(f"--checkout-alias must be an absolute path below /, not {target}")
-    checkout = view.eden_checkout
+    checkout = eden_checkout
     if target == checkout or checkout in target.parents or target in checkout.parents:
         raise SandboxError(f"--checkout-alias {target} must not overlap the Eden checkout {checkout}")
-    if target == view.slot_path or view.slot_path in target.parents:
-        raise SandboxError(f"--checkout-alias {target} must not overlap the slot {view.slot_path}")
+    if target == slot_path or slot_path in target.parents:
+        raise SandboxError(f"--checkout-alias {target} must not overlap the slot {slot_path}")
     if target.exists() or target.is_symlink():
         if target.is_symlink() or not target.is_dir():
             raise SandboxError(f"--checkout-alias {target} is not a real directory; remove it and retry")
@@ -1268,7 +1269,7 @@ def build_spec(
             add(view.eden_checkout, view.eden_checkout)
         for directory in (*view.git_directories, *view.writable):
             add(directory, directory)
-    alias = _checkout_alias_bind(view, settings)
+    alias = checkout_alias_bind(view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation)
     if alias is not None:
         if not slot_writable:
             raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")

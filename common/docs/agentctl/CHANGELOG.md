@@ -5,6 +5,29 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-16
+
+### Added
+
+- An Eden slot lane works in its checkout (#3195
+  agentctl-eden-slot-launch, first slice). Wrkslots names the mount
+  and the landing directory, and agentctl records that directory
+  with the slot path and any `--slot-checkout-alias`, because revive
+  and restore used to assume the cwd sat under the slot. Cgroup is
+  the monorepo candidate and gives limits with no file-system
+  confinement; userns keeps the view and may bind an existing empty
+  host directory as the alias. Root refuses an Eden slot in agentctl,
+  after the write-sandbox coercion to userns and before a record or
+  pane stands, since wrkslots keeps root printable for exactly that
+  coercion. A `/tmp` alias and a slot manager that names no landing
+  directory also refuse, rather than starting a lane in its slot.
+  Both editions carry it, and older records and launch specs still
+  read. Hermetic tests are the evidence so far: no live Eden lane has
+  run through this route, mount-sandboxed monorepo work isn't
+  supported in any mode, and the daemon stays outside the slot's caps
+  (#1423). The matrix gains a partial Muse cell and leaves Claude
+  Code and Codex unproven.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

@@ -47,3 +47,23 @@ The launch also needs the checkout as a first-class place to work. That means a 
 Prior work, so this issue doesn't swallow it: #1569 eden-boxed-lanes-audit owns the support table and its final probe rerun, #1567 eden-backing-in-image owns the in-image backing, #1685 sandbox-checkout-alias owns the wrkslots alias bind and already anticipated this launcher follow-on, #1689 box-eden-read-visibility owns read visibility and the root view, and #1423 eden-daemon-containment still has the daemon outside every slot limit. What's left, and what none of them covers, is agentctl launching the lane.
 
 I checked in-flight work before filing. No unmerged commit touching agentctl's launch code adds Eden or a checkout alias, and the live slot working trees don't either; the recent Eden branches cover salvage, removal, in-image mounts, and health probes. I picked 3195 below 3200 with the portal-types and shortrefs lanes' method: issue and comment files across every ref (1,062 refs, 713 unique trees), 13,801 commit subjects and every branch name checked for claims, every slot working tree with dirty and untracked names included, and a prose grep for the number across those trees. It appeared nowhere, while 3196 through 3199 are already taken in flight.
+
+### First slice (2026-12-16, mu-shortrefs)
+
+The launch plumbing stands in both editions, and the issue stays open
+for the live proof and the rest. `shell-command` names the checkout
+and the landing directory and validates the alias before printing; a
+direct `run` shares the one-Eden-checkout guard, and a slot-type
+mismatch refuses in both. Agentctl records the landing directory with
+the slot path and any `--slot-checkout-alias`, so revive, restart and
+restore replay it, and root refuses in agentctl after the
+write-sandbox coercion, which is why wrkslots keeps root printable.
+Cgroup works at the mount, userns may take an existing empty host
+directory as the alias, and a `/tmp` alias refuses for a lane.
+
+Hermetic tests are the evidence. No live Eden slot or lane ran, so
+mount-sandboxed monorepo work, a build tool through the alias (#1685),
+the backing store (#1567), read visibility (#1689) and daemon caps
+(#1423) all keep their owners, and the matrix claims a partial Muse
+cell with Claude Code and Codex unproven. The Rust loader's Eden
+backing handling is a separate lane's change and isn't in this one.

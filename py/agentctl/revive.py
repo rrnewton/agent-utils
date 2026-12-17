@@ -762,6 +762,9 @@ def _policy(
         if (spec["cwd"] != record.cwd or spec["profile"] != record.profile
                 or (spec["slot"], spec["slot_project"], spec["slot_isolation"])
                 != (record.slot, record.slot_project, record.slot_isolation)
+                or ("slot_path" in spec and spec["slot_path"] != record.slot_path)
+                or ("slot_checkout_alias" in spec
+                    and spec["slot_checkout_alias"] != record.slot_checkout_alias)
                 or spec["environment_names"] != sorted(record.environment_names)):
             raise AgentDeliveryError("recorded launch spec contradicts its record (cwd, profile, slot, or environment names)")
         if not launch_spec.program_matches(record.harness, cast("str | None", spec["executable"])):
@@ -816,17 +819,23 @@ def _policy(
         # double-nests, so retry unforced from the slot and record the
         # discovered holding root in the new generation.
         project, explicit = record.slot_project, True
-        if str(Path(record.slot_project).resolve()) == record.cwd:
-            discovered = discovered_slot_project(record.cwd)
+        slot_dir = record.slot_path or record.cwd
+        if str(Path(record.slot_project).resolve()) == str(Path(slot_dir).resolve()):
+            discovered = discovered_slot_project(slot_dir)
             if discovered is not None:
-                project, explicit, healed_slot_project = record.cwd, False, discovered
-        slot_command, cwd, isolation = _slot_shell_command(record.slot, isolation=record.slot_isolation,
-            project=project, explicit_project=explicit, registry=manager.registry)
-        if str(Path(cwd).resolve()) != record.cwd or isolation != record.slot_isolation:
+                project, explicit, healed_slot_project = slot_dir, False, discovered
+        slot_command, held_slot, isolation, cwd, eden = _slot_shell_command(record.slot, isolation=record.slot_isolation,
+            project=project, explicit_project=explicit, registry=manager.registry,
+            checkout_alias=record.slot_checkout_alias)
+        if (str(Path(held_slot).resolve()) != str(Path(slot_dir).resolve())
+                or str(Path(cwd).resolve()) != record.cwd or isolation != record.slot_isolation):
             raise AgentDeliveryError("recorded slot mapping or isolation changed")
+        if eden and isolation == "root":
+            raise AgentDeliveryError(
+                "the recorded slot is an Eden slot under root isolation, which can't enter one (#3195); start it again with cgroup or userns isolation")
         if isolation == "root":
             executable = manager.client._harness_executable(record.harness)
-            relay_command, relay_cwd, relay_isolation = _slot_shell_command(record.slot, isolation=isolation,
+            relay_command, _held, relay_isolation, relay_cwd, _eden = _slot_shell_command(record.slot, isolation=isolation,
                 project=project, explicit_project=explicit, command=(executable, *arguments),
                 registry=manager.registry)
             if str(Path(relay_cwd).resolve()) != record.cwd or relay_isolation != isolation:
