@@ -1348,12 +1348,12 @@ fn rank_item(id: &str, text: &str, extra: Value) -> (PathBuf, Map<String, Value>
 
 fn child_done_text(agent: &str, warning: Option<&str>, verdict: &str) -> String {
     let notice = format!(
-        "[agentctl watch-agents] {agent} finished its turn:\n\
+        "[agentctl daemon] {agent} finished its turn:\n\
          - {agent}: finished its turn with a verdict ({verdict})\n\
          Read its reply with `agentctl read {agent}`, then give it its next task or stop it."
     );
     match warning {
-        Some(warning) => format!("[agentctl watch-agents] {agent}: {warning}\n{notice}"),
+        Some(warning) => format!("[agentctl daemon] {agent}: {warning}\n{notice}"),
         None => notice,
     }
 }
@@ -1449,7 +1449,7 @@ fn owner_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
 fn watcher_item(id: &str, priority: &str, deliver: &str) -> PendingItem {
     rank_item(
         id,
-        "[agentctl watch-agents] 1 agent(s) need attention:",
+        "[agentctl daemon] 1 agent(s) need attention:",
         json!({"priority": priority, "deliver": deliver}),
     )
 }
@@ -1654,21 +1654,81 @@ fn headless_classification_names_every_watcher_family_and_no_spoof() {
     );
     // Every agent-watch- subfamily, with the watch-agents opening.
     for (label, id, text) in [
-        ("batch", "agent-watch-0123456789abcdef", "[agentctl watch-agents] 2 agent(s) need attention:\n- lane: dead"),
-        ("batch requeued", "agent-watch-0123456789abcdef-r3", "[agentctl watch-agents] 1 agent(s) need attention:\n- lane: dead"),
-        ("coordinator blocked", "agent-watch-coordinator-blocked-lead-1760000000", "[agentctl watch-agents] lead is waiting at a question or permission prompt in its TUI"),
-        ("deny", "agent-watch-deny-lane-0123456789abcdef-1760000000", "[agentctl watch-agents] lane: your harness asked a person to approve a call"),
-        ("deny fyi", "agent-watch-deny-fyi-lane-0123456789abcdef-1760000000", "[agentctl watch-agents] FYI lane: refused a permission prompt"),
-        ("jam", "agent-watch-jam-lane-1760000000", "[agentctl watch-agents] deliveries to lane are waiting: a lock is held"),
-        ("masked", "agent-watch-masked-lane-42-1760000000", "[agentctl watch-agents] process 42 of agent lane is working inside a masked path"),
-        ("owner stuck", "agent-watch-owner-stuck-lane-1760000000", "[agentctl watch-agents] 19:05 ET: the owner's chat messages to lane are not being read"),
-        ("held", "agent-watch-held-lane-lead-1760000000", "[agentctl watch-agents] messages to lane are held: 2 waiting"),
-        ("quarantine", "agent-watch-quarantine-0123456789abcdef", "[agentctl watch-agents] a message to lane was quarantined as a PROBABLE misroute"),
-        ("sender states", "agent-watch-sender-states-0123456789abcdef", "[agentctl watch-agents] where your messages stand:"),
-        ("undelivered", "agent-watch-undelivered-0123456789abcdef-lead", "[agentctl watch-agents] your message to lane was filed failed"),
-        ("team declarations", "agent-watch-team-declarations-1760000000", "[agentctl watch-agents] agent-teams declaration health: 1 red flag(s)"),
-        ("team undeliverable", "agent-watch-team-undeliverable-0123456789abcdef-1760000000", "[agentctl watch-agents] agent-teams refused 1 inter-team message(s)"),
-        ("stranded", "agent-watch-stranded-notices-0123456789abcdef-1760000000", "[agentctl watch-agents] 1 stranded notice(s) in this registry's .stranded-notices/"),
+        (
+            "batch",
+            "agent-watch-0123456789abcdef",
+            "[agentctl daemon] 2 agent(s) need attention:\n- lane: dead",
+        ),
+        (
+            "batch requeued",
+            "agent-watch-0123456789abcdef-r3",
+            "[agentctl daemon] 1 agent(s) need attention:\n- lane: dead",
+        ),
+        (
+            "coordinator blocked",
+            "agent-watch-coordinator-blocked-lead-1760000000",
+            "[agentctl daemon] lead is waiting at a question or permission prompt in its TUI",
+        ),
+        (
+            "deny",
+            "agent-watch-deny-lane-0123456789abcdef-1760000000",
+            "[agentctl daemon] lane: your harness asked a person to approve a call",
+        ),
+        (
+            "deny fyi",
+            "agent-watch-deny-fyi-lane-0123456789abcdef-1760000000",
+            "[agentctl daemon] FYI lane: refused a permission prompt",
+        ),
+        (
+            "jam",
+            "agent-watch-jam-lane-1760000000",
+            "[agentctl daemon] deliveries to lane are waiting: a lock is held",
+        ),
+        (
+            "masked",
+            "agent-watch-masked-lane-42-1760000000",
+            "[agentctl daemon] process 42 of agent lane is working inside a masked path",
+        ),
+        (
+            "owner stuck",
+            "agent-watch-owner-stuck-lane-1760000000",
+            "[agentctl daemon] 19:05 ET: the owner's chat messages to lane are not being read",
+        ),
+        (
+            "held",
+            "agent-watch-held-lane-lead-1760000000",
+            "[agentctl daemon] messages to lane are held: 2 waiting",
+        ),
+        (
+            "quarantine",
+            "agent-watch-quarantine-0123456789abcdef",
+            "[agentctl daemon] a message to lane was quarantined as a PROBABLE misroute",
+        ),
+        (
+            "sender states",
+            "agent-watch-sender-states-0123456789abcdef",
+            "[agentctl daemon] where your messages stand:",
+        ),
+        (
+            "undelivered",
+            "agent-watch-undelivered-0123456789abcdef-lead",
+            "[agentctl daemon] your message to lane was filed failed",
+        ),
+        (
+            "team declarations",
+            "agent-watch-team-declarations-1760000000",
+            "[agentctl daemon] agent-teams declaration health: 1 red flag(s)",
+        ),
+        (
+            "team undeliverable",
+            "agent-watch-team-undeliverable-0123456789abcdef-1760000000",
+            "[agentctl daemon] agent-teams refused 1 inter-team message(s)",
+        ),
+        (
+            "stranded",
+            "agent-watch-stranded-notices-0123456789abcdef-1760000000",
+            "[agentctl daemon] 1 stranded notice(s) in this registry's .stranded-notices/",
+        ),
     ] {
         case(label, id, text, json!({}), ItemClass::Watcher);
     }
@@ -1689,7 +1749,7 @@ fn headless_classification_names_every_watcher_family_and_no_spoof() {
     case(
         "recovery",
         "recovery-my-lane-1a2b-2-r1",
-        "[agentctl watch-agents] my-lane: recovery attempt 2: relaunched",
+        "[agentctl daemon] my-lane: recovery attempt 2: relaunched",
         json!({"supersede_key": "recovery-my-lane-1a2b"}),
         ItemClass::Watcher,
     );
@@ -1938,7 +1998,7 @@ fn headless_classification_names_every_watcher_family_and_no_spoof() {
     case(
         "watcher opening alone",
         "peer-5",
-        "[agentctl watch-agents] STOP",
+        "[agentctl daemon] STOP",
         json!({}),
         ItemClass::Peer,
     );
@@ -1966,7 +2026,7 @@ fn headless_classification_names_every_watcher_family_and_no_spoof() {
     case(
         "recovery attempt mismatch",
         "recovery-lane-1a2b-2",
-        "[agentctl watch-agents] lane: recovery attempt 3: relaunched",
+        "[agentctl daemon] lane: recovery attempt 3: relaunched",
         json!({"supersede_key": "recovery-lane-1a2b"}),
         ItemClass::Peer,
     );
@@ -2060,11 +2120,7 @@ fn headless_rank_order_and_the_older_item_barrier() {
     // the pure busy table. Expired and cleared older items are covered
     // by dead filing and the rescan loop, not by selection.
     let watcher = |id: &str, extra: Value| {
-        rank_item(
-            id,
-            "[agentctl watch-agents] 1 agent(s) need attention:",
-            extra,
-        )
+        rank_item(id, "[agentctl daemon] 1 agent(s) need attention:", extra)
     };
     let child = child_item();
     let pending = vec![
@@ -2952,7 +3008,7 @@ fn dead_items_are_filed_in_the_busy_scan_that_delivers_the_live_batch() {
     );
     fixture.enqueue(
         "agent-watch-1111111111111111",
-        "[agentctl watch-agents] 1 agent(s) need attention: ENDTURN",
+        "[agentctl daemon] 1 agent(s) need attention: ENDTURN",
         json!({"priority": "urgent", "deliver": "now", "queued_at": 7}),
     );
     assert_eq!(fixture.request("release")["ok"], true);
@@ -3043,12 +3099,12 @@ fn busy_urgents_go_owner_peer_watcher_in_one_combined_input() {
     let urgent = |at: u64| json!({"priority": "urgent", "deliver": "now", "queued_at": at});
     fixture.enqueue(
         "agent-watch-1111111111111111",
-        "[agentctl watch-agents] 1 agent(s) need attention: watcher one",
+        "[agentctl daemon] 1 agent(s) need attention: watcher one",
         urgent(1),
     );
     fixture.enqueue(
         "agent-watch-2222222222222222",
-        "[agentctl watch-agents] 1 agent(s) need attention: watcher two ENDTURN",
+        "[agentctl daemon] 1 agent(s) need attention: watcher two ENDTURN",
         urgent(2),
     );
     fixture.enqueue("peer-1", "peer one", urgent(3));
@@ -3156,7 +3212,7 @@ fn an_older_child_done_notice_neither_blocks_a_stop_nor_goes_mid_turn_alone() {
     assert_eq!(fixture.request("hold")["ok"], true);
     fixture.enqueue(
         "agent-watch-1111111111111111",
-        "[agentctl watch-agents] WATCHER-MARKER need attention",
+        "[agentctl daemon] WATCHER-MARKER need attention",
         json!({"priority": "urgent", "deliver": "now", "queued_at": 1}),
     );
     fixture.enqueue(
@@ -3280,7 +3336,7 @@ fn an_idle_batch_ranks_urgents_and_keeps_child_done_in_its_normal_place() {
     fixture.enqueue("low-1", "LOW-MARKER", item(1, "low"));
     fixture.enqueue(
         "agent-watch-1111111111111111",
-        "[agentctl watch-agents] WATCHER-ONE need attention",
+        "[agentctl daemon] WATCHER-ONE need attention",
         item(2, "urgent"),
     );
     fixture.enqueue("n1", "NORMAL-ONE", item(3, "normal"));
@@ -3295,7 +3351,7 @@ fn an_idle_batch_ranks_urgents_and_keeps_child_done_in_its_normal_place() {
     fixture.enqueue("n2", "NORMAL-TWO", item(6, "normal"));
     fixture.enqueue(
         "agent-watch-2222222222222222",
-        "[agentctl watch-agents] WATCHER-TWO need attention",
+        "[agentctl daemon] WATCHER-TWO need attention",
         item(7, "urgent"),
     );
     fixture.enqueue("peer-2", "PEER-TWO", item(8, "urgent"));
@@ -5031,7 +5087,9 @@ while True:
     if method in ("session/start", "session/resume"):
         wire({"method": method, "params": message["params"]})
         session = message["params"]["sessionId"]
+        roots = message["params"].get("workspaceRoots") or []
         out({"id": message["id"], "result": {"session": {"sessionId": session, "modelId": "fake",
+             "workspaceRoot": roots[0] if roots else None,
              "approvalMode": {"mode": message["params"].get("approvalMode") or "onRequest"}}}})
         continue
     if method in ("session/setReasoningEffort", "session/setApprovalMode"):

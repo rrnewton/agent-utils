@@ -68,6 +68,11 @@
       "description": "How urgently a queued message may interrupt its recipient.",
       "oneOf": [
         {
+          "const": "status",
+          "description": "Non-actionable status: one coalesced digest, idle only.",
+          "type": "string"
+        },
+        {
           "const": "update",
           "description": "Ordinary update, spaced by the watcher drain.",
           "type": "string"
@@ -226,6 +231,14 @@
       "description": "Opening text recorded by a sender.",
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "pacing_owed_since": {
+      "description": "When a tier0 digest's oldest entry became owed (#3131).",
+      "format": "double",
+      "type": [
+        "number",
         "null"
       ]
     },

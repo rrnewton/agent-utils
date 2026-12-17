@@ -704,7 +704,7 @@ pub fn classify_input(
     if head.starts_with(TASK_NOTIFICATION) {
         return ("task-notification".to_string(), None);
     }
-    if head.starts_with("[agentctl watch-agents]") {
+    if head.starts_with("[agentctl daemon]") || head.starts_with("[agentctl watch-agents]") {
         let listed = watch_agents(text);
         return ("watch".to_string(), listed.into_iter().next());
     }

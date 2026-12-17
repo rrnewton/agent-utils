@@ -312,7 +312,7 @@ fn is_child_done(id: &str, document: &Map<String, Value>, text: &str) -> bool {
     let Some(hash) = requeue_base(id).strip_prefix("agent-watch-done-") else {
         return false;
     };
-    if !lower_hex(hash, 16) || !text.starts_with("[agentctl watch-agents] ") {
+    if !lower_hex(hash, 16) || agent_queue::text::strip_daemon_prefix(text).is_none() {
         return false;
     }
     let Some(key) = document
@@ -387,9 +387,9 @@ fn is_recovery_notice(id: &str, document: &Map<String, Value>, text: &str) -> bo
         && lower_hex(hash, hash.len())
         && (hash == "0" || !hash.starts_with('0'))
         && matches!(attempts, "1" | "2" | "3")
-        && text.starts_with(&format!(
-            "[agentctl watch-agents] {agent}: recovery attempt {attempts}: "
-        ))
+        && agent_queue::text::strip_daemon_prefix(text).is_some_and(|rest| {
+            rest.starts_with(&format!("{agent}: recovery attempt {attempts}: "))
+        })
 }
 
 /// One recovery-ladder colon id and its exact notice text.
@@ -564,7 +564,7 @@ fn classify(path: &Path, document: &Map<String, Value>) -> ItemClass {
     let watcher = (id
         .strip_prefix("agent-watch-")
         .is_some_and(|rest| !rest.is_empty())
-        && text.starts_with("[agentctl watch-agents] "))
+        && agent_queue::text::strip_daemon_prefix(text).is_some())
         || is_status_request(&id, document, text)
         || is_recovery_notice(&id, document, text)
         || requeue_candidates(&id).iter().any(|candidate| {

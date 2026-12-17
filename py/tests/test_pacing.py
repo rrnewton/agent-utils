@@ -69,3 +69,14 @@ def test_python_refuses_the_pacing_reader_by_name(capsys: pytest.CaptureFixture[
     from agentctl.cli import main
     assert main(["pacing", "--days", "30"]) == 2
     assert "pacing is implemented only by the Rust edition" in capsys.readouterr().err
+
+
+def test_tier0_needs_idle_and_logs_its_gate(tmp_path: Path) -> None:
+    now = 10_000.0
+    status: dict[str, object] = {"id": "s1", "text": "x", "pacing_tier": "status",
+                                 "pacing_owed_since": now - 1800}
+    assert not _pacing_due("s1", status, [], now, recipient_idle=False)
+    assert _pacing_due("s1", status, [{"confirmed_at": now - 50}], now,
+                       state_dir=str(tmp_path), recipient="worker", recipient_idle=True)
+    row = json.loads(next((tmp_path / "pacing-telemetry").glob("*.jsonl")).read_text())
+    assert row["gate"] == "cap" and row["tier"] == "status"

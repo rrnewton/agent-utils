@@ -27079,7 +27079,7 @@ fn bridge_tagged(level: BridgeLevel, body: &str, italic: bool) -> String {
 /// Split a known lead tag off `body`, giving the level it carried (or
 /// `level` when it carried none) and the remaining text. Pre-origin
 /// `[chat-bridge…]` leads, the interim `[agentctl]` lead, and the watcher's
-/// `[agentctl watch-agents]` lead rename here, so a restored warning or a
+/// `[agentctl daemon]` lead rename here, so a restored warning or a
 /// queued post from an previous build posts in the current wording.
 fn strip_bridge_lead(level: BridgeLevel, body: &str) -> (BridgeLevel, std::borrow::Cow<'_, str>) {
     use std::borrow::Cow;
@@ -27109,11 +27109,8 @@ fn strip_bridge_lead(level: BridgeLevel, body: &str) -> (BridgeLevel, std::borro
         let rest = rest.strip_suffix(']').unwrap_or(rest);
         return (BridgeLevel::Warning, Cow::Borrowed(rest));
     }
-    if let Some(rest) = body.strip_prefix("[agentctl watch-agents] ") {
-        return (
-            BridgeLevel::Error,
-            Cow::Owned(format!("watch-agents: {rest}")),
-        );
+    if let Some(rest) = agent_queue::text::strip_daemon_prefix(body) {
+        return (BridgeLevel::Error, Cow::Owned(format!("daemon: {rest}")));
     }
     if let Some(rest) = body.strip_prefix("[agentctl]") {
         return (level, Cow::Borrowed(rest.trim_start_matches([' ', '\t'])));
@@ -55278,8 +55275,12 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             "[agentctl chat bridge] WARNING: _Not delivered: gone_"
         );
         assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "[agentctl daemon] jammed"),
+            "[agentctl chat bridge] ERROR: _daemon: jammed_"
+        );
+        assert_eq!(
             bridge_post_text(BridgeLevel::Notice, "[agentctl watch-agents] jammed"),
-            "[agentctl chat bridge] ERROR: _watch-agents: jammed_"
+            "[agentctl chat bridge] ERROR: _daemon: jammed_"
         );
         // Idempotent, level-keeping, and empty-safe.
         let once = bridge_post_text(BridgeLevel::Warning, "held");

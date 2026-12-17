@@ -9299,6 +9299,9 @@ impl Drop for ExpectedAgentGuard<'_> {
     }
 }
 
+/// The pacing stamp for the next enqueue: tier, reason, owed time and entry count.
+type PacingStamp = (String, Option<String>, Option<f64>, Option<usize>);
+
 /// Registry-backed coordinator interface to visible foreign-harness workers.
 pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     client: &'a A,
@@ -9341,7 +9344,7 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     expected_agent: Mutex<Option<(Vec<String>, String)>>,
     /// The pacing tier and reason the current send asked for
     /// (#3131), stamped on what it queues and nothing else.
-    pacing: Mutex<Option<(String, Option<String>)>>,
+    pacing: Mutex<Option<PacingStamp>>,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -9542,6 +9545,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             || self.load(name).is_ok()
     }
 
+    /// Stamp the next enqueue as tier0 owed since `since` (#3131).
+    pub(crate) fn set_pacing_status(&self, since: f64, entries: usize) {
+        *self
+            .pacing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(("status".to_owned(), None, Some(since), Some(entries)));
+    }
+
     /// Stamp `tier` and `reason` on what this manager queues next
     /// (#3131). One send sets it; internal enqueues through another
     /// manager carry nothing.
@@ -9550,7 +9562,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .pacing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            tier.map(|tier| (tier.to_owned(), reason.map(str::to_owned)));
+            tier.map(|tier| (tier.to_owned(), reason.map(str::to_owned), None, None));
     }
 
     /// Select the `agentcloudctl` and `agentterm` executables for agentcloud agents.
@@ -18622,6 +18634,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         };
         // The registry's pending bound, read once per pass (#2874).
         let pending_expiry = self.pending_expiry();
+        let pacing_policy = crate::profiles::pacing_policy(&self.registry).0;
         for row in agents {
             let Some(name) = row["name"].as_str() else {
                 continue;
@@ -18794,6 +18807,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pacing_budget,
                         pacing_state_dir: pacing_state_dir.clone(),
                         pacing_recipient: Some(name.to_owned()),
+                        pacing_policy,
                         ..DrainOptions::default()
                     },
                 );
@@ -18864,6 +18878,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pacing_budget,
                         pacing_state_dir: pacing_state_dir.clone(),
                         pacing_recipient: Some(name.to_owned()),
+                        pacing_policy,
                         ..DrainOptions::default()
                     };
                     // The retry chooses a prompt pacing allows, owner's
@@ -21250,9 +21265,9 @@ its drain would also type, so it was not queued",
         } else {
             None
         };
-        let (pacing_tier, pacing_reason) = match pacing {
-            Some((tier, reason)) => (Some(tier), reason),
-            None => (None, None),
+        let (pacing_tier, pacing_reason, pacing_owed_since, pacing_entry_count) = match pacing {
+            Some((tier, reason, since, entries)) => (Some(tier), reason, since, entries),
+            None => (None, None, None, None),
         };
         agent::EnqueueStamps {
             recipient_agent: Some(record.name.clone()),
@@ -21263,6 +21278,8 @@ its drain would also type, so it was not queued",
             raw_slash: provenance.cloned(),
             pacing_tier,
             pacing_reason,
+            pacing_owed_since,
+            pacing_entry_count,
         }
     }
 

@@ -91,7 +91,7 @@ def team(tmp_path: Path) -> Sources:
         "id": "01-1", "text": "cl-a: gate green, may I push?", "queued_at": at(9.5), "confirmed_at": at(10.5)})
     # watch-agents reports mu-b at minute 50.
     write_json(registry / "coordinator" / "queue" / "processed" / "2.json", {
-        "id": "agent-watch-abc", "text": "[agentctl watch-agents] 1 agent(s) need attention:\n- mu-b: idle",
+        "id": "agent-watch-abc", "text": "[agentctl daemon] 1 agent(s) need attention:\n- mu-b: idle",
         "queued_at": at(50), "confirmed_at": at(50.5)})
     # The coordinator answers cl-a through cl-a's own queue at minute 12.
     write_json(registry / "archive" / "cl-a-1" / "queue" / "processed" / "3.json", {
@@ -104,7 +104,7 @@ def team(tmp_path: Path) -> Sources:
         assistant(11, command="agentctl read cl-a --lines 30"),
         assistant(12, command="agentctl send cl-a --file brief"), turn_end(12.5),
         sweep(40), assistant(40.2, command="agentctl stop cl-a; agentctl read mu-b"), turn_end(41),
-        user(50.5, "[agentctl watch-agents] 1 agent(s) need attention:\n- mu-b: idle"),
+        user(50.5, "[agentctl daemon] 1 agent(s) need attention:\n- mu-b: idle"),
         assistant(51, command="agentctl stop mu-b"), turn_end(52),
     ])
     projects = tmp_path / "projects"
@@ -282,7 +282,7 @@ def test_long_commands_scan_in_bounded_time() -> None:
 def test_watch_notice_reaches_every_listed_agent(team: Sources) -> None:
     write_json(team.registry / "coordinator" / "queue" / "processed" / "2.json", {
         "id": "agent-watch-abc",
-        "text": "[agentctl watch-agents] 2 agent(s) need attention:\n- cl-z: idle\n- mu-b: idle",
+        "text": "[agentctl daemon] 2 agent(s) need attention:\n- cl-z: idle\n- mu-b: idle",
         "queued_at": at(25), "confirmed_at": at(25.5)})
     muse = next(e for e in analyze(team).episodes if e.agent == "mu-b")
     assert muse.first_notice == "watch-notice"

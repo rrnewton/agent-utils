@@ -5314,7 +5314,7 @@ def _pacing_sender(document: dict[str, object]) -> str:
 def _pacing_due(identifier: str, document: dict[str, object],
                 processed: list[dict[str, object]], now: float, *,
                 budget: int = 12, state_dir: str | None = None,
-                recipient: str | None = None) -> bool:
+                recipient: str | None = None, recipient_idle: bool = False) -> bool:
     """Whether pacing lets this prompt go now (#3131 library judgment; no Python watcher enables it).
 
     Owner provenance and stranded recovery always pass. The budget
@@ -5354,13 +5354,26 @@ def _pacing_due(identifier: str, document: dict[str, object],
     from_sender = [float(done["confirmed_at"]) for done in processed  # type: ignore[arg-type]
                    if isinstance(done.get("confirmed_at"), (int, float))
                    and sender_value is not None and done.get("sender_agent") == sender_value]
-    due = (not confirmed or now - max(confirmed) >= spacing) and \
-        (not from_sender or now - max(from_sender) >= cooldown)
+    since_value = document.get("pacing_owed_since", document.get("queued_at"))
+    since = (float(since_value) if isinstance(since_value, (int, float))
+             and not isinstance(since_value, bool) else now)
+    gate = None
+    if tier == "status":
+        # Tier0: idle only, one quiet minute, 30-minute cap (#3131).
+        if recipient_idle and now >= since + 1800.0:
+            gate = "cap"
+        elif recipient_idle and (not confirmed or now - max(confirmed) >= 60.0):
+            gate = "quiet"
+        due = gate is not None and (not confirmed or now - max(confirmed) >= 45.0)
+    else:
+        # Deadlines order eligible work; they never waive spacing.
+        due = ((not confirmed or now - max(confirmed) >= spacing) and
+               (not from_sender or now - max(from_sender) >= cooldown))
     if state_dir is not None:
         _append_pacing_telemetry(state_dir,
                            {"message_id": identifier, "queued_at": document.get("queued_at"), "sender": sender_value, "recipient": recipient,
-                            "tier": "blocker" if blocker else "update",
-                            "due": due, "delayed": not due, "at": now}, now)
+                            "tier": "status" if tier == "status" else "blocker" if blocker else "update",
+                            "due": due, "delayed": not due, "gate": gate, "at": now}, now)
     return due
 
 

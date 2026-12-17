@@ -95,7 +95,7 @@ def _team(tmp_path: Path) -> dict[str, Path]:
         "queued_at": _at(9.5), "confirmed_at": _at(10.5)})
     _write_json(registry / "coordinator" / "queue" / "processed" / "2.json", {
         "id": "agent-watch-abc",
-        "text": "[agentctl watch-agents] 1 agent(s) need attention:\n- mu-b: idle",
+        "text": "[agentctl daemon] 1 agent(s) need attention:\n- mu-b: idle",
         "queued_at": _at(50), "confirmed_at": _at(50.5)})
     _write_json(registry / "archive" / "cl-a-1" / "queue" / "processed" / "3.json", {
         "id": "01-3", "text": "[coordinator] push",
@@ -108,7 +108,7 @@ def _team(tmp_path: Path) -> dict[str, Path]:
         _assistant(12, command="agentctl send cl-a --file brief"), _turn_end(12.5),
         _sweep(40), _assistant(40.2, command="agentctl stop cl-a; agentctl read mu-b"),
         _turn_end(41),
-        _user(50.5, "[agentctl watch-agents] 1 agent(s) need attention:\n- mu-b: idle"),
+        _user(50.5, "[agentctl daemon] 1 agent(s) need attention:\n- mu-b: idle"),
         _assistant(51, command="agentctl stop mu-b"), _turn_end(52),
     ])
     projects = tmp_path / "projects"
@@ -223,7 +223,7 @@ def test_responsiveness_command_scanner(tmp_path: Path, rust_wrkviz: Path) -> No
         _assistant(40.2, command="WS=/x/wrkslots; $WS remove slot-a"),
         _assistant(41, command="for n in cl-a mu-b; do agentctl stop $n; done"),
         _turn_end(42),
-        _user(50.5, "[agentctl watch-agents] 1 agent(s) need attention:\n- mu-b: idle"),
+        _user(50.5, "[agentctl daemon] 1 agent(s) need attention:\n- mu-b: idle"),
         _assistant(51, command="timeout 5 agentctl stop mu-b"), _turn_end(52),
     ])
     _both([*_args(team), "--format", "json"], episodes=True, tmp_path=tmp_path)

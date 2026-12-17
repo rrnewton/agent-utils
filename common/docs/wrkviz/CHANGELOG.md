@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.6] - 2026-12-17
+
+### Fixed
+
+- Responsiveness counts daemon notices under their new `[agentctl daemon]` opening and still counts historical `[agentctl watch-agents]` notices, in both editions (#3131 message-pacing).
+
 ## [0.1.5] - 2026-12-16
 
 ### Changed

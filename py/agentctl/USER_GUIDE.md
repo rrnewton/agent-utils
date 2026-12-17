@@ -3904,7 +3904,7 @@ simply keeps it queued. Finishes and status-file requests ride the same
 per-recipient digest as the other episodes (#3014 agentctl-notice-digest):
 
 ```text
-[agentctl watch-agents] 2 agent(s) need attention:
+[agentctl daemon] 2 agent(s) need attention:
 - cl-x: finished its turn with a verdict (DONE: #123 some-slug landed as abc1234)
 - cl-y: idle for over 15 minutes without a DONE: or BLOCKED: verdict ()
 Inspect with `agentctl status NAME` and `agentctl read NAME`. The watcher never answers prompts itself.
