@@ -12,6 +12,7 @@
 //! | Any post in a listen channel (no mention needed; persons, bots and webhooks alike), sender allowed | `message_created`, exactly as an addressed post |
 //! | Same, sender not allowed, post not addressed to this bot | `checkpoint`, with a plugin log line (no reaction: a listen channel's chatter is not spammed) |
 //! | A bot listed in `allowed_senders` that addresses this host (outside a listen channel) | `message_created`, exactly as an owner's addressed post |
+//! | A post carrying `!nobots` as its own token (#3171), in any row above but the peer bot's relay post | `checkpoint` (no request, no reaction, no reply, whoever sent it) |
 //! | Everything else: unaddressed (MSG-1), own posts, other bots, webhooks, system notices, unparsable messages, a peer bot's ordinary chat | `checkpoint` (no reaction, no reply) |
 //!
 //! **Owner channels and relay channels are separate.** The bridge treats a relay channel as
@@ -1082,6 +1083,20 @@ impl DiscordDriver {
         } else {
             self.policy.classify(&post)
         };
+        // `!nobots` (#3171 chat-nobots-token), on the post as written
+        // rather than the request the header leaves behind, because the
+        // token can sit in the part addressing consumes. A rejection
+        // below carries no text, so the bridge couldn't spare a tagged
+        // stranger or a refused target its reaction if this didn't.
+        // Native threads, reply chains and listen channels all classify
+        // here. Only the peer bot's relay verdict is exempt, exactly as
+        // in the bridge: a signed envelope can quote the token as prose,
+        // and that team's mail shouldn't vanish over it.
+        if !matches!(verdict, Verdict::Relay { .. })
+            && chat_subscription::contains_no_bots_token(&message.content)
+        {
+            return Classified::checkpoint();
+        }
         let author = message.author_id.to_string();
         let channel = queued.channel.to_string();
         let (origin, target, text) = match verdict {

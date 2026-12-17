@@ -35,3 +35,14 @@ for non-secret resource names. Credentials remain outside the subscription
 contract. A process host may inherit credential values through a separate,
 operator-controlled allowlist of environment-variable names; neither this
 request object nor a provider manifest can select or persist those values.
+
+`contains_no_bots_token` is the one copy of the `!nobots` rule (#3171): the
+exact lowercase token anywhere in a message, with no Unicode letter, digit
+or `_` on either side. It lives here because a provider and its host judge a
+message at different moments, and a provider that had already reduced a
+tagged stranger to `MessageRejected` would have thrown away the text the
+host needed. Bundled providers checkpoint a tagged message, and the bridge
+drops one again at admission; a listed relay peer is exempt in both, since
+its signed envelope can quote the token as prose. An unbundled provider that
+doesn't call it still can't get a tagged message admitted, though a
+rejection it builds will still draw the reaction it asked for.

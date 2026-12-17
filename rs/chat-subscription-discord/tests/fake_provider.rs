@@ -386,6 +386,71 @@ fn addressing_cursoring_and_relay_through_the_host() {
 }
 
 #[test]
+fn nobots_checkpoints_every_verdict_but_the_peer_bots_relay_post() {
+    // #3171 chat-nobots-token. A rejection carries no text, so the bridge
+    // couldn't spare a tagged stranger or a refused target its reaction if
+    // the plugin didn't judge the post as written.
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(message(100, OWNER, false, "history", None)));
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(&mut backend, &request(None)).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+
+    shared.with(|fake| {
+        fake.push(message(
+            101,
+            OWNER,
+            false,
+            &format!("<@{OURS}> humans only !nobots"),
+            None,
+        ));
+        fake.push(message(
+            102,
+            STRANGER,
+            false,
+            &format!("<@{OURS}> not for the bots !nobots"),
+            None,
+        ));
+        fake.push(message(
+            103,
+            OWNER,
+            false,
+            &format!("<@{OURS}> agent=nobody@newton-fedora: !nobots"),
+            None,
+        ));
+        fake.push(message(
+            104,
+            OTHER,
+            true,
+            "relay fleet@lead-host -> fleet@newton-fedora: quoting !nobots as prose\n```agent-teams-envelope\n{}\n```\n",
+            None,
+        ));
+        fake.push(message(
+            105,
+            OWNER,
+            false,
+            &format!("<@{OURS}> this !nobotsx delivers"),
+            None,
+        ));
+    });
+
+    for expected in [101, 102, 103] {
+        let (event, cursor) = take(&mut subscription);
+        assert_eq!(event, CommittableEvent::Checkpoint, "message {expected}");
+        assert_eq!(cursor, format!("discord.v1;{CHANNEL}={expected}"));
+    }
+    let (event, _) = take(&mut subscription);
+    let (sender, text, _, payload) = created(&event);
+    assert_eq!(sender, OTHER.to_string(), "the peer's mail still arrives");
+    assert!(text.contains("quoting !nobots as prose"), "{text}");
+    assert_eq!(payload["origin"]["kind"], json!("peer_bot"));
+    let (event, _) = take(&mut subscription);
+    assert_eq!(created(&event).1, "this !nobotsx delivers");
+    subscription.close().expect("close");
+    assert!(shared.with(|fake| fake.posts.is_empty() && fake.reactions.is_empty()));
+}
+
+#[test]
 fn a_backlog_over_one_page_is_delivered_in_order_with_one_list_call_per_page() {
     let shared = Shared::default();
     shared.with(|fake| fake.push(message(1_000, OWNER, false, "history", None)));
@@ -1179,6 +1244,25 @@ fn listen_request(extra: &Value) -> SubscribeRequest {
         BackendConfiguration::new(CONFIG_SCHEMA, data.as_object().cloned().expect("object"))
             .expect("configuration"),
     )
+}
+
+#[test]
+fn a_listen_channel_leaves_a_tagged_post_alone() {
+    // #3171: nothing in a listen channel needs a mention, which is exactly
+    // where a person needs a way to talk past the bots.
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(listen_message(2_000, OWNER, false, "history")));
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &listen_request(&json!({}))).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| {
+        fake.push(listen_message(2_001, OWNER, false, "humans only !nobots"));
+        fake.push(listen_message(2_002, OWNER, false, "plain words"));
+    });
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    assert_eq!(created(&take(&mut subscription).0).1, "plain words");
+    subscription.close().expect("close");
 }
 
 #[test]

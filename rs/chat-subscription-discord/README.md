@@ -28,6 +28,13 @@ agent, or another host when only this bot was addressed, is refused. Posts from
 peer bots are relay posts for `agent-teams relay-in`, never prompts. This host's
 own posts are never acted on.
 
+A post carrying `!nobots` as its own token (#3171) is checkpointed past in
+every channel, addressed or not, so it makes no request and draws no reaction
+or reply. The plugin judges the post as written, since a rejection candidate
+carries no text for the bridge to judge and addressing may consume the part
+the token sat in. A peer bot's relay post is the one exemption, because a
+signed envelope can quote the token as prose.
+
 ## Bots that talk in prose (allowed bot senders)
 
 A bot listed in the bridge's `allowed_senders` is classified like a person in

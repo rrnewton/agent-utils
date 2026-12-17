@@ -249,7 +249,9 @@ and a level (`NOTICE:`, `WARNING:` or `ERROR:`), with the body in italics,
 so deterministic infra never reads as an agent; agent replies carry the
 agent's own `[name]` line instead and are never italicized by the bridge. (A temporary grant holder who sends one gets a deterministic
 owner-only refusal, also with nothing delivered. With outbound replies off
-there is no way to answer, so `!` text is admitted normally instead.)
+there is no way to answer, so `!` text is admitted normally instead. A
+message carrying `!nobots` is the exception to all of that, and the last
+item below explains it.)
 
 - `!help` posts the command list in a thread under the message.
 - `!who` posts one nested org chart: the current agent's sub-team
@@ -314,6 +316,43 @@ there is no way to answer, so `!` text is admitted normally instead.)
 - `!end`, in a bound thread, ends the binding; later messages there are
   ordinary requests to the bridge's own target again. A binding also ends
   on its own when the agent stops, is replaced, or vanishes.
+- `!nobots`, anywhere in a message, keeps that message from the bots
+  altogether. Unlike the commands above it isn't owner-only, and it
+  doesn't have to come first.
+
+A tagged message gets silence, which is the whole point of writing one in
+a channel the bots read. The bridge makes no request for it, adds neither
+an acknowledgement nor a rejection reaction, posts no answer or notice,
+changes no binding and delivers nothing, whoever sent it and whether
+outbound replies are on. A command carrying the token doesn't run, so
+`!@worker secret !nobots` opens no thread, and a tagged message inside a
+bound thread leaves that thread bound for the next ordinary one. Live
+batches, the provider's periodic rescan and the history that fills a gap
+all end at the same admission, and the bundled Slack and Discord
+providers drop a tagged post before they reduce a stranger to a textless
+rejection, so nobody gets a reaction for asking to be left alone. The
+cursor still moves past it. The one exception is a listed relay peer: its
+post is another team's signed mail, and a token quoted inside that
+envelope is prose rather than a person in this channel, so the mail still
+arrives. Anyone else posting in a relay channel gets the same silence as
+anywhere else, with no quarantine alarm.
+
+The token rule is small enough to remember. The spelling is exact and
+lowercase, and the character on either side, where there is one, must not
+be a Unicode letter or digit or `_`. Punctuation counts as a boundary, so
+`!nobots.` and `(!nobots)` work, while `!nobotsx`, `x!nobots` and
+`!nobots_1` are longer words and deliver as usual. (A leading `!nobotsx`
+is still an unrecognised `!` command, as any other is.) Nothing parses
+quotes, code fences or markdown, so discussing the token inside any of
+those suppresses the message too; write `!nobotsx`, or a space after the
+bang, when a message has to name it. Editing the token into a message
+afterwards does nothing, because the bridge only ever judges a message
+when the provider offers it, and it doesn't withdraw work that was
+admitted before the token existed. A coordinator's `chat open-thread`
+refuses tagged text before it posts anything and says why, since that's
+the one local path that turns a person's words into a request. Provider
+diagnostics may still name the drop by message id, which is how an
+operator finds out where a message went; the channel hears nothing.
 
 The owner need not remember the command: asked in plain words ("open a
 thread with liteinst", "let me talk to museli-lt"), the coordinator runs
@@ -468,7 +507,10 @@ replay boundary, and cursor commit, but create no request, reaction ACK or pane
 delivery. Eligible human messages receive the configured rejection reaction;
 bots and apps receive none. This does not suppress already admitted work.
 Supply the options on every run; they do not change the persisted configuration
-or apply to `chat tick`.
+or apply to `chat tick`. This exclusion is the operator's, for text a machine
+keeps writing. A person who wants one message left alone writes `!nobots`
+anywhere in it instead (above), and that message gets no rejection reaction
+even when a prefix would have matched it.
 
 In `chat run`, a generation-owned worker queues reaction ACKs as soon as the
 inbound batch is durably admitted and its provider commit is confirmed. Pane

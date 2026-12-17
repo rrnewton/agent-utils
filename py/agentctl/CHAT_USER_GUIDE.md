@@ -249,6 +249,21 @@ intake defers a possible reply echo until its pending send is reconciled. A comm
 transport must preserve Google sender IDs rather than replace them with display
 names. The bridge does not authorize messages from everyone in a space.
 
+`!nobots` anywhere in a message keeps that message from the bots altogether,
+whoever sent it. The bridge makes no request for it, so it adds no
+acknowledgement reaction and delivers nothing, and the stream doesn't defer a
+tagged reply echo either. A tick's poll, a reconciliation page and the live
+stream all drop it the same way, and the cursor and the high-water mark still
+move past it. The spelling is exact and lowercase, and the character on either
+side, where there is one, must not be a Unicode letter or digit or `_`, so
+`!nobots.` counts while `!nobotsx` and `x!nobots` are longer words that deliver
+as usual. Nothing parses quotes or code, so discussing the token inside either
+suppresses the message too; write `!nobotsx`, or a space after the bang, when a
+message has to name it. Editing the token in afterwards does nothing, because
+the bridge only judges a message when the transport offers it. This edition has
+no bang commands, bound threads or `!help`, so `!help !nobots` is simply a
+tagged message here rather than a suppressed command.
+
 ## Reply capture
 
 `reply_mode` defaults to `"tagged"` for newly ingested requests, for every

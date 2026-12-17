@@ -91,6 +91,7 @@
         "py/tests/test_agentctl_chat_launch_rust.py",
         "py/tests/test_agentctl_chat_lifecycle.py",
         "py/tests/test_agentctl_chat_multi.py",
+        "py/tests/test_agentctl_chat_nobots.py",
         "py/tests/test_agentctl_chat_output.py",
         "py/tests/test_agentctl_chat_replies.py",
         "py/tests/test_agentctl_chat_runtime.py",

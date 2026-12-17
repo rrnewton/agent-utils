@@ -644,6 +644,37 @@ impl InboundMessage {
     }
 }
 
+/// The exact token that keeps a chat message from the bots (#3171
+/// chat-nobots-token).
+pub const NO_BOTS_TOKEN: &str = "!nobots";
+
+/// Whether `text` carries [`NO_BOTS_TOKEN`] as a token of its own, anywhere.
+///
+/// The rule is deliberately small enough to say in `!help`. The spelling is
+/// exact and lowercase, and the character on either side, where there is one,
+/// must not be a Unicode letter or digit or `_`. Punctuation therefore counts
+/// as a boundary, so `!nobots.` and `(!nobots)` work, while `!nobotsx`,
+/// `x!nobots` and `!nobots_1` are longer words and don't. Nothing parses
+/// quotes, code fences or markdown, so discussing the token inside any of
+/// those still suppresses the message. A message that has to name it can
+/// write `!nobotsx` or put a space after the bang.
+///
+/// Providers and the bridge share this one copy because they judge a message
+/// at different moments. A bundled provider that reduced a tagged stranger's
+/// post to [`CommittableEvent::MessageRejected`] would have thrown the text
+/// away before the bridge could see the token, and the stranger would still
+/// get a reaction.
+#[must_use]
+pub fn contains_no_bots_token(text: &str) -> bool {
+    fn boundary(character: Option<char>) -> bool {
+        character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
+    }
+    text.match_indices(NO_BOTS_TOKEN).any(|(start, token)| {
+        boundary(text[..start].chars().next_back())
+            && boundary(text[start + token.len()..].chars().next())
+    })
+}
+
 /// A bounded explanation for a replay or retention gap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconciliationGap {
@@ -1766,6 +1797,39 @@ mod tests {
 
     fn noop_cancellation() -> Arc<dyn ChatSubscriptionCancellation> {
         Arc::new(NoopCancellation)
+    }
+
+    #[test]
+    fn the_no_bots_token_counts_anywhere_it_stands_alone() {
+        for text in [
+            "!nobots",
+            "!nobots humans only",
+            "humans only !nobots please",
+            "humans only !nobots",
+            "humans only !nobots.",
+            "humans only (!nobots)",
+            "humans\n!nobots\nonly",
+            "even `!nobots` in code",
+            "even \"!nobots\" quoted",
+            // A longer word earlier in the message must not hide a later token.
+            "!nobotsx first, then !nobots",
+        ] {
+            assert!(contains_no_bots_token(text), "{text:?}");
+        }
+        for text in [
+            "ordinary work",
+            "this !nobotsx delivers",
+            "x!nobots delivers",
+            "!nobots_1 delivers",
+            "_!nobots delivers",
+            "!nobots2 delivers",
+            "café!nobots delivers",
+            "!nobotsé delivers",
+            "!Nobots delivers",
+            "!NOBOTS delivers",
+        ] {
+            assert!(!contains_no_bots_token(text), "{text:?}");
+        }
     }
 
     #[derive(Clone)]

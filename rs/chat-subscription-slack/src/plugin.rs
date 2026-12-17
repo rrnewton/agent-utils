@@ -11,6 +11,11 @@
 //! * an otherwise eligible new message from another sender, or with an ignored prefix, becomes
 //!   a metadata-only `message_rejected` candidate. The outbound helper verifies the author's
 //!   account is human before adding a rejection reaction; message annotations are insufficient;
+//! * a message carrying `!nobots` as its own token (#3171 chat-nobots-token) becomes a
+//!   `checkpoint` and nothing else, whoever sent it, and the rescan never queues one. Judging
+//!   it here matters, because the rejection above carries no text for the bridge to judge, and
+//!   because the full text is still here before any truncation. A listed relay peer is exempt:
+//!   its signed envelope can quote the token as prose;
 //! * every other sequenced event becomes a `checkpoint`, so the cursor still advances.
 //!
 //! # Cursor and recovery
@@ -186,6 +191,9 @@ pub const PAYLOAD_SCHEMA: &str = "agentctl.slack.message.v1";
 /// The `event_type` a posting client files its operation key (and, for a raw post, its raw
 /// marker) under (#1136 raw-message-bridge).
 const OP_KEY_EVENT_TYPE: &str = "vibe_talk_op_key";
+/// The `admit` refusal for a message the bots must leave alone. Callers match
+/// on it, so it isn't a spelling each of them repeats.
+const NO_BOTS_REFUSAL: &str = "!nobots";
 
 /// Whether inbound message `metadata` (compact JSON, or none) marks its message raw: exactly
 /// `event_type` [`OP_KEY_EVENT_TYPE`] with `event_payload.raw` the boolean `true`. Anything
@@ -1536,6 +1544,19 @@ impl SlackDriver {
         // mode (quarantine plus alarm, never delivery, never a request).
         // Announcements from new bots are discoverable only this way.
         let relay_channel = self.config.relay_peers.contains_key(&message.channel_id);
+        // `!nobots` (#3171 chat-nobots-token), before the subtype, the
+        // sender and the ignored prefixes, and on the whole text rather
+        // than what the bound below leaves of it. Every one of those later
+        // refusals has a voice: a stranger and an ignored prefix earn a
+        // rejection reaction, and an allowed sender's refusal is counted
+        // durably for the bridge's alarm. The token asks for none of that.
+        // Stream, rescan and the relay poll all come through here, so one
+        // check covers them. The listed peer stays exempt, as it is in the
+        // bridge.
+        let mut text = ids::unescape_text(&message.text);
+        if !relay_peer && chat_subscription::contains_no_bots_token(&text) {
+            return Err(NO_BOTS_REFUSAL);
+        }
         if message.subtype.as_deref().is_some_and(|subtype| {
             !MESSAGE_SUBTYPES.contains(&subtype)
                 && !(subtype == "bot_message" && (relay_peer || relay_channel))
@@ -1566,7 +1587,6 @@ impl SlackDriver {
         if created < self.created_floor_micros {
             return Err("created before the lineage start");
         }
-        let mut text = ids::unescape_text(&message.text);
         if self
             .config
             .ignore_text_prefixes
@@ -1845,10 +1865,13 @@ impl SlackDriver {
         self.diagnostics.log(&format!(
             "rescan: {key} was queued but refused when offered ({reason}; user {author}); not offered"
         ));
-        if message
-            .user_id
-            .as_deref()
-            .is_some_and(|user| self.senders.contains(user))
+        // A tagged message shouldn't be able to queue at all, and it still
+        // owes no alarm if one ever does.
+        if reason != NO_BOTS_REFUSAL
+            && message
+                .user_id
+                .as_deref()
+                .is_some_and(|user| self.senders.contains(user))
         {
             let refusal = crate::refusals::Refusal {
                 at_millis: crate::refusals::now_millis(),
@@ -3209,9 +3232,16 @@ impl ChatSubscriptionDriver for SlackDriver {
                             CommittableEvent::message_created(inbound)
                         }
                         Some(Err(reason)) => {
+                            // `!nobots` gets a checkpoint and nothing else.
+                            // The diagnostics line below still names it, since
+                            // an operator wondering where a message went
+                            // should find an answer, but nobody in the channel
+                            // hears from a bot about it.
                             let rejected = message
                                 .as_ref()
-                                .filter(|_| event_type == "message.created")
+                                .filter(|_| {
+                                    event_type == "message.created" && reason != NO_BOTS_REFUSAL
+                                })
                                 .and_then(|message| self.rejected(message));
                             // Identifiers only, never text: enough to see why an expected
                             // message was not admitted (for example an unlisted sender ID).
@@ -3229,12 +3259,14 @@ impl ChatSubscriptionDriver for SlackDriver {
                             // A refused message from an allowed sender is counted durably, so
                             // agentctl can raise an alarm: a person's message was meant to be a
                             // request (live finding 2026-10-19: three owner replies were dropped
-                            // while every health signal stayed green).
+                            // while every health signal stayed green). A tagged message wasn't
+                            // meant to be one, so it isn't counted.
                             if let Some(message) = message.as_ref().filter(|message| {
-                                message
-                                    .user_id
-                                    .as_deref()
-                                    .is_some_and(|user| self.senders.contains(user))
+                                reason != NO_BOTS_REFUSAL
+                                    && message
+                                        .user_id
+                                        .as_deref()
+                                        .is_some_and(|user| self.senders.contains(user))
                             }) {
                                 let refusal = crate::refusals::Refusal {
                                     at_millis: crate::refusals::now_millis(),

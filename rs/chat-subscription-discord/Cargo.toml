@@ -1,6 +1,6 @@
 [package]
 name = "chat-subscription-discord"
-version = "0.1.0"
+version = "0.1.1"
 description = "Discord REST-polling subscription plugin and outbound helper for the agentctl chat bridge and the agent-teams relay"
 readme = "README.md"
 publish = false

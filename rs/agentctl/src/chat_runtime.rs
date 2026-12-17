@@ -10383,16 +10383,21 @@ impl BridgeState {
         // first request never keeps a name the rename just took. A
         // crashed rename's journal defers the batch unacknowledged,
         // so the provider offers it again after the rerun; batches
-        // that cannot bind take no binding lock at all.
+        // that cannot bind take no binding lock at all. A `!nobots`
+        // opener cannot bind either (#3171 chat-nobots-token), so it
+        // must not hold the lock, or wait on a rename journal, for a
+        // thread admission is about to leave alone.
         let may_bind = self.config.outbound_enabled
             && batch.events().iter().any(|event| {
                 let CommittableEvent::MessageCreated(message) = event else {
                     return false;
                 };
-                self.config
-                    .channel_ids
-                    .iter()
-                    .any(|channel| channel == message.channel_id().as_str())
+                !chat_subscription::contains_no_bots_token(message.text())
+                    && self
+                        .config
+                        .channel_ids
+                        .iter()
+                        .any(|channel| channel == message.channel_id().as_str())
                     && !self.config.is_relay_channel(message.channel_id().as_str())
                     && self
                         .config
@@ -10827,12 +10832,36 @@ impl BridgeState {
                             "message is outside configured channel authority",
                         ));
                     }
+                    // `!nobots` anywhere in the message the provider
+                    // offered (#3171 chat-nobots-token), judged on that
+                    // text rather than the `!@NAME`-stripped copy above.
+                    // The message has already joined the replay boundary,
+                    // and an existing or retired request for it has already
+                    // had its say, so what's left is silence: no request,
+                    // no acknowledgement or rejection reaction, no bang
+                    // answer or binding change, and no delivery. That
+                    // holds whoever sent it and whether outbound is on,
+                    // which is why the check comes before the sender, the
+                    // grants, the bound thread and `parse_bang`, and well
+                    // before the operator's ignored prefixes, whose
+                    // messages do earn rejection feedback. Live batches,
+                    // a provider's rescan and a gap's backfill all arrive
+                    // through this one admission, so none of them needs a
+                    // rule of its own here. The bundled providers drop it
+                    // earlier as well, because a stranger they reduced to
+                    // a textless rejection would still get a reaction.
+                    let no_bots = chat_subscription::contains_no_bots_token(message.text());
                     // Relay class, before any owner check: a listed peer in
                     // a relay channel is dispatched only to that channel's
                     // command and never becomes a request, whoever else the
                     // sender may be. A relay channel is not an owner channel:
                     // anyone else posting there (the owner included) is
-                    // refused, never typed.
+                    // refused, never typed. The listed peer is the one
+                    // sender `!nobots` doesn't silence. Its post is a
+                    // signed envelope from another team, and the token
+                    // inside it is that team's prose rather than a person
+                    // in this channel asking to be left alone, so dropping
+                    // it here would lose mail without telling either side.
                     if self.config.is_relay_channel(&source.channel_id) {
                         match self
                             .config
@@ -10851,6 +10880,10 @@ impl BridgeState {
                                     receipt_posted,
                                 });
                             }
+                            // Anyone else who tagged the post gets neither
+                            // the owner's rejection reaction nor the
+                            // stranger's quarantine alarm.
+                            None if no_bots => {}
                             None if self.config.allowed_senders.contains(&source.sender_id) => {
                                 rejection_candidates.push(rejections::RejectionCandidate::new(
                                     &source.channel_id,
@@ -10874,6 +10907,9 @@ impl BridgeState {
                                 });
                             }
                         }
+                        continue;
+                    }
+                    if no_bots {
                         continue;
                     }
                     let admitted_at_millis = unix_millis();
@@ -20170,6 +20206,13 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// root post (#2839 agentctl-bind-guard): a restricted policy
     /// refuses before anything is posted, and no concurrent open or
     /// end can slip between the check and the binding write.
+    ///
+    /// Text carrying `!nobots` refuses before the lock (#3171
+    /// chat-nobots-token). This is the one local path that turns a person's
+    /// words into a request without a provider event, so leaving it out
+    /// would let a coordinator deliver exactly what the token suppressed.
+    /// A command can say why it did nothing, where a chat message gets
+    /// silence.
     #[allow(clippy::too_many_arguments)]
     pub fn open_bound_thread(
         &self,
@@ -20183,6 +20226,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         policy: &OpenBindPolicy,
         transport: &mut dyn RootMessageTransport,
     ) -> Result<OpenedBoundThread> {
+        if chat_subscription::contains_no_bots_token(text) {
+            return Err(ChatRuntimeError::invalid(
+                "the text carries !nobots, so no thread was opened, nothing was posted and \
+                 no request was made; remove the token to send it to an agent",
+            ));
+        }
         let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
@@ -60890,6 +60939,7 @@ them.\n❯\u{a0}\n"
     mod deregister_matrix_tests;
     mod deregister_tests;
     mod gap_reconcile_tests;
+    mod nobots_tests;
     mod reply_window_tests;
     mod retire_tests;
 }

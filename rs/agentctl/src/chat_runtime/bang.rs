@@ -20,6 +20,7 @@ pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, n
 - `!who NAME` — one agent in detail with its sub-team, saying why an unusable manager edge did not count (noted when outside this thread's team); use it to expand a collapsed manager\n\
 - `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME; a new thread for NAME ends its other direct threads, which are told where the new one is (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
+- `!nobots` anywhere in a message — the bots leave that message alone: no request, no reaction and no reply, whoever sent it, in a bound thread and on a rescan too. It counts as its own token, so `!nobots.` counts and `!nobotsx` doesn't, and quotes or code around it don't change that\n\
 \n\
 Talk to the coordinator by writing normally.\n\
 No command handy? Just ask your coordinator in plain words (e.g. \"open a thread with liteinst\") and it will open the thread for you.";
@@ -1768,6 +1769,11 @@ mod tests {
         assert!(!who.contains("fix the parser"), "{who}");
         assert!(HELP_TEXT.contains("**Owner commands**"));
         assert!(HELP_TEXT.contains("- `!who`"));
+        // #3171: the list is where a person finds the token, so it has to
+        // carry the boundary as well as the promise.
+        assert!(HELP_TEXT.contains("- `!nobots` anywhere in a message"));
+        assert!(HELP_TEXT.contains("no request, no reaction and no reply"));
+        assert!(HELP_TEXT.contains("`!nobots.` counts and `!nobotsx` doesn't"));
     }
 
     #[test]

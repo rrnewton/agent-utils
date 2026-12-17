@@ -7,6 +7,31 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-17
+
+### Added
+
+- `!nobots` anywhere in a chat message keeps it from the bots (#3171
+  chat-nobots-token). The bridge makes no request for a tagged message,
+  adds neither an acknowledgement nor a rejection reaction, posts no
+  answer or notice, changes no binding and delivers nothing, whoever
+  sent it and whether outbound is on; the cursor still moves past it.
+  The spelling is exact and lowercase and the character on either side
+  must not be a Unicode letter or digit or `_`, so `!nobots.` counts
+  and `!nobotsx` doesn't, and quotes or code around it don't change
+  that. Live batches, a rescan and a gap's backfill all end at the same
+  admission in Rust, while the Slack and Discord providers drop a
+  tagged post earlier too, since a stranger they'd reduced to a
+  textless rejection would otherwise still get a reaction. Python's
+  single-coordinator bridge honours it on its poll, its reconciliation
+  and its stream. A listed relay peer is the one exemption, because its
+  signed envelope can quote the token as prose, and `chat open-thread`
+  refuses tagged text before it posts. `!help` lists the token with its
+  boundary. Editing it into a message afterwards does nothing.
+  chat-subscription 0.1.1 holds the one Rust copy of the rule, with
+  chat-subscription-slack 0.1.2 and chat-subscription-discord 0.1.1
+  calling it.
+
 ## [0.40.0] - 2026-12-17
 
 ### Added

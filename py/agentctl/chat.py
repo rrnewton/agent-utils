@@ -163,6 +163,33 @@ def _warn_unknown_keys(label: str, keys: Iterable[str]) -> None:
         print(warning, file=sys.stderr)
 
 
+_NO_BOTS_TOKEN = "!nobots"
+
+
+def _contains_no_bots_token(text: str) -> bool:
+    """Whether ``text`` carries ``!nobots`` as a token of its own, anywhere.
+
+    #3171 chat-nobots-token, and the same rule the Rust bridge and its
+    bundled providers share in ``chat_subscription``. The spelling is exact
+    and lowercase, and the character on either side, where there is one,
+    must not be a Unicode letter or digit or ``_``. Punctuation therefore
+    counts as a boundary, so ``!nobots.`` works, while ``!nobotsx`` and
+    ``x!nobots`` are longer words and don't. Nothing parses quotes or code,
+    so discussing the token inside either still suppresses the message.
+    """
+    def boundary(character: str | None) -> bool:
+        return character is None or not (character.isalnum() or character == "_")
+
+    start = text.find(_NO_BOTS_TOKEN)
+    while start >= 0:
+        end = start + len(_NO_BOTS_TOKEN)
+        if (boundary(text[start - 1] if start else None)
+                and boundary(text[end] if end < len(text) else None)):
+            return True
+        start = text.find(_NO_BOTS_TOKEN, start + 1)
+    return False
+
+
 @dataclass(frozen=True)
 class _OutputSubscription:
     """Immutable owner-validated cache snapshot, never a public bypass flag."""
@@ -2459,6 +2486,19 @@ class Bridge:
                 continue
             high = max(high, created)
             if created < start:
+                continue
+            # !nobots anywhere (#3171 chat-nobots-token) leaves no request,
+            # and a request is what carries the acknowledgement in this
+            # edition, so it leaves no reaction or delivery either. The
+            # high-water mark has already moved, exactly as it does for a
+            # sender the bridge doesn't allow; holding it would offer the
+            # tagged message on every poll for ever. Every road into a
+            # request ends here — a tick's poll, the stream's ordinary
+            # messages, a reconciliation page, and a deferred echo an older
+            # bridge left behind. The stream also checks before it defers
+            # an echo, in chat_runtime, so a tagged echo isn't written to
+            # deferred/ on its way here.
+            if _contains_no_bots_token(get_str(message, "text", "message")):
                 continue
             if message.get("sender") not in self.config.allowed_sender_set or not message.get("text"):
                 continue

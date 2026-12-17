@@ -27,7 +27,7 @@ from pathlib import Path
 from agentctl.agent import _fsync_dir, _open_private_lock, drain, enqueue, resolve_target
 from agentctl.chat import (
     _DEFAULT_OBSERVER_WRITE_INTERVAL, _MAX_QUEUE_ARTIFACT_BYTES, Bridge, _OutputObserver,
-    _OutputSubscription, _chat_atomic_policy, _cursor, _private, _read,
+    _OutputSubscription, _chat_atomic_policy, _contains_no_bots_token, _cursor, _private, _read,
     _timestamp, _utc, _write,
 )
 from agentctl.chat_input import EventCommandStream
@@ -696,6 +696,12 @@ class _Runtime:
         identifier = get_str(message, "id", "stream message")
         if re.fullmatch(re.escape(self.bridge.config.space) + r"/messages/[A-Za-z0-9_.-]+", identifier) is None:
             raise ValueError("stream message belongs to another space")
+        # !nobots (#3171 chat-nobots-token) isn't deferred, admitted or
+        # answered. Ingest would drop it anyway, but a possible reply echo
+        # is written to deferred/ first, and the cursor still advances in
+        # the caller because this returns normally.
+        if _contains_no_bots_token(get_str(message, "text", "stream message")):
+            return None
         key = hashlib.sha256(identifier.encode()).hexdigest()
         accepted: Path | None = None
         if self._possible_echo(message):

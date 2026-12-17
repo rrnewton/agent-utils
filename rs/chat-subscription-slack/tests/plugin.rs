@@ -343,6 +343,58 @@ fn ignored_prefixes_and_a_closed_stream() {
 }
 
 #[test]
+fn nobots_checkpoints_the_stream_without_a_rejection_or_an_alarm() {
+    // #3171 chat-nobots-token. Each tagged post has a voice without the
+    // token: the owner's becomes a request, and the stranger's and the
+    // ignored prefix become textless rejections the bridge reacts to. The
+    // plugin is the last place that still holds the text, so it has to be
+    // the place that spares them.
+    let directory = std::env::temp_dir().join(format!("slack-nobots-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("plugin.log");
+    let fake = FakeTransport::new();
+    fake.push_script(vec![
+        owner_message(11, "1792000801.000100", None, "humans only !nobots please"),
+        event(12, json!({"channel_id": CHANNEL, "message_ts": "1792000802.000100", "slack_user_id": "U0STRANGER1", "text": "not for the bots !nobots"})),
+        owner_message(13, "1792000803.000100", None, "[coordinator] !nobots"),
+        owner_message(14, "1792000804.000100", None, "this !nobotsx delivers"),
+    ]);
+    let mut backend = make_backend(&fake);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(
+            Some("slack1:seq:10"),
+            json!({
+                "ignore_text_prefixes": ["[coordinator]"],
+                "diagnostics_log": log.to_str().unwrap(),
+            }),
+        ),
+    )
+    .unwrap();
+    for sequence in 11..=13 {
+        let batch = commit_next(&mut subscription);
+        assert_eq!(batch.cursor().as_str(), format!("slack1:seq:{sequence}"));
+        assert_eq!(batch.events(), [CommittableEvent::Checkpoint]);
+    }
+    assert_eq!(
+        single_message(&commit_next(&mut subscription)).text(),
+        "this !nobotsx delivers"
+    );
+    // An allowed sender's refusal is normally counted durably for the
+    // bridge's alarm. A tagged message wasn't meant to be a request.
+    assert!(
+        !directory
+            .join(chat_subscription_slack::refusals::REFUSALS_FILE)
+            .exists(),
+        "no refusal was counted"
+    );
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.contains("!nobots"), "{logged}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn cancellation_wakes_a_blocked_receive() {
     let fake = FakeTransport::new();
     fake.push_script(Vec::new());

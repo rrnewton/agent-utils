@@ -297,6 +297,60 @@ fn a_message_the_stream_carried_is_never_rescued_even_when_edited() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+clock!(nobots_clock, NOBOTS_NOW);
+
+#[test]
+fn the_rescan_never_queues_a_tagged_message() {
+    // #3171 chat-nobots-token, on the path that exists because the stream
+    // doesn't publish a message with a file. The caption carries the token,
+    // so the listing has to leave the photo where it is while the ordinary
+    // message beside it is rescued as usual.
+    let directory = scratch("nobots");
+    let fake = FakeTransport::new();
+    fake.push_script(heartbeats(8));
+    let tagged = ts(T0 + 10_000);
+    let ordinary = ts(T0 + 11_000);
+    fake.push_history(listed(
+        &tagged,
+        None,
+        OWNER,
+        "the photo is for the humans !nobots",
+        &["F0AAAAAAAA1"],
+    ));
+    fake.push_history(listed(
+        &ordinary,
+        None,
+        OWNER,
+        "the stream missed this",
+        &[],
+    ));
+    let mut backend = backend(&fake, nobots_clock);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &request(&directory, None, json!({}))).unwrap();
+    commit_next(&mut subscription);
+
+    NOBOTS_NOW.store(T0 + 100_000, Ordering::SeqCst);
+    let rescued = next_batch_within(&mut subscription, 1).expect("rescued batch");
+    let message = single_message(&rescued);
+    assert_eq!(
+        message.message_id().as_str(),
+        format!("{CHANNEL}/messages/{ordinary}")
+    );
+    assert!(message.text().starts_with("the stream missed this"));
+    subscription.commit_durable(&rescued).unwrap();
+
+    // Later passes list the same window and still offer nothing tagged.
+    NOBOTS_NOW.store(T0 + 400_000, Ordering::SeqCst);
+    assert!(next_batch_within(&mut subscription, 3).is_none());
+    assert!(!fake.state().scans.is_empty());
+    assert_eq!(
+        ledger(&directory)["rescued"],
+        json!([format!("{CHANNEL}/{ordinary}")])
+    );
+    subscription.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 clock!(thread_clock, THREAD_NOW);
 
 #[test]

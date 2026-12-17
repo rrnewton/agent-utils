@@ -2346,8 +2346,15 @@ differential lockstep for the interactive core, but it is not identical:
   held set checks the whole gate set. The waiter `rank` key needs no Python
   reader.
 - Multi-agent chat bang commands (`!who`, `!@NAME`, `!end`) are
-  **Rust-only**; Python chat remains a single-coordinator bridge. The
-  `!who` chart places every lane by the control tree in this edition
+  **Rust-only**; Python chat remains a single-coordinator bridge.
+  `!nobots` (#3171 chat-nobots-token) isn't one of them, and both
+  editions honour it: the exact token anywhere in a message leaves no
+  request, reaction or delivery on a live, rescanned, bound or polled
+  path, with Rust's bundled Slack and Discord providers dropping it
+  before a stranger becomes a textless rejection. Only Rust has a
+  `!help` list to publish it in. No harness cell moves, since nothing
+  here reads a screen. The `!who` chart places every lane by the
+  control tree in this edition
   alone (#3127): the designated coordinator roots it, a lane whose
   manager edge does not resolve hangs under the coordinator, a
   disconnected cycle keeps its header, and no legend line stands

@@ -73,6 +73,10 @@ channel, message, sender and rejection reason to the bridge. They do not become 
 create reply routes. Edits, deletes, bot-message subtypes, channel notices, invalid identifiers,
 other channels and messages before the lineage start remain checkpoints without rejection
 feedback. Message `app_id` and `bot_id` annotations do not establish whether the author is human.
+A message carrying `!nobots` as its own token (#3171) is a checkpoint too, on the stream and in
+the rescan alike, and no refusal is counted for it. The plugin has to judge it while it still
+holds the text, since a rejection candidate doesn't carry any. Only a listed relay peer is
+exempt, because its signed envelope can quote the token as prose.
 
 The helper's guarded action is:
 
