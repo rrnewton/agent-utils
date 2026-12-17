@@ -34,7 +34,7 @@ def _entry(**changes: object) -> dict[str, object]:
         "plan": {"mode": "path", "options": {"keep_going": True},
                  "phases": {"main": ["a.step"], "gate_exclusive": []}},
         "gate_date": "2026-12-16",
-        "ledger_row": {"preflight": "passed", "known_red_list_blob": "blob",
+        "ledger_row": {"preflight": "passed", "verdict": "pass", "exit_code": 0, "known_red_list_blob": "blob",
                        "failed_steps": []},
     }
     entry.update(changes)
