@@ -18,7 +18,11 @@
 //! and the declared effort travels on the wire too: the session's standing
 //! default (`session/setReasoningEffort`, once the session opens) and every
 //! `turn/start`'s `reasoningEffort`. Anything else is left off, and the
-//! wrapper logs what was left off at spawn.
+//! wrapper logs what was left off at spawn. The agent's directory travels
+//! as `workspaceRoots` on `session/start` and on every turn, because the
+//! serve process's own directory doesn't give the session a workspace;
+//! without roots the host offers no workspace tools, and a fresh session
+//! that still reports none is refused rather than called ready.
 //!
 //! Approvals: the session runs with approval mode `onRequest` on the wire
 //! (`denyUnmatched` when nobody answers prompts), unless the operator
@@ -313,6 +317,11 @@ pub struct MuseHarness {
     server_version: Mutex<Option<String>>,
     /// The session the handshake was asked to open.
     session: Mutex<Option<String>>,
+    /// The agent's working directory, canonical where it exists. A serve
+    /// session opened without it has no workspace, so the host offers it
+    /// no workspace tools at all; the process's own directory does not
+    /// stand in for it.
+    workspace: Mutex<Option<String>>,
     /// The recorded session is known to exist on the host: open it with
     /// `session/resume`, never `session/start` (which refuses a retained
     /// id). Learned from every successful open and from a conflict.
@@ -330,6 +339,7 @@ impl MuseHarness {
             transport: Transport::Serve,
             server_version: Mutex::new(None),
             session: Mutex::new(None),
+            workspace: Mutex::new(None),
             must_resume: Mutex::new(false),
             resumed: Mutex::new(false),
         }
@@ -342,6 +352,7 @@ impl MuseHarness {
             transport: Transport::Exec,
             server_version: Mutex::new(None),
             session: Mutex::new(None),
+            workspace: Mutex::new(None),
             must_resume: Mutex::new(false),
             resumed: Mutex::new(false),
         }
@@ -514,15 +525,23 @@ impl MuseHarness {
                 "params": {"commandId": command_id, "sessionId": session},
             }))
         } else {
+            let mut params = json!({
+                "commandId": command_id,
+                "sessionId": session,
+                "approvalMode": mode,
+            });
+            if let Some(workspace) = self.workspace() {
+                params["workspaceRoots"] = json!([workspace]);
+            }
             line(json!({
                 "jsonrpc": "2.0", "id": HELLO_SESSION_ID, "method": "session/start",
-                "params": {
-                    "commandId": command_id,
-                    "sessionId": session,
-                    "approvalMode": mode,
-                },
+                "params": params,
             }))
         }
+    }
+
+    fn workspace(&self) -> Option<String> {
+        self.workspace.lock().ok().and_then(|cached| cached.clone())
     }
 
     fn parse_response(&self, id: &str, value: &Value) -> Vec<Signal> {
@@ -583,6 +602,21 @@ impl MuseHarness {
                 .get("result")
                 .map(|result| result["session"].clone())
                 .unwrap_or(Value::Null);
+            // A fresh serve session that still reports no workspace would
+            // run without workspace tools, so it must not look ready. A
+            // resumed one may predate the roots; its first turn carries
+            // them and repairs it in place.
+            if self.transport == Transport::Serve
+                && !self.resumed.lock().map(|resumed| *resumed).unwrap_or(false)
+                && self.workspace().is_some()
+                && text_of(&session, "workspaceRoot").is_empty()
+            {
+                return vec![Signal::SessionOpenFailed {
+                    message: "muse serve opened the session without a workspace, \
+                              so it would have no workspace tools"
+                        .to_owned(),
+                }];
+            }
             let session_id = if session.is_object() {
                 text_of(&session, "sessionId")
             } else {
@@ -925,7 +959,7 @@ impl HarnessAdapter for MuseHarness {
         &self,
         resume: bool,
         session: &str,
-        _cwd: &Path,
+        cwd: &Path,
         _effort: Option<&str>,
         arguments: &[String],
         approvals: bool,
@@ -937,6 +971,14 @@ impl HarnessAdapter for MuseHarness {
         }
         if let Ok(mut cached) = self.session.lock() {
             *cached = Some(session.to_owned());
+        }
+        if let Ok(mut cached) = self.workspace.lock() {
+            *cached = Some(
+                std::fs::canonicalize(cwd)
+                    .unwrap_or_else(|_| cwd.to_owned())
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         vec![
             line(json!({
@@ -1028,6 +1070,11 @@ impl HarnessAdapter for MuseHarness {
         });
         if let Some(effort) = effort {
             params["reasoningEffort"] = json!(effort);
+        }
+        // The roots ride every turn too: `session/resume` cannot carry
+        // them, and a turn's roots replace the session's set in place.
+        if let Some(workspace) = self.workspace() {
+            params["workspaceRoots"] = json!([workspace]);
         }
         line(json!({
             "jsonrpc": "2.0", "id": uuid, "method": "turn/start", "params": params,
@@ -1679,6 +1726,40 @@ mod tests {
         assert_eq!(open["method"], "session/start");
         assert_eq!(open["params"]["sessionId"], "sess-1");
         assert_eq!(open["params"]["approvalMode"], "onRequest");
+        assert_eq!(open["params"]["workspaceRoots"], json!(["/w"]));
+    }
+
+    #[test]
+    fn every_turn_carries_the_workspace_roots() {
+        // A resumed session may have been opened before roots travelled,
+        // and `session/resume` can't carry them: the turn repairs it.
+        let h = harness();
+        let _ = h.hello_lines(true, "sess-1", Path::new("/w"), None, &[], true);
+        let turn: Value = serde_json::from_str(&h.input_line("u1", "hi", "sess-1", None)).unwrap();
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["workspaceRoots"], json!(["/w"]));
+    }
+
+    #[test]
+    fn a_fresh_session_without_a_workspace_is_not_ready() {
+        let h = harness();
+        let _ = h.hello_lines(false, "sess-1", Path::new("/w"), None, &[], true);
+        let opened = json!({
+            "id": HELLO_SESSION_ID,
+            "result": {"session": {
+                "sessionId": "sess-1", "modelId": "m1",
+                "approvalMode": {"mode": "onRequest"}, "workspaceRoot": null,
+            }},
+        });
+        assert!(matches!(
+            h.parse(&opened).as_slice(),
+            [Signal::SessionOpenFailed { .. }]
+        ));
+        // The same answer on a resume is the old session the next turn
+        // repairs, so it still opens.
+        let h = harness();
+        let _ = h.hello_lines(true, "sess-1", Path::new("/w"), None, &[], true);
+        assert!(matches!(h.parse(&opened).as_slice(), [Signal::Init { .. }]));
     }
 
     fn strings(items: &[&str]) -> Vec<String> {
