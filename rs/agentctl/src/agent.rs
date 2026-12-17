@@ -623,9 +623,11 @@ pub trait AgentApi: Send + Sync {
     }
     /// How the harness's own transcript proves it took `text` as an accepted user
     /// turn at or after `since` (Unix seconds), when it does (#1882
-    /// agentctl-false-failed-deliveries). A drain consults this only when screen
-    /// verification is about to file the delivery failed: the transcript is an
-    /// extra positive proof, never a reason to type again. The default client
+    /// agentctl-false-failed-deliveries). A drain consults this when screen
+    /// verification is about to file the delivery failed, and once more,
+    /// positively, before it closes a confirmed record (#3160
+    /// delivered-transcript-proof): the transcript is an extra positive
+    /// proof either way, never a reason to type again. The default client
     /// cannot tell.
     fn transcript_took_with_runtime(
         &self,
@@ -1922,6 +1924,101 @@ fn record_verified_submission(document: &mut Map<String, Value>, verified: bool)
         document.insert("verified_submission".to_owned(), Value::Bool(true));
     } else {
         document.remove("verified_submission");
+    }
+}
+
+/// The words [`delivery_proof`] ends its screen-region proof with. That
+/// proof rides in `transcript_proof` for older readers, but it is a look
+/// at the pane, not at the harness's own transcript, and a receipt must
+/// not call it one (#3160 delivered-transcript-proof).
+const SCREEN_TAKEN_SUFFIX: &str = " shows the prompt above its composer, taken";
+
+/// What kind of proof a `transcript_proof` string is: the screen's
+/// transcript region, or the harness's own transcript.
+fn recorded_proof_kind(proof: &str) -> &'static str {
+    if proof.ends_with(SCREEN_TAKEN_SUFFIX) {
+        "screen"
+    } else {
+        "harness_transcript"
+    }
+}
+
+/// Record what proved a delivery being filed processed, and how strong
+/// that proof is (#3160 delivered-transcript-proof). `delivered` used to
+/// discard the screen evidence and leave a receipt with nothing but
+/// `verified_submission`, so a sender told "the agent never saw it" had
+/// no way to learn what the drain actually saw. The kinds are
+/// `harness_transcript` (the harness's own record names the prompt),
+/// `screen` (the composer was checked and the prompt left it, printed
+/// above it or settled without coming back, or a screen-proving working
+/// wait saw it taken), and `lifecycle` (the pane reported working after
+/// an unconfirmed submission, which names no prompt at all). A missing
+/// transcript proof never downgrades the delivery: a prompt queued
+/// behind a running turn, a harness with no transcript adapter, and a
+/// transcript that has not flushed yet all look exactly like a lost
+/// one, so absence is unproven rather than non-arrival, and the prompt
+/// is never typed again on it.
+fn record_delivery_proof(
+    document: &mut Map<String, Value>,
+    verified: bool,
+    evidence: Option<&str>,
+) {
+    let (kind, evidence) = match document
+        .get("transcript_proof")
+        .and_then(Value::as_str)
+        .filter(|proof| !proof.is_empty())
+    {
+        Some(proof) => (recorded_proof_kind(proof), proof.to_owned()),
+        None if verified => (
+            "screen",
+            evidence
+                .map(str::to_owned)
+                .unwrap_or_else(|| "a screen-proving working wait saw the prompt taken".to_owned()),
+        ),
+        None => (
+            "lifecycle",
+            "the pane reported working after an unconfirmed submission; \
+             no screen or harness-transcript proof names the prompt"
+                .to_owned(),
+        ),
+    };
+    document.insert("delivery_proof".to_owned(), json!(kind));
+    document.insert("delivery_evidence".to_owned(), json!(evidence));
+}
+
+/// The proof kind a processed record carries, for its receipt: the kind
+/// its drain recorded, or what an older record's stamps still prove. A
+/// record from before `verified_submission` existed proves nothing, so
+/// it answers `None` rather than guessing a kind for it.
+fn delivery_proof_kind(document: &Map<String, Value>) -> Option<&'static str> {
+    match document.get("delivery_proof").and_then(Value::as_str) {
+        Some("harness_transcript") => return Some("harness_transcript"),
+        Some("screen") => return Some("screen"),
+        Some("lifecycle") => return Some("lifecycle"),
+        _ => {}
+    }
+    if let Some(proof) = document
+        .get("transcript_proof")
+        .and_then(Value::as_str)
+        .filter(|proof| !proof.is_empty())
+    {
+        return Some(recorded_proof_kind(proof));
+    }
+    // A verified delivery with no transcript note was proved on screen;
+    // an unverified one reached `processed/` on the working wait alone.
+    // A paste label dates from before the stamp and means the verified
+    // path drew the paste, as [`verified_submission`] already reads it.
+    if document.get("verified_submission") == Some(&Value::Bool(true))
+        || document
+            .get("paste_label")
+            .and_then(Value::as_str)
+            .is_some_and(|label| !label.is_empty())
+    {
+        Some("screen")
+    } else if document.contains_key("confirmed_at") && document.contains_key("delivery_pane") {
+        Some("lifecycle")
+    } else {
+        None
     }
 }
 
@@ -3976,8 +4073,32 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         };
                         match outcome {
                             Ok(Delivered::Confirmed {
-                                verified, queued, ..
+                                verified,
+                                evidence,
+                                queued,
                             }) => {
+                                // One positive transcript look for the
+                                // combined prompt, as for a single one
+                                // (#3160 delivered-transcript-proof): a hit
+                                // proves every member it carried, and a miss
+                                // leaves the screen verdict standing.
+                                if !documents
+                                    .iter()
+                                    .any(|document| document.contains_key("transcript_proof"))
+                                {
+                                    if let Some(proof) = documents.first().and_then(|first| {
+                                        transcript_delivery_proof(
+                                            client, &info, &combined, first, runtime,
+                                        )
+                                    }) {
+                                        for document in &mut documents {
+                                            document.insert(
+                                                "transcript_proof".to_owned(),
+                                                json!(proof),
+                                            );
+                                        }
+                                    }
+                                }
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     if verified {
                                         runtime.prompt_printed(&member.3);
@@ -3985,6 +4106,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     let document = &mut documents[index];
                                     strip_paste_stamps(document);
                                     record_verified_submission(document, verified);
+                                    record_delivery_proof(document, verified, evidence.as_deref());
                                     document.insert(
                                         "delivery_state".to_owned(),
                                         json!(if queued { "queued" } else { "processed" }),
@@ -4070,6 +4192,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                         document.remove("possibly_submitted");
                                         strip_paste_stamps(document);
                                         record_verified_submission(document, true);
+                                        record_delivery_proof(document, true, None);
                                         document
                                             .insert("delivery_state".to_owned(), json!("queued"));
                                         document.insert(
@@ -4535,6 +4658,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.remove("possibly_submitted");
                             strip_paste_stamps(&mut document);
                             record_verified_submission(&mut document, true);
+                            record_delivery_proof(&mut document, true, None);
                             document.insert("delivery_state".to_owned(), json!("queued"));
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
@@ -4678,6 +4802,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.remove("possibly_submitted");
                             strip_paste_stamps(&mut document);
                             record_verified_submission(&mut document, true);
+                            record_delivery_proof(&mut document, true, None);
                             document.insert("delivery_state".to_owned(), json!("queued"));
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
@@ -4755,8 +4880,29 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     if verified {
                         runtime.prompt_printed(&identifier);
                     }
+                    // One positive look at the harness's own transcript
+                    // before the record closes (#3160
+                    // delivered-transcript-proof). The screen path used to
+                    // short-circuit past it, so `delivered` never said
+                    // whether the harness recorded the prompt, even when
+                    // its transcript had named the prompt seconds earlier.
+                    // A miss changes no verdict and types nothing again:
+                    // queued behind a turn, no adapter, and not flushed
+                    // yet are indistinguishable from lost, and a raw slash
+                    // command is proved only by the harness's answer
+                    // (#2838), so it is never looked up here either.
+                    if !document.contains_key("transcript_proof")
+                        && !document.contains_key("raw_slash")
+                    {
+                        if let Some(proof) =
+                            transcript_delivery_proof(client, &info, &typed, &document, runtime)
+                        {
+                            document.insert("transcript_proof".to_owned(), json!(proof));
+                        }
+                    }
                     strip_paste_stamps(&mut document);
                     record_verified_submission(&mut document, verified);
+                    record_delivery_proof(&mut document, verified, evidence.as_deref());
                     // A `/goal` command typed raw is proved by the harness's answer, which the
                     // chat bridge quotes in its reply: see `crate::goal_command`. A raw slash
                     // command that is not goal-shaped keeps its answer as `slash_answer`
@@ -5314,6 +5460,8 @@ pub(crate) fn requeue_failed_id(
         "paste_label",
         "verified_submission",
         "transcript_proof",
+        "delivery_proof",
+        "delivery_evidence",
         "typed_as",
         "inflight_at",
         "transcript_baseline",
@@ -5384,6 +5532,7 @@ fn reclassify_failed_delivered_locked(
     }
     document.insert("transcript_proof".to_owned(), json!(proof));
     record_verified_submission(&mut document, true);
+    record_delivery_proof(&mut document, true, None);
     document.insert("delivery_state".to_owned(), json!("queued"));
     document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
     document.insert("delivery_pane".to_owned(), json!(pane));
@@ -6618,12 +6767,38 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["state"] = json!("delivered");
             receipt["delivery_state"] = json!(text_field("delivery_state"));
             receipt["confirmed_at"] = document.get("confirmed_at").cloned().unwrap_or(Value::Null);
-            receipt["evidence"] = json!(text_field("transcript_proof"));
+            // What proved it, and how strongly (#3160
+            // delivered-transcript-proof). Only `harness_transcript`
+            // says the harness's own record names the prompt; a screen
+            // or lifecycle delivery leaves transcript presence
+            // unproven, which the receipt says out loud instead of
+            // letting `delivered` claim more than the drain saw.
+            let proof = delivery_proof_kind(&document);
+            receipt["proof"] = json!(proof);
+            receipt["evidence"] =
+                json!(text_field("delivery_evidence").or_else(|| text_field("transcript_proof")));
+            receipt["transcript"] = json!(if proof == Some("harness_transcript") {
+                "proved"
+            } else {
+                "unproven"
+            });
             receipt["reclassified_at"] = document
                 .get("reclassified_at")
                 .cloned()
                 .unwrap_or(Value::Null);
-            receipt["resend"] = json!("no: it was delivered");
+            receipt["resend"] = json!(match proof {
+                Some("harness_transcript") =>
+                    "no: it was delivered, and the harness transcript names the prompt",
+                Some(_) =>
+                    "no blind retype: it was delivered on the proof above, but no harness \
+                     transcript proof names the prompt, so transcript presence is unproven \
+                     rather than disproved; read the agent's transcript before sending it \
+                     again under a new id",
+                None =>
+                    "no blind retype: an older drainer filed it delivered without recording \
+                     what proved it; read the agent's transcript before sending it again \
+                     under a new id",
+            });
             0
         }
         QueueMessageState::Failed => {
@@ -7284,9 +7459,10 @@ const TRANSCRIPT_PROOF_SLACK: f64 = 60.0;
 
 /// The harness transcript's proof that it took `text`, claimed in `document`, as
 /// an accepted user turn, when it did (#1882 agentctl-false-failed-deliveries).
-/// Consulted only when screen verification is about to file the delivery
-/// failed; `None` — no claim stamp, no adapter, no matching entry — leaves the
-/// screen's verdict standing.
+/// Consulted when screen verification is about to file the delivery failed,
+/// and once positively before a confirmed record closes (#3160
+/// delivered-transcript-proof); `None` — no claim stamp, no adapter, no
+/// matching entry — leaves the screen's verdict standing.
 fn transcript_delivery_proof<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -7474,10 +7650,7 @@ fn delivery_proof<A: AgentApi + ?Sized>(
         let baseline = TranscriptBaseline::from_document(document);
         let state = screen_transcript(client, info, text);
         if screen_proves_taken(&state, baseline.as_ref()) {
-            return Some(format!(
-                "pane {} shows the prompt above its composer, taken",
-                info.pane_id
-            ));
+            return Some(format!("pane {}{SCREEN_TAKEN_SUFFIX}", info.pane_id));
         }
     }
     transcript_delivery_proof(client, info, text, document, runtime)

@@ -152,11 +152,25 @@
         "null"
       ]
     },
+    "delivery_evidence": {
+      "description": "The evidence behind `delivery_proof`, in words a receipt can quote.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "delivery_failed_at": {
       "description": "Unix seconds when delivery failed.",
       "format": "double",
       "type": [
         "number",
+        "null"
+      ]
+    },
+    "delivery_proof": {
+      "description": "What kind of proof filed the item processed (#3160\ndelivered-transcript-proof): `harness_transcript` when the harness's\nown record names the prompt, `screen` when the composer was checked\nand the prompt left it, and `lifecycle` when the pane only reported\nworking. Absent on records older drainers wrote.",
+      "type": [
+        "string",
         "null"
       ]
     },

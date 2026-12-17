@@ -3452,6 +3452,53 @@ def test_reader_skew_new_fields_read_through_the_receipt(
     assert delivery.reached_target_of(raw) == "unproven"
 
 
+def test_a_delivered_receipt_names_what_proved_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3160 delivered-transcript-proof: this edition has no
+    # harness-transcript adapter, so its own delivery records the screen
+    # or lifecycle proof it actually saw, and the receipt never lets
+    # delivered claim the transcript. A record another drainer proved
+    # keeps its kind, an older record is graded by its stamps, and the
+    # screen-region rescue in transcript_proof stays screen proof.
+    manager, _fake, _pane = _started(tmp_path, monkeypatch)
+    result = manager.send("worker", "a prompt this edition delivers", message_id="own-1")
+    assert result.delivered == ("own-1",)
+    document, code = manager.receipt("worker", "own-1")
+    assert code == 0
+    assert document["proof"] in ("screen", "lifecycle")
+    assert document["transcript"] == "unproven"
+    assert document["evidence"]
+    assert str(document["resend"]).startswith("no blind retype")
+
+    queue = Path(manager._queue("worker"))
+    for name, fields, proof, transcript in (
+        ("proved-elsewhere", {
+            "delivery_proof": "harness_transcript",
+            "delivery_evidence": "Claude Code's transcript records the prompt as a user turn",
+            "transcript_proof": "Claude Code's transcript records the prompt as a user turn",
+            "verified_submission": True, "confirmed_at": 1.0, "delivery_pane": "w1:p1",
+        }, "harness_transcript", "proved"),
+        ("legacy-screen", {
+            "verified_submission": True, "paste_label": "[Pastedtext#746+8lines]",
+            "confirmed_at": 1.0, "delivery_pane": "w1:p1",
+        }, "screen", "unproven"),
+        ("legacy-region", {
+            "verified_submission": True, "confirmed_at": 1.0, "delivery_pane": "w1:p1",
+            "transcript_proof": "pane w1:p1 shows the prompt above its composer, taken",
+        }, "screen", "unproven"),
+        ("legacy-nothing", {}, None, "unproven"),
+    ):
+        _write_item(queue / "processed" / f"{name}.json", {
+            "text": "a prompt", "id": name, "queued_at": 1.0,
+            "recipient_agent": "worker", "sender_agent": "sender-a", **fields,
+        })
+        document, code = manager.receipt("worker", name)
+        assert code == 0, document
+        assert document["proof"] == proof, document
+        assert document["transcript"] == transcript, document
+
+
 def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_arrival(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

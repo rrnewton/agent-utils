@@ -237,9 +237,11 @@ pub trait HarnessAdapter: Sync {
     }
     /// How this harness's transcript shows that it took `prompt` as an accepted user
     /// turn at or after `since` (Unix seconds), or `None` when it does not (#1882
-    /// agentctl-false-failed-deliveries). A queue drain consults this only when
-    /// screen verification is about to file the delivery failed: the harness's own
-    /// record is an extra positive proof of delivery, never a reason to type again.
+    /// agentctl-false-failed-deliveries). A queue drain consults this when
+    /// screen verification is about to file the delivery failed, and once
+    /// positively before a confirmed record closes (#3160
+    /// delivered-transcript-proof): the harness's own record is an extra
+    /// positive proof of delivery, never a reason to type again.
     /// The transcript is the one [`Self::transcript_path`] pins to the agent's own
     /// session, so an identical prompt in another session never counts.
     fn transcript_took(

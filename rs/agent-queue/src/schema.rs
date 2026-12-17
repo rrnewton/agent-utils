@@ -127,6 +127,16 @@ pub struct QueueItem {
     /// Absent on an unproven delivery and on records older drainers wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_submission: Option<bool>,
+    /// What kind of proof filed the item processed (#3160
+    /// delivered-transcript-proof): `harness_transcript` when the harness's
+    /// own record names the prompt, `screen` when the composer was checked
+    /// and the prompt left it, and `lifecycle` when the pane only reported
+    /// working. Absent on records older drainers wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_proof: Option<String>,
+    /// The evidence behind `delivery_proof`, in words a receipt can quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_evidence: Option<String>,
     /// Unix seconds when the prompt was first left stranded at the bottom of a TUI's screen
     /// after its Enter presses; it stays pending, and later passes only press Enter.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +228,8 @@ impl QueueItem {
             raw_text: None,
             paste_label: None,
             verified_submission: None,
+            delivery_proof: None,
+            delivery_evidence: None,
             second_enter_at: None,
             second_enter_skipped: None,
             stranded_at: None,

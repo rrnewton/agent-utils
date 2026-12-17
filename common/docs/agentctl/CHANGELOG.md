@@ -7,6 +7,26 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-17
+
+### Added
+
+- A delivered receipt grades what proved it (#3160
+  delivered-transcript-proof). Three sends a recipient said it never
+  saw were in its transcript as user turns all along, but the receipts
+  answered with no evidence at all, because the screen path
+  short-circuited past the transcript and threw its own evidence away.
+  A confirmed record now takes one positive look at the harness's own
+  transcript before it closes (Claude Code, Codex and Muse, Rust
+  edition), and every processed record carries `delivery_proof` —
+  `harness_transcript`, `screen` or `lifecycle` — with the words
+  behind it, in both editions. `agentctl receipt` prints that grade
+  beside `transcript: proved|unproven`, and only the first kind earns
+  a plain "no" on resending; the others say "no blind retype", since a
+  miss is unproven rather than disproved and the prompt is never typed
+  again on one. Older records grade by the stamps they still carry,
+  including the screen-region rescue that rides in `transcript_proof`.
+
 ## [0.38.3] - 2026-12-17
 
 ### Fixed

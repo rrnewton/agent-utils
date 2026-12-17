@@ -4853,7 +4853,7 @@ deadline cannot leave a prompt half-typed and filed possibly submitted.
 
 Every send ends in a definite state its sender can read (#2874
 agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` (Python:
-`agentctl status NAME --message ID`) says delivered (with the pane), pending
+`agentctl status NAME --message ID`) says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `screen` or `lifecycle`, #3160 delivered-transcript-proof — its evidence words, and `transcript: proved` only for the first kind), pending
 (with its deadline and transmission details such as the recorded recipient
 generation), held, inflight, failed (with `reached_pane`: `yes`, `no`, or
 `unproven`) or cancelled, and a stopped agent's prompts answer from its

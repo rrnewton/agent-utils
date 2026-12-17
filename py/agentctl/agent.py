@@ -3409,6 +3409,65 @@ def _sender_of(document: dict[str, object]) -> str:
     return "unknown"
 
 
+_SCREEN_TAKEN_SUFFIX = " shows the prompt above its composer, taken"
+
+
+def _recorded_proof_kind(proof: str) -> str:
+    """What kind of proof a ``transcript_proof`` string is (#3160).
+
+    The screen-region proof rides in that field for older readers, but it
+    is a look at the pane, not at the harness's own transcript.
+    """
+    return "screen" if proof.endswith(_SCREEN_TAKEN_SUFFIX) else "harness_transcript"
+
+
+def _record_delivery_proof(
+    document: dict[str, object], verified: bool, evidence: str | None = None,
+) -> None:
+    """Record what proved a delivery being filed processed (#3160).
+
+    The kinds match the other edition's: ``harness_transcript`` when the
+    harness's own record names the prompt, ``screen`` when the composer
+    was checked and the prompt left it, and ``lifecycle`` when the pane
+    only reported working. This edition has no harness-transcript
+    adapter, so its own drains record the last two; a record another
+    drainer proved keeps its kind. A missing transcript proof never
+    downgrades the delivery, because a prompt queued behind a running
+    turn and a transcript that has not flushed yet look exactly like a
+    lost one, so absence is unproven rather than non-arrival.
+    """
+    proof = document.get("transcript_proof")
+    if isinstance(proof, str) and proof:
+        kind, shown = _recorded_proof_kind(proof), proof
+    elif verified:
+        kind = "screen"
+        shown = evidence or "a screen-proving working wait saw the prompt taken"
+    else:
+        kind = "lifecycle"
+        shown = (
+            "the pane reported working after an unconfirmed submission; "
+            "no screen or harness-transcript proof names the prompt"
+        )
+    document["delivery_proof"] = kind
+    document["delivery_evidence"] = shown
+
+
+def _delivery_proof_kind(document: dict[str, object]) -> str | None:
+    """The proof kind a processed record carries, for its receipt (#3160)."""
+    recorded = document.get("delivery_proof")
+    if recorded in ("harness_transcript", "screen", "lifecycle"):
+        return str(recorded)
+    proof = document.get("transcript_proof")
+    if isinstance(proof, str) and proof:
+        return _recorded_proof_kind(proof)
+    label = document.get("paste_label")
+    if document.get("verified_submission") is True or (isinstance(label, str) and label):
+        return "screen"
+    if "confirmed_at" in document and "delivery_pane" in document:
+        return "lifecycle"
+    return None
+
+
 def receipt_document(
     root: str, message_id: str, *, pending_expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS,
     max_artifact_bytes: int | None = None,
@@ -3469,12 +3528,30 @@ def receipt_document(
         })
         return receipt, RECEIPT_IN_TRANSIT
     if state == "delivered":
+        # What proved it, and how strongly (#3160): only
+        # harness_transcript says the harness's own record names the
+        # prompt, and the receipt says so out loud rather than letting
+        # delivered claim more than the drain saw.
+        proof_kind = _delivery_proof_kind(document)
         receipt.update({
             "state": "delivered", "delivery_state": document.get("delivery_state"),
             "confirmed_at": document.get("confirmed_at"),
-            "evidence": document.get("transcript_proof"),
+            "proof": proof_kind,
+            "evidence": document.get("delivery_evidence") or document.get("transcript_proof"),
+            "transcript": "proved" if proof_kind == "harness_transcript" else "unproven",
             "reclassified_at": document.get("reclassified_at"),
-            "resend": "no: it was delivered",
+            "resend": (
+                "no: it was delivered, and the harness transcript names the prompt"
+                if proof_kind == "harness_transcript"
+                else "no blind retype: it was delivered on the proof above, but no harness "
+                "transcript proof names the prompt, so transcript presence is unproven "
+                "rather than disproved; read the agent's transcript before sending it "
+                "again under a new id"
+                if proof_kind is not None
+                else "no blind retype: an older drainer filed it delivered without recording "
+                "what proved it; read the agent's transcript before sending it again "
+                "under a new id"
+            ),
         })
         return receipt, 0
     if state == "failed":
@@ -3541,7 +3618,7 @@ def requeue_failed_id(
         "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
         "blocked_reason", "blocked_passes", "blocked_screen", "delivery_blocked_at",
         "stranded_at", "stranded_passes", "paste_label", "verified_submission",
-        "transcript_proof", "typed_as", "inflight_at",
+        "transcript_proof", "delivery_proof", "delivery_evidence", "typed_as", "inflight_at",
         "transcript_baseline",
     ):
         document.pop(field, None)
@@ -3577,6 +3654,7 @@ def reclassify_failed_delivered(
         return False  # #2838: an echo never reclassifies a bare slash command
     document["transcript_proof"] = proof
     document["verified_submission"] = True
+    _record_delivery_proof(document, True)
     document["delivery_state"] = "queued"
     document["confirmed_at"] = time.time()
     document["reclassified_at"] = time.time()
@@ -4074,9 +4152,10 @@ def _deliver_one(
     text: str,
     *,
     working_timeout: float,
-) -> bool:
+) -> tuple[bool, str | None]:
     """Type one prompt; give whether its submission was proved admitted
-    (#2615 chat-receipt-reaction-missing), as the Rust drain's verified flag."""
+    (#2615 chat-receipt-reaction-missing) and the screen evidence that
+    proved it, when there is any (#3160 delivered-transcript-proof)."""
     # A plain client gets a claim-time pin here, after readiness and before
     # the first effect (#1596 readback-composer-raw-clients). This detects
     # a swap around the write; it cannot prevent the one wrong write.
@@ -4140,7 +4219,7 @@ def _deliver_one(
         failure = post_failure()
         if failure is not None:
             raise changed(failure)
-        return True
+        return True, receipt.evidence
     try:
         client.wait_agent_status(info.pane_id, "working", max(1, int(working_timeout * 1000)))
     except MisrouteRecovered as exc:
@@ -4172,7 +4251,7 @@ def _deliver_one(
     if failure is not None:
         raise changed(failure)
     proves = getattr(client, "working_wait_proves_printed", None)
-    return bool(proves()) if proves is not None else False
+    return (bool(proves()) if proves is not None else False), None
 
 
 def drain(
@@ -4590,6 +4669,7 @@ def _drain(
                     _release_delivery()
                     delivery_error: BaseException | None = None
                     verified_submission = False
+                    delivery_evidence: str | None = None
                     # Confirmed input effects are stamped as they happen
                     # (#2874/#2875): durably on the inflight item, so a crash
                     # mid-typing leaves the evidence, and in memory for the
@@ -4613,7 +4693,7 @@ def _drain(
                         # it never accepts is taken back out of the composer so it stays pending.
                         with (withdrawing_unaccepted() if (accept_working or info.agent == "codex") and info.status == "working"
                               else nullcontext()), recording_input(input_stamps):
-                            verified_submission = _deliver_one(
+                            verified_submission, delivery_evidence = _deliver_one(
                                 client, info, _typed_text(document),
                                 working_timeout=working_timeout,
                             )
@@ -4687,6 +4767,7 @@ def _drain(
                             if proof:
                                 document["transcript_proof"] = proof
                                 document["verified_submission"] = True
+                                _record_delivery_proof(document, True)
                                 document.pop("possibly_submitted", None)
                                 document["delivery_state"] = "queued"
                                 document["confirmed_at"] = time.time()
@@ -4756,6 +4837,7 @@ def _drain(
                         if proof:
                             document["transcript_proof"] = proof
                             document["verified_submission"] = True
+                            _record_delivery_proof(document, True)
                             document.pop("possibly_submitted", None)
                             for field in ("paste_tracking", "inflight_from",
                                           "paste_started_at", "delivery_claimed_at",
@@ -4818,6 +4900,7 @@ def _drain(
                             document["verified_submission"] = True
                         else:
                             document.pop("verified_submission", None)
+                        _record_delivery_proof(document, verified_submission, delivery_evidence)
                         document["delivery_state"] = "processed"
                         document["confirmed_at"] = time.time()
                         document["delivery_pane"] = info.pane_id

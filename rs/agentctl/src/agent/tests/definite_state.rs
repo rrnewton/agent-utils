@@ -1209,3 +1209,165 @@ fn an_out_of_attempts_filing_records_the_reach_its_stamps_prove() {
         assert_eq!(receipt["reached_pane"], pane_answer, "{receipt}");
     }
 }
+
+#[test]
+fn a_delivered_receipt_names_what_proved_it_and_never_claims_the_transcript() {
+    // #3160 delivered-transcript-proof: three sends a recipient said it
+    // never saw were in its transcript as user turns all along, but the
+    // screen path had short-circuited past the transcript and thrown its
+    // own evidence away, so the receipt could answer the claim with
+    // nothing. A confirmed record now takes one positive transcript
+    // look before it closes, and the receipt grades what it found.
+    let directory = TestDirectory::new("delivered-transcript-proof");
+    let fake = FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false))
+        .on_pane("w1:p-3160-transcript");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("Claude Code's transcript records the prompt as a user turn".to_owned());
+    enqueue(
+        directory.path(),
+        "the transcript has this",
+        Some("proved-1"),
+    )
+    .unwrap();
+    let result = drain_with_runtime(
+        &fake,
+        &target_for("w1:p-3160-transcript"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["proved-1"], "{result:?}");
+    let record = read_private_json(&directory.path().join("processed/proved-1.json")).unwrap();
+    assert_eq!(record["delivery_proof"], "harness_transcript", "{record}");
+    assert_eq!(
+        record["delivery_evidence"], "Claude Code's transcript records the prompt as a user turn",
+        "{record}"
+    );
+    let (receipt_json, code) = receipt(directory.path(), "proved-1").unwrap();
+    assert_eq!(code, 0, "{receipt_json}");
+    assert_eq!(
+        receipt_json["proof"], "harness_transcript",
+        "{receipt_json}"
+    );
+    assert_eq!(receipt_json["transcript"], "proved", "{receipt_json}");
+    assert_eq!(
+        fake.screen.as_ref().unwrap().state().submitted,
+        ["the transcript has this"],
+        "proved once, typed once"
+    );
+
+    // The same screen delivery with no transcript entry keeps its
+    // verdict and its screen evidence. It is not downgraded to pending
+    // or quarantined, because queued behind a turn, no adapter, and not
+    // flushed yet all look like this, and it is never typed again.
+    let directory = TestDirectory::new("delivered-screen-proof");
+    let fake = FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false))
+        .on_pane("w1:p-3160-screen");
+    enqueue(
+        directory.path(),
+        "only the screen saw this",
+        Some("screen-1"),
+    )
+    .unwrap();
+    let result = drain_with_runtime(
+        &fake,
+        &target_for("w1:p-3160-screen"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["screen-1"], "{result:?}");
+    assert!(
+        result.pending.is_empty() && result.quarantined.is_empty(),
+        "{result:?}"
+    );
+    let (receipt_json, code) = receipt(directory.path(), "screen-1").unwrap();
+    assert_eq!(code, 0, "{receipt_json}");
+    assert_eq!(receipt_json["proof"], "screen", "{receipt_json}");
+    assert_eq!(receipt_json["transcript"], "unproven", "{receipt_json}");
+    assert!(
+        receipt_json["evidence"]
+            .as_str()
+            .is_some_and(|evidence| !evidence.is_empty()),
+        "the screen evidence the drain saw survives: {receipt_json}"
+    );
+    assert!(
+        receipt_json["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("no blind retype"),
+        "{receipt_json}"
+    );
+    assert_eq!(
+        fake.screen.as_ref().unwrap().state().submitted,
+        ["only the screen saw this"],
+        "an unproven transcript never earns a second typing"
+    );
+
+    // A lifecycle working wait names no prompt at all, and says so.
+    let directory = TestDirectory::new("delivered-lifecycle-proof");
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-3160-lifecycle");
+    enqueue(
+        directory.path(),
+        "the pane went working",
+        Some("lifecycle-1"),
+    )
+    .unwrap();
+    drain_with_runtime(
+        &fake,
+        &target_for("w1:p-3160-lifecycle"),
+        directory.path(),
+        DrainOptions::default(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    let (receipt_json, code) = receipt(directory.path(), "lifecycle-1").unwrap();
+    assert_eq!(code, 0, "{receipt_json}");
+    assert_eq!(receipt_json["proof"], "lifecycle", "{receipt_json}");
+    assert_eq!(receipt_json["transcript"], "unproven", "{receipt_json}");
+}
+
+#[test]
+fn an_older_processed_record_is_graded_by_the_stamps_it_still_carries() {
+    // #3160: the three case-study records predate the new fields and
+    // carry only `verified_submission` and a paste label, so their
+    // receipts read as screen proof with the transcript unproven. The
+    // screen-region rescue that rides in `transcript_proof` is screen
+    // proof too, however the field is named.
+    let directory = TestDirectory::new("delivered-legacy-proof");
+    let root = directory.path();
+    for (id, fields, proof) in [
+        (
+            "legacy-screen",
+            json!({"verified_submission": true, "paste_label": "[Pastedtext#746+8lines]",
+                   "confirmed_at": 1.0, "delivery_pane": "w1:p1"}),
+            json!("screen"),
+        ),
+        (
+            "legacy-region",
+            json!({"verified_submission": true, "confirmed_at": 1.0, "delivery_pane": "w1:p1",
+                   "transcript_proof": "pane w1:p1 shows the prompt above its composer, taken"}),
+            json!("screen"),
+        ),
+        (
+            "legacy-transcript",
+            json!({"verified_submission": true, "confirmed_at": 1.0, "delivery_pane": "w1:p1",
+                   "transcript_proof": "Claude Code's transcript records the prompt as a user turn"}),
+            json!("harness_transcript"),
+        ),
+        ("legacy-nothing", json!({}), Value::Null),
+    ] {
+        enqueue(root, "a prompt", Some(id)).unwrap();
+        let queued = root.join(format!("inbox/{id}.json"));
+        let mut document = load_message(&queued).unwrap();
+        document.extend(fields.as_object().expect("fields").clone());
+        atomic_json(&queued, &Value::Object(document)).unwrap();
+        fs::create_dir_all(root.join("processed")).unwrap();
+        fs::rename(&queued, root.join(format!("processed/{id}.json"))).unwrap();
+        let (receipt, code) = receipt(root, id).unwrap();
+        assert_eq!(code, 0, "{receipt}");
+        assert_eq!(receipt["proof"], proof, "{id}: {receipt}");
+    }
+}

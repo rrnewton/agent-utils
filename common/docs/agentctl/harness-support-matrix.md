@@ -193,11 +193,22 @@ exact original in `raw_text` (else `text`).
 
 ### Send: delivery receipts
 
-A send reports `delivered` only on evidence: the prompt printed above
-the composer, counted in the harness's own queue block, or recorded as
-accepted — never merely because keys were sent (`SubmissionReceipt` in
+A send never reports `delivered` merely because keys were sent, but
+what it does rest on varies, and the receipt now grades it (#3160
+delivered-transcript-proof): `harness_transcript` when the harness's
+own record names the prompt, `screen` when a checked composer showed
+the prompt leave it — printed above the composer or in the harness's
+queue block, or settled without coming back through the print grace —
+and `lifecycle` when an unconfirmed submission only made the pane
+report working, which names no prompt at all (`SubmissionReceipt` in
 `rs/agentctl/src/submission.rs`; the sender header every receipt rides
-on is #609 sender-header-mandatory).
+on is #609 sender-header-mandatory). Only the first kind proves the
+harness recorded the prompt, so `agentctl receipt` prints
+`transcript: proved|unproven` beside the evidence words, and a screen
+or lifecycle delivery gets a "no blind retype" resend line rather than
+a plain "no". A transcript miss never downgrades the delivery, since
+queued behind a turn, no adapter and not flushed yet all look like
+lost.
 
 - **Claude Code, Codex**: supported, from the composer/transcript proof
   in `submit_verified`.
@@ -210,11 +221,17 @@ on is #609 sender-header-mandatory).
   (`HarnessAdapter::transcript_took`): a prompt recorded there as an
   accepted user turn at or after the delivery's claim is delivered
   (recorded `queued` with a `transcript_proof` note on the processed
-  record), never filed `possibly_submitted` and never retyped. The
-  screen stays primary; the transcript is only a positive proof
-  consulted when the screen path is about to give up, generalising the
-  stranded-paste proof of #1099 claude-stranded-false-lost. The Python
-  edition keeps the screen-only rule; that divergence is recorded under
+  record), never filed `possibly_submitted` and never retyped. Since
+  #3160 it asks once more, positively, before closing a confirmed
+  record for Claude Code, Codex and Muse, so a delivery the harness
+  did record says so instead of resting on the screen alone; agy, an
+  unknown TUI and a cloud agent have no such adapter and keep their
+  screen or lifecycle grade. The screen stays primary either way; the
+  transcript is only a positive proof, generalising the stranded-paste
+  proof of #1099 claude-stranded-false-lost. The Python
+  edition keeps the screen-only rule, records the same proof kinds for
+  its own drains, and keeps the kind on a record another drainer
+  proved; that divergence is recorded under
   [The Python edition](#the-python-edition).
 - **Unknown TUI**: partial. A receipt needs the prompt shown as
   submitted; text that only left the bottom of the screen proves

@@ -960,6 +960,28 @@ mod tests {
                 "{entry}"
             );
         }
+        // #3160 delivered-transcript-proof: a prompt queued while the
+        // harness compacted survived it in the case study, enqueued
+        // before the boundary and dequeued as a queued user turn after
+        // it. The boundary between the entries must not hide either
+        // from the proof, whichever one the drain happens to see.
+        write(&[
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue",
+                               "timestamp": at, "content": prompt}),
+            serde_json::json!({"type": "system", "subtype": "compact_boundary",
+                               "timestamp": "2026-11-08T20:42:00.000Z",
+                               "compactMetadata": {"trigger": "auto"}}),
+            serde_json::json!({"type": "queue-operation", "operation": "dequeue",
+                               "timestamp": "2026-11-08T20:42:05.000Z"}),
+            serde_json::json!({"type": "user", "timestamp": "2026-11-08T20:42:05.100Z",
+                               "promptSource": "queued",
+                               "message": {"role": "user", "content": prompt}}),
+        ]);
+        assert!(
+            transcript_took_prompt(&path, prompt, since)
+                .is_some_and(|text| text.contains("queued")),
+            "the enqueue before the boundary still proves the queue took it"
+        );
         assert_eq!(
             transcript_took_prompt(&directory.join("missing.jsonl"), prompt, since),
             None
