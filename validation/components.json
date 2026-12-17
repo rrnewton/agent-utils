@@ -401,6 +401,7 @@
         "scripts/slot_root.py",
         "scripts/sweep_test_mounts.py",
         "scripts/validate.py",
+        "scripts/validate_receipt.py",
         "scripts/with-private-tmp",
         "scripts/workstream_check.py",
         "setup",
@@ -437,6 +438,7 @@
         "py/tests/test_rebase_delta_guard.py",
         "py/tests/test_resource_sampler.py",
         "py/tests/test_rust_only.py",
+        "py/tests/test_validate_receipt.py",
         "py/tests/test_workstream_check.py"
       ]
     },

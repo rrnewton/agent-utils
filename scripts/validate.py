@@ -286,6 +286,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # change to them. The exact rules beat the repository-infrastructure component mapping.
     ("scripts/validate.py", frozenset(GROUPS)),
     ("scripts/gate.py", frozenset({PYTHON_COMPONENT_TESTS})),
+    ("scripts/validate_receipt.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/run_component_tests.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/run_pytest_shard.py", frozenset({PYTEST_SHARDS})),
     ("scripts/pid_namespace_init.py", frozenset({PYTHON_NAMESPACE_TESTS})),
