@@ -83,3 +83,36 @@ def test_no_submission_path_exists() -> None:
               / "validate_sampler.py").read_text(encoding="utf-8")
     for word in ("subprocess", "urllib", "socket", "farmdctl", "credit_class"):
         assert word not in source
+
+
+def test_only_judged_comparisons_pair_and_state_is_frozen(tmp_path: Path) -> None:
+    """#3163 holes: a blocker drops in its stratum, corrupt state keeps its
+    bytes, the cohort can't drift, and one lease owns the root."""
+    import json as _json
+
+    import pytest as _pytest
+
+    state = _state(tmp_path)
+    assert state.ingest(_spooled()) == "sampled"
+    # A hand-made shadow receipt the comparator declines isn't a pair.
+    assert state.record_shadow("a" * 40, outcome="paired", receipt={}) == "dropped"
+    report = state.report()
+    assert report["drops"] == {"comparison-declined": 1}
+    assert report["comparisons_by_stratum"]["narrow-green"] == {"declined": 1}  # type: ignore[index]
+    with _pytest.raises(ValueError, match="leased"):
+        _state(tmp_path)
+    state.close()
+    with _pytest.raises(ValueError, match="frozen"):
+        _state(tmp_path, narrow_green_fraction=0.5)
+    (tmp_path / "sampler" / "lease.json").unlink(missing_ok=True)
+    corrupt = tmp_path / "sampler" / "state.json"
+    corrupt.write_text("{ torn", encoding="utf-8")
+    with _pytest.raises(ValueError, match="preserved"):
+        _state(tmp_path)
+    assert corrupt.read_text() == "{ torn"
+    # A dead owner is proof enough to recover a lease, age isn't.
+    (tmp_path / "sampler" / "lease.json").write_text(
+        _json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
+    corrupt.unlink()
+    recovered = _state(tmp_path)
+    recovered.close()
