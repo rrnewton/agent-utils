@@ -7,6 +7,20 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-16
+
+### Added
+
+- `agentctl pacing` reads pacing telemetry back (#3131
+  message-pacing). It groups repeated judgements by registered
+  recipient and message id, joins held messages to live or archived
+  delivery receipts, and reports total queue delay and
+  rolling-minute burst size by sender, recipient and tier, with
+  malformed, unjoinable, conflicting and ambiguous rows counted in
+  the open. Telemetry moves to day files pruned after 90 days, and
+  the legacy single file still reads. The Python edition refuses the
+  command by name.
+
 ## [0.34.2] - 2026-12-16
 
 ### Fixed

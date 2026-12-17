@@ -146,11 +146,7 @@ fn a_watchers_pacing_telemetry_names_the_registered_worker_not_its_harness() {
         Some(std::sync::Arc::from(state.as_path())),
     );
     assert_eq!(rows[0]["remaining"], 1, "{rows:?}");
-    let telemetry: Vec<Value> = fs::read_to_string(state.join("pacing-telemetry.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let telemetry = crate::pacing::telemetry_rows(&state);
     let held = telemetry
         .iter()
         .find(|row| row["message_id"] == "update-1")

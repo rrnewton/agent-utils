@@ -5260,6 +5260,43 @@ def _append_pacing_row(directory: str, file: str, row: dict[str, object]) -> Non
         pass
 
 
+def _append_pacing_telemetry(directory: str, row: dict[str, object], now: float) -> None:
+    """Append telemetry to its UTC day file and prune past 90 days (#3131).
+
+    The Rust writer owns the same layout: ``pacing-telemetry/<day>.jsonl``
+    in a directory of its own, a torn last line closed off first, and
+    day files older than the retention removed. Best effort, as every
+    pacing row is.
+    """
+    import datetime
+    try:
+        root = os.path.join(directory, "pacing-telemetry")
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        day = int(now // 86_400)
+        date = datetime.date(1970, 1, 1) + datetime.timedelta(days=day)
+        path = os.path.join(root, f"{date.isoformat()}.jsonl")
+        descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+        try:
+            prefix = ""
+            if os.fstat(descriptor).st_size:
+                os.lseek(descriptor, -1, os.SEEK_END)
+                if os.read(descriptor, 1) != b"\n":
+                    prefix = "\n"
+            os.write(descriptor, (prefix + json.dumps(row, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(descriptor)
+        for name in os.listdir(root):
+            try:
+                file_day = (datetime.date.fromisoformat(name.removesuffix(".jsonl"))
+                            - datetime.date(1970, 1, 1)).days
+            except ValueError:
+                continue
+            if name.endswith(".jsonl") and file_day < day - 90:
+                os.unlink(os.path.join(root, name))
+    except OSError:
+        pass
+
+
 def _pacing_sender(document: dict[str, object]) -> str:
     """The stamped sender, else the header sender, else ``owner``."""
     sender = document.get("sender_agent")
@@ -5296,9 +5333,9 @@ def _pacing_due(identifier: str, document: dict[str, object],
     if _is_owner_prompt(identifier, document):
         if state_dir is not None:
             sender = _pacing_sender(document)
-            _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
+            _append_pacing_telemetry(state_dir,
                                {"message_id": identifier, "queued_at": document.get("queued_at"), "sender": sender, "recipient": recipient, "tier": "owner",
-                                "due": True, "delayed": False, "at": now})
+                                "due": True, "delayed": False, "at": now}, now)
             spent = len([done for done in processed
                         if isinstance(done.get("confirmed_at"), (int, float))
                         and 0.0 <= now - float(done["confirmed_at"]) < 3600.0  # type: ignore[arg-type]
@@ -5320,10 +5357,10 @@ def _pacing_due(identifier: str, document: dict[str, object],
     due = (not confirmed or now - max(confirmed) >= spacing) and \
         (not from_sender or now - max(from_sender) >= cooldown)
     if state_dir is not None:
-        _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
+        _append_pacing_telemetry(state_dir,
                            {"message_id": identifier, "queued_at": document.get("queued_at"), "sender": sender_value, "recipient": recipient,
                             "tier": "blocker" if blocker else "update",
-                            "due": due, "delayed": not due, "at": now})
+                            "due": due, "delayed": not due, "at": now}, now)
     return due
 
 
