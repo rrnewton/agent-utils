@@ -460,7 +460,7 @@ test("`#624 voice-page-modularity`: the read-aloud controls reach the act each n
     "listen read-steer-resize pointercancel", "listen read-steer-resize lostpointercapture", "listen read-steer-resize keydown",
     "listen read-steer-resize dblclick",
     "listen read-autoplay click", "listen autoplay-turn-go click", "listen autoplay-turn-dismiss click", "listen window resize", "listen read-aloud click", "listen read-aloud-stop click",
-    "listen read-aloud-stop click", "listen document focusin"], "a listener was added out of the page's order");
+    "listen read-aloud-stop click", "listen document pointerdown", "listen document focusin"], "a listener was added out of the page's order");
   // `#1967 vibe-talk-reader-pause-on-any-composer`: focus in a reply composer holds the read; any other focus does not.
   fire("document", "focusin", { target: { id: "reply-text" } });
   fire("document", "focusin", { target: { id: "quick-reply-text" } });

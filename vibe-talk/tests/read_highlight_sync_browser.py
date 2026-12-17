@@ -246,7 +246,10 @@ def walk(page: "Page", url: str, api: SyncApi, scene: Scene, screenshots: Path |
     backward = [(a, b) for a, b in zip(order, order[1:]) if b < a]
     print(f"sync {scene.name}: transitions(speech s)={ {i: transitions[i] for i in sorted(transitions)} } "
           f"drift={drift} order={order} backward={backward} citation_samples={citations}", flush=True)
-    check(not backward, f"{scene.name}: the light moved backward inside the paragraph: {order}")
+    # `#3238`: a burst may correct the light back inside its segment;
+    # steady speech may not move it backward at all.
+    check(scene.burst or not backward, f"{scene.name}: the light moved backward inside the paragraph: {order}")
+    check(all(a - b <= 2 for a, b in backward), f"{scene.name}: a correction crossed its segment: {order}")
     if scene.burst:
         check(len(transitions) >= 3, f"{scene.name}: too few sentences lit to judge: {transitions}")
         return
