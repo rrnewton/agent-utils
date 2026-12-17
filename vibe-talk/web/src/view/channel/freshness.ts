@@ -67,6 +67,8 @@ export interface Freshness {
 export function createFreshness(deps: FreshnessDependencies): Freshness {
   let freshTimer: TimerHandle | null = null;
   let freshArmedFor = "";
+  // `#3235`: the exact notice the reader dismissed. A changed notice draws again.
+  let dismissed = "";
 
   function cancelFreshHide(): void {
     if (freshTimer !== null) deps.clock.clearTimeout(freshTimer);
@@ -104,13 +106,14 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
         (refreshing ? " · refreshing…" : "")
       : "";
     const text = deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason) || current;
+    if (text !== dismissed) dismissed = "";
     pill.textContent = text;
     pill.setAttribute("data-state", deps.loadState().freshness);
     // It gives way to a pull at the TOP, which draws in the same place (a pull up at the foot leaves
     // "Offline" or "Refresh failed" standing, `#188 pull-refresh-bottom`), and — since `#197
     // floating-search` put the search glass on the same line — to the open search bar, which grows
     // along that line across the top of the list.
-    pill.hidden = text === "" || deps.view() !== "discord" ||
+    pill.hidden = text === "" || text === dismissed || deps.view() !== "discord" ||
       (!gesture.hidden && gesture.getAttribute("data-edge") !== "end") || deps.searchOpen();
     // `#1837`: a current pill takes itself away like "Ready." does; a warning stays.
     const isCurrent = !pill.hidden && text !== "" && text === current && !refreshing;
@@ -129,6 +132,9 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
         pill.hidden = true;
       }, FRESHNESS_FRESH_DISMISS_MS);
     }
+    const dismiss = deps.el("channel-freshness-dismiss") as HTMLButtonElement;
+    dismiss.hidden = pill.hidden || text === current;
+    dismiss.onclick = () => { dismissed = text; pill.hidden = true; dismiss.hidden = true; };
     // No room is reserved or released here, or anywhere (#1320, keeping #1210): the pill floats
     // over the list on a zero-height anchor and takes no layout room, so the scroller never
     // resizes and no row moves as freshness appears, clears, or is reworded. Callers that land

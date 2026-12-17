@@ -785,6 +785,25 @@ li[data-labels-below] > .meta > .label-chips {
   pointer-events: none;
 }
 
+/* `#3235`: a warning the reader has seen can go, without waiting for the
+   facts to change. It takes its own room beside the pill, so neither covers
+   the other, and a newer notice draws again. */
+#channel-freshness-dismiss {
+  flex: 0 0 auto;
+  width: 1.6rem;
+  height: 1.6rem;
+  margin-left: var(--float-gap);
+  padding: 0;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
 /* `#1862 vibe-talk-floaters-off-text`: a current pill is waited out, as the
    idle status confirmation is (`#1859`): announced, not floated over the
    first card. Warnings carry no mark and draw. */

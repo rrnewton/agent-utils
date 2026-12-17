@@ -1742,6 +1742,10 @@ pub struct IngestConfig {
     /// The most recently active threads of one channel each relist reads, besides its newest
     /// page.
     pub relist_threads: usize,
+    /// Seconds between background refreshes of one view behind cache answers
+    /// (`#3235`). Push is primary, so the default is an hour; crank it to
+    /// hours to take background refresh off the rate limit almost entirely.
+    pub refresh_seconds: u64,
     /// The in-server event-stream tail (`#709 vt-live-tail-rust`): the command this server runs
     /// itself, with `{channels}` and `{catchup}` filled in argument by argument. Empty (the
     /// default) supervises no tail. See [`crate::live_tail_supervisor`].
@@ -1780,6 +1784,7 @@ impl Default for IngestConfig {
             token: None,
             relist_seconds: 0,
             relist_threads: DEFAULT_RELIST_THREADS,
+            refresh_seconds: 3600,
             tail_command: Vec::new(),
             tail_channels: Vec::new(),
             tail_state_file: None,
@@ -2283,6 +2288,7 @@ struct FileAuth {
 struct FileIngest {
     token: Option<Secret>,
     relist_seconds: Option<u64>,
+    refresh_seconds: Option<u64>,
     relist_threads: Option<usize>,
     #[serde(default)]
     tail_command: Vec<String>,
@@ -2698,6 +2704,15 @@ impl Config {
                 ),
             });
         }
+        let refresh_seconds = file.ingest.refresh_seconds.unwrap_or(3600);
+        if !(45..=86_400).contains(&refresh_seconds) {
+            return Err(ConfigError::Invalid {
+                field: "ingest.refresh_seconds".to_owned(),
+                detail:
+                    "must be from 45 seconds to a day; push is primary, so an hour is the default"
+                        .to_owned(),
+            });
+        }
         let relist_threads = file.ingest.relist_threads.unwrap_or(DEFAULT_RELIST_THREADS);
         if relist_threads > MAX_RELIST_THREADS {
             return Err(ConfigError::Invalid {
@@ -2914,6 +2929,7 @@ impl Config {
                 token: ingest_token,
                 relist_seconds,
                 relist_threads,
+                refresh_seconds,
                 tail_command,
                 tail_channels,
                 tail_state_file,

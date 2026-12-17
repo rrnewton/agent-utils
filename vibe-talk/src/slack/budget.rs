@@ -266,11 +266,7 @@ impl Priority {
             ReadReason::Write => Self::Write,
             ReadReason::Backfill | ReadReason::Shadow => Self::Crawl,
             ReadReason::Naming | ReadReason::SummaryWindow => Self::Background,
-            // `#2264`: the older walk behind a step back yields to live work.
-            ReadReason::Poll
-            | ReadReason::Side
-            | ReadReason::OlderWalk
-            | ReadReason::PageUntagged => Self::Page,
+            ReadReason::Poll | ReadReason::Side | ReadReason::PageUntagged => Self::Page,
             ReadReason::Relist
             | ReadReason::Probe
             | ReadReason::ReplyMark
@@ -279,8 +275,11 @@ impl Priority {
             // behind the channel browser yields like naming work.
             ReadReason::DirectoryRefresh => Self::Background,
             ReadReason::Refresh => Self::Refresh,
-            // `#3219`: the thread on screen is a person waiting, not background refresh.
-            ReadReason::ThreadRefresh => Self::Viewed,
+            // `#3219`, `#3235`: the thread on screen is a person waiting, and
+            // so is its older walk. At Page it shared half the ceiling with
+            // background polls while refresh spent the rest, so a viewed
+            // thread's walk ended with four refusals and no rows.
+            ReadReason::ThreadRefresh | ReadReason::OlderWalk => Self::Viewed,
             _ => Self::Interactive,
         }
     }
@@ -696,6 +695,8 @@ mod tests {
         // of five, All refresh shares three calls a minute workspace-wide and a
         // thread read needs several, so it must not queue at that priority.
         assert_eq!(Priority::of(ReadReason::ThreadRefresh), Priority::Viewed);
+        assert_eq!(Priority::of(ReadReason::OlderWalk), Priority::Viewed);
+        assert!(Priority::Viewed.share(20) > Priority::Refresh.share(20));
         assert!(Priority::Refresh > Priority::Live);
         assert!(Priority::Refresh < Priority::Interactive);
         assert_eq!(Priority::of(ReadReason::Naming), Priority::Background);
@@ -933,17 +934,22 @@ mod tests {
     }
 
     #[test]
-    fn an_older_walk_never_takes_the_share_live_ingestion_reads_in() {
-        // `#2264 vibe-talk-all-view-older-load-stuck`: the step back's older read was a
-        // person's (the whole ceiling), and sixteen of them in a minute left live ingestion's
-        // history reads refused. The walk behind a step back is page work: it stops at half
-        // the ceiling, and live work keeps sending up to the whole ceiling past it.
-        const METHOD: &str = "conversations.history";
-        assert_eq!(Priority::of(ReadReason::OlderWalk), Priority::Page);
+    fn an_older_walk_wins_over_refresh_as_its_thread_does() {
+        // `#3235`: refresh fills a method to its half first, as it measured
+        // live, and the viewed thread's older walk still sends in the room
+        // refresh cannot take. At Page it shared that half and ended with
+        // four refusals and no rows.
+        const METHOD: &str = "conversations.replies";
+        assert_eq!(Priority::of(ReadReason::OlderWalk), Priority::Viewed);
         assert_eq!(Priority::of(ReadReason::Older), Priority::Interactive);
-        assert!(!one_try_while_limiting(Priority::of(ReadReason::OlderWalk)));
         let now = Instant::now();
         let mut sent = Sent::default();
+        while sent
+            .ceiling_wait(METHOD, Priority::Refresh, 20, now)
+            .is_none()
+        {
+            sent.record(METHOD, Priority::Refresh, now);
+        }
         let mut walk = 0;
         while sent
             .ceiling_wait(METHOD, Priority::of(ReadReason::OlderWalk), 20, now)
@@ -953,17 +959,7 @@ mod tests {
             walk += 1;
             assert!(walk <= 20, "the walk was never held");
         }
-        assert_eq!(walk, 10, "the walk took more than half the ceiling");
-        let mut live = 0;
-        while sent
-            .ceiling_wait(METHOD, Priority::of(ReadReason::LivePoll), 20, now)
-            .is_none()
-        {
-            sent.record(METHOD, Priority::of(ReadReason::LivePoll), now);
-            live += 1;
-            assert!(live <= 20, "live work was never held");
-        }
-        assert_eq!(live, 10, "live work lost its share to the walk");
+        assert_eq!(walk, 10, "refresh starved the viewed thread's walk");
     }
 
     #[test]

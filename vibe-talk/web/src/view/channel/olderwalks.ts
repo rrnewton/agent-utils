@@ -2516,7 +2516,7 @@ function renderRepliesSearch() {
   const disabled = walk ? walk.stopping : false;
   if (button.disabled !== disabled) button.disabled = disabled;
   const name = offered && !walk ? `${label}: fetches up to ${SEARCH_OLDER_PAGES * DISCORD_PAGE_LIMIT} older messages ` +
-    `of the whole channel, replies and all, from ${serviceWords()}, and searches them here.` : "";
+    `of the whole channel, replies and all, from vibe-talk, and searches them here.` : "";
   if ((button.getAttribute("aria-label") || "") !== name) {
     if (name) button.setAttribute("aria-label", name);
     else button.removeAttribute("aria-label");
@@ -2592,9 +2592,9 @@ function renderOlderControl() {
   // `#2264 vibe-talk-all-view-older-load-stuck`: the server is fetching this step's rows, or could not.
   const older = olderPages();
   if (!older.inFlight && older.cursor !== null && older.pendingAt === older.cursor) {
-    label = `Fetching older messages from ${serviceWords()}…`;
+    label = `vibe-talk is fetching older history…`;
   } else if (!older.inFlight && older.cursor !== null && older.failedAt === older.cursor) {
-    label = `Couldn't fetch older messages from ${serviceWords()}. Tap to try again`;
+    label = `vibe-talk couldn't get older history. Tap to try again`;
   }
   // `#2425` follow-up: with a date window standing wholly above what is loaded, the step back would
   // search outside the reader's dates: it says so, and offers nothing.
@@ -2618,7 +2618,7 @@ function renderOlderControl() {
   // `#2503`: the passive seams name this control only while it is drawn naming itself (worded each draw).
   wordPassiveSeams();
   const name = offered ? `${label}: fetches up to ${SEARCH_OLDER_PAGES * DISCORD_PAGE_LIMIT} older messages from ` +
-    `${serviceWords()} and searches them here. Enter in the search field does the same.` : "";
+    `vibe-talk and searches them here. Enter in the search field does the same.` : "";
   if ((button.getAttribute("aria-label") || "") !== name) {
     if (name) button.setAttribute("aria-label", name);
     else button.removeAttribute("aria-label");

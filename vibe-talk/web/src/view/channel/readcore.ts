@@ -494,7 +494,7 @@ const LINK_AROUND_EACH_WAY = 10;
  * and with one, as the backstop for an `older` event a reconnect lost. Either repeat costs the server
  * nothing upstream: it begins no walk while the view's walk runs.
  */
-export const OLDER_RECHECK_UNATTACHED_MS = 5000;
+export const OLDER_RECHECK_UNATTACHED_MS = 15000;
 export const OLDER_RECHECK_ATTACHED_MS = 30000;
 /**
  * vt-older-empty-no-pending: an empty step at the same cursor that says more
@@ -504,7 +504,7 @@ export const OLDER_RECHECK_ATTACHED_MS = 30000;
  * soon and bounded; a walk that keeps answering nothing becomes the failed
  * state the reader can retry knowingly, never a loop.
  */
-export const OLDER_EMPTY_RECHECK_MS = 5000;
+export const OLDER_EMPTY_RECHECK_MS = 15000;
 const OLDER_EMPTY_STEPS = 10;
 export function emptyOlderRetry(
   record: { emptyAt?: string | null; emptySteps?: number }, sent: string,
@@ -2164,6 +2164,12 @@ function applyNewestPage(payload: TimelineResponse, saved = false): number {
  */
 
 function loadOlder(signal?: CancelSignal): Promise<void> | null {
+  // `#3235`: a step the server answered pending is its walk's to finish.
+  // Scrolls, taps and citation seeks all come through here, and measured
+  // live they asked the same cursor dozens of times in two minutes while
+  // one walk ran. The walk's event or its bounded recheck clears the mark
+  // before retaking the step, so nothing here can be that retake.
+  if (olderPages().cursor !== null && olderPages().pendingAt === olderPages().cursor) return null;
   // A click's event is not a signal.
   const abort = signal && typeof signal === "object" && "aborted" in signal ? signal : undefined;
   if (olderPages().step === null) {

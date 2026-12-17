@@ -879,7 +879,7 @@ test("`#2264`: a step back the server is still fetching says so, takes no furthe
   await area.dispatch("scroll");
   await page.settle();
   assert.equal(server.older.length, 1, `${server.older.length} older reads, not the one step`);
-  assert.equal(page.el("load-older").textContent, "Fetching older messages from Discord…");
+  assert.equal(page.el("load-older").textContent, "vibe-talk is fetching older history…");
   assert.equal(page.el("discord-log").children.length, before, "a pending step drew rows");
 
   // The owner's loop: every scroll event at the top used to start another walk upstream.
@@ -918,7 +918,7 @@ test("`#2264`: a walk that fails says so on the control, takes no step on scroll
 
   await deliver(page, page.stream(), olderEvent(cursor, false));
   await page.settle();
-  assert.equal(page.el("load-older").textContent, "Couldn't fetch older messages from Discord. Tap to try again");
+  assert.equal(page.el("load-older").textContent, "vibe-talk couldn't get older history. Tap to try again");
   assert.equal(server.older.length, 1, "a failed walk was retried without the reader");
   area.scrollTop = 0;
   await area.dispatch("scroll");
@@ -931,7 +931,7 @@ test("`#2264`: a walk that fails says so on the control, takes no step on scroll
   await page.el("load-older").click();
   await page.settle();
   assert.equal(server.older.length, 2);
-  assert.equal(page.el("load-older").textContent, "Couldn't fetch older messages from Discord. Tap to try again");
+  assert.equal(page.el("load-older").textContent, "vibe-talk couldn't get older history. Tap to try again");
   // Once it does not, the tap brings the rows.
   server.failed = false;
   await page.el("load-older").click();
@@ -996,7 +996,7 @@ test("`#2851 page-route-cache-answer`: a plain channel's pending step back says 
   await area.dispatch("scroll");
   await page.settle();
   assert.equal(server.older.length, 1, `${server.older.length} older reads, not the one step`);
-  assert.equal(page.el("load-older").textContent, "Fetching older messages from Discord…");
+  assert.equal(page.el("load-older").textContent, "vibe-talk is fetching older history…");
   assert.equal(page.el("discord-log").children.length, before, "a pending step drew rows");
 
   for (let i = 0; i < 5; i += 1) {
@@ -1049,7 +1049,7 @@ test("vt-older-empty-no-pending: an empty older answer with has_more and no mark
   assert.equal(server.older.length, 1, "fixture: one empty step");
   assert.equal(page.el("discord-log").children.length, 4);
   // No user action: the bounded retry takes the step again, twice.
-  await passTime(page, 12000);
+  await passTime(page, 35000);
   await page.settle();
   assert.equal(page.el("discord-log").children.length, 8,
     `older rows never arrived by themselves (${server.older.length} reads)`);
@@ -4584,7 +4584,7 @@ test("`#3207 vibe-talk-older-pending-client`: a hung older step times out into t
     assert.equal(server.older.length, 1);
     assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the older timeline step");
     await page.settle();
-    assert.equal(page.el("load-older").textContent, "Couldn't fetch older messages from Discord. Tap to try again",
+    assert.equal(page.el("load-older").textContent, "vibe-talk couldn't get older history. Tap to try again",
       "a timed-out step did not become tap-to-retry");
     page.el("scroll-area").scrollTop = 0;
     await page.el("scroll-area").dispatch("scroll"); await page.settle();

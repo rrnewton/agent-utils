@@ -111,14 +111,14 @@ interface WalkFacts {
  */
 function searchWalkWords(walk: EndedWalk, reason: string, facts: WalkFacts): string {
   const service = facts.service;
-  const fetched = `${walk.arrived} older message${walk.arrived === 1 ? "" : "s"} fetched from ${service}` +
+  const fetched = `${walk.arrived} older message${walk.arrived === 1 ? "" : "s"} from vibe-talk` +
     `${reason === "budget" ? ` in ${facts.budgetSeconds} s` : ""}`;
   const at = facts.oldest;
   const back = reachBackWords(at);
   const matches = `${walk.found} more match${walk.found === 1 ? "" : "es"}`;
   if (reason === "failed") {
     const before = walk.arrived > 0 ? ` Before that, ${fetched}${back}.` : " Nothing older was searched.";
-    return `Could not fetch older messages from ${service}: ${facts.failure()}.${before} Press the button ` +
+    return `vibe-talk could not get older messages: ${facts.failure()}.${before} Press the button ` +
       "again to retry.";
   }
   // A list saying older history exists, with no place to go on from: nothing could be read.
@@ -162,13 +162,13 @@ interface RepliesWalkFacts {
  */
 function repliesWalkWords(walk: EndedWalk, reason: string, facts: RepliesWalkFacts): string {
   const service = facts.service;
-  const fetched = `${walk.arrived} older message${walk.arrived === 1 ? "" : "s"} fetched from ${service}` +
+  const fetched = `${walk.arrived} older message${walk.arrived === 1 ? "" : "s"} from vibe-talk` +
     `${reason === "budget" ? ` in ${facts.budgetSeconds} s` : ""}`;
-  const span = walk.read > 0 ? fetched : `All's newest messages, fetched from ${service}`;
+  const span = walk.read > 0 ? fetched : `All's newest messages, from vibe-talk`;
   const threads = `${walk.found} thread${walk.found === 1 ? "" : "s"}`;
   const back = reachBackWords(facts.floor);
   if (reason === "failed") {
-    return `Could not fetch older messages from ${service}: ${facts.failure()}.` +
+    return `vibe-talk could not get older messages: ${facts.failure()}.` +
       `${walk.read > 0 ? ` Before that, ${fetched}${back}.` : ""} Press the button again to retry.`;
   }
   if (reason === "stopped") {

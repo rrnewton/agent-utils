@@ -1388,7 +1388,7 @@ test("`#262 search-load-older`: while a filter chooses rows the step back offers
   assert.equal(chip.textContent, `Search before ${day}`);
   assert.equal(chip.disabled, false);
   assert.match(chip.getAttribute("aria-label"),
-    /^Search before .+: fetches up to 250 older messages from Discord and searches them here\. Enter in the search field does the same\.$/);
+    /^Search before .+: fetches up to 250 older messages from vibe-talk and searches them here\. Enter in the search field does the same\.$/);
   // `#578 search-status-clarity`. The empty sentence says how many it searched, where, and how far
   // back with no gaps: a list read back from the newest page by cursor is one stretch.
   assert.equal(page.el("search-empty").hidden, false);
@@ -1429,7 +1429,7 @@ test("`#262 search-load-older`: a tap reads older pages until one brings three n
   const day = searchMoment(page, all[16].timestamp);
   assert.equal(page.el("search-older-note").hidden, false);
   assert.equal(page.el("search-older-note").textContent,
-    `Found 4 more matches among 12 older messages fetched from Discord, back to ${day}.`);
+    `Found 4 more matches among 12 older messages from vibe-talk, back to ${day}.`);
   assert.match(HTML_CODE, /<p id="search-older-note" class="hint search-older-note" role="status" hidden><\/p>/);
   assert.match(HTML_CODE, /<p id="side-search-older-note" class="hint search-older-note" role="status" hidden><\/p>/);
   assert.equal(page.el("load-older").textContent, `Search before ${day}`);
@@ -1458,7 +1458,7 @@ test("`#262 search-load-older`: a walk reads at most five pages, and one that fi
   const back = searchMoment(page, all[16].timestamp);
   assert.equal(page.el("search-older-note").hidden, false, "a walk that found nothing said nothing");
   assert.equal(page.el("search-older-note").textContent,
-    `None of the 20 older messages fetched from Discord, back to ${back}, match.`);
+    `None of the 20 older messages from vibe-talk, back to ${back}, match.`);
   assert.equal(page.el("search-empty").textContent,
     `Searched 24 messages in this browser, a complete history back to ${back} (no gaps). None match.`);
   assert.equal(page.el("load-older").textContent, `Search before ${back}`, "the control did not move back");
@@ -1469,7 +1469,7 @@ test("`#262 search-load-older`: a walk reads at most five pages, and one that fi
   assert.equal(page.el("load-older").hidden, true);
   const first = searchMoment(page, all[0].timestamp);
   assert.equal(page.el("search-older-note").textContent,
-    `Reached the start of this channel (${first}); none of the 16 older messages fetched from Discord match.`);
+    `Reached the start of this channel (${first}); none of the 16 older messages from vibe-talk match.`);
   assert.equal(page.el("search-empty").textContent,
     `Searched all 40 messages of this channel in this browser, back to the first one (${first}). None match.`);
 });
@@ -1483,7 +1483,7 @@ test("`#262 search-load-older`: the walk starts no page its last page's time say
   await settleWalk(page);
   assert.equal(searchReads(page).length, 2, "a page that would end past the budget was started");
   assert.equal(page.el("search-older-note").textContent,
-    `Found 1 more match among 8 older messages fetched from Discord in 15 s, back to ${searchMoment(page, all[28].timestamp)}.`);
+    `Found 1 more match among 8 older messages from vibe-talk in 15 s, back to ${searchMoment(page, all[28].timestamp)}.`);
 });
 
 test("`#262 search-load-older`: Enter in the search field walks back where the step back offers it, and not while composing", async () => {
@@ -1548,7 +1548,7 @@ test("`#262 search-load-older`: a message arriving mid-walk that matches neither
   await settleWalk(page);
   assert.equal(searchReads(page).length, SEARCH_OLDER_PAGES, "a live match stopped the walk, or one older match did");
   assert.equal(page.el("search-older-note").textContent,
-    `Found 1 more match among 20 older messages fetched from Discord, back to ${searchMoment(page, all[16].timestamp)}.`);
+    `Found 1 more match among 20 older messages from vibe-talk, back to ${searchMoment(page, all[16].timestamp)}.`);
 });
 
 test("`#262 search-load-older`: the step back holds still while the matches open under it, behind a line counting what they skip", async () => {
@@ -1599,7 +1599,7 @@ test("`#262 search-load-older`: in two columns the right column's thread walks i
   await chip.click();
   await settleWalk(page);
   assert.deepStrictEqual(matchedIds(page, "side-log"), [all[3].id], "the thread's walk did not find its older reply");
-  assert.match(page.el("side-search-older-note").textContent, /^Found 1 more match among \d+ older messages fetched from /);
+  assert.match(page.el("side-search-older-note").textContent, /^Found 1 more match among \d+ older messages from vibe-talk, /);
   assert.equal(page.el("search-older-note").hidden, true, "the left column said what the right one found");
   // Enter walks the column that holds the keys: the left, given them back by [, which has nothing older
   // to search. (The card's replies button handed them to the right, `#298 thread-card-header`.)
@@ -1648,7 +1648,7 @@ test("`#262 search-load-older`: Hide read steps aside under the search, so a wal
   assert.deepStrictEqual(matchedIds(page), [all[17].id], "the walk under Hide read did not find a read match");
   assert.equal(rowWithId(page, all[17].id).getAttribute("data-archived"), "true");
   assert.equal(page.el("search-older-note").textContent,
-    `Found 1 more match among 20 older messages fetched from Discord, back to ${searchMoment(page, all[8].timestamp)}.`);
+    `Found 1 more match among 20 older messages from vibe-talk, back to ${searchMoment(page, all[8].timestamp)}.`);
   // Closed, the search gives the list back to Hide read.
   await page.el("search-toggle").click();
   await page.settle();
@@ -1785,8 +1785,8 @@ test("`#262 search-load-older`: a page that fails ends the walk, said where ever
   assert.match(page.el("load-older").textContent, /^Search before /);
   // `#578 search-status-clarity`. And under the control, until the search changes, with the reason.
   assert.equal(page.el("search-older-note").hidden, false);
-  assert.match(page.el("search-older-note").textContent, new RegExp("^Could not fetch older messages from Discord: " +
-    "the provider returned HTTP 502\\. Before that, 4 older messages fetched from Discord, back to .+\\. " +
+  assert.match(page.el("search-older-note").textContent, new RegExp("^vibe-talk could not get older messages: " +
+    "the provider returned HTTP 502\\. Before that, 4 older messages from vibe-talk, back to .+\\. " +
     "Press the button again to retry\\.$"));
 });
 
@@ -1823,7 +1823,7 @@ test("`#2843`: a pending older step spends none of a search walk's pages, and th
   assert.equal(searchReads(page).length, SEARCH_OLDER_PAGES,
     "the pending answer spent one of the walk's pages");
   assert.equal(attempts.length, SEARCH_OLDER_PAGES + 1, "the walk asked for other than its pages and the one pending step");
-  assert.match(page.el("search-older-note").textContent, /^None of the 20 older messages fetched/);
+  assert.match(page.el("search-older-note").textContent, /^None of the 20 older messages from vibe-talk/);
 });
 
 test("`#2843`: a backed-off older step fails a search walk at once, never ends it as done", async () => {
@@ -1846,7 +1846,7 @@ test("`#2843`: a backed-off older step fails a search walk at once, never ends i
   assert.equal(attempts, 1, "a backed-off step was re-asked through the walk's budget");
   assert.equal(page.el("status").textContent, "Could not search further back — try again.");
   assert.match(page.el("search-older-note").textContent,
-    /^Could not fetch older messages from Discord: .*backing off\. Nothing older was searched\. Press the button again to retry\.$/);
+    /^vibe-talk could not get older messages: .*backing off\. Nothing older was searched\. Press the button again to retry\.$/);
 });
 
 test("`#262 search-load-older`: a finger on the glass holds the walk's next page until it lifts", async () => {
@@ -2202,7 +2202,7 @@ test("`#262 search-load-older`: one column on All walks back to three older repl
   const floor = all.length - 4;
   assert.equal(control.textContent, `Search replies before ${searchMoment(page, all[floor].timestamp)}`);
   assert.match(control.getAttribute("aria-label"),
-    /^Search replies before .+: fetches up to 250 older messages of the whole channel, replies and all, from Discord, and searches them here\.$/);
+    /^Search replies before .+: fetches up to 250 older messages of the whole channel, replies and all, from vibe-talk, and searches them here\.$/);
   await control.click();
   await settleWalk(page);
   // It read All's older pages from All's own cursor, and stopped at the end of the page bringing the third.
@@ -2212,7 +2212,7 @@ test("`#262 search-load-older`: one column on All walks back to three older repl
   for (const t of [3, 4, 5]) assert.equal(replyHint(page, historyThread(t)), "in replies");
   const back = searchMoment(page, all[floor - 12].timestamp);
   assert.equal(page.el("side-replies-note").hidden, false);
-  assert.equal(page.el("side-replies-note").textContent, `Found 3 threads in 12 older messages fetched from Discord, back to ${back}.`);
+  assert.equal(page.el("side-replies-note").textContent, `Found 3 threads in 12 older messages from vibe-talk, back to ${back}.`);
   assert.equal(control.textContent, `Search replies before ${back}`, "the control does not say how far back the next walk starts");
   assert.equal(page.el("side-list-state").hidden, true);
   assert.match(HTML_CODE, /<button id="side-search-replies" class="chip" type="button" hidden>/);
@@ -2235,7 +2235,7 @@ test("`#262 search-load-older`: the cards' walk reads at most five pages, and a 
   const older = () => allReads(page).filter((before) => before !== null);
   assert.equal(older().length, SEARCH_OLDER_PAGES, "the cards' walk was not bounded");
   const back = searchMoment(page, all[all.length - 4 - 20].timestamp);
-  assert.equal(page.el("side-replies-note").textContent, `No more threads match in 20 older messages fetched from Discord, back to ${back}.`);
+  assert.equal(page.el("side-replies-note").textContent, `No more threads match in 20 older messages from vibe-talk, back to ${back}.`);
   await repliesControl(page).click();
   await settleWalk(page);
   assert.equal(older().length, SEARCH_OLDER_PAGES + 3, "the second press did not walk on to the start");
@@ -2270,7 +2270,7 @@ test("`#262 search-load-older`: the cards' walk starts no page its last page's t
   await settleWalk(page);
   assert.equal(allReads(page).filter((before) => before !== null).length, 2, "a page that would end past the budget was started");
   assert.equal(page.el("side-replies-note").textContent,
-    `Found 1 thread in 8 older messages fetched from Discord in 15 s, back to ${searchMoment(page, all[all.length - 12].timestamp)}.`);
+    `Found 1 thread in 8 older messages from vibe-talk in 15 s, back to ${searchMoment(page, all[all.length - 12].timestamp)}.`);
 });
 
 test("`#262 search-load-older`: Stop aborts the cards' read on the wire, and a walk stopped with nothing found says so", async () => {
@@ -2370,7 +2370,7 @@ test("`#262 search-load-older`: over the thread list on a phone, Enter in the se
     .filter((query) => query.get("before") !== null).map((query) => query.get("view"));
   assert.deepStrictEqual(views, ["flat", "flat", "flat"], "Enter over the thread list did not walk All's replies");
   assert.deepStrictEqual(shownCards(page).sort(), [3, 4, 5].map(historyThread));
-  assert.match(page.el("side-replies-note").textContent, /^Found 3 threads in 12 older messages fetched from Discord, back to /);
+  assert.match(page.el("side-replies-note").textContent, /^Found 3 threads in 12 older messages from vibe-talk, back to /);
   assert.equal(page.el("search-older-note").hidden, true, "Main, behind the list, was walked");
   void all;
 });
@@ -2413,7 +2413,7 @@ test("`#262 search-load-older`: with All never read, the cards' walk reads All's
   const reads = page.pagesServed.slice(from).map((path) => new URL(path, "http://fixture.test").searchParams)
     .filter((query) => query.get("view") === "flat").map((query) => query.get("before") !== null);
   assert.deepStrictEqual(reads, [false, true, true, true], "the walk did not read All's newest page and then three older ones");
-  assert.match(page.el("side-replies-note").textContent, /^Found 3 threads in 12 older messages fetched from Discord, back to /);
+  assert.match(page.el("side-replies-note").textContent, /^Found 3 threads in 12 older messages from vibe-talk, back to /);
 });
 
 test("`#262 search-load-older`: a thread arriving live mid-walk whose first message matches is shown, but not counted as found by the cards' walk", async () => {
@@ -2441,7 +2441,7 @@ test("`#262 search-load-older`: a thread arriving live mid-walk whose first mess
   assert.deepStrictEqual(allReads(page).filter((before) => before !== null), [floor, floor - 4, floor - 8].map((i) => all[i].id),
     "a live match ended the cards' walk early");
   assert.equal(page.el("side-replies-note").textContent,
-    `Found 3 threads in 12 older messages fetched from Discord, back to ${searchMoment(page, all[floor - 12].timestamp)}.`);
+    `Found 3 threads in 12 older messages from vibe-talk, back to ${searchMoment(page, all[floor - 12].timestamp)}.`);
 });
 
 test("`#262 search-load-older`: a matching reply whose thread has no card is said, not passed over in \"Nothing more\"", async () => {
@@ -2468,7 +2468,7 @@ test("`#262 search-load-older`: a matching reply whose thread has no card is sai
   assert.ok(page.messages.includes(reply) && allReads(page).includes(all[33].id), "the walk did not read past the reply");
   assert.deepStrictEqual(shownCards(page), []);
   assert.equal(page.el("side-replies-note").textContent,
-    `No more threads match in 20 older messages fetched from Discord, back to ${searchMoment(page, all[17].timestamp)}. ` +
+    `No more threads match in 20 older messages from vibe-talk, back to ${searchMoment(page, all[17].timestamp)}. ` +
     "1 more thread with a matching reply is not among the threads loaded.");
 });
 
@@ -2489,8 +2489,8 @@ test("`#262 search-load-older`: a page of the cards' walk that fails ends it, sa
   assert.equal(page.el("status").textContent, "Could not search further back — try again.");
   assert.match(repliesControl(page).textContent, /^Search replies before /);
   // `#578 search-status-clarity`. And under the control, with the reason.
-  assert.match(page.el("side-replies-note").textContent, new RegExp("^Could not fetch older messages from Discord: " +
-    "the provider returned HTTP 502\\. Before that, 4 older messages fetched from Discord, back to .+\\. " +
+  assert.match(page.el("side-replies-note").textContent, new RegExp("^vibe-talk could not get older messages: " +
+    "the provider returned HTTP 502\\. Before that, 4 older messages from vibe-talk, back to .+\\. " +
     "Press the button again to retry\\.$"));
 });
 
@@ -2523,7 +2523,7 @@ test("`#262 search-load-older`: Main's walk stopped with nothing more found says
   assert.equal(reads, 2);
   assert.equal(page.el("search-older-note").hidden, false, "a walk stopped with nothing found said nothing");
   assert.equal(page.el("search-older-note").textContent,
-    `Stopped. None of the 4 older messages fetched from Discord, back to ${searchMoment(page, all[32].timestamp)}, match.`);
+    `Stopped. None of the 4 older messages from vibe-talk, back to ${searchMoment(page, all[32].timestamp)}, match.`);
   // Stopped before any page landed, it says that.
   const second = await searchPage({ pages: 10, content: (i) => (i === 38 ? "engine" : `message ${i}`) });
   second.page.enableAbort();
@@ -2561,7 +2561,7 @@ test("`#578 search-status-clarity`: every press that brings older messages of th
     await settleWalk(page);
     assert.equal(chip.textContent, `Search before ${at(16)}`, `threads ${threads}: the press did not move the control`);
     assert.equal(page.el("search-older-note").textContent,
-      `None of the 20 older messages fetched from Discord, back to ${at(16)}, match.`);
+      `None of the 20 older messages from vibe-talk, back to ${at(16)}, match.`);
     assert.equal(page.el("search-empty").textContent,
       `Searched 24 messages in this browser, a complete history back to ${at(16)} (no gaps). None match.`);
     // The next press goes on from there, to the start.

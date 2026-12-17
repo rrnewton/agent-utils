@@ -610,3 +610,24 @@ test("`#2059 vibe-talk-ui-latency-architecture-review`: the kept import graph ma
     `a wrong-direction import was not refused: ${JSON.stringify(dirty.violations)}`);
   rmSync(copy, { recursive: true, force: true });
 });
+
+test("`#3235`: the page makes no automatic call to a chat service's domains", () => {
+  // The client talks to vibe-talk alone. A permalink the reader clicks is
+  // theirs to open, and the server builds it; nothing the page loads by
+  // itself may name Slack or Discord. Sources rather than the bundle, so a
+  // failure names the file that grew the call.
+  const domains = /slack\.com|slack-edge|discord\.com|discordapp|discord\.gg|cdn\.discord/i;
+  const offenders = [];
+  for (const { name, text: source } of moduleSources()) {
+    if (domains.test(source)) offenders.push(name);
+  }
+  if (domains.test(readWeb(SHELL))) offenders.push(SHELL);
+  assert.deepStrictEqual(offenders, [],
+    "a chat service's domain is in the page; route it through the vibe-talk server");
+  // And every request the bundle can make is same-origin: no absolute
+  // http(s) or protocol-relative URL stands in it outside a namespace.
+  const bundle = text(SCRIPT_PATH);
+  const absolute = [...bundle.matchAll(/https?:\/\/[A-Za-z0-9.-]+/g)].map((m) => m[0])
+    .filter((url) => !url.includes("www.w3.org"));
+  assert.deepStrictEqual(absolute, [], "the bundle names another origin");
+});

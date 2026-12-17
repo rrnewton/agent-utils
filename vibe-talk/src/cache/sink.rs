@@ -4060,11 +4060,23 @@ impl Sink {
                 thread,
             ) {
                 Some(proven) => (proven.has_more, true, proven.cover.listed_ms),
-                None => {
-                    let (first, cover) =
-                        super::below::covered_suffix(&view.coverage, &view.rows, at_ms)?;
-                    view.rows.drain(..first);
-                    (true, false, cover.listed_ms)
+                None => match super::below::covered_suffix(&view.coverage, &view.rows, at_ms) {
+                    Some((first, cover)) => {
+                        view.rows.drain(..first);
+                        (true, false, cover.listed_ms)
+                    }
+                    // `#3235`: rows this server holds answer even where no
+                    // claim reaches them, because a thread filled by pushes
+                    // and All reads may never have had a listing that could
+                    // claim it. The step stays unproven and says there is
+                    // more below, so it never claims a row is absent, and
+                    // its notice names the gap rather than hiding a hole.
+                    None if !view.rows.is_empty() => (
+                        true,
+                        false,
+                        view.rows.iter().map(|row| row.observed_ms).min().unwrap_or(0),
+                    ),
+                    None => return None,
                 }
             };
             // A drop the writer has not recorded yet counts as one it has, as for a serve.
@@ -4092,7 +4104,13 @@ impl Sink {
             // does, always saying there is more below, with the shortfall named.
             let incomplete = synthesis
                 .as_ref()
-                .and_then(|synthesis| synthesis.incomplete.clone());
+                .and_then(|synthesis| synthesis.incomplete.clone())
+                .or_else(|| {
+                    (!is_proven).then(|| CopyIncomplete {
+                        why: "vibe-talk is showing the older messages it holds; this stretch hasn't been checked against the chat service, so some may be missing.".to_owned(),
+                        as_of_ms: Some(listed_ms),
+                    })
+                });
             let (has_more, is_proven) = if incomplete.is_some() {
                 (true, false)
             } else {

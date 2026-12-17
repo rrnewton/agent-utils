@@ -76,6 +76,7 @@ export interface ElementById {
   "channel-facts": HTMLParagraphElement;
   "channel-freshness": HTMLParagraphElement;
   "channel-freshness-anchor": HTMLDivElement;
+  "channel-freshness-dismiss": HTMLButtonElement;
   "channel-history": HTMLDivElement;
   "channel-history-default": HTMLOptionElement;
   "channel-history-mode": HTMLSelectElement;

@@ -65,10 +65,12 @@ use crate::read_reason::ReadReason;
 use crate::threads::{StaleReason, TimelinePage, TimelineRequest, TimelineView};
 use crate::timeline_forward::GenericPosition;
 
-/// How often the server starts an upstream refresh of one view behind answers from the cache:
-/// the page's normal poll cadence, so a view is refreshed at most once per poll period however
-/// often pages read it. `#1227 poll-storm-stale-thread`.
-pub const REFRESH_EVERY: Duration = Duration::from_secs(45);
+/// How often the server starts an upstream refresh of one view behind answers from the cache,
+/// by default. `#3235`: push delivers messages, so this is rare reconciliation rather than
+/// polling, and an hour is its cadence. `[ingest] refresh_seconds` moves it, and a deployment
+/// may crank it to hours for a health experiment without touching push or a viewed thread.
+/// `#1227 poll-storm-stale-thread`.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(3600);
 
 /// The first back-off after a failed refresh of a view; each further failure doubles it, to
 /// [`REFRESH_BACKOFF_MAX`]. A success clears it. `#1227 poll-storm-stale-thread`.
@@ -105,6 +107,7 @@ pub struct RefreshSchedule {
     /// When each view last had its not-scheduled note logged (`#2582`): at most once an hour
     /// per view, so a channel this server never refreshes is visible without filling the log.
     not_scheduled_notes: Mutex<HashMap<RefreshKey, Instant>>,
+    every: Duration,
 }
 
 impl Default for RefreshSchedule {
@@ -113,6 +116,7 @@ impl Default for RefreshSchedule {
             slots: Mutex::new(HashMap::new()),
             retry_permits: Arc::new(tokio::sync::Semaphore::new(MAX_RETRY_FETCHES)),
             not_scheduled_notes: Mutex::new(HashMap::new()),
+            every: REFRESH_EVERY,
         }
     }
 }
@@ -205,6 +209,15 @@ impl RefreshSchedule {
         Self::default()
     }
 
+    /// A schedule at a configured cadence (`[ingest] refresh_seconds`).
+    #[must_use]
+    pub fn every(every: Duration) -> Self {
+        Self {
+            every,
+            ..Self::default()
+        }
+    }
+
     /// Whether a refresh of `view` may start now; when it may, this attempt is the one
     /// scheduled, and the next may not start for [`REFRESH_EVERY`] (or the back-off a failure
     /// sets). Atomic, so two page reads at once schedule one refresh.
@@ -215,7 +228,7 @@ impl RefreshSchedule {
         match inner.get_mut(view) {
             Some(slot) if slot.next_at > now => false,
             Some(slot) => {
-                slot.next_at = now + REFRESH_EVERY;
+                slot.next_at = now + self.every;
                 slot.in_flight = true;
                 true
             }
@@ -223,7 +236,7 @@ impl RefreshSchedule {
                 inner.insert(
                     view.clone(),
                     Slot {
-                        next_at: now + REFRESH_EVERY,
+                        next_at: now + self.every,
                         failures: 0,
                         last_failure: None,
                         in_flight: true,
@@ -240,7 +253,7 @@ impl RefreshSchedule {
         let now = Instant::now();
         let mut inner = self.lock();
         let slot = inner.entry(view.clone()).or_insert(Slot {
-            next_at: now + REFRESH_EVERY,
+            next_at: now + self.every,
             failures: 0,
             last_failure: None,
             in_flight: false,
@@ -258,8 +271,8 @@ impl RefreshSchedule {
         let shift = slot.failures.saturating_sub(1).min(16);
         let backoff = REFRESH_BACKOFF_BASE
             .saturating_mul(1u32 << shift)
-            .min(REFRESH_BACKOFF_MAX)
-            .max(REFRESH_EVERY);
+            .min(REFRESH_BACKOFF_MAX.max(self.every * 4))
+            .max(self.every * 2);
         slot.next_at = slot.next_at.max(now + backoff);
     }
 
@@ -298,7 +311,7 @@ impl RefreshSchedule {
         let now = Instant::now();
         let mut inner = self.lock();
         let slot = inner.entry(view.clone()).or_insert(Slot {
-            next_at: now + REFRESH_EVERY,
+            next_at: now + self.every,
             failures: 0,
             last_failure: None,
             in_flight: false,
@@ -1038,7 +1051,7 @@ mod tests {
             !schedule.try_schedule(&view()),
             "still backed off one period after a failure"
         );
-        schedule.age(REFRESH_BACKOFF_MAX);
+        schedule.age(REFRESH_EVERY * 4);
         assert!(schedule.try_schedule(&view()), "the back-off ends");
         schedule.note_outcome(&view(), true);
         schedule.age(REFRESH_EVERY);

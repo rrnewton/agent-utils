@@ -993,7 +993,9 @@ async fn main() -> anyhow::Result<()> {
         tool_journal: Arc::new(vibe_talk::tool_journal::ToolJournalGrants::new()),
         read_ahead: Arc::new(vibe_talk::read_ahead::ReadAhead::new()),
         landed: Arc::new(vibe_talk::cache_first::Landed::new()),
-        refresh_schedule: Arc::new(vibe_talk::cache_first::RefreshSchedule::new()),
+        refresh_schedule: Arc::new(vibe_talk::cache_first::RefreshSchedule::every(
+            std::time::Duration::from_secs(config.ingest.refresh_seconds),
+        )),
         older_walks: Arc::new(vibe_talk::cache_first::OlderWalks::new()),
         recent_view_shadow: Arc::new(vibe_talk::recent_view::Shadow::new()),
         agent_override: Arc::new(vibe_talk::voice_prompt::OverrideAnswers::new()),
