@@ -295,7 +295,12 @@ if [[ ! -f "${WORKER_CONFIG_FILE}" ]]; then
   "labels": ["x86-64-v3"],
   "veto_file": "${CONFIG_DIR}/VETO",
   "allowed_submitters": ["newton"],
-  "profiles": {}
+  "profiles": {
+    "probe": {
+      "argv": ["/bin/true"],
+      "classes": ["backfill"]
+    }
+  }
 }
 EOF
     chmod 600 "${WORKER_CONFIG_FILE}"

@@ -123,13 +123,54 @@ def mint_worker_token(farmd_bin: Path, state_dir: Path, worker_name: str) -> str
 
         if proc.returncode != 0:
             err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-            LOGGER.error(
-                "farmd token mint failed for worker=%s exit=%d stderr=%s",
-                worker_name,
-                proc.returncode,
-                err_msg,
-            )
-            raise RuntimeError(f"farmd token mint failed (exit {proc.returncode}).")
+            if "token-exists" in err_msg:
+                lst = subprocess.run(
+                    [str(farmd_bin), "token", "list", "--state", str(state_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=30,
+                )
+                existing_role = None
+                for line in lst.stdout.decode("utf-8", errors="replace").splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == worker_name:
+                        existing_role = parts[1]
+                        break
+                if existing_role != "worker":
+                    raise ValueError(f"Worker name {worker_name!r} is reserved (role={existing_role or 'unknown'}).")
+                rev = subprocess.run(
+                    [str(farmd_bin), "token", "revoke", "--state", str(state_dir), "--id", worker_name],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=30,
+                )
+                if rev.returncode != 0:
+                    rev_err = rev.stderr.decode("utf-8", errors="replace").strip()
+                    LOGGER.error("farmd token revoke failed for worker=%s exit=%d stderr=%s", worker_name, rev.returncode, rev_err)
+                    raise RuntimeError(f"farmd token revoke failed (exit {rev.returncode}).")
+                LOGGER.info("Rotated existing worker token for worker=%s", worker_name)
+                token_tmp.unlink(missing_ok=True)
+                fd2 = os.open(str(token_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd2, "wb") as out_fh2:
+                        proc = subprocess.run(cmd, stdout=out_fh2, stderr=subprocess.PIPE, check=False, timeout=30)
+                except BaseException:
+                    token_tmp.unlink(missing_ok=True)
+                    raise
+                if proc.returncode != 0:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    LOGGER.error("farmd token re-mint failed for worker=%s exit=%d stderr=%s", worker_name, proc.returncode, err_msg)
+                    raise RuntimeError(f"farmd token re-mint failed (exit {proc.returncode}).")
+            else:
+                LOGGER.error(
+                    "farmd token mint failed for worker=%s exit=%d stderr=%s",
+                    worker_name,
+                    proc.returncode,
+                    err_msg,
+                )
+                raise RuntimeError(f"farmd token mint failed (exit {proc.returncode}).")
 
         token = token_tmp.read_text(encoding="utf-8").strip()
         if not token or "\n" in token or "\r" in token:
