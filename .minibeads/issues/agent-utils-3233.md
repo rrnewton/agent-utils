@@ -12,7 +12,7 @@ updated_at: 2026-12-16T23:21:53.188986791+00:00
 
 [galaxy vt-snippet030] Owner request 083 via au030-coord: massive "Terms I didn't understand" lists. Design only, because every useful version spends model calls unattended and that decision is the owner's.
 
-What exists. Relevant glossary entries are selected per window into the preamble (load_warmup_for_window, per-channel files), unknown terms are split out and logged with a report, and the live instance carries a 3.5KB default glossary plus a 9.1KB hermit one that does define CPUID, SIGCHLD, KVM, ptrace and XSAVE. #1394 records the simple version that shipped and stays open for the broader design.
+What exists. Relevant glossary entries are selected per window into the preamble (load_warmup_for_window, per-channel files), unknown terms are split out and logged with a report, and the live instance carries a 3.5KB default glossary plus a 9.1KB project one that does define CPUID, SIGCHLD, KVM, ptrace and XSAVE. #1394 records the simple version that shipped and stays open for the broader design.
 
 What's missing, which is the cycle rather than the preamble. Nothing runs Discuss unattended, so terms only surface when the owner asks. There are no daily or weekly summaries in the timeline. Nothing turns logged unknown terms into definitions. And a channel that doesn't match a project glossary asks cold, because the default file defines none of the systems terms.
 
