@@ -30,7 +30,7 @@ from pathlib import Path
 from types import ModuleType
 
 SCHEMA = "agent-utils-validate-sampler/v1"
-REDS = ("named-failure", "failure-naming-no-step", "unmeasured", "preflight-refusal")
+REDS = ("named-failure", "failure-naming-no-step", "unmeasured", "preflight-refusal", "rerun")
 
 
 def _sibling(name: str) -> ModuleType:
@@ -95,18 +95,35 @@ def _bound_receipt(entry: Mapping[str, object], local: Mapping[str, object],
         and identity.get("tree_at_start") == entry_identity.get("tree_at_start")
         and local.get("kind") == entry.get("kind")
         and local.get("verdict") == row.get("verdict")
-        and local.get("exit_code") == row.get("exit_code"))
+        and local.get("exit_code") == row.get("exit_code")
+        and identity.get("base_ref_sha") == entry_identity.get("base_ref_sha")
+        and identity.get("merge_base_sha") == entry_identity.get("merge_base_sha")
+        and identity.get("tree_at_end") == entry_identity.get("tree_at_end")
+        and local.get("failed_steps") == _strings(row.get("failed_steps"))
+        and local.get("incomplete_steps") == _strings(row.get("incomplete_steps"))
+        and local.get("preflight_steps") == row.get("preflight_steps")
+        and local.get("plan") == entry.get("plan"))
 
 
 def stratum(entry: Mapping[str, object], request: Mapping[str, object],
             cohort: Cohort) -> str:
     row = _dict(entry.get("ledger_row"))
+    # Every branch validates its verdict. An early return that doesn't is
+    # how an unknown shape becomes a stratum by accident.
+    if entry.get("kind") not in ("gate", "exclusive-rerun", "preflight-refused"):
+        raise ValueError(f"kind {entry.get('kind')!r} has no stratum")
     if entry.get("kind") == "preflight-refused":
+        if row.get("verdict") != "fail" or not _strings(row.get("failed_steps")):
+            raise ValueError("a refusal without named checks has no stratum")
         return "preflight-refusal"
-    if _strings(row.get("incomplete_steps")) or row.get("exit_code") == 3:
-        return "unmeasured"
     if entry.get("kind") == "exclusive-rerun":
+        if row.get("verdict") not in ("pass", "fail", "partial"):
+            raise ValueError("a rerun without a terminal verdict has no stratum")
         return "rerun"
+    if _strings(row.get("incomplete_steps")) or row.get("exit_code") == 3:
+        if row.get("verdict") not in ("fail", "partial"):
+            raise ValueError("unmeasured work without a terminal verdict has no stratum")
+        return "unmeasured"
     if row.get("verdict") == "fail":
         return "named-failure" if _strings(row.get("failed_steps")) else "failure-naming-no-step"
     if row.get("verdict") not in ("pass", "partial") or row.get("exit_code") != 0:
@@ -238,6 +255,15 @@ class SamplerState:
     def _update(self, change: object) -> object:
         with (self.root / ".lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._lease is not None:
+                # The fence: a sampler whose lease was recovered can't keep
+                # writing through a lock it can still take.
+                try:
+                    owner = json.loads(self._lease.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as error:
+                    raise ValueError(f"sampler lease is gone: {error}") from error
+                if owner.get("token") != self._lease_token:
+                    raise ValueError("sampler lease belongs to another owner now")
             state = self._load()
             result = change(state)  # type: ignore[operator]
             self._save(state)

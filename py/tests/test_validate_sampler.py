@@ -29,7 +29,8 @@ def _receipt(entry: dict[str, object]) -> dict[str, object]:
                      **entry["identity"]},  # type: ignore[dict-item]
         "failed_steps": row.get("failed_steps", []),
         "incomplete_steps": row.get("incomplete_steps", []),
-        "credit_class": "none",
+        "credit_class": "none", "plan": entry.get("plan"),
+        "preflight_steps": row.get("preflight_steps"),
     }
     import validate_receipt as _vr
     receipt["receipt_sha256"] = _vr._canonical_hash(receipt)
@@ -140,7 +141,9 @@ def test_a_judged_pair_counts_and_bad_starts_leave_no_lease(tmp_path: Path) -> N
     shadow = fixtures._receipt(tmp_path, "shadow", "shadow")
     entry = _spooled(run_id="run-1")
     entry["receipt"] = local
-    entry["identity"] = {"head_sha": "a" * 40, "tree_at_start": "c" * 40}
+    entry["identity"] = dict(local["identity"]) if isinstance(local.get("identity"), dict) else {}
+    entry["plan"] = local.get("plan")
+    entry["ledger_row"] = {**entry["ledger_row"], "preflight_steps": local.get("preflight_steps")}  # type: ignore[dict-item]
     entry["head_tree_sha"] = "c" * 40
     state = _state(tmp_path)
     assert state.ingest(entry) == "sampled"
@@ -171,3 +174,33 @@ def test_unbound_receipts_and_unknown_verdicts_never_sample(tmp_path: Path) -> N
     assert state.report()["exclusions"] == {
         "unbound-receipt": 1, "unknown-verdict": 1}
     state.close()
+
+
+def test_reruns_outlive_greens_and_the_lease_fences_writes(tmp_path: Path) -> None:
+    import json as _json
+
+    import pytest as _pytest
+
+    state = _state(tmp_path, narrow_green_fraction=1.0, backlog_limit=1)
+    assert state.ingest(_spooled()) == "sampled"
+    rerun = _spooled(
+        run_id="r2", kind="exclusive-rerun", rescues_run_id="gate-1", plan=None,
+        identity={"head_sha": "f" * 40, "tree_at_start": "c" * 40},
+        gate_options={"class": "exclusive", "rerun": True},
+        argv=["/repo/common/bin/dagrun", "run", "--dag", "/repo/validation.dag.yaml",
+              "--selected=a.step"],
+        ledger_row={"preflight": "skipped", "verdict": "fail", "exit_code": 1,
+                    "failed_steps": ["a.step"], "incomplete_steps": []})
+    assert state.ingest(rerun) == "sampled"
+    assert state.report()["by_stratum"]["rerun"] == {"sampled": 1}  # type: ignore[index]
+    # Unknown branches don't escape into a stratum.
+    odd = _spooled(run_id="r3", kind="mystery",
+                   identity={"head_sha": "e" * 40, "tree_at_start": "c" * 40})
+    assert state.ingest(odd) == "excluded"
+    # Another owner took the lease; this sampler can't write any more.
+    lease = tmp_path / "sampler" / "lease.json"
+    owner = _json.loads(lease.read_text())
+    owner["token"] = "somebody-else"
+    lease.write_text(_json.dumps(owner), encoding="utf-8")
+    with _pytest.raises(ValueError, match="another owner"):
+        state.ingest(_spooled(run_id="r4"))
