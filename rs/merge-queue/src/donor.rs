@@ -2909,6 +2909,76 @@ impl Route {
         Ok(Self { argv })
     }
 
+    /// The runs of hex digits in `text`, each with the byte it starts at.
+    fn hex_runs(text: &str) -> Vec<(usize, &str)> {
+        let mut runs = Vec::new();
+        let mut start: Option<usize> = None;
+        // A sentinel past the end closes a run that reaches it.
+        let ends = text
+            .char_indices()
+            .map(|(index, ch)| (index, Some(ch)))
+            .chain(std::iter::once((text.len(), None)));
+        for (index, ch) in ends {
+            if ch.is_some_and(|ch| ch.is_ascii_hexdigit()) {
+                start.get_or_insert(index);
+            } else if let Some(from) = start.take() {
+                runs.push((from, &text[from..index]));
+            }
+        }
+        runs
+    }
+
+    /// One line of route output as an error may show it. The queue's JSON
+    /// replies travel this channel, and a claim's carries the live lease
+    /// token, so any line holding JSON is omitted whole rather than
+    /// scrubbed key by key, and so is a request the route echoed whole
+    /// (`sent`, empty when nothing was sent).
+    ///
+    /// Syntax alone can't carry that promise, because a fragment cut from
+    /// a reply may hold the token with no brace or readable key beside it
+    /// -- the value alone on its line, a wrapped continuation, a key the
+    /// encoder escaped -- and a route may echo the bare token in plain
+    /// words. So the credential's own shape is withheld wherever it sits:
+    /// a lease token is 256 bits of hex, and any hex run at least that
+    /// long is treated as one, as is any substantial piece cut from a
+    /// token this donor itself sent (bare on stdin, or inside a report's
+    /// JSON, where only a fragment of the body may come back).
+    ///
+    /// The rest of the line stays, because the tail exists so an operator
+    /// sees the remote's own error. Plain noise, quoted schemas, job ids
+    /// and 40-character commits all remain readable; a SHA-256-length
+    /// object name is the diagnostic this gives up, since it is exactly
+    /// as long as the secret and nothing here can tell them apart.
+    fn error_line(line: &str, sent: &str) -> String {
+        if line.contains('{') || line.contains("\"token\"") {
+            return format!("<JSON omitted, {} bytes>", line.len());
+        }
+        if !sent.is_empty() && line.contains(sent) {
+            return format!("<echoed request omitted, {} bytes>", line.len());
+        }
+        // Tokens this donor sent, known exactly: the long hex inside
+        // `sent`, whether `sent` was the bare token or a report body.
+        let known: Vec<String> = Self::hex_runs(sent)
+            .into_iter()
+            .map(|(_, run)| run)
+            .filter(|run| run.len() >= 64)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let mut shown = String::with_capacity(line.len());
+        let mut copied = 0;
+        for (from, run) in Self::hex_runs(line) {
+            let lower = run.to_ascii_lowercase();
+            let piece_of_known = run.len() >= 8 && known.iter().any(|token| token.contains(&lower));
+            if run.len() >= 64 || piece_of_known {
+                shown.push_str(&line[copied..from]);
+                shown.push_str(&format!("<hex omitted, {} chars>", run.len()));
+                copied = from + run.len();
+            }
+        }
+        shown.push_str(&line[copied..]);
+        shown
+    }
+
     /// Parse a queue reply that should be one JSON value: tolerate leading noise lines
     /// (a route that merges the remote's stderr into stdout, an agentcloudctl note, a
     /// config warning) by taking the last line that parses. Skipped noise is logged once.
@@ -2937,9 +3007,14 @@ impl Route {
                 return Ok(value);
             }
         }
+        // The answer itself never reaches the error when it holds JSON:
+        // a claim this donor cannot read (version skew, a cut line) still
+        // carries the live lease token, and the caller logs this error.
         Err(format!(
             "no JSON reply in the queue's answer: {}",
-            lines.last().copied().unwrap_or_default()
+            lines
+                .last()
+                .map_or_else(String::new, |line| Self::error_line(line, ""))
         ))
     }
 }
@@ -3007,13 +3082,21 @@ impl Route {
             // Some routes (agentcloudctl node exec) deliver the remote's stderr on
             // their local stdout, beneath a local banner line: show both tails, and
             // drop banner lines, so the remote's own error is what the operator sees.
+            let sent = String::from_utf8_lossy(stdin);
+            let sent = sent.trim().to_owned();
             let tail = |bytes: &[u8]| -> String {
                 let text = String::from_utf8_lossy(bytes);
                 let lines: Vec<&str> = text
                     .lines()
                     .filter(|line| !line.trim_start().starts_with("note:"))
                     .collect();
-                lines[lines.len().saturating_sub(3)..].join(" / ")
+                // A claim printed before the route failed holds the lease
+                // token, so JSON lines never reach the tail (`error_line`).
+                lines[lines.len().saturating_sub(3)..]
+                    .iter()
+                    .map(|line| Self::error_line(line, &sent))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
             };
             let stderr_tail = tail(&err);
             let stdout_tail = tail(&out);
@@ -4827,9 +4910,133 @@ mod unit {
             Err(error) => error,
         };
         assert!(error.contains("no JSON reply"), "{error}");
+        assert!(error.contains("only noise"), "{error}");
         // A clean reply parses exactly as before.
         let clean: Claimed = Route::parse_reply(b"{\"job\":null}").unwrap();
         assert!(clean.job.is_none());
+    }
+
+    #[test]
+    fn an_unreadable_claim_never_puts_its_lease_token_in_the_error() {
+        // A claim this donor cannot read still holds a live lease: version
+        // skew on the job's shape here, a cut line in the second case. The
+        // caller logs both errors, so neither may carry the token.
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for answer in [
+            format!("{{\"job\":{{\"lease\":{{\"token\":\"{secret}\"}}}}}}\n"),
+            format!("note: banner\n{{\"job\":{{\"lease\":{{\"token\":\"{secret}\""),
+            // A fragment of a reply printed over several lines: the
+            // token field alone, with no brace on its line.
+            format!("  \"token\": \"{secret}\",\n"),
+        ] {
+            let error = match Route::parse_reply::<Claimed>(answer.as_bytes()) {
+                Ok(_) => panic!("an unreadable claim must not parse"),
+                Err(error) => error,
+            };
+            assert!(!error.contains(secret), "{error}");
+            assert!(error.contains("JSON omitted"), "{error}");
+        }
+        // The nonzero-exit tail takes the same care, and plain remote
+        // errors still show (the route-error test below).
+        let route = Route::new(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("echo '{{\"job\":{{\"lease\":{{\"token\":\"{secret}\"}}}}}}'; exit 3"),
+        ])
+        .unwrap();
+        let error = route
+            .call(&["donor"], b"", std::time::Duration::from_secs(30))
+            .unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+        assert!(error.contains("JSON omitted"), "{error}");
+        // A route that echoes its input must not put the bare token the
+        // donor sent on stdin into either tail.
+        let route = Route::new(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "cat >&2; exit 3".to_owned(),
+        ])
+        .unwrap();
+        let error = route
+            .call(
+                &["donor"],
+                secret.as_bytes(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+        assert!(error.contains("echoed request omitted"), "{error}");
+        // A cold review of the first version showed that syntax alone
+        // wasn't the credential: every answer below holds the whole
+        // token with no brace or readable key on its line, so the
+        // brace-and-key check quoted each one back.
+        for answer in [
+            // The token's value alone, its key on the line before.
+            format!("    \"{secret}\",\n"),
+            // A wrapped continuation of a longer reply.
+            format!("\":\"{secret}\",\"claimed_unix\":1}}\n"),
+            // A key the encoder escaped, so no `"token"` appears.
+            format!("  \"tok\\u0065n\": \"{secret}\",\n"),
+            // The bare token, and the token in plain words.
+            format!("{secret}\n"),
+            format!("lease rejected for {secret}\n"),
+            // The same secret in the other case.
+            format!("lease rejected for {}\n", secret.to_ascii_uppercase()),
+        ] {
+            let error = match Route::parse_reply::<Claimed>(answer.as_bytes()) {
+                Ok(_) => panic!("a token fragment must not parse as a claim"),
+                Err(error) => error,
+            };
+            assert!(!error.contains(secret), "{error}");
+            assert!(!error.contains(&secret.to_ascii_uppercase()), "{error}");
+            assert!(error.contains("hex omitted"), "{error}");
+        }
+        // A report sends its token inside JSON, so a route may echo
+        // only a fragment of the body; matching the whole request
+        // can't see that, and neither can the brace check here.
+        let body = format!("{{\"token\":\"{secret}\",\"receipt\":{{\"x\":1}}}}");
+        let route = Route::new(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("cat >/dev/null; echo '\"{secret}\",\"receipt\":' >&2; exit 3"),
+        ])
+        .unwrap();
+        let error = route
+            .call(
+                &["donor", "report"],
+                body.as_bytes(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+        assert!(error.contains("hex omitted"), "{error}");
+        // A piece cut from a token this donor sent goes the same way,
+        // whether the token travelled bare or inside a report, and
+        // whichever half of a wrapped echo comes back.
+        for sent in [secret.to_owned(), body] {
+            for piece in [&secret[..32], &secret[32..]] {
+                let shown = Route::error_line(piece, &sent);
+                assert!(!shown.contains(piece), "{shown}");
+                assert!(shown.contains("hex omitted"), "{shown}");
+            }
+        }
+        // What an operator still needs stays readable: the remote's
+        // own words, a quoted schema, a job id and a 40-character
+        // commit. Only hex as long as the secret itself is withheld,
+        // which costs a SHA-256-length object name.
+        for line in [
+            "remote-real-error".to_owned(),
+            "unknown receipt schema \"v9\"".to_owned(),
+            "job 20261217T205517123-abcdef123456-1234abcd was cancelled".to_owned(),
+            format!(
+                "the receipt validated {}, not the job's commit",
+                "a".repeat(40)
+            ),
+        ] {
+            assert_eq!(Route::error_line(&line, ""), line);
+        }
+        let shown = Route::error_line(&format!("commit {} not found", "b".repeat(64)), "");
+        assert_eq!(shown, "commit <hex omitted, 64 chars> not found");
     }
 
     #[test]
