@@ -258,6 +258,22 @@ pub(crate) fn argv_session(harness: &str, argv: &[String]) -> Option<String> {
                 }
             })
             .collect(),
+        "pi" => argv
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                if matches!(value.as_str(), "--session" | "--session-id") {
+                    argv.get(index + 1)
+                        .map(String::as_str)
+                        .filter(|v| usable(v))
+                } else {
+                    value
+                        .strip_prefix("--session=")
+                        .or_else(|| value.strip_prefix("--session-id="))
+                        .filter(|v| usable(v))
+                }
+            })
+            .collect(),
         "codex" => {
             if argv.len() >= 3 && argv[1] == "resume" && usable(&argv[2]) {
                 vec![argv[2].as_str()]

@@ -680,6 +680,7 @@ pub(crate) fn running_turn(screen: &str) -> Option<bool> {
         .any(|(plain, _)| {
             let row = text_of(plain);
             row.contains(WORKING_MARKER)
+                || crate::harness::pi::working_rule(&row)
                 || queue_markers().iter().any(|marker| row.contains(marker))
         });
     if !marked && text_of(&rows[last].0).contains(PASTE_HINT) {
@@ -721,7 +722,7 @@ fn markers_within(screen: &str, rows: usize) -> (bool, bool) {
         let row = text_of(plain);
         let queue = queue_markers().iter().any(|marker| row.contains(marker));
         queued |= queue;
-        running |= queue || row.contains(WORKING_MARKER);
+        running |= queue || row.contains(WORKING_MARKER) || crate::harness::pi::working_rule(&row);
     }
     (queued, running)
 }

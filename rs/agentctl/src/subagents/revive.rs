@@ -424,7 +424,7 @@ pub(super) fn capture_held_session_immediate(record: &mut AgentRecord) -> Option
 
 fn capture_held_session_tries(record: &mut AgentRecord, tries: usize) -> Option<String> {
     if record.native_session.is_some()
-        || !matches!(record.harness.as_str(), "muse" | "codex" | "agy")
+        || !matches!(record.harness.as_str(), "muse" | "codex" | "agy" | "pi")
     {
         return None;
     }
@@ -2955,10 +2955,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.adapter.as_str(),
                 "herdr" | "herdr-pane" | "herdr-relay" | "herdr-foreign" | "tmux" | "tmux-foreign"
             )
-            || !matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy")
+            || !matches!(
+                record.harness.as_str(),
+                "claude" | "codex" | "muse" | "agy" | "pi"
+            )
         {
             return Err(fail(
-                "revive requires a local interactive Claude, Codex, Muse, or agy agent",
+                "revive requires a local interactive Claude, Codex, Muse, agy, or Pi agent",
             ));
         }
         if record.is_foreign() && record.launch_spec.is_none() {
@@ -5478,7 +5481,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         bound(self)?;
         before_exit(notes)?;
-        self.client.run(pane, "/exit")?;
+        // Pi quits with /quit; /exit is not one of its commands and
+        // would go to the model as a prompt (#3126 agentctl-pi-driver).
+        self.client
+            .run(pane, if harness == "pi" { "/quit" } else { "/exit" })?;
         std::thread::sleep(Duration::from_millis(500));
         let screen = self
             .client
@@ -7690,9 +7696,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent '{agent_name}' has no recorded pane to restart in"
             )));
         };
-        if !matches!(record.harness.as_str(), "muse" | "claude" | "codex" | "agy") {
+        if !matches!(
+            record.harness.as_str(),
+            "muse" | "claude" | "codex" | "agy" | "pi"
+        ) {
             return Err(fail(format!(
-                "restart supports Muse, Claude, Codex, and agy, not {:?}",
+                "restart supports Muse, Claude, Codex, agy, and Pi, not {:?}",
                 record.harness
             )));
         }

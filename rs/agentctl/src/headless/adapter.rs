@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::claude::{self, Signal};
-use super::muse;
+use super::{muse, pi};
 
 /// What a harness transcript proves about one queued input (#2668).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,6 +280,7 @@ pub fn adapters() -> Vec<Arc<dyn HarnessAdapter>> {
     vec![
         Arc::new(claude::ClaudeHarness),
         Arc::new(muse::MuseHarness::serve()),
+        Arc::new(pi::PiHarness::default()),
     ]
 }
 
@@ -319,9 +320,10 @@ mod tests {
 
     #[test]
     fn the_registry_names_match_the_adapters() {
-        assert_eq!(harness_names(), ["claude", "muse"]);
+        assert_eq!(harness_names(), ["claude", "muse", "pi"]);
         assert!(adapter_for("claude").is_some());
         assert!(adapter_for("muse").is_some());
+        assert!(adapter_for("pi").is_some());
         assert!(adapter_for("codex").is_none());
     }
 

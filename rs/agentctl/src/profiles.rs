@@ -190,6 +190,25 @@ pub(crate) fn blocking_question_warning(harness: &str, argv: &[String]) -> Optio
              chat instead",
         );
     }
+    if harness == "pi"
+        && !argv.iter().enumerate().any(|(index, argument)| {
+            matches!(argument.as_str(), "--exclude-tools" | "-xt")
+                && argv
+                    .get(index + 1)
+                    .is_some_and(|v| v.split(',').any(|t| t == "ask_question"))
+                || argument
+                    .strip_prefix("--exclude-tools=")
+                    .is_some_and(|v| v.split(',').any(|t| t == "ask_question"))
+        })
+    {
+        return Some(
+            "does not exclude Pi's ask_question tool: a Pi pane launched this way can park \
+             its turn on a question at the terminal, unread, until a person answers, and \
+             agentctl does not answer Pi forms; pass --exclude-tools ask_question for an \
+             unattended lane, or run it headless, where extension dialogs are cancelled \
+             at once",
+        );
+    }
     None
 }
 
@@ -254,7 +273,7 @@ impl LaunchProfile {
                 .filter_map(|entry| entry.split_once('=').map(|(name, _)| name.to_owned()))
                 .collect(),
             agentcloud: self.cloud.clone(),
-            requires_edition: self.cloud.as_ref().map(|_| "rust"),
+            requires_edition: (self.cloud.is_some() || self.harness == "pi").then_some("rust"),
             blocking_question_warning: blocking_question_warning(&self.harness, &self.argv),
             permission_bypass_warning: permission_bypass_warning(&self.harness),
             required_env: self.required_env.clone(),
@@ -623,7 +642,7 @@ pub(crate) fn validate_raw_harness_arguments(
     }
     if option_keys
         .iter()
-        .any(|key| matches!(*key, "--reasoning-effort" | "--effort"))
+        .any(|key| matches!(*key, "--reasoning-effort" | "--effort" | "--thinking"))
         || argv
             .iter()
             .any(|value| value.starts_with("model_reasoning_effort="))
@@ -678,7 +697,7 @@ pub(crate) fn validate_structured_harness_argument_conflicts(
     if structured_effort
         && (option_keys
             .iter()
-            .any(|key| matches!(*key, "--reasoning-effort" | "--effort"))
+            .any(|key| matches!(*key, "--reasoning-effort" | "--effort" | "--thinking"))
             || argv
                 .iter()
                 .any(|value| value.starts_with("model_reasoning_effort="))
@@ -709,7 +728,11 @@ pub(crate) fn validate_structured_harness_argument_conflicts(
         || (harness == "agy"
             && argv
                 .iter()
-                .any(|value| crate::harness::agy::conversation_selector(value)));
+                .any(|value| crate::harness::agy::conversation_selector(value)))
+        || (harness == "pi"
+            && argv
+                .iter()
+                .any(|value| crate::harness::pi::conversation_selector(value)));
     if structured_resume && duplicate_resume {
         return Err(fail(format!(
             "{label} cannot repeat the structured resume selector in raw arguments"
@@ -1161,7 +1184,7 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
     }
     if !matches!(
         raw.harness.as_str(),
-        "codex" | "claude" | "muse" | "agy" | "agentcloud"
+        "codex" | "claude" | "muse" | "agy" | "pi" | "agentcloud"
     ) {
         return Err(fail(format!(
             "profile {name:?} has unsupported harness {:?}",
@@ -1177,7 +1200,7 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
     let combination_supported = if raw.mode == "interactive" {
         matches!(
             raw.harness.as_str(),
-            "codex" | "claude" | "muse" | "agy" | "agentcloud"
+            "codex" | "claude" | "muse" | "agy" | "pi" | "agentcloud"
         )
     } else {
         matches!(raw.harness.as_str(), "codex" | "agy" | "muse")
@@ -2447,6 +2470,7 @@ pub(crate) fn no_mcp_arguments(harness: &str, registry: &Path) -> Result<Vec<Str
             }
             Ok(arguments)
         }
+        "pi" => Ok(vec!["--no-mcp".to_owned()]),
         "muse" => Err(fail(
             "no_mcp_servers has no per-launch form for harness \"muse\"; remove the key or the MCP servers for this profile",
         )),
@@ -2560,9 +2584,9 @@ pub(crate) fn registry_required_env(
         Some(Value::Object(object)) => {
             let mut result = BTreeMap::new();
             for (harness, names) in object {
-                if !matches!(harness.as_str(), "codex" | "claude" | "muse" | "agy" | "agentcloud") {
+                if !matches!(harness.as_str(), "codex" | "claude" | "muse" | "agy" | "pi" | "agentcloud") {
                     return Err(fail(format!(
-                        "profile config required_env has unsupported harness {harness:?}; use one of agy, agentcloud, claude, codex, muse"
+                        "profile config required_env has unsupported harness {harness:?}; use one of agy, agentcloud, claude, codex, muse, pi"
                     )));
                 }
                 result.insert(
@@ -2801,6 +2825,7 @@ pub(crate) fn effort_levels(harness: &str) -> Option<&'static [&'static str]> {
         "codex" => Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
         // The suffixes agy's model ids carry (`agy models`); see `harness::agy::effort_mismatch`.
         "agy" => Some(&["low", "medium", "high", "xhigh"]),
+        "pi" => Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
         _ => None,
     }
 }
@@ -4205,6 +4230,57 @@ mod tests {
             .contains("not in the live catalogue"));
         fs::remove_dir_all(&root).unwrap();
     }
+    #[test]
+    fn pi_profiles_and_the_cloud_driver_load_without_a_bypass_flag() {
+        // Pi asks nothing before tool calls, so #1822 has no flag to
+        // require; the Rust edition launches it and says so.
+        let profile = parse(serde_json::json!({
+            "harness": "pi", "mode": "interactive",
+            "model": "provider/model", "reasoning_effort": "none",
+            "no_mcp_servers": true
+        }))
+        .expect("pi profile");
+        let public = serde_json::to_value(profile.public()).expect("public profile");
+        assert_eq!(public["requires_edition"], "rust");
+        assert!(
+            public["blocking_question_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("ask_question")),
+            "{public}"
+        );
+        let quiet = parse(serde_json::json!({
+            "harness": "pi", "mode": "interactive",
+            "argv": ["--exclude-tools", "ask_question,bash"]
+        }))
+        .expect("pi profile without questions");
+        assert!(quiet.public().blocking_question_warning.is_none());
+        assert_eq!(
+            no_mcp_arguments("pi", std::path::Path::new("/registry")).unwrap(),
+            ["--no-mcp"]
+        );
+        // Raw thinking and session selectors stay structured.
+        assert!(parse(serde_json::json!({
+            "harness": "pi", "mode": "interactive", "argv": ["--thinking", "high"]
+        }))
+        .is_err());
+        assert!(validate_structured_harness_argument_conflicts(
+            "pi launch",
+            "pi",
+            &["--fork".to_owned()],
+            false,
+            false,
+            true
+        )
+        .is_err());
+        // The hosted driver Pi's platform accepts.
+        let cloud = parse(serde_json::json!({
+            "harness": "agentcloud", "mode": "interactive",
+            "agentcloud": {"harness": "pi"}
+        }))
+        .expect("cloud pi profile");
+        assert_eq!(cloud.cloud.unwrap().harness.as_deref(), Some("pi"));
+        assert!(crate::subagents::CLOUD_DRIVERS.contains(&"pi"));
+    }
 }
 
 /// One parsed launch-argument unit: a flag and the bare values it
@@ -4236,6 +4312,7 @@ fn allowed_unit(harness: &str, unit: &[String]) -> bool {
         _ if flag.starts_with("--mcp-config=") => harness == "claude" && unit.len() == 1,
         "--effort" => harness == "claude" && unit.len() == 2,
         "--reasoning-effort" => harness == "muse" && unit.len() == 2,
+        "--thinking" => harness == "pi" && unit.len() == 2,
         "-c" | "--config" => {
             harness == "codex"
                 && unit.len() == 2
@@ -4252,7 +4329,10 @@ fn allowed_unit(harness: &str, unit: &[String]) -> bool {
                     .is_some_and(|_| harness == "claude")
                     || flag
                         .strip_prefix("--reasoning-effort=")
-                        .is_some_and(|_| harness == "muse"))
+                        .is_some_and(|_| harness == "muse")
+                    || flag
+                        .strip_prefix("--thinking=")
+                        .is_some_and(|_| harness == "pi"))
         }
     }
 }

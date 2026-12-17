@@ -9,7 +9,7 @@ use super::*;
 /// Registry adapter and harness name for an agentcloud-backed agent.
 pub(crate) const CLOUD_HARNESS: &str = "agentcloud";
 /// Session drivers accepted by `agentcloudctl create --harness`.
-pub(crate) const CLOUD_DRIVERS: [&str; 4] = ["native", "claude-code", "codex", "muse-code"];
+pub(crate) const CLOUD_DRIVERS: [&str; 5] = ["native", "claude-code", "codex", "muse-code", "pi"];
 /// First inputs travel as one process argument; stay well below Linux's per-argument limit.
 pub(crate) const MAX_CLOUD_TEXT_BYTES: usize = 100 * 1024;
 /// `agentcloudctl create` returns once the session exists; provisioning continues server-side.

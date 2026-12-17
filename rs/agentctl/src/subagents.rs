@@ -14233,8 +14233,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             None if warning.is_some() => warning,
             // One wording in both editions: the evidence each can use
             // differs, so the warning claims only the shared outcome.
-            None if matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy")
-                || record.is_headless()
+            None if matches!(
+                record.harness.as_str(),
+                "claude" | "codex" | "muse" | "agy" | "pi"
+            ) || record.is_headless()
                 || record.is_cloud() =>
             {
                 Some(format!(
@@ -14967,7 +14969,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         if matches!(
             options.harness.as_str(),
-            "codex" | "claude" | "muse" | "agy"
+            "codex" | "claude" | "muse" | "agy" | "pi"
         ) {
             crate::profiles::validate_structured_harness_argument_conflicts(
                 &format!("{} launch", options.harness),

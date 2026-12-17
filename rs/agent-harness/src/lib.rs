@@ -11,8 +11,8 @@
 //! * [`Transcript`] is what one harness knows about its file: how to find it
 //!   ([`Transcript::locate`]) from a [`Hints`] (the harness process, its working directory, a
 //!   session id) and how to decode its lines into [`Event`]s ([`Transcript::decoder`]).
-//! * [`transcript`] returns the [`Transcript`] of a harness by name: [`claude`], [`codex`] and
-//!   [`muse`].
+//! * [`transcript`] returns the [`Transcript`] of a harness by name: [`claude`], [`codex`],
+//!   [`muse`] and [`pi`].
 //! * [`Follower`] reads a file incrementally: complete lines only, from where it stopped, and
 //!   starts over when the file is replaced or truncated.
 //! * [`replies`] finds the reply blocks an agent writes between `<CHAT_REPLY_ID>` and
@@ -44,6 +44,7 @@ pub mod history;
 mod locate;
 pub mod muse;
 pub mod muse_records;
+pub mod pi;
 mod proc;
 pub mod replies;
 pub mod rollout;
@@ -77,8 +78,8 @@ pub trait Decoder: Send {
 
 /// Every harness whose transcript this crate reads.
 #[must_use]
-pub fn all() -> [&'static dyn Transcript; 3] {
-    [&claude::CLAUDE, &codex::CODEX, &muse::MUSE]
+pub fn all() -> [&'static dyn Transcript; 4] {
+    [&claude::CLAUDE, &codex::CODEX, &muse::MUSE, &pi::PI]
 }
 
 /// The [`Transcript`] of the harness named `name`, when this crate reads it.

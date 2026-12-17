@@ -235,11 +235,12 @@ _EFFORT_LEVELS = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "muse": ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
     "codex": ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
+    "pi": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
 }
-_HARNESSES = frozenset(("codex", "claude", "muse", "agy", "agentcloud"))
+_HARNESSES = frozenset(("codex", "claude", "muse", "agy", "pi", "agentcloud"))
 #: Agentcloud profiles are listed and validated here but only the Rust edition launches them.
 AGENTCLOUD_HARNESS = "agentcloud"
-_CLOUD_DRIVERS = ("native", "claude-code", "codex", "muse-code")
+_CLOUD_DRIVERS = ("native", "claude-code", "codex", "muse-code", "pi")
 _CLOUD_TEXT_FIELDS = ("envspec", "purpose", "workspace", "node_id")
 _CLOUD_FIELDS = frozenset(("harness", "provision", "title", *_CLOUD_TEXT_FIELDS))
 #: Placeholders the Rust launcher expands in ``title``, ``workspace``, and ``node_id``.
@@ -335,6 +336,25 @@ def blocking_question_warning(harness: str, argv: Sequence[str]) -> str | None:
             "a chat-driven coordinator (or any unattended lane) must pass it and ask over "
             "chat instead"
         )
+    if harness == "pi" and not any(
+        (
+            argument in ("--exclude-tools", "-xt")
+            and index + 1 < len(argv)
+            and "ask_question" in argv[index + 1].split(",")
+        )
+        or (
+            argument.startswith("--exclude-tools=")
+            and "ask_question" in argument.partition("=")[2].split(",")
+        )
+        for index, argument in enumerate(argv)
+    ):
+        return (
+            "does not exclude Pi's ask_question tool: a Pi pane launched this way can park "
+            "its turn on a question at the terminal, unread, until a person answers, and "
+            "agentctl does not answer Pi forms; pass --exclude-tools ask_question for an "
+            "unattended lane, or run it headless, where extension dialogs are cancelled "
+            "at once"
+        )
     return None
 
 
@@ -422,6 +442,8 @@ class LaunchProfile:
             result["requires_edition"] = "rust"
         if self.agentcloud is not None:
             result["agentcloud"] = dict(self.agentcloud)
+            result["requires_edition"] = "rust"
+        if self.harness == "pi":
             result["requires_edition"] = "rust"
         bypass = permission_bypass_warning(self.harness)
         if bypass is not None:
@@ -560,7 +582,7 @@ def validate_raw_harness_arguments(
     if (any(_value_option(item, "-m", "--model") for item in arguments)
             or "model" in config_keys):
         raise AgentDeliveryError(f"{label} must set model with the model field")
-    if (any(key in ("--reasoning-effort", "--effort") for key in option_keys)
+    if (any(key in ("--reasoning-effort", "--effort", "--thinking") for key in option_keys)
             or any(item.startswith("model_reasoning_effort=") for item in arguments)
             or "model_reasoning_effort" in config_keys):
         raise AgentDeliveryError(
@@ -598,7 +620,7 @@ def validate_structured_harness_argument_conflicts(
     ):
         raise AgentDeliveryError(f"{label} must set model with the model field")
     if structured_effort and (
-        any(key in ("--reasoning-effort", "--effort") for key in option_keys)
+        any(key in ("--reasoning-effort", "--effort", "--thinking") for key in option_keys)
         or any(item.startswith("model_reasoning_effort=") for item in arguments)
         or "model_reasoning_effort" in config_keys
     ):
@@ -614,6 +636,14 @@ def validate_structured_harness_argument_conflicts(
         )
     duplicate_resume = (
         harness in ("codex", "muse") and "resume" in arguments
+    ) or (
+        harness == "pi" and any(
+            item.split("=", 1)[0] in (
+                "--session", "--session-id", "--continue", "-c",
+                "--resume", "-r", "--fork", "--no-session",
+            )
+            for item in arguments
+        )
     ) or (
         harness == "claude" and any(
             _value_option(item, "-r", "--resume")
@@ -854,7 +884,7 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     if mode not in _MODES:
         raise AgentDeliveryError(f"profile {name!r} has unsupported mode {mode!r}")
     supported = (
-        harness in ("codex", "claude", "muse", AGENTCLOUD_HARNESS)
+        harness in ("codex", "claude", "muse", "pi", AGENTCLOUD_HARNESS)
         if mode == "interactive"
         else harness in ("codex", "agy", "muse")
     )
@@ -1618,6 +1648,8 @@ def _allowed_unit(harness: str, unit: list[str]) -> bool:
         return harness == "claude" and len(unit) == 2
     if flag == "--reasoning-effort":
         return harness == "muse" and len(unit) == 2
+    if flag == "--thinking":
+        return harness == "pi" and len(unit) == 2
     if flag in ("-c", "--config"):
         return (
             harness == "codex"
@@ -1628,6 +1660,7 @@ def _allowed_unit(harness: str, unit: list[str]) -> bool:
         (flag.startswith("--config=") and harness == "codex" and flag[len("--config="):].startswith("model_reasoning_effort="))
         or (flag.startswith("--effort=") and harness == "claude")
         or (flag.startswith("--reasoning-effort=") and harness == "muse")
+        or (flag.startswith("--thinking=") and harness == "pi")
     )
 
 
@@ -1791,6 +1824,8 @@ def no_mcp_arguments(harness: str, registry: Path) -> list[str]:
         for name in names:
             arguments.extend(("-c", f"mcp_servers.{name}.enabled=false"))
         return arguments
+    if harness == "pi":
+        return ["--no-mcp"]
     if harness == "muse":
         raise AgentDeliveryError(
             'no_mcp_servers has no per-launch form for harness "muse"; remove the key or the MCP servers for this profile'
@@ -1877,4 +1912,6 @@ def reasoning_arguments(harness: str, effort: str | None) -> tuple[str, ...]:
         return ("--effort", effort)
     if harness == "muse":
         return ("--reasoning-effort", effort)
+    if harness == "pi":
+        return ("--thinking", "off" if effort == "none" else effort)
     raise AgentDeliveryError(f"reasoning effort is not supported for harness {harness!r}")

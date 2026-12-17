@@ -32,6 +32,7 @@ pub mod claude;
 pub mod control;
 pub mod events;
 pub mod muse;
+pub mod pi;
 pub mod render;
 pub mod reply;
 pub mod stderr_tail;

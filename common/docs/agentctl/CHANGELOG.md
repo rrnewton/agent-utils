@@ -7,6 +7,23 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-17
+
+### Added
+
+- Pi runs as a pane, headless over RPC, and as an agentcloud driver in
+  the Rust edition (#3126 agentctl-pi-driver, #3128
+  agentctl-pi-headless), with structured model and effort, assigned
+  sessions, exact transcript receipts, turn ends and latest model from
+  its transcript, and steering, interrupt and compaction over RPC.
+  Headless approvals never wait, because Pi asks nothing before tool
+  calls and extension dialogs are cancelled at once, while a pane
+  question can still park a turn and the profile listing says so. A
+  provider error ends the turn as a typed error rather than a success.
+  Python lists and checks Pi profiles and refuses to launch them.
+  Harness switch and replace refuse Pi by name, and the harness
+  support matrix names each row a live run still owes.
+
 ## [0.39.0] - 2026-12-17
 
 ### Added
