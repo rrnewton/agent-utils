@@ -18554,6 +18554,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pace_messages: true,
                         pacing_budget,
                         pacing_state_dir: pacing_state_dir.clone(),
+                        pacing_recipient: Some(name.to_owned()),
                         ..DrainOptions::default()
                     },
                 );
@@ -18623,6 +18624,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pace_messages: true,
                         pacing_budget,
                         pacing_state_dir: pacing_state_dir.clone(),
+                        pacing_recipient: Some(name.to_owned()),
                         ..DrainOptions::default()
                     };
                     // The retry chooses a prompt pacing allows, owner's
@@ -18635,7 +18637,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 &queue,
                                 digest_id.as_deref(),
                                 &retry_options,
-                                Some(name),
                             )
                         })
                         .unwrap_or_default();
@@ -20917,6 +20918,22 @@ its drain would also type, so it was not queued",
         record: &AgentRecord,
         provenance: Option<&RawSlashProvenance>,
     ) -> agent::EnqueueStamps {
+        // Clone the pair out under one lock before building the
+        // stamps. Locking twice inside the struct literal deadlocks:
+        // Rust keeps the first guard alive to the end of the
+        // statement, so every managed enqueue hung on itself.
+        let pacing = if provenance.is_none() {
+            self.pacing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            None
+        };
+        let (pacing_tier, pacing_reason) = match pacing {
+            Some((tier, reason)) => (Some(tier), reason),
+            None => (None, None),
+        };
         agent::EnqueueStamps {
             recipient_agent: Some(record.name.clone()),
             recipient_token: Some(record.token.clone()),
@@ -20924,20 +20941,8 @@ its drain would also type, so it was not queued",
                 .filter(|provenance| provenance.sender_token.is_some())
                 .map(|provenance| provenance.sender.clone()),
             raw_slash: provenance.cloned(),
-            pacing_tier: self
-                .pacing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .filter(|_| provenance.is_none())
-                .map(|(tier, _)| tier.clone()),
-            pacing_reason: self
-                .pacing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .filter(|_| provenance.is_none())
-                .and_then(|(_, reason)| reason.clone()),
+            pacing_tier,
+            pacing_reason,
         }
     }
 
@@ -21700,8 +21705,11 @@ its drain would also type, so it was not queued",
             };
             let queue = self.queue(agent_name)?;
             let result = {
-                let (_lock, probe) = self.delivery_lock(agent_name, probe, None, true)?;
+                let (_lock, mut probe) = self.delivery_lock(agent_name, probe, None, true)?;
                 let record = self.load(agent_name)?;
+                // The record is the registered recipient (#3131); a
+                // caller or a rename alias can't name another lane.
+                probe.pacing_recipient = Some(record.name.clone());
                 record.supported()?;
                 record.input_allowed()?;
                 let queue = self.queue(&record.name)?;
@@ -21884,8 +21892,9 @@ its drain would also type, so it was not queued",
             };
             let queue = self.queue(agent_name)?;
             let result = {
-                let (lock, probe) = self.delivery_lock(agent_name, probe, None, true)?;
+                let (lock, mut probe) = self.delivery_lock(agent_name, probe, None, true)?;
                 let record = self.load(agent_name)?;
+                probe.pacing_recipient = Some(record.name.clone());
                 if record.is_headless() {
                     return self.wake_headless_record(lock, &record);
                 }
@@ -21958,11 +21967,12 @@ its drain would also type, so it was not queued",
     pub(crate) fn drain_with_runtime(
         &self,
         agent_name: &str,
-        options: DrainOptions,
+        mut options: DrainOptions,
         runtime: &dyn agent::AgentRuntime,
     ) -> Result<QueueResult> {
         let lock = self.lock_with_runtime(agent_name, runtime)?;
         let record = self.load(agent_name)?;
+        options.pacing_recipient = Some(record.name.clone());
         if record.is_headless() {
             return self.wake_headless_record(lock, &record);
         }

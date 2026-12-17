@@ -105,8 +105,10 @@ help text promises it:
   timestamps come from one recipient. A real digest needs
   cross-recipient state and receipt-preserving batching.
 - A telemetry reader. Rows are body-free, one per judgement, and
-  carry the message id and queued time a reader needs to join them
-  to receipts, but rotation and the reader itself remain. The aggregate type has no caller.
+  carry the message id, queued time, and registered recipient a
+  reader needs to join them to receipts, but rotation and the reader
+  itself remain. Rows from earlier stack builds may name a harness
+  instead of a lane, and a reader counts those as unjoined. The aggregate type has no caller.
 - Delivery-time accounting. The budget reminds on evaluation, a
   blocked prompt can spend the hour's reminder, and the calendar
   hour beside a rolling count can remind twice minutes apart.

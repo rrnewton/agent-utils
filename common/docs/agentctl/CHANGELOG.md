@@ -7,6 +7,17 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.34.2] - 2026-12-16
+
+### Fixed
+
+- Pacing telemetry and budget reminders name the registered
+  recipient, not the harness kind a pane target carries (#3131
+  message-pacing). A drain that can't name a registered lane still
+  spaces prompts and writes no pacing rows. The enqueue stamps also
+  take the pacing lock once, since locking it twice inside one
+  struct literal hung every managed enqueue on itself.
+
 ## [0.34.1] - 2026-12-16
 
 ### Added

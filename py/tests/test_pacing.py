@@ -34,3 +34,17 @@ def test_console_owner_and_spacing(tmp_path: Path) -> None:
     # A claimed owner tier proves nothing, and a short chat- id is no bridge request.
     spoof: dict[str, object] = {"id": "chat-short", "text": "x", "pacing_tier": "owner"}
     assert not _pacing_due("chat-short", spoof, processed, now)
+
+
+def test_no_registered_recipient_spaces_but_writes_no_rows(tmp_path: Path) -> None:
+    now = 1_000.0
+    processed: list[dict[str, object]] = [{"id": "m1", "text": "x", "confirmed_at": now - 5}]
+    for recipient in (None, "../worker"):
+        update: dict[str, object] = {"id": "m2", "text": "x", "sender_agent": "lane"}
+        assert not _pacing_due("m2", update, processed, now,
+                               state_dir=str(tmp_path), recipient=recipient)
+        console: dict[str, object] = {"id": "c1", "text": "[from human@host-a via agentctl]\nplease"}
+        assert _pacing_due("c1", console, processed, now, budget=0,
+                           state_dir=str(tmp_path), recipient=recipient)
+    assert not (tmp_path / "pacing-telemetry.jsonl").exists()
+    assert not (tmp_path / "pacing-reminders.jsonl").exists()

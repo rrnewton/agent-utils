@@ -1103,11 +1103,11 @@ fn a_pacing_reminder_reaches_its_sender_once_an_hour() {
     // routes to the recipient, which the second reminder pins.
     let directory = landing_directory("pacing-reminders");
     let now = 36_100.0;
-    crate::agent::record_pacing_budget(&directory, "lane", Some("coordinator"), 12, 12, now);
-    crate::agent::record_pacing_budget(&directory, "lane", Some("coordinator"), 13, 12, now + 60.0);
+    crate::agent::record_pacing_budget(&directory, "lane", "coordinator", 12, 12, now);
+    crate::agent::record_pacing_budget(&directory, "lane", "coordinator", 13, 12, now + 60.0);
     // Owner console input has no agent sender to message, so that
     // reminder goes to the lane that can consolidate instead.
-    crate::agent::record_pacing_budget(&directory, "human@host-a", Some("wide-lane"), 4, 4, now);
+    crate::agent::record_pacing_budget(&directory, "human@host-a", "wide-lane", 4, 4, now);
     let options = options();
     let mut state = WatchState::default();
     let mut notifier = RecordingNotifier::default();
@@ -1136,14 +1136,7 @@ fn a_pacing_reminder_reaches_its_sender_once_an_hour() {
     // A sent reminder must not return inside the hour, even though
     // every drain pass rewrites the exhausted budget.
     let sent = notifier.sent.len();
-    crate::agent::record_pacing_budget(
-        &directory,
-        "lane",
-        Some("coordinator"),
-        14,
-        12,
-        now + 120.0,
-    );
+    crate::agent::record_pacing_budget(&directory, "lane", "coordinator", 14, 12, now + 120.0);
     ingest_pacing_reminders(&mut state, &directory, now + 120.0);
     flush_notices(&mut state, &mut notifier, now + 120.0, &options);
     assert_eq!(notifier.sent.len(), sent, "{:?}", notifier.sent);

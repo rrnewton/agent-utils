@@ -121,6 +121,45 @@ fn a_watchers_drain_types_a_queued_prompt_into_a_busy_muse() {
 }
 
 #[test]
+fn a_watchers_pacing_telemetry_names_the_registered_worker_not_its_harness() {
+    // #3131 causal path: the low-level drain only sees a pane target,
+    // whose session_agent is the harness kind. The managed watch pass
+    // knows the registered recipient, and its telemetry must name that
+    // lane or no reader can join a held judgement to a receipt.
+    let fixture = Fixture::new();
+    fixture.use_pane("pacing-recipient-3131");
+    let manager = start_busy_muse(&fixture, false);
+    manager
+        .queue_identified("worker", "held update", None, None, Some("update-1"))
+        .unwrap();
+    let queue = manager.queue("worker").unwrap();
+    agent::atomic_json(
+        &queue.join("processed/done-1.json"),
+        &json!({"id": "done-1", "text": "earlier", "confirmed_at": agent_queue::queue::unix_seconds() - 5.0}),
+    )
+    .unwrap();
+    let state = fixture.root.join("agent-watch");
+    let rows = manager.drain_pending(
+        std::time::Duration::from_secs(600),
+        false,
+        crate::agent::now_millis(),
+        Some(std::sync::Arc::from(state.as_path())),
+    );
+    assert_eq!(rows[0]["remaining"], 1, "{rows:?}");
+    let telemetry: Vec<Value> = fs::read_to_string(state.join("pacing-telemetry.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let held = telemetry
+        .iter()
+        .find(|row| row["message_id"] == "update-1")
+        .expect("held judgment");
+    assert_eq!(held["recipient"], "worker", "{held}");
+    assert_eq!(held["delayed"], true, "{held}");
+}
+
+#[test]
 fn a_busy_muse_that_drops_enters_under_its_placeholder_still_takes_the_prompt() {
     // #1732: Muse drops a submit key that lands while it takes in a paste or
     // redraws mid-turn; the paste shows only as its placeholder. The delivery
