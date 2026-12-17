@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.15.3";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.16.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// Untracked per-host override beside the tracked configuration
@@ -1133,7 +1133,7 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
 /// link reuses that target while revisiting an unresolved one is a
 /// loop, which non-strict resolution leaves spelled as the link and
 /// resolves the remaining components past.
-fn resolve_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn resolve_existing_prefix(path: &Path) -> PathBuf {
     use std::collections::{BTreeMap, VecDeque};
     use std::ffi::OsString;
     use std::path::Component;

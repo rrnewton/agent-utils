@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agentctl"
-version = "0.35.1"
+version = "0.36.0"
 dependencies = [
  "agent-harness",
  "agent-queue",
@@ -1951,7 +1951,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wrkslotsd"
-version = "0.15.3"
+version = "0.16.0"
 dependencies = [
  "chrono",
  "clap",

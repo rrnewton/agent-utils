@@ -47,3 +47,45 @@ The launch also needs the checkout as a first-class place to work. That means a 
 Prior work, so this issue doesn't swallow it: #1569 eden-boxed-lanes-audit owns the support table and its final probe rerun, #1567 eden-backing-in-image owns the in-image backing, #1685 sandbox-checkout-alias owns the wrkslots alias bind and already anticipated this launcher follow-on, #1689 box-eden-read-visibility owns read visibility and the root view, and #1423 eden-daemon-containment still has the daemon outside every slot limit. What's left, and what none of them covers, is agentctl launching the lane.
 
 I checked in-flight work before filing. No unmerged commit touching agentctl's launch code adds Eden or a checkout alias, and the live slot working trees don't either; the recent Eden branches cover salvage, removal, in-image mounts, and health probes. I picked 3195 below 3200 with the portal-types and shortrefs lanes' method: issue and comment files across every ref (1,062 refs, 713 unique trees), 13,801 commit subjects and every branch name checked for claims, every slot working tree with dirty and untracked names included, and a prose grep for the number across those trees. It appeared nowhere, while 3196 through 3199 are already taken in flight.
+
+### First slice (2026-12-16, mu-shortrefs)
+
+The Eden launch plumbing stands in both editions, with one Rust-only
+exception named below, and the issue stays open for the live proof
+and the rest. `shell-command` names the checkout
+and the landing directory and validates the alias before printing,
+under the view's own rules in both editions, masked and
+symlinked-parent paths included; a direct `run` shares the
+one-Eden-checkout guard and refuses Eden under root outright, and a
+slot-type mismatch refuses in both. The Rust loader's Eden backing
+fix rode onto this stack as well, so parity doesn't need scoping to
+the Python slot manager any more. Agentctl records the landing
+directory with the slot path and any `--slot-checkout-alias`, so
+revive and restart replay it, restore derives the slot from the
+recorded path before reviving through that same path, and
+coordinator turnover carries the alias. Root refuses in agentctl,
+and the exception is the coercion that can save such a launch: only
+Rust implements `write_sandbox`, so only Rust runs a non-relay
+harness under userns when the project says root — Muse has a relay,
+so it keeps root — which is why wrkslots keeps root printable.
+Python had treated the key as unknown and launched unboxed; it now
+refuses a profile declaring it at start and on revive. Cgroup works at the mount and confines nothing,
+userns may take an existing empty host directory as the alias while
+the masked backing store keeps Sapling store work out of reach, and
+a `/tmp` alias or a missing mount refuses before a record or a tab
+stands. A record from before the change refuses revive with the way
+out rather than a changed-mapping message.
+
+Hermetic tests are the whole evidence, and Muse runs in them: cgroup
+at a mount outside the project, a userns alias across two revives,
+Python's missing-mount and revive-twice cases, the early refusals,
+and restore's slot derivation beside revive's replay rather than a
+whole restore into
+an Eden slot. A real coerced write-sandbox launch runs agy in Rust,
+since that's the harness the coercion belongs to, beside Python's
+refusal of that key. No live Eden slot or lane
+ran, so mount-sandboxed monorepo work, a build tool through the alias
+(#1685), the backing store (#1567), read visibility (#1689) and the
+daemon outside the caps (#1423) all keep their owners, and the matrix
+claims a partial Muse cell that says exactly that, with Claude Code
+and Codex unproven.

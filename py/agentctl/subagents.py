@@ -2291,6 +2291,9 @@ class AgentRecord:
     slot: str | None = None
     slot_project: str | None = None
     slot_isolation: str | None = None
+    #: The slot directory (#3195); an Eden cwd is its mount outside it.
+    slot_path: str | None = None
+    slot_checkout_alias: str | None = None
     #: Names only; environment values stay in the owner's private profile.
     environment_names: list[str] = field(default_factory=list)
 
@@ -2578,7 +2581,7 @@ class AgentRecord:
         for key in ("name", "token", "harness", "cwd", "lifecycle"):
             if not isinstance(document.get(key), str) or not document[key]:
                 raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
-        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation"):
+        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation", "slot_path", "slot_checkout_alias"):
             if document.get(key) is not None and not isinstance(document[key], str):
                 raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
         created = document.get("created_at")
@@ -2719,6 +2722,10 @@ class AgentRecord:
             raise AgentDeliveryError(f"invalid slot project in {shown}")
         if document.get("slot_isolation") not in (None, "userns", "cgroup", "root"):
             raise AgentDeliveryError(f"invalid slot isolation in {shown}")
+        for key in ("slot_path", "slot_checkout_alias"):
+            held = document.get(key)
+            if held is not None and (not isinstance(held, str) or not Path(held).is_absolute() or "\0" in held):
+                raise AgentDeliveryError(f"invalid {key} in {shown}")
         if document.get("reasoning_effort") not in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
             raise AgentDeliveryError(f"invalid reasoning effort in {shown}")
         names = document.get("environment_names", [])
@@ -6185,6 +6192,7 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+                        slot_path=record.slot_path, slot_checkout_alias=record.slot_checkout_alias,
             workspace_label=workspace_label, native_session=native,
         )
 
@@ -6587,7 +6595,7 @@ class ManagedAgents:
         startup_timeout: float = 30.0, ready_timeout: float = 900.0,
         working_timeout: float = 30.0, max_attempts: int = 3,
         slot: str | None = None, slot_isolation: str | None = None,
-        slot_project: str | None = None,
+        slot_project: str | None = None, slot_checkout_alias: str | None = None,
         profile: str | None = None,
         deliver_while_working: bool = False,
     ) -> dict[str, object]:
@@ -6596,8 +6604,10 @@ class ManagedAgents:
         With ``slot``, the new pane's shell is first replaced by a shell boxed
         to that slot (per-slot resource limits and, unless the isolation is
         ``cgroup``, a confined file-system view), so the harness and everything
-        it runs stay inside the slot's box. ``slot_isolation`` None uses the
-        project's configured isolation.
+        it runs stay inside the slot's box. The lane works where wrkslots
+        says the slot lands -- an Eden slot's mount, or its
+        ``slot_checkout_alias`` in a userns box -- and ``slot_isolation``
+        None uses the project's configured isolation.
 
         Failed launches retain their record and terminal for diagnosis. Stop the
         named agent after inspecting it to archive its artifacts and release its name.
@@ -6690,23 +6700,50 @@ class ManagedAgents:
         relay_executable: str | None = None
         launch_project: str | None = None
         effective_isolation: str | None = None
+        slot_path_recorded: str | None = None
         if slot is not None:
-            # The agent works in the slot: its record and pane cwd are the slot
-            # directory, which is where the boxed shell starts.
+            # The agent works where wrkslots says the slot lands (#3195):
+            # the slot directory, or an Eden slot's mount (its alias in a
+            # userns box). The slot directory rides beside it in the
+            # record, since an Eden cwd sits outside the slot.
             project = slot_project or root
             launch_project = str(Path(project).expanduser().resolve())
-            slot_command, root, effective_isolation = _slot_shell_command(
+            if slot_checkout_alias is not None and _alias_below_tmp(slot_checkout_alias):
+                raise AgentDeliveryError(
+                    "--slot-checkout-alias below /tmp isn't supported for an agent lane (#3195): "
+                    "the box creates that mount point in its own tmpfs, while the pane, revive "
+                    "and restart need the recorded directory on the host. Use an existing empty host directory")
+            slot_command, held_slot, effective_isolation, root, eden_checkout = _slot_shell_command(
                 slot, isolation=slot_isolation, project=project,
                 explicit_project=slot_project is not None, registry=self.registry,
+                checkout_alias=slot_checkout_alias,
             )
+            if eden_checkout is not None and effective_isolation == "root":
+                raise AgentDeliveryError(
+                    f"--slot {slot!r} is an Eden slot, and root isolation can't enter one (#3195): "
+                    "the relay can't reach the checkout through the root view, and Sapling's "
+                    "shared store isn't bound. Use --slot-isolation cgroup for monorepo work, "
+                    "or userns for the confined view")
+            # As the Rust edition's canonicalisation (#3195 review): a
+            # landing directory, slot or Eden mount that isn't there --
+            # a dead FUSE mount included -- refuses here, before a
+            # record or a tab exists. The mount gets its own check,
+            # because an alias can stand empty on the host while the
+            # checkout behind it is gone.
+            root = _existing_slot_directory(root, "the slot's landing directory")
+            slot_path_recorded = _existing_slot_directory(held_slot, "slot directory")
+            if eden_checkout is not None:
+                _existing_slot_directory(
+                    eden_checkout, "the Eden checkout",
+                    "; its mount is missing or dead, so restore the mount and retry")
             # The recorded project must be the root holding the slot, never
             # the slot directory itself (#1140): revive forces the recorded
             # root, so a self-referential record reads the slot's own config
             # copy and double-nests. An explicit --slot-project is recorded
             # as given; a defaulted one records the discovered root.
-            resolved_slot = str(Path(root).expanduser().resolve())
+            resolved_slot = slot_path_recorded
             if slot_project is None:
-                launch_project = discovered_slot_project(root) or launch_project
+                launch_project = discovered_slot_project(resolved_slot) or launch_project
             if launch_project == resolved_slot:
                 raise AgentDeliveryError(
                     f"--slot-project must name the project root holding slot {slot!r}, not "
@@ -6725,7 +6762,7 @@ class ManagedAgents:
                     executable = self.client._harness_executable(harness)
                 except HerdrRunError as exc:
                     raise AgentDeliveryError(str(exc)) from exc
-                relay_command, _path, _isolation = _slot_shell_command(
+                relay_command, _path, _isolation, _cwd, _eden = _slot_shell_command(
                     slot, isolation=slot_isolation, project=project,
                     explicit_project=slot_project is not None,
                     command=(executable, *arguments), registry=self.registry,
@@ -6761,7 +6798,8 @@ class ManagedAgents:
                                          native_session=None if conversation is None else _native_session(harness, conversation, "asserted"),
                                          profile=profile, reasoning_effort=reasoning_effort,
                                          slot=slot, slot_project=launch_project,
-                                         slot_isolation=effective_isolation,
+                                         slot_isolation=effective_isolation, slot_path=slot_path_recorded,
+                                         slot_checkout_alias=slot_checkout_alias,
                                          environment_names=sorted({entry.partition("=")[0] for entry in environment}),
                                          adapter="herdr-relay" if relay_command is not None
                                          else "herdr-pane" if harness == "muse" else "herdr")
@@ -6778,6 +6816,7 @@ class ManagedAgents:
                         executable=relay_executable, argv=arguments, cwd=root, profile=profile,
                         environment_names=record.environment_names, slot=slot,
                         slot_project=launch_project, slot_isolation=effective_isolation,
+                        slot_path=slot_path_recorded, slot_checkout_alias=slot_checkout_alias,
                         workspace_label=project_workspace,
                         native_session=None if conversation is None else (conversation, "asserted"),
                     ))
@@ -10906,7 +10945,7 @@ class ManagedAgents:
         slot = record.slot
         if not slot:
             return None
-        project = record.slot_project or discovered_slot_project(record.cwd)
+        project = record.slot_project or discovered_slot_project(record.slot_path or record.cwd)
         executable = wrkslots_executable(self.registry)
         if not executable or not project:
             raise AgentDeliveryError(
@@ -11029,7 +11068,7 @@ class ManagedAgents:
             assert record.slot
             kept: dict[str, object] = {
                 "slot": record.slot,
-                "project": record.slot_project or discovered_slot_project(record.cwd),
+                "project": record.slot_project or discovered_slot_project(record.slot_path or record.cwd),
                 "kept": True,
                 "awaiting": "coordinator",
             }
@@ -11912,6 +11951,7 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+                        slot_path=record.slot_path, slot_checkout_alias=record.slot_checkout_alias,
             workspace_label=label, native_session=(value, "argv"),
         )
         previous = {"terminal_id": record.terminal_id, "harness_pid": old.pid}
@@ -12082,6 +12122,7 @@ class ManagedAgents:
                     executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
                     environment_names=record.environment_names, slot=record.slot,
                     slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+                        slot_path=record.slot_path, slot_checkout_alias=record.slot_checkout_alias,
                     workspace_label=label, native_session=(session, source),
                 ))
                 # Binding first, as a session follow does: an interruption leaves the record
@@ -14260,7 +14301,7 @@ _LAUNCH_ENV_RELAY_REFUSAL = (
     "use userns or cgroup isolation, or remove launch_env"
 )
 RELAY_HARNESSES = ("claude", "codex", "muse")
-#: Both relayed harnesses show this hint only while a turn is running.
+#: The relayed harnesses show this hint only while a turn is running.
 RELAY_WORKING_MARKER = "esc to interrupt"
 
 
@@ -14404,13 +14445,60 @@ def _bind_launched_slot_owner(
     )
 
 
+def _resolved_spelling(path: str) -> Path:
+    """``path`` with its existing components resolved, for comparing spellings.
+
+    ``//tmp/x``, a trailing slash and a symlinked parent all land on the
+    directory they'd actually name, which a lexical comparison misses
+    (#3195 review). A missing tail stays, since judging a /tmp alias
+    must not need the alias to exist.
+    """
+    try:
+        return Path(path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.normpath("/" + path.lstrip("/")))
+
+
+def _alias_below_tmp(alias: str) -> bool:
+    """Whether a checkout alias names a directory below /tmp, however spelt.
+
+    The Rust edition's lexical ``starts_with`` caught ``//tmp/x`` while
+    Python's ``is_relative_to`` didn't (#3195 review), and neither saw
+    a symlinked parent pointing in. Relative spellings stay wrkslots'
+    refusal, since only it knows what they'd be relative to.
+    """
+    if not Path(alias).is_absolute():
+        return False
+    return _resolved_spelling(alias).is_relative_to(Path("/tmp").resolve())
+
+
+def _existing_slot_directory(path: str, label: str, detail: str = "") -> str:
+    """Canonicalise a directory wrkslots named, refusing one that isn't there.
+
+    This is the Rust edition's ``fs::canonicalize`` (#3195 review), plus
+    the directory check its message promises: ``Path.resolve()`` alone
+    happily resolves a missing or dead Eden mount, and the failure then
+    lands in the pane after the record and tab exist.
+    """
+    try:
+        resolved = Path(path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise AgentDeliveryError(f"{label} is not a directory: {path}{detail}") from exc
+    if not resolved.is_dir():
+        raise AgentDeliveryError(f"{label} is not a directory: {path}{detail}")
+    return str(resolved)
+
+
 def _slot_shell_command(
     slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
     command: Sequence[str] = (), registry: str | Path | None = None,
-) -> tuple[str, str, str]:
+    checkout_alias: str | None = None,
+) -> tuple[str, str, str, str, str | None]:
     """Ask the slot manager for the exec-only line that boxes a pane shell (or ``command``).
 
-    Returns the line, the slot directory, and the effective isolation.
+    Returns the line, the slot directory, the effective isolation, the
+    landing directory the pane works in, and an Eden checkout's mount
+    (``None`` for any other slot, #3195).
     """
     if isolation is not None and isolation not in SLOT_ISOLATIONS:
         raise AgentDeliveryError("--slot-isolation must be userns, cgroup, or root")
@@ -14421,6 +14509,8 @@ def _slot_shell_command(
             "in the project's .agentctl/profiles.json, or wrkslots on PATH"
         )
     argv = [executable, "shell-command", slot, "--format", "json"]
+    if checkout_alias is not None:
+        argv[3:3] = ["--checkout-alias", checkout_alias]
     if isolation is not None:
         argv[3:3] = ["--isolation", isolation]
     if explicit_project:
@@ -14447,7 +14537,45 @@ def _slot_shell_command(
         raise AgentDeliveryError(
             f"wrkslots shell-command {slot!r} returned invalid JSON: unknown isolation {effective!r}"
         )
-    return line, slot_path, str(effective)
+    cwd = document.get("cwd")
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        raise AgentDeliveryError(
+            f"wrkslots shell-command {slot!r} named no landing directory; that slot manager "
+            "predates #3195, and an Eden lane would start in its slot directory instead of "
+            "its checkout. Update wrkslots and retry")
+    checkout = document.get("checkout")
+    eden_checkout: str | None = None
+    if isinstance(checkout, dict) and checkout.get("kind") == "eden":
+        held = checkout.get("path")
+        if not isinstance(held, str) or not Path(held).is_absolute():
+            raise AgentDeliveryError(
+                f"wrkslots shell-command {slot!r} returned invalid JSON: an Eden checkout names no absolute path")
+        eden_checkout = held
+    if checkout_alias is not None and eden_checkout is None:
+        raise AgentDeliveryError(
+            f"wrkslots shell-command {slot!r} returned invalid JSON: an alias was asked for and no Eden checkout came back")
+    if eden_checkout is not None:
+        # The slot manager's trusted here, but a lane records what it was
+        # asked for (#3195 agentctl-eden-slot-launch review), so a reply
+        # landing anywhere but the alias -- or the mount, with no alias
+        # -- is a slot manager bug worth naming now rather than a wrong
+        # cwd recorded quietly. Spellings compare resolved, since the
+        # reply may normalise what the caller wrote.
+        expected = checkout_alias if checkout_alias is not None else eden_checkout
+        if _resolved_spelling(cwd) != _resolved_spelling(expected):
+            raise AgentDeliveryError(
+                f"wrkslots shell-command {slot!r} returned invalid JSON: it lands the lane in "
+                f"{cwd}, not {'the checkout alias' if checkout_alias is not None else 'the Eden checkout'} {expected}")
+        replied_alias = document.get("checkout_alias")
+        alias_matches = (
+            replied_alias is None and checkout_alias is None
+            or isinstance(replied_alias, str) and checkout_alias is not None
+            and _resolved_spelling(replied_alias) == _resolved_spelling(checkout_alias))
+        if "checkout_alias" in document and not alias_matches:
+            raise AgentDeliveryError(
+                f"wrkslots shell-command {slot!r} returned invalid JSON: its checkout alias "
+                f"{replied_alias!r} isn't the one that was asked for ({checkout_alias!r})")
+    return line, slot_path, str(effective), cwd, eden_checkout
 
 
 # The stamps typing evidence reads, beside ``typing_began`` itself: the

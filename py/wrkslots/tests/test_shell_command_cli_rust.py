@@ -122,6 +122,8 @@ def test_shell_command_box_matches_python(tmp_path: Path) -> None:
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
     assert rust_document == python_document
     assert python_document["box"] == "lead"
+    # The box shape carries no cwd, as both editions' help now says.
+    assert "cwd" not in python_document
     assert python_document["slot_path"] == str(root)
     assert f" box --name lead --cwd {root} --writable worktrees -- /bin/echo x" in str(python_document["command"])
 
@@ -137,7 +139,7 @@ def test_shell_command_missing_repository_refuses_in_both(tmp_path: Path) -> Non
     assert core in rust_result.stderr, rust_result.stderr
 
 
-def _eden_beside(root: Path, tmp_path: Path) -> None:
+def _eden_beside(root: Path, tmp_path: Path) -> tuple[Path, Path]:
     """Add an Eden slot with a host backing, as create records one (#3195).
 
     The backing sits outside the project and is no direct sibling of
@@ -176,6 +178,7 @@ def _eden_beside(root: Path, tmp_path: Path) -> None:
     ]
     slots.append(record)
     active_path.write_text(json.dumps(active))
+    return mount, backing
 
 
 def test_shell_command_eden_backing_does_not_poison_a_git_slot(tmp_path: Path) -> None:
@@ -194,6 +197,107 @@ def test_shell_command_eden_backing_does_not_poison_a_git_slot(tmp_path: Path) -
             continue
         assert rust_result.returncode == 0, (slot, rust_result.stderr)
         assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
+
+
+def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
+    # #3195 agentctl-eden-slot-launch: the alias payload and the
+    # run --cwd line, compared whole. The refusal cases live in their
+    # own test below because they run before the D-Bus probe in both
+    # editions; only a printed line needs the user manager, so only
+    # this half can skip, and it says so rather than returning quietly.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    mount, _backing = _eden_beside(root, tmp_path)
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+    args = ("eden-a", "--format", "json", "--checkout-alias", str(alias), "--", "/bin/echo", "x")
+    python_result, rust_result = _both(root, *args)
+    if python_result.returncode != 0:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    assert {key: document[key] for key in document if key != "command"} == {
+        "slot_path": str(root / "worktrees" / "eden-a"),
+        "isolation": "userns",
+        "cwd": str(alias),
+        "checkout": {"kind": "eden", "path": str(mount)},
+        "checkout_alias": str(alias),
+    }
+    assert (
+        f" run eden-a --slot-type agent --cwd {alias} --checkout-alias {alias} -- /bin/echo x"
+        in str(document["command"])
+    )
+    # A spelling Python's Path collapses is the same alias in both
+    # editions, a leading // included. Rust's copied validator used to
+    # refuse these, and would have taken others the pane then refused.
+    spelling = f"/{alias}/"
+    python_result, rust_result = _both(
+        root, "eden-a", "--format", "json", "--checkout-alias", spelling, "--", "/bin/echo", "x"
+    )
+    assert rust_result.returncode == 0, rust_result.stderr
+    assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
+    assert json.loads(python_result.stdout)["cwd"] == str(alias)
+    # Cgroup lands in the mount itself, with no alias to record.
+    python_result, rust_result = _both(root, "eden-a", "--isolation", "cgroup", "--format", "json")
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    assert document["cwd"] == str(mount) and document["checkout_alias"] is None
+
+
+def test_shell_command_eden_alias_refusals_match_python(tmp_path: Path) -> None:
+    # The guard runs before the D-Bus probe, so these execute on every
+    # host. The core text must agree exactly, not merely both refuse:
+    # agentctl shows the operator whichever edition it asked.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    mount, backing = _eden_beside(root, tmp_path)
+    slot = root / "worktrees" / "eden-a"
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+    (backing / "alias").mkdir()
+    (slot / "alias").mkdir()
+    (mount / "alias").mkdir()
+    (tmp_path / "link-slot").symlink_to(slot, target_is_directory=True)
+    nonempty = tmp_path / "nonempty"
+    nonempty.mkdir()
+    (nonempty / "file").write_text("x\n")
+    (tmp_path / "link-alias").symlink_to(alias, target_is_directory=True)
+    for args in (
+        # Masks win over the alias: the view covers the backing store
+        # after binding it, so the lane's chdir would fail in the pane.
+        ("eden-a", "--format", "json", "--checkout-alias", str(backing / "alias")),
+        ("eden-a", "--format", "json", "--checkout-alias", f"/{backing / 'alias'}"),
+        ("eden-a", "--format", "json", "--checkout-alias", str(tmp_path / "link-slot" / "alias")),
+        ("eden-a", "--format", "json", "--checkout-alias", str(mount / "alias")),
+        ("eden-a", "--format", "json", "--checkout-alias", str(nonempty)),
+        ("eden-a", "--format", "json", "--checkout-alias", str(tmp_path / "link-alias")),
+        ("eden-a", "--isolation", "cgroup", "--format", "json", "--checkout-alias", str(alias)),
+        ("eden-a", "--slot-type", "validate", "--format", "json"),
+    ):
+        python_result = _python(root, *args)
+        rust_result = _rust(root, *args)
+        assert python_result.returncode != 0, (args, python_result.stdout)
+        assert rust_result.returncode != 0, (args, rust_result.stdout)
+        core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
+        assert core in rust_result.stderr, (args, core, rust_result.stderr)
+    # A symlinked mount component refuses at preflight in both. Rust
+    # used the reference form of the stored path, which never looks at
+    # the filesystem, so it printed a line the pane then refused.
+    import shutil
+
+    shutil.rmtree(mount)
+    (tmp_path / "real-mount").mkdir()
+    mount.symlink_to(tmp_path / "real-mount", target_is_directory=True)
+    python_result = _python(root, "eden-a", "--format", "json")
+    rust_result = _rust(root, "eden-a", "--format", "json")
+    assert python_result.returncode != 0 and rust_result.returncode != 0
+    assert "crosses a symlink" in python_result.stderr, python_result.stderr
+    assert "crosses a symlink" in rust_result.stderr, rust_result.stderr
 
 
 def test_shell_command_refusals_match_python(tmp_path: Path) -> None:

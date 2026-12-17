@@ -1180,42 +1180,186 @@ def prepare_state(view: SlotView, settings: SandboxSettings, home: Path) -> None
 EDEN_SHARED_CONFIG_DIRS = ("local/.eden", ".eden")
 
 
-def _checkout_alias_bind(view: SlotView, settings: SandboxSettings) -> tuple[Path, Path] | None:
+def _lexical_path(path: Path | str) -> Path:
+    """One spelling for a path: ``Path``'s, with a leading ``//`` collapsed too.
+
+    ``Path`` keeps the POSIX double slash, so ``//tmp/x`` and ``//`` plus a
+    slot or masked path would slip past every lexical containment test
+    while the kernel treats both spellings as the same directory.
+    """
+
+    text = str(Path(path))
+    return Path("/" + text.lstrip("/")) if text.startswith("//") else Path(text)
+
+
+def checkout_alias_bind(
+    slot_path: Path,
+    eden_checkout: Path | None,
+    target: Path | None,
+    isolation: str,
+    masks: Sequence[str],
+) -> tuple[Path, Path] | None:
     """Validate ``view.checkout_alias``; return its (checkout, target) bind.
 
     The alias target is a caller-chosen absolute path. It must already be an
     empty directory on the host -- a one-time host-side creation that only
     the host owner can make at a root-owned location -- except below the
     box's fresh ``/tmp``, where the view creates the mount point in its own
-    tmpfs. A missing host mount point is refused naming the command that
-    creates it; the box never creates a directory on the host root.
+    tmpfs at any depth. A missing host mount point is refused naming the
+    command that creates it; the box never creates a directory on the host
+    root.
+
+    ``masks`` is the mask list the view itself will apply
+    (:func:`spec_masks`, never a hand-copied list of prefixes), because
+    :func:`build_view` masks last: an alias at, below or above a masked
+    path -- the backing store, ``slot-state``, a hidden home directory --
+    would pass a narrower check and then lose its bind, and the lane's
+    chdir to its own cwd would fail inside the pane. Containment is judged
+    in two spellings, since the view mounts lexical paths while the kernel
+    follows links on the way: the target as spelled, and the target with
+    its parents resolved (a symlinked parent into the slot, the checkout,
+    a mask or the host ``/tmp`` is the case a final-component symlink
+    check cannot see). Both spellings have to clear the checkout, the slot
+    and every mask, with the roots resolved the same way, so a backing
+    store reached through a link doesn't hide either. A benign symlinked
+    parent, such as ``/data`` for ``/mnt/data``, stays allowed.
     """
 
-    target = view.checkout_alias
     if target is None:
         return None
-    if view.eden_checkout is None:
+    if eden_checkout is None:
         raise SandboxError("--checkout-alias binds an Eden checkout; this slot has none")
-    if settings.isolation == "cgroup":
+    if isolation == "cgroup":
         raise SandboxError("--checkout-alias needs a file-system view; isolation cgroup has none")
+    target = _lexical_path(target)
     if not target.is_absolute() or os.path.normpath(target) != str(target) or str(target) == "/":
         raise SandboxError(f"--checkout-alias must be an absolute path below /, not {target}")
-    checkout = view.eden_checkout
-    if target == checkout or checkout in target.parents or target in checkout.parents:
-        raise SandboxError(f"--checkout-alias {target} must not overlap the Eden checkout {checkout}")
-    if target == view.slot_path or view.slot_path in target.parents:
-        raise SandboxError(f"--checkout-alias {target} must not overlap the slot {view.slot_path}")
+    checkout = eden_checkout
+    # Parents resolved, the final component left alone: the alias itself
+    # gets its own symlink refusal below, and resolving it here would
+    # judge the link's destination instead of the mount point.
+    resolved = target.parent.resolve() / target.name
+    detail = f" (its parents resolve to {resolved})" if resolved != target else ""
+
+    def overlaps(root: Path | str) -> bool:
+        lexical = _lexical_path(root)
+        real = Path(root).resolve()
+        return any(
+            path == other or other in path.parents or path in other.parents
+            for path, other in ((target, lexical), (resolved, real))
+        )
+
+    if overlaps(checkout):
+        raise SandboxError(
+            f"--checkout-alias {target}{detail} must not overlap the Eden checkout {checkout}"
+        )
+    if overlaps(slot_path):
+        raise SandboxError(f"--checkout-alias {target}{detail} must not overlap the slot {slot_path}")
+    for mask in masks:
+        if overlaps(mask):
+            raise SandboxError(
+                f"--checkout-alias {target}{detail} must not overlap the masked path {mask}, "
+                "which the view masks after binding the alias"
+            )
+    tmp = Path("/tmp")
+    # Resolved too: where /tmp is itself a link, a parent that lands under
+    # its destination names a covered host directory just the same.
+    if tmp not in target.parents and any(
+        resolved == root or root in resolved.parents for root in (tmp, tmp.resolve())
+    ):
+        # Spelled below /tmp, the alias is the view's own fresh-tmpfs
+        # mount point. Reached from outside, it names a host directory
+        # the fresh tmpfs covers before anything is bound.
+        raise SandboxError(
+            f"--checkout-alias {target} resolves into /tmp ({resolved}), which the box "
+            "replaces with a fresh tmpfs; spell an alias below /tmp itself, or choose a "
+            "host directory outside /tmp"
+        )
     if target.exists() or target.is_symlink():
         if target.is_symlink() or not target.is_dir():
             raise SandboxError(f"--checkout-alias {target} is not a real directory; remove it and retry")
-        if any(target.iterdir()):
+        try:
+            nonempty = any(target.iterdir())
+        except OSError as exc:
+            raise SandboxError(f"--checkout-alias {target}: {exc}") from exc
+        if nonempty:
             raise SandboxError(f"--checkout-alias {target} is not empty; the alias bind needs an empty mount point")
-    elif target.parent != Path("/tmp"):
+    elif tmp not in target.parents:
         raise SandboxError(
             f"--checkout-alias {target} does not exist: create the mount point once on the host "
             f"with `sudo mkdir {target}` (an empty root-owned directory), then retry"
         )
     return checkout, target
+
+
+def spec_masks(
+    view: SlotView,
+    settings: SandboxSettings,
+    aliases: Sequence[Path],
+    git_config_policy: str = "inherit",
+) -> tuple[list[str], dict[str, object]]:
+    """The masks the view applies, in order, plus any policy members of the spec.
+
+    The one place the mask set is built: :func:`build_spec` puts this list
+    in the spec, and an alias preflight judges the alias against the same
+    list, so the check and the view can't drift apart. ``aliases`` is
+    $HOME followed by the other mount paths that expose it
+    (:func:`path_aliases`).
+    """
+
+    masks = [str(base / relative) for base in aliases for relative in settings.home_hidden]
+    # Other slots' and boxes' private HOME layers (which hold private copies of
+    # credential files), and in a slot's box the image directory too. This box's
+    # own layer is bound over $HOME beforehand. A coordinator box keeps
+    # slot-images visible: it creates and removes image slots.
+    private_state = ("slot-state", "box-state") if view.coordinator else ("slot-images", "slot-state", "box-state")
+    masks += [str(view.control_directory / name) for name in private_state]
+    if view.eden_checkout is not None:
+        # A boxed Eden lane sees only its own checkout and state: the shared
+        # host daemon config directories name every other host checkout, and
+        # the host backing store's Sapling store is readable through the
+        # read-only $HOME bind, so all of them are masked. This slot's own
+        # per-slot state stays visible below its slot bind.
+        for relative in EDEN_SHARED_CONFIG_DIRS:
+            masks += [str(base / relative) for base in aliases]
+        masks += [str(path) for path in view.eden_hidden]
+        if view.eden_backing is not None:
+            masks.append(str(view.eden_backing))
+    policy: dict[str, object] = {}
+    if git_config_policy == "isolated":
+        git_masks = git_config_mask_paths(aliases)
+        masks += [path for path in git_masks if path not in masks]
+        policy = {"git_config_policy": "isolated", "git_config_masks": git_masks}
+    elif git_config_policy != "inherit":
+        raise SandboxError(
+            f"--git-config-policy must be one of {', '.join(GIT_CONFIG_POLICIES)}, not {git_config_policy!r}"
+        )
+    return masks, policy
+
+
+def _check_home(home: Path) -> None:
+    if home == Path("/") or not home.is_absolute():
+        raise SandboxError(f"refusing to box a command with HOME={home}")
+
+
+def preflight_checkout_alias(
+    view: SlotView, settings: SandboxSettings, home: Path, git_config_policy: str = "inherit"
+) -> tuple[Path, Path] | None:
+    """Refuse a bad alias before state is prepared or a command is printed.
+
+    :func:`build_spec` judges the alias again against the list it puts in
+    the spec; this is the same check moved early enough that a direct
+    ``run`` refuses in every isolation (cgroup builds no spec at all) and
+    ``shell-command`` refuses before a record or a pane stands.
+    """
+
+    if view.checkout_alias is None:
+        return None
+    _check_home(home)
+    masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy)
+    return checkout_alias_bind(
+        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
+    )
 
 
 def build_spec(
@@ -1239,10 +1383,12 @@ def build_spec(
     (:func:`_mask_git_config`); the default ``inherit`` leaves the spec as it was.
     """
 
-    if home == Path("/") or not home.is_absolute():
-        raise SandboxError(f"refusing to box a command with HOME={home}")
+    _check_home(home)
     user = os.environ.get("USER") or home.name
     aliases = path_aliases(home)
+    # Before the binds, because the alias is judged against this very list:
+    # build_view masks last, so it decides what an alias may name.
+    masks, policy = spec_masks(view, settings, aliases, git_config_policy)
     binds: list[list[str]] = []
 
     def add(source: Path, target: Path) -> None:
@@ -1268,7 +1414,9 @@ def build_spec(
             add(view.eden_checkout, view.eden_checkout)
         for directory in (*view.git_directories, *view.writable):
             add(directory, directory)
-    alias = _checkout_alias_bind(view, settings)
+    alias = checkout_alias_bind(
+        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
+    )
     if alias is not None:
         if not slot_writable:
             raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
@@ -1301,33 +1449,6 @@ def build_spec(
         # then plant files in) the root launcher's spec directory itself.
         ensure_spec_directory(runtime)
         read_only.append(str(runtime))
-    masks = [str(base / relative) for base in aliases for relative in settings.home_hidden]
-    # Other slots' and boxes' private HOME layers (which hold private copies of
-    # credential files), and in a slot's box the image directory too. This box's
-    # own layer is bound over $HOME beforehand. A coordinator box keeps
-    # slot-images visible: it creates and removes image slots.
-    private_state = ("slot-state", "box-state") if view.coordinator else ("slot-images", "slot-state", "box-state")
-    masks += [str(view.control_directory / name) for name in private_state]
-    if view.eden_checkout is not None:
-        # A boxed Eden lane sees only its own checkout and state: the shared
-        # host daemon config directories name every other host checkout, and
-        # the host backing store's Sapling store is readable through the
-        # read-only $HOME bind, so all of them are masked. This slot's own
-        # per-slot state stays visible below its slot bind.
-        for relative in EDEN_SHARED_CONFIG_DIRS:
-            masks += [str(base / relative) for base in aliases]
-        masks += [str(path) for path in view.eden_hidden]
-        if view.eden_backing is not None:
-            masks.append(str(view.eden_backing))
-    policy: dict[str, object] = {}
-    if git_config_policy == "isolated":
-        git_masks = git_config_mask_paths(aliases)
-        masks += [path for path in git_masks if path not in masks]
-        policy = {"git_config_policy": "isolated", "git_config_masks": git_masks}
-    elif git_config_policy != "inherit":
-        raise SandboxError(
-            f"--git-config-policy must be one of {', '.join(GIT_CONFIG_POLICIES)}, not {git_config_policy!r}"
-        )
     return {
         "home": str(home),
         "home_aliases": [str(alias) for alias in aliases[1:]],
@@ -4080,9 +4201,13 @@ def run(
         raise SandboxError(f"isolation must be one of {', '.join(ISOLATIONS)}")
     if not command:
         raise SandboxError("no command to run")
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    # Before the host probes, the state, the slices and the spec: cgroup
+    # builds no spec, so build_spec alone would let a cgroup run ignore
+    # an alias altogether.
+    preflight_checkout_alias(view, settings, home)
     if shutil.which("systemd-run") is None:
         raise SandboxError("systemd-run is not available; the sandbox needs a systemd user manager")
-    home = Path(os.environ.get("HOME", str(Path.home())))
     kind = "box" if view.coordinator else "run"
     unit_name = unit or f"wrkslots-{kind}-{systemd_escape(view.slot)}-{os.getpid()}.scope"
     slot_slice = slice_name(view.slot_type, view.slot)
@@ -4356,6 +4481,8 @@ def enter_in_place(
         )
     verify_in_scope(view, unit, expected, deadline_ns=deadline_ns, cgroup_file=cgroup_file)
     home = Path(os.environ.get("HOME", str(Path.home())))
+    # As in run: a masked alias refuses before the private state is prepared.
+    preflight_checkout_alias(view, settings, home, git_config_policy)
     workdir = cwd or view.slot_path
     planned = planned_private_sources(view, settings)
     if expected_writable is not None:

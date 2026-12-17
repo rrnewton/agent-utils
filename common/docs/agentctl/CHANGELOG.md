@@ -7,6 +7,47 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-16
+
+### Added
+
+- An Eden slot lane works in its checkout (#3195
+  agentctl-eden-slot-launch, first slice). Wrkslots names the mount
+  and the landing directory, and agentctl records that directory
+  with the slot path and any `--slot-checkout-alias`, because revive
+  and restore used to assume the cwd sat under the slot; restore
+  derives the slot from that path, and coordinator turnover carries
+  the alias to the replacement. Cgroup is the monorepo candidate and
+  gives limits with no file-system confinement at all. Userns keeps
+  the view and may bind an existing empty host directory as the
+  alias, while the masked backing store means Sapling commands that
+  read the store still don't work there. Root refuses an Eden slot in
+  agentctl before a record or pane stands. The coercion that can save
+  such a launch belongs to the Rust edition alone, since only it
+  implements `write_sandbox`: a harness with no root relay runs under
+  userns when the project says root — Muse has a relay, so it keeps
+  root and meets the refusal — and wrkslots keeps root printable for
+  exactly that. Python used to warn once about the key and then launch
+  unboxed, so it now refuses a profile declaring `write_sandbox` by
+  name at start and on revive, as it already did for `masked_paths`.
+  A `/tmp` alias, a missing or dead mount, a reply landing somewhere
+  other than what was asked for, and a slot manager that names no
+  landing directory all refuse just as early, rather than starting a
+  lane in its slot. Both editions carry the Eden launch itself, the
+  coercion excepted and the Rust slot manager's loader included, and
+  older records and launch specs still read; an older Eden record
+  refuses revive with the way out instead of a changed-mapping
+  message, root included.
+
+  Hermetic tests are the whole evidence, and Muse runs in them:
+  cgroup at a mount outside the project, a userns alias replayed
+  across two revives, and the early refusals, beside a real coerced
+  write-sandbox launch of a non-relay harness in Rust and Python's
+  refusal of that key. No live Eden lane has
+  run through this route, mount-sandboxed monorepo work isn't
+  supported in any mode, and the daemon stays outside the slot's caps
+  (#1423). The matrix therefore gains a partial Muse cell that says
+  exactly that, and it leaves Claude Code and Codex unproven.
 ## [0.35.1] - 2026-12-16
 
 ### Fixed

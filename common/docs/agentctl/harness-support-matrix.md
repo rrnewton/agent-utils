@@ -94,6 +94,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | n/a |
+| Eden slot launch (`--slot`, #3195) | none (unproven) | none (unproven) | partial (hermetic Muse only; no live lane) | none | n/a |
 | Stop keeping the slot (`--keep-slot`, #3000) | supported | supported | supported | supported | none (refuses by name) |
 | Send from a slot box (host relay, #2935) | supported | supported | supported | supported | supported |
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
@@ -1825,6 +1826,52 @@ harness without that step — the box is the sandbox.
   failing boxed command takes its exec'd pane with it; the relay
   launch now names that instead of a bare pane refusal.
 - **Unknown TUI**: none — no boxed form is declared.
+
+### Eden slot launch (`--slot`, #3195)
+
+Launching into a wrkslots Eden slot, whose mount lives outside the slot
+(#3195 agentctl-eden-slot-launch; the reply check and the launch in
+`rs/agentctl/src/subagents.rs`, replay in
+`rs/agentctl/src/subagents/revive.rs`, restore's slot derivation in
+`rs/agentctl/src/restore.rs`). Wrkslots names the checkout and the landing
+directory in both editions — the Rust loader dispatches on `vcs`, so an Eden
+backing isn't judged by the Git sibling rule — and agentctl records that
+directory with the slot path and any alias. Revive and restart replay exactly
+that launch and refuse a moved mount. Restore derives the slot directory
+from the recorded slot path, and its relaunch is revive's, but no hermetic
+case yet runs a whole restore into an Eden slot: the two halves are proved
+apart. The Python edition carries the same explicit-`--slot` launch,
+missing-mount preflight and revive included; it doesn't implement
+`write_sandbox`, though, so the coercion below is Rust-only and Python
+refuses a profile declaring that key at start and on revive.
+
+- **Muse**: partial, because hermetic tests against a fake slot manager and
+  a fake Herdr are the whole evidence; no live Eden lane has run through this
+  route. Muse itself is the harness in those tests, since its userns form
+  runs its runtime directly with its own sandbox off and another harness's
+  fake would say little about it. They cover cgroup at a mount outside the
+  project, a userns checkout alias replayed across two revives, and root and
+  a missing mount refusing before a record or a tab stands, with the tab, the
+  boxed shell and the record all checked for where they landed. Cgroup gives
+  limits and no file-system confinement at all, which is why Sapling can take
+  its store lock and why a lane can read the rest of the host. Userns keeps
+  the view and may take an existing empty host directory as the alias, while
+  the backing store stays masked, so Sapling commands that read the store
+  still don't work there (#1567). Root refuses in agentctl; in Rust that
+  refusal comes after the one coercion that can save a launch, and Muse
+  isn't the harness that coercion belongs to, since it has a root relay
+  and keeps root. The coerced case the Rust tests run for real is agy,
+  which has no column here.
+- **Claude Code and Codex**: none, because nobody has run either through it,
+  in a test or live. The code doesn't treat them differently under cgroup,
+  and that isn't proof.
+- **Unknown TUI and headless**: none and n/a; neither takes a slot.
+
+Mount-sandboxed monorepo work isn't supported in any mode, a build tool or
+watcher through the alias isn't proven (#1685) — the alias's ancestors
+don't get the ownership cover the checkout and its backing get, so Sapling's
+walk from a root-owned alias parent belongs to the live probe — and the Eden
+daemon runs outside the slot's caps (#1423).
 
 ### Masked paths (`masked_paths`, #2163)
 

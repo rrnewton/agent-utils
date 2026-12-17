@@ -4338,7 +4338,7 @@ fn revive_checks_recorded_slot_path_and_isolation_in_read_only_preflight() {
         } else {
             fixture.root.clone()
         };
-        let output = json!({"command":"exec owner-policy", "slot_path":output_path, "isolation":if field == "path" { "userns" } else { "cgroup" }}).to_string();
+        let output = json!({"command":"exec owner-policy", "slot_path":output_path, "cwd":output_path, "isolation":if field == "path" { "userns" } else { "cgroup" }}).to_string();
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' '{}'\n",
             output.replace('\'', "'\\''")
@@ -4354,7 +4354,7 @@ fn revive_checks_recorded_slot_path_and_isolation_in_read_only_preflight() {
             plan["reason"]
                 .as_str()
                 .unwrap()
-                .contains("recorded slot directory or isolation changed"),
+                .contains("landing directory"),
             "{plan}"
         );
         assert_eq!(files(&fixture.root.join("registry")), before);
@@ -4405,8 +4405,8 @@ fn revive_heals_a_slot_project_recorded_as_the_slot_itself() {
     let bin = fixture.root.join("wrkslots-test");
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncase \"$*\" in *--project-root*) \
-         printf '%s\\n' '{{\"command\":\"exec nested\",\"slot_path\":\"{}\",\"isolation\":\"userns\"}}' ;;\n\
-         *) printf '%s\\n' '{{\"command\":\"exec healed\",\"slot_path\":\"{}\",\"isolation\":\"userns\"}}' ;;\nesac\n",
+         printf '%s\\n' '{{\"command\":\"exec nested\",\"slot_path\":\"{1}\",\"cwd\":\"{1}\",\"isolation\":\"userns\"}}' ;;\n\
+         *) printf '%s\\n' '{{\"command\":\"exec healed\",\"slot_path\":\"{2}\",\"cwd\":\"{2}\",\"isolation\":\"userns\"}}' ;;\nesac\n",
         argv_log.display(),
         nested.display(),
         slot_dir.display(),
@@ -4435,7 +4435,7 @@ fn revive_reuses_the_recorded_slot_without_allocation_or_rebinding() {
     spec["slot_project"] = json!(old.slot_project);
     spec["slot_isolation"] = json!(old.slot_isolation);
     fixture.manager().save(&old).unwrap();
-    let output = json!({"command":"exec preserved-owner-policy", "slot_path":fixture.root, "isolation":"userns"}).to_string();
+    let output = json!({"command":"exec preserved-owner-policy", "slot_path":fixture.root, "cwd":fixture.root, "isolation":"userns"}).to_string();
     let bin = fixture.root.join("wrkslots-test");
     fs::write(
         &bin,
@@ -4471,6 +4471,273 @@ fn revive_reuses_the_recorded_slot_without_allocation_or_rebinding() {
         )]
     );
     assert_eq!(fixture.client.environments.lock().unwrap().len(), 2);
+}
+
+/// A Muse lane started in the Eden slot, with the session capture
+/// a live lane would have left, then killed (#3195).
+fn dead_eden_muse(fixture: &Fixture, eden: &EdenSlot, mode: &str, alias: bool) -> AgentRecord {
+    let landing = if alias { &eden.alias } else { &eden.mount };
+    start_in_eden_slot(
+        fixture,
+        eden,
+        "worker",
+        "muse",
+        eden.launch(Some(mode), alias, false),
+        landing,
+    )
+    .unwrap();
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.session_agent = Some("muse".to_owned());
+    record.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&record).unwrap();
+    kill_owned(fixture, &record);
+    record
+}
+
+#[test]
+fn an_eden_muse_alias_replays_on_revive_twice() {
+    // #3195: the recorded alias, not the mount and not the slot
+    // directory, is where every generation works. Reviving twice
+    // matters because the first revive writes the record and launch
+    // spec the second one has to accept.
+    let fixture = Fixture::new();
+    let eden = EdenSlot::new(&fixture, "userns");
+    let old = dead_eden_muse(&fixture, &eden, "userns", true);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(eden.script.clone());
+
+    // A journal candidate with a different alias or slot directory
+    // isn't this lane's generation, however well the rest matches.
+    let candidate = |old: &AgentRecord| {
+        let mut candidate = old.clone();
+        candidate.token = "candidate-generation".to_owned();
+        candidate.resume = Some("sess-1".to_owned());
+        candidate.native_session = Some(NativeSession::new("muse", "sess-1", "asserted"));
+        candidate.arguments = old
+            .arguments
+            .iter()
+            .cloned()
+            .chain(["resume".to_owned(), "sess-1".to_owned()])
+            .collect();
+        candidate
+    };
+    assert!(manager
+        .candidate_policy_matches(&candidate(&old), &old)
+        .unwrap());
+    let mut moved_alias = candidate(&old);
+    moved_alias.slot_checkout_alias = Some(eden.mount.display().to_string());
+    assert!(!manager
+        .candidate_policy_matches(&moved_alias, &old)
+        .unwrap());
+    let mut moved_slot = candidate(&old);
+    moved_slot.slot_path = Some(eden.project.display().to_string());
+    assert!(!manager.candidate_policy_matches(&moved_slot, &old).unwrap());
+    // The self-referential heal is recognised from the slot
+    // directory even though the cwd is the alias outside it.
+    let mut self_referential = old.clone();
+    self_referential.slot_project = Some(eden.slot_path.display().to_string());
+    assert!(manager
+        .candidate_policy_matches(&candidate(&old), &self_referential)
+        .unwrap());
+
+    let call = format!(
+        "--project-root {} shell-command s1 --checkout-alias {} --isolation userns --format json",
+        eden.project.display(),
+        eden.alias.display()
+    );
+    let mut previous = old;
+    for generation in 1..=2 {
+        let result = manager.revive("worker", false, None, TIMEOUT).unwrap();
+        assert_eq!(result["revived"], true, "generation {generation}: {result}");
+        let new = manager.load("worker").unwrap();
+        assert_ne!(new.token, previous.token);
+        assert_eq!(new.cwd, eden.alias.display().to_string());
+        assert_eq!(
+            new.slot_path.as_deref(),
+            Some(eden.slot_path.display().to_string().as_str())
+        );
+        assert_eq!(
+            new.slot_checkout_alias.as_deref(),
+            Some(eden.alias.display().to_string().as_str())
+        );
+        assert_eq!(new.slot_isolation.as_deref(), Some("userns"));
+        let spec = new.launch_spec.as_ref().unwrap();
+        assert_eq!(spec["slot_path"], json!(new.slot_path));
+        assert_eq!(spec["slot_checkout_alias"], json!(new.slot_checkout_alias));
+        assert_eq!(
+            new.arguments,
+            [
+                "--approval-mode=never",
+                "--disable-sandbox",
+                "resume",
+                "sess-1"
+            ],
+            "generation {generation}"
+        );
+        // Every generation asked the slot manager for exactly the
+        // start's launch, entered the box at the alias, and took
+        // Muse's boxed form there.
+        assert_eq!(
+            eden.shell_calls(),
+            vec![call.clone(); generation + 1],
+            "generation {generation}"
+        );
+        let commands = fixture.client.slot_commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), generation + 1);
+        assert_eq!(
+            commands.last().unwrap().1,
+            format!(
+                "exec wrkslots run s1 --cwd {} --isolation userns --checkout-alias {}",
+                eden.alias.display(),
+                eden.alias.display()
+            )
+        );
+        assert!(
+            fixture
+                .client
+                .tab_cwds
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, cwd)| *cwd == eden.alias.display().to_string()),
+            "no tab landed anywhere but the alias"
+        );
+        let boxed = fixture.client.boxed_launches.lock().unwrap().clone();
+        assert_eq!(boxed.len(), generation + 1);
+        assert!(boxed.iter().all(|(_, harness)| harness == "muse"));
+        kill_owned(&fixture, &new);
+        previous = new;
+    }
+    assert!(
+        eden.calls()
+            .iter()
+            .any(|call| call.contains("transfer-owner s1")),
+        "the slot owner moves to the revived harness: {:?}",
+        eden.calls()
+    );
+}
+
+#[test]
+fn revive_heals_an_eden_slot_project_recorded_as_the_slot_itself() {
+    // #1140 through #3195's landing: the record names its slot
+    // directory as the project while its cwd is the alias, so the
+    // heal has to compare against the recorded slot path. Forcing
+    // that root would double-nest; the plan retries unforced and
+    // still asks for the alias.
+    let fixture = Fixture::new();
+    let eden = EdenSlot::new(&fixture, "userns");
+    let mut old = dead_eden_muse(&fixture, &eden, "userns", true);
+    old.slot_project = Some(eden.slot_path.display().to_string());
+    old.launch_spec.as_mut().unwrap()["slot_project"] = json!(old.slot_project);
+    fixture.manager().save(&old).unwrap();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(eden.script.clone());
+    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    let calls = eden.shell_calls();
+    let last = calls.last().unwrap();
+    assert!(
+        !last.contains("--project-root"),
+        "the heal must not force the recorded root: {last}"
+    );
+    assert!(
+        last.contains(&format!("--checkout-alias {}", eden.alias.display())),
+        "{last}"
+    );
+}
+
+#[test]
+fn an_old_eden_record_refuses_revive_with_the_remedy() {
+    // #3195: an older record's cwd is the slot directory, so the
+    // checkout reads as a changed mapping although nothing moved.
+    // The refusal says what happened and how to start the lane
+    // again, and a root record gets the root refusal rather than
+    // the mapping one.
+    for (mode, needle) in [
+        ("cgroup", "this record predates #3195"),
+        ("root", "root isolation, which can't enter one"),
+    ] {
+        let fixture = Fixture::new();
+        let eden = EdenSlot::new(&fixture, "userns");
+        let mut old = dead_eden_muse(&fixture, &eden, "cgroup", false);
+        old.cwd = eden.slot_path.display().to_string();
+        old.slot_path = None;
+        old.slot_checkout_alias = None;
+        old.slot_isolation = Some(mode.to_owned());
+        if mode == "root" {
+            old.adapter = "herdr-relay".to_owned();
+        }
+        let spec = old.launch_spec.as_mut().unwrap();
+        spec["cwd"] = json!(old.cwd);
+        spec["slot_path"] = Value::Null;
+        spec["slot_checkout_alias"] = Value::Null;
+        spec["slot_isolation"] = json!(mode);
+        fixture.manager().save(&old).unwrap();
+        *fixture.client.reported_cwd.lock().unwrap() = Some(eden.slot_path.display().to_string());
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(eden.script.clone());
+        let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
+        assert_eq!(plan["action"], "blocked", "{mode}: {plan}");
+        let reason = plan["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains(needle), "{mode}: {reason}");
+        assert!(
+            reason.contains(
+                "stop it with `agentctl stop worker --keep-slot` and start the lane again with --slot s1"
+            ),
+            "{mode}: a plain stop would remove the slot the remedy reuses: {reason}"
+        );
+        assert!(
+            reason.contains("--resume"),
+            "{mode}: the conversation can carry over: {reason}"
+        );
+        assert_eq!(
+            fixture.client.tab_cwds.lock().unwrap().len(),
+            1,
+            "{mode}: only the original start made a tab"
+        );
+        assert_eq!(fixture.client.slot_commands.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn revive_refuses_a_dead_eden_mount_behind_an_empty_alias() {
+    // #3195: the recorded cwd is the alias, and it still stands empty
+    // on the host after the mount dies, so every check revive used to
+    // make -- the cwd directory, the slot mapping, the isolation --
+    // passes. The checkout path itself is the only thing that knows.
+    let fixture = Fixture::new();
+    let eden = EdenSlot::new(&fixture, "userns");
+    let old = dead_eden_muse(&fixture, &eden, "userns", true);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(eden.script.clone());
+    assert_eq!(
+        manager.revive("worker", true, None, TIMEOUT).unwrap()["action"],
+        "revive",
+        "the lane plans while its mount stands"
+    );
+    fs::remove_dir_all(&eden.mount).unwrap();
+    for mount in ["missing", "a regular file"] {
+        let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
+        assert_eq!(plan["action"], "blocked", "{mount}: {plan}");
+        let reason = plan["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains(&format!(
+                "the Eden checkout is not a directory: {}; its mount is missing or dead",
+                eden.mount.display()
+            )),
+            "{mount}: {reason}"
+        );
+        if mount == "missing" {
+            fs::write(&eden.mount, "not a mount\n").unwrap();
+        }
+    }
+    assert_eq!(manager.load("worker").unwrap().token, old.token);
+    assert_eq!(
+        fixture.client.tab_cwds.lock().unwrap().len(),
+        1,
+        "only the original start made a tab"
+    );
+    assert_eq!(fixture.client.slot_commands.lock().unwrap().len(), 1);
 }
 
 /// Record `existing_slot` in the fixture root on `old` and its launch spec.
@@ -4514,7 +4781,7 @@ fn revive_fake_wrkslots(fixture: &Fixture, owner_pid: u64, refuse: bool) -> (Pat
     .to_string();
     let shell = json!({
         "command": "exec preserved-owner-policy",
-        "slot_path": fixture.root, "isolation": "userns",
+        "slot_path": fixture.root, "cwd": fixture.root, "isolation": "userns",
     })
     .to_string();
     let script = format!(
@@ -5183,6 +5450,8 @@ fn set_spec_session_source(record: &mut AgentRecord, session: &str, source: &str
         slot: record.slot.as_deref(),
         slot_project: record.slot_project.as_deref(),
         slot_isolation: record.slot_isolation.as_deref(),
+        slot_path: record.slot_path.as_deref(),
+        slot_checkout_alias: record.slot_checkout_alias.as_deref(),
         workspace_label: None,
         native_session: Some((session, source)),
     })

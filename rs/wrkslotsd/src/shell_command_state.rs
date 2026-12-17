@@ -183,6 +183,162 @@ fn record_slot_path(cfg: &crate::active_state::Cfg, record: &Value) -> Result<Pa
     )
 }
 
+/// An Eden backing repository on its own terms, mirroring Python
+/// `_eden_backing_repository`: it lives outside the project by design,
+/// so what safety needs is a canonical absolute path with a name.
+fn eden_backing_repository(raw: &str) -> Result<PathBuf> {
+    let candidate = PathBuf::from(raw);
+    if !candidate.is_absolute()
+        || crate::storage_state::py_normpath(raw) != raw
+        || candidate.file_name().is_none()
+    {
+        return Err(format!(
+            "Eden backing repository must be a canonical absolute path: {}",
+            crate::storage_state::py_repr(raw)
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Every other slot's `.eden-state` directory under the slot roots,
+/// mirroring Python `_other_eden_state_dirs`.
+fn other_eden_state_dirs(cfg: &crate::active_state::Cfg, own_slot_path: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let roots =
+        std::iter::once(cfg.worktrees.clone()).chain(crate::active_state::validate_bases(cfg));
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut siblings: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        siblings.sort();
+        for sibling in siblings {
+            let state = sibling.join(".eden-state");
+            if sibling != own_slot_path && state.is_dir() && !found.contains(&state) {
+                found.push(state);
+            }
+        }
+    }
+    found
+}
+
+/// Where a slot pane lands: (slot path, Eden checkout, cwd) (#3195),
+/// mirroring Python `_shell_launch`. Root stays printable, because
+/// the Rust agentctl may coerce a write-sandbox root launch to userns
+/// after this call -- Python doesn't implement that key and refuses it
+/// -- and each edition refuses the rest itself. The mount goes through
+/// `stored_path`, which looks at the filesystem and refuses a
+/// symlinked component, exactly as Python's `_stored_path` does; the
+/// reference form printed a line the pane's `run` then refused. An
+/// alias goes through `sandbox_state::preflight_checkout_alias`, the
+/// view's own `checkout_alias_bind` judged against the masks the
+/// printed run will apply, never a second copy of the rules here.
+fn shell_launch(
+    cfg: &crate::active_state::Cfg,
+    record: &Value,
+    settings: &crate::sandbox_state::SandboxSettings,
+    home: &Path,
+    mountinfo: Option<&str>,
+    alias: Option<&str>,
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf)> {
+    let slot_path = record_slot_path(cfg, record)?;
+    let checkouts = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let eden: Vec<&Value> = checkouts
+        .iter()
+        .filter(|c| c.get("vcs").and_then(Value::as_str) == Some("eden"))
+        .collect();
+    if !eden.is_empty() && checkouts.len() != 1 {
+        return Err(format!(
+            "an Eden slot with one checkout is what a launch supports; this slot holds {} checkouts, so no one of them is the landing directory",
+            checkouts.len()
+        ));
+    }
+    let checkout = match eden.first() {
+        Some(held) => Some(crate::finish_write::stored_path(
+            cfg,
+            held.get("path").and_then(Value::as_str).unwrap_or_default(),
+            "checkout path",
+        )?),
+        None => None,
+    };
+    let mut bound = None;
+    if let Some(alias) = alias {
+        // The view carries exactly what `spec_masks` reads, derived
+        // the way Python's `slot_view` derives it: the control
+        // directory, the checkout, its backing store and other slots'
+        // Eden state. The whole view stays the printed run's job
+        // (build cache, Git directories, image state); none of it
+        // reaches a mask.
+        let slot = record
+            .get("slot")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let slot_type = record
+            .get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            .to_owned();
+        let view = crate::sandbox_state::SlotView {
+            state_directory: cfg.control.join("slot-state").join(&slot_type).join(&slot),
+            slot,
+            slot_type,
+            slot_path: slot_path.clone(),
+            git_directories: Vec::new(),
+            control_directory: cfg.control.clone(),
+            representation: "shell-command".to_owned(),
+            project_root: None,
+            coordinator: false,
+            writable: Vec::new(),
+            propagate: Vec::new(),
+            build_cache_root: None,
+            kache: false,
+            kache_wrapper: "kache".to_owned(),
+            kache_store: None,
+            eden_checkout: checkout.clone(),
+            eden_backing: match eden.first() {
+                Some(held) => Some(eden_backing_repository(
+                    held.get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )?),
+                None => None,
+            },
+            eden_hidden: if eden.is_empty() {
+                Vec::new()
+            } else {
+                other_eden_state_dirs(cfg, &slot_path)
+            },
+            checkout_alias: Some(PathBuf::from(alias)),
+        };
+        bound = crate::sandbox_state::preflight_checkout_alias(
+            &view, settings, home, mountinfo, "inherit",
+        )?;
+    }
+    let cwd = match bound {
+        Some((_, target)) => target,
+        None => checkout.clone().unwrap_or_else(|| slot_path.clone()),
+    };
+    Ok((slot_path, checkout, cwd))
+}
+
+/// `Path(os.environ.get("HOME", str(Path.home())))` as Python's run
+/// reads it: a set $HOME stands even when it's empty (`.`) or
+/// relative, for the home check to refuse by name.
+fn launch_home() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if home.is_empty() => PathBuf::from("."),
+        Some(home) => PathBuf::from(home),
+        None => crate::config_validate::user_home().unwrap_or_default(),
+    }
+}
+
 /// The Python `shell-command` output: one exec line, or its JSON form.
 ///
 /// `command` is the boxed program after the literal `--`; empty means
@@ -200,6 +356,7 @@ pub(crate) fn shell_command_cli(
     cwd: Option<&Path>,
     isolation: Option<&str>,
     shell: Option<&str>,
+    checkout_alias: Option<&str>,
     format_json: bool,
     command: &[String],
     after_separator: &[String],
@@ -217,6 +374,9 @@ pub(crate) fn shell_command_cli(
                 COORDINATOR_SCOPES.join(", ")
             ));
         }
+    }
+    if box_mode && checkout_alias.is_some() {
+        return Err("shell-command --checkout-alias applies to a slot's box, not --box".to_owned());
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
@@ -275,7 +435,47 @@ pub(crate) fn shell_command_cli(
         if active_record.is_none() {
             return Err(format!("slot '{slot}' is not active on machine {selected}"));
         }
+        let held = active_record
+            .as_ref()
+            .and_then(|record| record.get("slot_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        if held != slot_type {
+            return Err(format!("slot '{slot}' is a {held} slot, not {slot_type}"));
+        }
         None
+    };
+    let config = crate::config_validate::load_config(root, machine_override)?;
+    let isolation_out = isolation
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .get("sandbox")
+                .and_then(|sandbox| sandbox.get("isolation"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "userns".to_owned());
+    let launch = match &active_record {
+        Some(record) => {
+            // The configured settings with this call's isolation, so
+            // an alias is judged against the masks the printed run
+            // will apply (a configured home_hidden entry included).
+            let mut settings = crate::sandbox_state::settings_from_obj(
+                config.get("sandbox").unwrap_or(&json!({})),
+            )?;
+            settings.isolation.clone_from(&isolation_out);
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok();
+            Some(shell_launch(
+                &cfg,
+                record,
+                &settings,
+                &launch_home(),
+                mountinfo.as_deref(),
+                checkout_alias,
+            )?)
+        }
+        None => None,
     };
     if !scope_in_place_available() {
         return Err(
@@ -321,6 +521,14 @@ pub(crate) fn shell_command_cli(
         argv.push(slot.unwrap_or_default().to_owned());
         argv.push("--slot-type".to_owned());
         argv.push(slot_type.to_owned());
+        if let Some((_, _, cwd)) = &launch {
+            argv.push("--cwd".to_owned());
+            argv.push(cwd.to_string_lossy().into_owned());
+        }
+        if let Some(alias) = checkout_alias {
+            argv.push("--checkout-alias".to_owned());
+            argv.push(alias.to_owned());
+        }
     }
     if let Some(value) = isolation {
         argv.push("--isolation".to_owned());
@@ -342,17 +550,6 @@ pub(crate) fn shell_command_cli(
     if !format_json {
         return Ok(format!("{line}\n"));
     }
-    let config = crate::config_validate::load_config(root, machine_override)?;
-    let isolation_out = isolation
-        .map(str::to_owned)
-        .or_else(|| {
-            config
-                .get("sandbox")
-                .and_then(|sandbox| sandbox.get("isolation"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "userns".to_owned());
     let payload = if box_mode {
         json!({
             "command": line,
@@ -361,12 +558,18 @@ pub(crate) fn shell_command_cli(
             "box": name,
         })
     } else {
-        let slot_path = record_slot_path(&cfg, active_record.as_ref().unwrap_or(&Value::Null))?;
-        json!({
+        let (slot_path, checkout, cwd) = launch.expect("a slot launch");
+        let mut payload = json!({
             "command": line,
             "slot_path": slot_path.to_string_lossy(),
             "isolation": isolation_out,
-        })
+            "cwd": cwd.to_string_lossy(),
+        });
+        if let Some(checkout) = checkout {
+            payload["checkout"] = json!({"kind": "eden", "path": checkout.to_string_lossy()});
+            payload["checkout_alias"] = json!(checkout_alias);
+        }
+        payload
     };
     Ok(format!(
         "{}\n",
@@ -397,5 +600,233 @@ mod validate_root_tests {
             record_slot_path(&cfg, &scratch_row).expect("scratch"),
             scratch.join("v2")
         );
+    }
+
+    /// #3195: the launch guard runs for real, containment included.
+    /// The mount, backing, control directory and configured settings
+    /// are the ones the printed Python run would read, which is the
+    /// only way the mask cases can prove anything. No Eden runs.
+    #[test]
+    fn eden_launch_landing_and_guards() {
+        let base = std::env::temp_dir().join(format!("wrkslots-eden-3195-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        let mounts = base.join("mounts");
+        let mount = mounts.join("agent/lane-a");
+        let backing = base.join("host-backing/eden-backing");
+        let home = base.join("home");
+        let alias = base.join("checkout");
+        let slot = root.join("worktrees/lane-a");
+        for dir in [
+            &mount,
+            &backing,
+            &home,
+            &alias,
+            &slot.join(".eden-state"),
+            &root.join("worktrees/other/.eden-state"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut cfg = crate::active_state::test_cfg(root.clone());
+        cfg.eden_mount_root = Some(mounts);
+        let eden = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "main", "vcs": "eden", "path": mount.to_string_lossy(),
+             "repository": backing.to_string_lossy()}]});
+        let configured = crate::sandbox_state::settings_from_obj(
+            &json!({"home_hidden": [".ssh", "private-thing"]}),
+        )
+        .unwrap();
+        let launch = |record: &Value, isolation: &str, given: Option<&str>| {
+            let mut settings = configured.clone();
+            settings.isolation = isolation.to_owned();
+            shell_launch(&cfg, record, &settings, &home, None, given)
+        };
+        let (held_slot, checkout, cwd) = launch(&eden, "cgroup", None).unwrap();
+        assert_eq!(held_slot, slot);
+        assert_eq!(checkout.as_deref(), Some(mount.as_path()));
+        assert_eq!(cwd, mount);
+        assert_eq!(launch(&eden, "userns", alias.to_str()).unwrap().2, alias);
+        assert!(launch(&eden, "root", None).is_ok(), "root stays printable");
+        // Spellings Python's Path collapses mean the same alias here, a
+        // leading // included: this edition must never print a line
+        // the pane's run then refuses, or refuse one it would take.
+        for spelling in [
+            format!("/{}", alias.display()),
+            format!("{}//checkout/", base.display()),
+            format!("{}/./checkout", base.display()),
+        ] {
+            assert_eq!(
+                launch(&eden, "userns", Some(&spelling)).unwrap().2,
+                alias,
+                "{spelling}"
+            );
+        }
+        // A benign symlinked parent stays allowed, and a missing alias
+        // below the fresh /tmp works at any depth.
+        std::fs::create_dir_all(base.join("real/checkout")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link-real")).unwrap();
+        assert_eq!(
+            launch(&eden, "userns", base.join("link-real/checkout").to_str())
+                .unwrap()
+                .2,
+            base.join("link-real/checkout")
+        );
+        let fresh = base.join("fresh/deep/checkout");
+        assert_eq!(launch(&eden, "userns", fresh.to_str()).unwrap().2, fresh);
+
+        let empty = |path: PathBuf| {
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let masked = [
+            empty(backing.join("alias")),
+            empty(cfg.control.join("slot-state/alias")),
+            empty(home.join("private-thing/alias")),
+            empty(home.join("local/.eden/alias")),
+            empty(root.join("worktrees/other/.eden-state/alias")),
+            backing.parent().unwrap().to_path_buf(),
+        ];
+        let nonempty = empty(base.join("nonempty"));
+        std::fs::write(nonempty.join("file"), "x\n").unwrap();
+        std::os::unix::fs::symlink(&alias, base.join("link-alias")).unwrap();
+        for (name, destination) in [
+            ("link-slot", &slot),
+            ("link-mount", &mount),
+            ("link-backing", &backing),
+        ] {
+            std::os::unix::fs::symlink(destination, base.join(name)).unwrap();
+        }
+        empty(slot.join("alias"));
+        empty(mount.join("alias"));
+        let mixed = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "main", "vcs": "eden", "path": mount.to_string_lossy(),
+             "repository": backing.to_string_lossy()},
+            {"name": "repo", "vcs": "git", "path": "worktrees/lane-a/repo"}]});
+        let git = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+            {"name": "repo", "vcs": "git", "path": "worktrees/lane-a/repo"}]});
+        assert_eq!(launch(&git, "cgroup", None).unwrap().1, None);
+        let mut cases: Vec<(&Value, &str, Option<String>, &str)> = vec![
+            (
+                &eden,
+                "cgroup",
+                Some(alias.to_string_lossy().into_owned()),
+                "needs a file-system view",
+            ),
+            (
+                &git,
+                "userns",
+                Some(alias.to_string_lossy().into_owned()),
+                "this slot has none",
+            ),
+            (&mixed, "cgroup", None, "one checkout"),
+            (
+                &eden,
+                "userns",
+                Some(format!("/{}", backing.join("alias").display())),
+                "masked path",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(slot.join("alias").to_string_lossy().into_owned()),
+                "overlap the slot",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(mount.join("alias").to_string_lossy().into_owned()),
+                "overlap the Eden checkout",
+            ),
+            // Only the final component used to get a symlink check.
+            (
+                &eden,
+                "userns",
+                Some(base.join("link-slot/alias").to_string_lossy().into_owned()),
+                "overlap the slot",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(base.join("link-mount/alias").to_string_lossy().into_owned()),
+                "overlap the Eden checkout",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(
+                    base.join("link-backing/alias")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                "masked path",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(nonempty.to_string_lossy().into_owned()),
+                "not empty",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(base.join("link-alias").to_string_lossy().into_owned()),
+                "not a real directory",
+            ),
+            (
+                &eden,
+                "userns",
+                Some("/wrkslots-alias-missing-3195".to_owned()),
+                "does not exist",
+            ),
+            (
+                &eden,
+                "userns",
+                Some("relative-alias".to_owned()),
+                "absolute path",
+            ),
+            (
+                &eden,
+                "userns",
+                Some(format!("{}/../checkout", base.display())),
+                "absolute path",
+            ),
+        ];
+        // The view masks last, so each of these would lose its bind and
+        // the lane's chdir would fail inside the pane.
+        for path in &masked {
+            cases.push((
+                &eden,
+                "userns",
+                Some(path.to_string_lossy().into_owned()),
+                "masked path",
+            ));
+        }
+        assert!(!Path::new("/wrkslots-alias-missing-3195").exists());
+        for (record, isolation, given, message) in &cases {
+            let error = launch(record, isolation, given.as_deref()).expect_err("the guard refuses");
+            assert!(error.contains(message), "{given:?}: {error}");
+        }
+        // An unreadable alias directory fails; the copy this replaced
+        // treated it as empty and printed the line.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = empty(base.join("unreadable"));
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::read_dir(&unreadable).is_err() {
+                let error =
+                    launch(&eden, "userns", unreadable.to_str()).expect_err("unreadable refuses");
+                assert!(error.contains("unreadable"), "{error}");
+            }
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The mount goes through the stored-path rule, which looks at
+        // the filesystem: a symlinked component refuses here, as it
+        // does at Python preflight, not late in the pane.
+        std::fs::remove_dir_all(&mount).unwrap();
+        empty(base.join("real-mount"));
+        std::os::unix::fs::symlink(base.join("real-mount"), &mount).unwrap();
+        let error = launch(&eden, "cgroup", None).expect_err("symlinked mount refuses");
+        assert!(error.contains("crosses a symlink"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

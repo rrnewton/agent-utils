@@ -809,7 +809,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         "--format",
         choices=("text", "json"),
         default="text",
-        help="text prints the command line; json prints {command, slot_path, isolation}, plus box with --box, where slot_path is the box's working directory (default: text)",
+        help="text prints the command line; json for a slot prints {command, slot_path, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd, where slot_path is the box's working directory (default: text)",
     )
     shell_command.add_argument(
         "command",
@@ -2573,6 +2573,7 @@ def slot_view(
     record = cli._find_record(state, slot)
     if record.slot_type != slot_type:
         raise _refuse(f"slot {slot!r} is a {record.slot_type} slot, not {slot_type}")
+    _assert_one_eden_checkout(record)
     slot_path = cli._record_slot_directory(config, record)
     try:
         image = slotimage.load(config.control, slot_type, slot)
@@ -3059,6 +3060,71 @@ def _cmd_sandbox_write_defaults(args: argparse.Namespace) -> int:
     return 0
 
 
+def _assert_one_eden_checkout(record: object) -> None:
+    """One Eden checkout, alone (#3195): the view keeps one mount, so a
+    second or a mix would silently lose a checkout rather than refuse."""
+
+    eden = [c for c in record.checkouts if c.vcs == "eden"]  # type: ignore[attr-defined]
+    if eden and len(record.checkouts) != 1:  # type: ignore[attr-defined]
+        raise _refuse(
+            "an Eden slot with one checkout is what a launch supports; this slot holds "
+            f"{len(record.checkouts)} checkouts, so no one of them is the landing directory"  # type: ignore[attr-defined]
+        )
+
+
+def _shell_launch(config: object, record: object, isolation: str, alias: str | None) -> tuple[Path, Path | None, Path]:
+    """Where a slot pane lands: (slot_path, Eden checkout, cwd) (#3195).
+
+    Wrkslots owns the record that says where the mount is, so it decides
+    the cwd rather than agentctl guessing from the slot directory. A Git
+    slot lands in the slot, an Eden slot in its mount, and an Eden slot
+    with an alias at the alias. Several Eden checkouts, or a mix, refuse:
+    picking one would be a guess dressed as a default. Root stays
+    printable here, because the Rust agentctl may coerce a
+    write-sandbox root launch to userns after this call -- Python
+    doesn't implement that key and refuses it -- and each edition
+    refuses the rest itself.
+    """
+
+    from wrkslots import cli
+
+    slot_path = cli._record_slot_directory(config, record)  # type: ignore[arg-type]
+    _assert_one_eden_checkout(record)
+    eden = [c for c in record.checkouts if c.vcs == "eden"]  # type: ignore[attr-defined]
+    checkout = None
+    if eden:
+        checkout = cli._stored_path(config, eden[0].path, "checkout path")  # type: ignore[arg-type]
+    bound = None
+    if alias is not None:
+        # The alias is judged against the masks the printed run will
+        # apply, so the view here carries exactly what spec_masks reads,
+        # derived the way slot_view derives it: the control directory,
+        # the checkout, its backing store and other slots' Eden state.
+        # The whole view stays the printed run's job (build cache, Git
+        # directories, image state); none of it reaches a mask.
+        view = sandbox.SlotView(
+            slot=record.slot,  # type: ignore[attr-defined]
+            slot_type=record.slot_type,  # type: ignore[attr-defined]
+            slot_path=slot_path,
+            state_directory=config.control / "slot-state" / record.slot_type / record.slot,  # type: ignore[attr-defined]
+            git_directories=(),
+            control_directory=config.control,  # type: ignore[attr-defined]
+            representation="shell-command",
+            eden_checkout=checkout,
+            eden_backing=cli._eden_backing_repository(eden[0].repository) if eden else None,
+            eden_hidden=_other_eden_state_dirs(config, slot_path) if eden else (),  # type: ignore[arg-type]
+            checkout_alias=Path(alias),
+        )
+        settings = dataclasses.replace(config.sandbox_settings, isolation=isolation)  # type: ignore[attr-defined]
+        home = Path(os.environ.get("HOME", str(Path.home())))
+        try:
+            bound = sandbox.preflight_checkout_alias(view, settings, home)
+        except sandbox.SandboxError as exc:
+            raise _refuse(str(exc)) from exc
+    cwd = bound[1] if bound is not None else (checkout if checkout is not None else slot_path)
+    return slot_path, checkout, cwd
+
+
 def _cmd_shell_command(args: argparse.Namespace) -> int:
     import shlex
     import sys
@@ -3090,7 +3156,15 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             raise _refuse("shell-command needs a SLOT, or --box for a coordinator box")
         state = cli._load_active(config)
         record = cli._find_record(state, args.slot)
+        if record.slot_type != args.slot_type:
+            raise _refuse(
+                f"slot {args.slot!r} is a {record.slot_type} slot, not {args.slot_type}"
+            )
         _assert_reservation_launch(config, args.slot, args.slot_type)
+        shell_isolation = args.isolation or config.sandbox_settings.isolation
+        slot_path, eden_checkout, slot_cwd = _shell_launch(
+            config, record, shell_isolation, getattr(args, "checkout_alias", None)
+        )
     if not sandbox.scope_in_place_available():
         # The line must keep the pane's process ID (a multiplexer checks it); the
         # fallback that `wrkslots run` uses without D-Bus cannot.
@@ -3116,7 +3190,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         if args.writable is not None:
             argv += ["--writable", args.writable]
     else:
-        argv += ["run", args.slot, "--slot-type", args.slot_type]
+        argv += ["run", args.slot, "--slot-type", args.slot_type, "--cwd", str(slot_cwd)]
     if getattr(args, "checkout_alias", None) is not None:
         argv += ["--checkout-alias", args.checkout_alias]
     if args.isolation is not None:
@@ -3134,8 +3208,10 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             # slot_path is where the pane lands: the box's working directory.
             payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
         else:
-            slot_path = cli._record_slot_directory(config, record)
-            payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation}
+            payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation, "cwd": str(slot_cwd)}
+            if eden_checkout is not None:
+                payload["checkout"] = {"kind": "eden", "path": str(eden_checkout)}
+                payload["checkout_alias"] = getattr(args, "checkout_alias", None)
         print(json.dumps(payload))
     else:
         print(line)

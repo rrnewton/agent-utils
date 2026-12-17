@@ -221,20 +221,25 @@ def parser() -> argparse.ArgumentParser:
     first.add_argument("--brief", metavar="TEXT", help="initial task, submitted after launch")
     first.add_argument("--file", metavar="PATH", help="UTF-8 file containing the initial task")
     start.add_argument("--slot", metavar="SLOT",
-        help="interactive only: box the agent to this wrkslots slot (plain-worktree or image-backed); "
+        help="interactive only: box the agent to this wrkslots slot (plain-worktree, image-backed, or Eden); "
              "the pane shell is replaced by the line `wrkslots shell-command SLOT` prints (per-slot "
              "slice limits and, except with cgroup isolation, a confined file-system view) before "
-             "the harness starts, and the agent's cwd is the slot directory. Needs a wrkslots "
+             "the harness starts, and the agent's cwd is the slot directory, or an Eden slot's mount "
+             "(its alias with --slot-checkout-alias). Root isolation refuses an Eden slot, and a "
+             "missing or dead mount refuses before a record or a tab. Needs a wrkslots "
              "executable: AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or wrkslots on PATH")
     start.add_argument("--slot-isolation", choices=("userns", "cgroup", "root"), default=None,
         help="with --slot: userns = limits plus the file-system view in a user namespace; root = the "
-             "same view built through sudo -n, for harness launchers that need a setuid step (claude "
-             "and codex only: the boxed harness runs behind sudo's terminal relay, so agentctl launches "
+             "same view built through sudo -n, for harness launchers that need a setuid step (claude, "
+             "codex and muse only, and never an Eden slot: the boxed harness runs behind sudo's terminal relay, so agentctl launches "
              "it itself, reads its state from Herdr's screen rules, and types prompts with screen "
-             "verification; goals are unavailable); cgroup = limits only (default: the project's "
+             "verification; goals are unavailable); cgroup = limits only, with the host's own view, "
+             "which is what an Eden slot's Sapling store work needs (default: the project's "
              "configuration.sandbox.isolation, else userns)")
     start.add_argument("--slot-project", metavar="DIR",
         help="with --slot: wrkslots project root (default: --cwd, searched upward for .wrkslots.yml)")
+    start.add_argument("--slot-checkout-alias", metavar="DIR",
+        help="with --slot on an Eden slot: bind its checkout at this existing empty host directory inside the box, and work there (userns only; cgroup has no file-system view and works at the mount, and a /tmp alias isn't supported for a lane). Recorded, so revive, restart and restore replay it")
     start.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive startup deadline, greater than 0 and at most 300 (default: 30)")
     start.add_argument("--takes-reports", metavar="A,B,C",
@@ -965,8 +970,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     profile = available[args.profile]
                 except KeyError as exc:
                     raise ValueError(f"unknown profile {args.profile!r}; run agentctl profiles --cwd {args.cwd}") from exc
-            if args.slot is None and (args.slot_isolation is not None or args.slot_project is not None):
-                raise ValueError("--slot-isolation and --slot-project need --slot")
+            if args.slot is None and (args.slot_isolation is not None or args.slot_project is not None or args.slot_checkout_alias is not None):
+                raise ValueError("--slot-isolation, --slot-project and --slot-checkout-alias need --slot")
             harness = profile.harness if profile else (args.harness or "codex")
             if harness == AGENTCLOUD_HARNESS:
                 selected = f"profile {profile.name!r}" if profile else "--harness agentcloud"
@@ -985,6 +990,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"profile {profile.name!r} declares masked_paths, which only the Rust edition "
                     "of agentctl implements; start the agent with the Rust agentctl rather than "
                     "launching unmasked"
+                )
+            if profile is not None and profile.write_sandbox:
+                raise ValueError(
+                    f"profile {profile.name!r} declares write_sandbox, which only the Rust "
+                    "edition of agentctl implements; start the agent with the Rust agentctl "
+                    "rather than launching it unboxed"
                 )
             if profile is not None and profile.coordinator_lean:
                 raise ValueError(
@@ -1062,7 +1073,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 startup_timeout=args.startup_timeout, ready_timeout=args.ready_timeout,
                 working_timeout=args.working_timeout, max_attempts=args.max_attempts,
                 slot=args.slot, slot_isolation=args.slot_isolation,
-                slot_project=args.slot_project, profile=args.profile,
+                slot_project=args.slot_project, slot_checkout_alias=args.slot_checkout_alias, profile=args.profile,
                 deliver_while_working=args.deliver_while_working)
             # #2996: this edition records no control edges, but an
             # unproved caller is named exactly as the Rust edition names it.

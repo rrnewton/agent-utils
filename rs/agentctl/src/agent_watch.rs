@@ -11173,6 +11173,10 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
                         .or_else(|| profile.slot_isolation.clone()),
                     project: status["slot_project"].as_str().map(PathBuf::from),
                     write_sandbox: profile.write_sandbox,
+                    // The replacement works where the old coordinator
+                    // did: at its Eden alias, not back at the mount
+                    // (#3195).
+                    checkout_alias: status["slot_checkout_alias"].as_str().map(PathBuf::from),
                     ..crate::subagents::SlotLaunch::default()
                 })
                 .or_else(|| {

@@ -946,6 +946,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            slot_path: None,
+            slot_checkout_alias: None,
             masked_paths: crate::masked::effective_masked_paths(
                 &options.masked_paths,
                 options.masked_paths_override.as_deref(),

@@ -5,6 +5,47 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- `shell-command` names where a slot pane lands (#3195
+  agentctl-eden-slot-launch, first slice). Its JSON gains `cwd` for
+  every slot and `checkout` with `checkout_alias` for an Eden one,
+  and the printed line carries `run --cwd`, so a launcher doesn't
+  guess the mount from the slot directory. Alias validation moves
+  forward into `shell-command` in both editions, reusing the view's
+  own rules rather than a second copy of them, so a bad alias refuses
+  before a tab exists rather than inside the pane. It judges where
+  the path really leads, too: a directory a mask would cover refuses,
+  because masks land last and would take the bind away, and so does a
+  symlinked parent leading into `/tmp`, the slot or the checkout. A
+  direct `run` shares the guard that an Eden slot holds one checkout
+  alone, since the view keeps one mount and a second would silently
+  lose a checkout, and `shell-command` now refuses a slot-type
+  mismatch as `run` always did. A direct `run` under root still
+  refuses an Eden slot outright, since the root helper accepts none
+  of the Eden view's keys. Root stays printable from `shell-command`
+  alone: the Rust agentctl may coerce a non-relay harness's
+  write-sandbox root launch to userns after this call — Python doesn't
+  implement `write_sandbox` and refuses a profile declaring it — and
+  each edition refuses the rest itself. Userns therefore still can't
+  do Sapling store work, the daemon stays outside the caps, and no
+  live Eden lane has run through the new launch yet.
+
+### Fixed
+
+- A direct Python `run` under cgroup no longer ignores
+  `--checkout-alias` (#3195 agentctl-eden-slot-launch). Cgroup builds
+  no view and no spec, so the validation that lived in the spec never
+  ran, and the command ran with no alias at all; a preflight now
+  judges an alias in every isolation, before any state or slice
+  exists, so cgroup refuses one by name. Rust's view also binds an
+  Eden mount that sits outside the slot at its recorded path, as
+  Python's always did, rather than assuming the slot bind covered
+  it. A missing alias below the box's fresh `/tmp` works at any depth in both editions, too, where only a
+  name directly below it used to.
+
 ## [0.15.3] - 2026-12-16
 
 ### Fixed

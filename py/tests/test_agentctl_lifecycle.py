@@ -25,6 +25,9 @@ from agentctl.errors import AgentDeliveryError, HerdrUnavailable
 from agentctl.sessions import Sessions
 from agentctl.subagents import AgentRecord, ManagedAgents, token_marker
 from .test_agentctl_adopt import prepare_legacy_dead, setup_foreign
+from .test_agentctl_sessions import (
+    _EdenLayout, _eden_layout, _eden_payload, _fake_wrkslots, _host_alias, _muse_slot_fake,
+)
 from .test_herdr_subagents import FakeManagedClient, setup
 
 
@@ -3332,6 +3335,38 @@ def test_revive_refuses_masked_records_and_profiles_by_name(
     assert len(fake.launched) == 1 and fake.closed == []
 
 
+def test_revive_refuses_a_write_sandbox_profile_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1205, caught by #3195: the key was unknown here, so a lane the
+    # Rust edition boxed -- or one whose profile gained the sandbox
+    # since launch -- relaunched unboxed. No record field names a write
+    # sandbox (Rust records only the slot it derived), so the profile
+    # check is the whole of it, on the refresh and the legacy branch
+    # alike; turning the key off plans again.
+    from agentctl import revive as recovery
+    from .test_agentctl_sessions import _write_profiles
+    profile: dict[str, object] = {"harness": "claude", "mode": "interactive",
+        "argv": ["--dangerously-skip-permissions"]}
+    _write_profiles(tmp_path, {"owner-policy": profile})
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude",
+        profile="owner-policy", harness_args=("--dangerously-skip-permissions",))
+    assert "--dangerously-skip-permissions" in recovery._policy(manager, old).arguments
+    profile["write_sandbox"] = True
+    agent._atomic_json(str(tmp_path / ".agentctl" / "profiles.json"),
+                       {"schema": "agentctl-profiles/v1", "profiles": {"owner-policy": profile}})
+    with pytest.raises(AgentDeliveryError, match="write_sandbox.*Rust edition"):
+        recovery._policy(manager, old)
+    old.set_launch_spec(None)
+    with pytest.raises(AgentDeliveryError, match="write_sandbox.*Rust edition"):
+        recovery._policy(manager, old)
+    profile["write_sandbox"] = False
+    agent._atomic_json(str(tmp_path / ".agentctl" / "profiles.json"),
+                       {"schema": "agentctl-profiles/v1", "profiles": {"owner-policy": profile}})
+    assert "--dangerously-skip-permissions" in recovery._policy(manager, old).arguments
+    assert len(fake.launched) == 1 and fake.closed == []
+
+
 def test_revive_literal_environment_without_profile_is_unrecoverable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3382,7 +3417,7 @@ def test_revive_rechecks_slot_mapping_and_reuses_recorded_boxing(
     manager._save(old)
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns"))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns", str(tmp_path / "changed") if changed else str(tmp_path), None))
 
     def sandbox(pane: str, command: str, *, timeout: float) -> None:
         assert timeout == 30
@@ -3418,7 +3453,7 @@ def _prepare_slotted_revive(
                          "slot_isolation": old.slot_isolation})
     manager._save(old)
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns"))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns", str(tmp_path), None))
     monkeypatch.setattr(fake, "enter_slot_sandbox",
         lambda _pane, _command, *, timeout: None, raising=False)
     return manager, fake, old
@@ -3533,11 +3568,12 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     manager._save(old)
     seen: list[bool] = []
 
-    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str]:
+    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str, str, str | None]:
         explicit = bool(kwargs.get("explicit_project"))
         seen.append(explicit)
         nested = slot_dir / "worktrees/slots/worker-slot"
-        return "boxed-shell-command", str(nested if explicit else slot_dir), "userns"
+        held = str(nested if explicit else slot_dir)
+        return "boxed-shell-command", held, "userns", held, None
 
     monkeypatch.setattr(recovery, "_slot_shell_command", shell_command)
     policy = recovery._policy(manager, old)
@@ -3548,6 +3584,215 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     assert candidate.launch_spec is not None
     assert candidate.launch_spec["slot_project"] == str(project.resolve())
     assert recovery._same_policy(candidate, old)
+
+
+def _muse_generations(
+    fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch,
+) -> list[CustomProcessIdentity]:
+    """Positive death for the generations a test kills, as ``prepare_revive`` models it."""
+    dead: list[CustomProcessIdentity] = []
+
+    def liveness(expected: CustomProcessIdentity) -> Literal["alive", "dead", "unknown"]:
+        return "dead" if expected in dead else "alive"
+
+    monkeypatch.setattr(fake, "process_liveness", liveness, raising=False)
+    original_info = fake.pane_info
+
+    def info(pane_id: str) -> AgentPaneInfo:
+        if not any(pane.pane_id == pane_id for pane in fake.presentations):
+            raise HerdrUnavailable('pane get: {"error":{"code":"pane_not_found"}}')
+        return original_info(pane_id)
+
+    monkeypatch.setattr(fake, "pane_info", info)
+    return dead
+
+
+def _kill_generation(
+    manager: ManagedAgents, fake: FakeManagedClient, dead: list[CustomProcessIdentity],
+) -> AgentRecord:
+    record = manager.get("worker")
+    assert record.pane_id is not None and record.custom_process_identity is not None
+    dead.append(record.custom_process_identity)
+    fake.infos[record.pane_id] = replace(
+        fake.infos[record.pane_id], agent=None, status="unknown",
+        session_agent=None, session_value=None)
+    fake.custom_running = False
+    return record
+
+
+def test_an_eden_alias_muse_lane_starts_at_the_alias_and_revives_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The #3195 agentctl-eden-slot-launch review's blocker: revive's
+    # candidate spec dropped slot_path and the alias while its record
+    # kept both, so the generation one revive created could never
+    # revive again. The second revive is the regression. Muse is the
+    # harness the matrix claims, in its userns form -- the runtime
+    # launched directly with its own sandbox off.
+    manager, fake = setup(tmp_path, monkeypatch)
+    entered, boxed = _muse_slot_fake(fake, monkeypatch)
+    dead = _muse_generations(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    with _host_alias(tmp_path) as alias:
+        payload = _eden_payload(layout, "userns", alias=alias)
+        monkeypatch.setenv(
+            "AGENTCTL_WRKSLOTS_BIN",
+            str(_fake_wrkslots(tmp_path, layout.slot, "eden", payload=payload)))
+        status = manager.start(
+            "worker", cwd=str(tmp_path), harness="muse",
+            harness_args=("--approval-mode=never",), slot="eden-slot",
+            slot_isolation="userns", slot_project=str(layout.project),
+            slot_checkout_alias=str(alias))
+        tokens = {str(status["token"])}
+        for generation in ("start", "first revive", "second revive"):
+            if generation != "start":
+                _kill_generation(manager, fake, dead)
+                status = manager.revive("worker")
+                assert status["revived"] is True, generation
+                assert str(status["token"]) not in tokens, generation
+                tokens.add(str(status["token"]))
+                # The recorded alias reached this revive's own
+                # shell-command call, which the fake's argv file keeps.
+                argv = (tmp_path / "argv-eden").read_text(encoding="utf-8").splitlines()
+                assert argv[1:] == [
+                    "--project-root", str(layout.project), "shell-command", "eden-slot",
+                    "--isolation", "userns", "--checkout-alias", str(alias),
+                    "--format", "json",
+                ], generation
+            record = manager.get("worker")
+            assert record.pane_id is not None
+            assert status["cwd"] == record.cwd == str(alias), generation
+            assert fake.infos[record.pane_id].cwd == str(alias), generation
+            assert (record.slot, record.slot_project, record.slot_isolation) == (
+                "eden-slot", str(layout.project), "userns"), generation
+            assert (record.slot_path, record.slot_checkout_alias) == (
+                str(layout.slot), str(alias)), generation
+            assert record.launch_spec is not None, generation
+            assert record.launch_spec["cwd"] == str(alias), generation
+            assert record.launch_spec["slot_path"] == str(layout.slot), generation
+            assert record.launch_spec["slot_checkout_alias"] == str(alias), generation
+            assert entered[-1] == (record.pane_id, payload["command"]), generation
+            assert boxed[-1] == record.pane_id, generation
+            name, kind, pane, arguments = fake.launched[-1]
+            assert (name, kind, pane) == ("worker", "muse", record.pane_id), generation
+            assert "--disable-sandbox" in arguments, generation
+            if generation != "start":
+                assert arguments[-2:] == ("resume", "muse-native"), generation
+        assert len(tokens) == 3 and len(fake.launched) == 3
+
+
+def test_a_new_git_slot_lane_revives_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every new slot start records a slot_path, so the dropped spec
+    # field broke ordinary Git lanes one generation later too. The old
+    # revive cases couldn't see it: their records carry null there.
+    manager, fake = setup(tmp_path, monkeypatch)
+    entered, boxed = _muse_slot_fake(fake, monkeypatch)
+    dead = _muse_generations(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    payload: dict[str, object] = {
+        "command": f"exec boxed-shell run eden-slot --cwd {layout.slot}",
+        "slot_path": str(layout.slot), "isolation": "userns", "cwd": str(layout.slot),
+    }
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN",
+        str(_fake_wrkslots(tmp_path, layout.slot, "git-slot", payload=payload)))
+    manager.start(
+        "worker", cwd=str(tmp_path), harness="muse",
+        harness_args=("--approval-mode=never",), slot="eden-slot",
+        slot_isolation="userns", slot_project=str(layout.project))
+    tokens = {manager.get("worker").token}
+    for generation in ("first revive", "second revive"):
+        _kill_generation(manager, fake, dead)
+        status = manager.revive("worker")
+        assert status["revived"] is True, generation
+        record = manager.get("worker")
+        assert record.token not in tokens, generation
+        tokens.add(record.token)
+        assert record.cwd == str(layout.slot) and record.pane_id is not None
+        assert fake.infos[record.pane_id].cwd == str(layout.slot), generation
+        assert (record.slot_path, record.slot_checkout_alias) == (str(layout.slot), None)
+        assert record.launch_spec is not None
+        assert record.launch_spec["slot_path"] == str(layout.slot), generation
+        assert record.launch_spec["slot_checkout_alias"] is None, generation
+        assert entered[-1] == (record.pane_id, payload["command"]), generation
+        assert boxed[-1] == record.pane_id, generation
+    assert len(tokens) == 3
+
+
+def _start_eden_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolation: str = "cgroup",
+) -> tuple[ManagedAgents, FakeManagedClient, _EdenLayout, AgentRecord]:
+    manager, fake = setup(tmp_path, monkeypatch)
+    _muse_slot_fake(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+            tmp_path, layout.slot, "eden", payload=_eden_payload(layout, isolation))))
+    manager.start(
+        "worker", cwd=str(tmp_path), harness="muse",
+        harness_args=("--approval-mode=never",), slot="eden-slot",
+        slot_isolation=isolation, slot_project=str(layout.project))
+    return manager, fake, layout, manager.get("worker")
+
+
+@pytest.mark.parametrize("isolation", ["cgroup", "root"])
+def test_an_old_eden_record_refuses_its_relaunch_by_name_with_the_remedy(
+    isolation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An old record works in its slot directory and carries neither new
+    # field, in the record or its spec. Refusing is defensible; a bare
+    # "mapping changed" wasn't, and a root lane earns the root refusal.
+    manager, fake, layout, old = _start_eden_lane(tmp_path, monkeypatch)
+    old.cwd, old.slot_path, old.slot_checkout_alias = str(layout.slot), None, None
+    old.slot_isolation = isolation
+    assert old.launch_spec is not None
+    spec = {key: value for key, value in old.launch_spec.items()
+            if key not in ("slot_path", "slot_checkout_alias")}
+    spec["cwd"], spec["slot_isolation"] = str(layout.slot), isolation
+    old.set_launch_spec(spec)
+    manager._save(old)
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+            tmp_path, layout.slot, "eden-old", payload=_eden_payload(layout, isolation))))
+    expected = ("under root isolation, which can't enter one.*--keep-slot" if isolation == "root"
+                else "from before #3195.*stop worker --keep-slot.*--slot eden-slot")
+    with pytest.raises(AgentDeliveryError, match=expected):
+        manager.revive("worker")
+    assert len(fake.launched) == 1 and len(fake.presentations) == 1
+
+
+def test_eden_candidate_verification_covers_the_new_fields_and_the_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The healing compares against the slot directory, not the mount
+    # the cwd now is, and a journal candidate with a different slot
+    # path or alias doesn't verify.
+    from agentctl import revive as recovery
+
+    manager, _fake, layout, old = _start_eden_lane(tmp_path, monkeypatch)
+    old.slot_project = str(layout.slot)
+    assert old.launch_spec is not None
+    old.set_launch_spec({**old.launch_spec, "slot_project": str(layout.slot)})
+    manager._save(old)
+    policy = recovery._policy(manager, old)
+    argv = (tmp_path / "argv-eden").read_text(encoding="utf-8").splitlines()
+    assert "--project-root" not in argv, "the heal retries unforced from the slot"
+    assert Path(argv[0]).resolve() == layout.slot
+    assert policy.healed_slot_project == str(layout.project)
+    candidate = recovery._new_candidate(old, "a" * 32, policy)
+    assert candidate.slot_project == str(layout.project)
+    assert candidate.cwd == str(layout.mount)
+    assert candidate.launch_spec is not None
+    assert candidate.launch_spec["slot_path"] == str(layout.slot)
+    assert recovery._same_policy(candidate, old)
+    moved_alias = recovery._new_candidate(old, "b" * 32, policy)
+    moved_alias.slot_checkout_alias = str(layout.project / "elsewhere")
+    assert not recovery._same_policy(moved_alias, old)
+    moved_slot = recovery._new_candidate(old, "c" * 32, policy)
+    moved_slot.slot_path = str(layout.project)
+    assert not recovery._same_policy(moved_slot, old)
 
 
 def test_same_policy_accepts_the_recorded_generation_beside_a_drifted_refresh(

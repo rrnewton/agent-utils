@@ -381,6 +381,11 @@ class LaunchProfile:
     #: here; only the Rust edition renders the hook that judges them.
     command_guard_protected_roots: tuple[str, ...] = ()
     command_guard_allowed_roots: tuple[str, ...] = ()
+    #: Opt-in write sandbox (#1205): the Rust edition boxes the agent to
+    #: the slot its cwd names, coercing a configured root isolation to
+    #: userns for a harness with no root relay. This edition implements
+    #: none of that, so it refuses the launch rather than running unboxed.
+    write_sandbox: bool = False
 
     def public(self) -> dict[str, object]:
         """Return discovery metadata without argument or environment values."""
@@ -412,6 +417,9 @@ class LaunchProfile:
             result["command_guard_protected_roots"] = list(self.command_guard_protected_roots)
         if self.command_guard_allowed_roots:
             result["command_guard_allowed_roots"] = list(self.command_guard_allowed_roots)
+        if self.write_sandbox:
+            result["write_sandbox"] = True
+            result["requires_edition"] = "rust"
         if self.agentcloud is not None:
             result["agentcloud"] = dict(self.agentcloud)
             result["requires_edition"] = "rust"
@@ -935,6 +943,13 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     no_mcp = raw.get("no_mcp_servers")
     if no_mcp is not None and not isinstance(no_mcp, bool):
         raise AgentDeliveryError(f"profile {name!r} no_mcp_servers must be true or false")
+    # #1205: judged as the Rust edition judges it, though this edition
+    # only needs to know the sandbox is on, to refuse the launch.
+    boxed = raw.get("write_sandbox")
+    if boxed is not None and not isinstance(boxed, bool):
+        raise AgentDeliveryError(f"profile {name!r} write_sandbox must be true or false")
+    if boxed and harness == AGENTCLOUD_HARNESS:
+        raise AgentDeliveryError(f"profile {name!r} write_sandbox does not apply to agentcloud agents")
     # #2322: the Rust edition validates the setting in full; this edition only
     # needs to know it is on, to refuse the launch.
     lean = raw.get("coordinator_lean")
@@ -958,7 +973,7 @@ def _profile(name: str, raw: object) -> LaunchProfile:
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
         bool(lean), guard, strict_mcp, raw.get("record_edges"),
-        guard_protected, guard_allowed,
+        guard_protected, guard_allowed, bool(boxed),
     )
 
 
@@ -1223,7 +1238,7 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
 _PROFILE_FIELDS = frozenset({
     "harness", "mode", "model", "reasoning_effort", "argv", "env", "agentcloud", "record_edges",
     "role", "protocol", "required_env", "muse_hooks_trust", "masked_paths", "unset_env",
-    "no_mcp_servers", "coordinator_lean", "command_guard", "strict_mcp_config",
+    "no_mcp_servers", "coordinator_lean", "command_guard", "strict_mcp_config", "write_sandbox",
     "permission_prompts", "permission_deny_after_s", "approval_timeout_s",
 })
 _ROLES = ("coordinator", "liaison", "coordinator-hands", "worker")

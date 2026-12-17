@@ -116,7 +116,13 @@ def validate(value: object, *, harness: str, label: str) -> dict[str, object]:
         raise refuse("slot project")
     if isolation not in (None, "userns", "cgroup", "root"):
         raise refuse("slot isolation")
-    if slot is None and (project is not None or isolation is not None):
+    for key in ("slot_path", "slot_checkout_alias"):
+        held = spec.get(key)
+        if held is not None and (not _text(held) or not os.path.isabs(cast(str, held))):
+            raise refuse("slot path or checkout alias")
+    if slot is None and (project is not None or isolation is not None
+                         or spec.get("slot_path") is not None
+                         or spec.get("slot_checkout_alias") is not None):
         raise refuse("slot policy without a slot")
     workspace = spec["workspace_label"]
     if workspace is not None and (not _text(workspace) or len(cast(str, workspace).encode("utf-8", "replace")) > 128):
@@ -135,6 +141,7 @@ def build(
     argv: Sequence[str], cwd: str, profile: str | None = None,
     environment_names: Sequence[str] = (), slot: str | None = None,
     slot_project: str | None = None, slot_isolation: str | None = None,
+    slot_path: str | None = None, slot_checkout_alias: str | None = None,
     workspace_label: str | None = None, native_session: tuple[str, str] | None = None,
 ) -> dict[str, object]:
     """Build one validated spec; ``native_session`` is ``(value, source)``."""
@@ -143,6 +150,7 @@ def build(
         "harness": harness, "executable": executable, "argv": list(argv), "cwd": cwd,
         "profile": profile, "environment_names": sorted(set(environment_names)),
         "slot": slot, "slot_project": slot_project, "slot_isolation": slot_isolation,
+        "slot_path": slot_path, "slot_checkout_alias": slot_checkout_alias,
         "workspace_label": workspace_label,
         "native_session": None if native_session is None else {
             "agent": harness, "value": native_session[0], "source": native_session[1],

@@ -4882,10 +4882,61 @@ slot's box (see the wrkslots user guide). agentctl asks
 or `--cwd`), runs it in the new pane, and waits until the pane's own shell PID
 is once more the sole foreground process, is a shell, and sits in a wrkslots
 slice. Only then does it start the harness. The agent's recorded working
-directory is the slot directory. The box is the same whether the slot is plain
-worktrees or a disk image: per-slot limits, and a file-system view in which
-only the slot, its Git directories, the project's blessed outputs, and the
-shared harness state are writable.
+directory is the slot directory, or an Eden slot's mount (its alias, when one
+was named). The box is the same whether the slot is plain worktrees or a disk
+image: per-slot limits, and a file-system view in which only the slot, its
+checkouts — the Git directories they commit into, or an Eden checkout at its
+mount and any alias — the project's blessed outputs, and the shared harness
+state are writable.
+
+An **Eden slot** works in its checkout, not its slot directory (#3195
+agentctl-eden-slot-launch). Wrkslots names the mount and the landing
+directory in its `shell-command` reply, in both editions and with the Rust
+loader judging an Eden backing by the Eden rule rather than the Git sibling
+one, and agentctl records that directory as the cwd with the slot path and
+any alias beside it. Revive and restart replay exactly that launch, and
+restore derives the slot directory from the recorded slot path before it
+revives through the same path; a moved mount refuses instead of launching
+somewhere else, and a record from before this change, whose cwd is the slot
+directory itself, refuses with the way out — stop it with
+`agentctl stop NAME --keep-slot`, since a plain stop would remove the slot
+the remedy is meant to reuse, and start it again with `--slot`, naming its
+recorded session with `--resume` if the conversation should carry over —
+rather than being quietly moved.
+
+Cgroup is the monorepo candidate: it gives limits and no file-system
+confinement at all, which is why Sapling can take its store lock and why a
+lane can also read the rest of the host. Userns keeps the confined view,
+where the backing store stays masked, so Sapling commands that read the
+store — status, diffs, commits — still aren't work a userns lane can do
+(#1567). `--slot-checkout-alias DIR` binds the checkout at an existing empty
+host directory inside a userns box and works there; cgroup has no view to
+bind into, and a `/tmp` alias isn't supported for a lane, since the pane and
+every relaunch need the recorded directory on the host. Wrkslots validates
+the alias before it prints anything, under the same rules in both editions:
+a directory a mask would cover, one reached through a symlinked parent into
+`/tmp`, the slot or the checkout, and the ordinary overlaps all refuse while
+nothing exists yet, because the alias is now the working directory and a
+bind that quietly vanished would fail inside the pane instead.
+
+Root isolation refuses an Eden slot in agentctl before a record or tab
+stands. The one coercion that can save such a launch is Rust-only, because
+`write_sandbox` is: in the Rust edition, a harness with no root relay runs
+its opt-in write-sandbox launch under userns when the project config says
+root, while Muse has a relay, so it keeps root and meets the refusal. The
+Python edition doesn't implement `write_sandbox` at all, so it refuses a
+profile declaring that key at start and on revive rather than launching the
+lane unboxed; an explicit `--slot` Eden launch and its replay still work
+there. A missing or dead mount refuses just as early in both editions, and
+an old slot manager that names no landing directory refuses rather than
+starting a lane in its slot. Hermetic tests are the evidence so far, and
+Muse is the harness in them — cgroup at the mount, a userns alias replayed
+across two revives, and the root refusal — beside a real coerced
+write-sandbox launch of a non-relay harness in Rust, and Python's refusal
+of that key. No live Eden lane has
+run through this route, a build tool or watcher through the alias isn't
+proven (#1685), the Eden daemon still runs outside the slot's caps (#1423),
+and mount-sandboxed monorepo work isn't supported in any mode yet.
 
 `--slot-isolation userns|cgroup|root` overrides the project's
 `configuration.sandbox.isolation` for this agent: `userns` builds the view in an
@@ -4896,17 +4947,21 @@ user namespace refuses), and `cgroup` applies limits only.
 Under `root` isolation sudo stays the pane's foreground process and runs the
 boxed program on a private terminal, so Herdr can neither start nor detect a
 harness there. agentctl therefore runs the boxed harness line in the new pane
-itself (adapter `herdr-relay`, Claude and Codex only). It pins the program behind
-the relay by kernel identity (the first process below the pane's shell that is
-yours and shares the slot's cgroup scope) and reports the pane to Herdr as that
-harness. It reads the harness state from Herdr's live screen rules
-(`herdr agent explain`) plus the harness's interrupt hint. Herdr's Codex rules
-have no idle verdict (an idle Codex reads as `unknown`), so a Codex whose
-screen shows an empty composer with no running turn, dialog or queued message
-counts as idle, both when the launch waits for readiness and before input. It
-types prompts through the same screen-verified submission it uses for native
-Claude and Codex panes, and, as for a native Codex, delivers an ordinary
-follow-up to a working Codex with Enter, which steers the running turn.
+itself (adapter `herdr-relay`, for Claude Code, Codex and Muse). It pins the
+program behind the relay by kernel identity (the first process below the
+pane's shell that is yours and shares the slot's cgroup scope) and reports the
+pane to Herdr as that harness. It reads the harness state from Herdr's live
+screen rules (`herdr agent explain`) plus the harness's interrupt hint.
+Herdr's Codex rules have no idle verdict (an idle Codex reads as `unknown`),
+so a Codex whose screen shows an empty composer with no running turn, dialog
+or queued message counts as idle, both when the launch waits for readiness
+and before input. Muse has no composer view there either, so its readiness
+is the verified-process editor proof on the plain screen. Prompts to a
+relayed Claude Code or Codex go through the same screen-verified submission
+agentctl uses for their native panes, and, as for a native Codex, an ordinary
+follow-up to a working Codex travels with Enter, which steers the running
+turn. A relayed Muse starts, reports state and stops, but it can't receive
+`send` yet, because there's no composer model for one.
 Herdr's `agent start` and `agent prompt` do not apply to such a pane. Bare
 slash commands, and therefore goals, are refused (`send --raw-slash` before
 anything is queued); `goal` refuses a relayed Codex before it queues

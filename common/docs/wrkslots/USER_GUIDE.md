@@ -4675,7 +4675,8 @@ holder of the records lock tests markers without waiting.
 
 `wrkslots run SLOT -- COMMAND` runs COMMAND boxed to one slot. The box does not depend on how the
 slot is stored: a plain-worktree slot and an image-backed slot get the same limits and the same
-view. Only the location of the slot's private state differs (`state.img` for an image slot,
+view, and an Eden slot gets that view under `userns` with its own extra rules below. Only the
+location of the slot's private state differs (`state.img` for an image slot,
 `<control>/slot-state/<type>/<slot>/` for a plain slot). Nothing is written to host configuration.
 
 **What the box is for.** It is an accident boundary for cooperative but sloppy agents: it keeps
@@ -4719,7 +4720,11 @@ user. What each mode leaves open is listed under "Limits of the box" below.
 
 ### The view
 
-With `userns` or `root` isolation, COMMAND sees:
+With `userns` or `root` isolation, COMMAND sees the view below. An Eden slot is the exception in
+that sentence: its view exists under `userns` alone, and a direct `run` under `root` refuses it
+rather than building anything, because the root helper accepts none of the Eden view's keys. Use
+`cgroup` when Sapling needs its store, since limits alone leave the host file system as it is, or
+`userns` for the confined view.
 
 1. **A fresh `/tmp`**: an empty tmpfs (mode 1777, `tmp_size`, default `16G`) for this launch only,
    discarded when COMMAND exits. `TMPDIR` is `/tmp`.
@@ -4761,8 +4766,9 @@ With `userns` or `root` isolation, COMMAND sees:
    not written. Other slots' private `$HOME` layers (`<control>/slot-state`) and the image
    directory (`<control>/slot-images`) are masked. Registry commands that write (`heartbeat`,
    `finish`, `write-handoff`) therefore run outside the box, for example from the coordinator.
-4. **Writable binds**: the slot, the Git common directories its checkouts commit into, the
-   project's blessed `outputs`, and `read_write` paths.
+4. **Writable binds**: the slot, its checkouts (the Git common directories they commit into, or an
+   Eden checkout at its mount outside the slot), the project's blessed `outputs`, and `read_write`
+   paths.
    `outputs` (default `ai_docs`, `experiments`) are relative to the project root, the primary
    checkout that holds `.wrkslots.yml`, and are skipped when missing. `read_write` entries are
    absolute paths; a leading `~` and `$USER` or `$HOME` are expanded, so a project can name a
@@ -4777,12 +4783,15 @@ With `userns` or `root` isolation, COMMAND sees:
    multiplexers need). Each mount keeps its own `nosuid`/`nodev`/`noexec`/atime flags. A mount that
    cannot be made read-only while you could write to it refuses the run.
 
-An **Eden slot** gets three extra rules. The shared host daemon configuration directories under
-`$HOME` (the directories through which every host checkout is listed), every other slot's
+An **Eden slot under `userns`** gets three extra rules. The shared host daemon configuration
+directories under `$HOME` (the directories through which every host checkout is listed), every
+other slot's
 `.eden-state`, and the checkout's host backing store are masked, so the lane sees only its own
 checkout and its own `.eden-state`; the backing store's mask leaves a bare shared-directory
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
-`sl root` still works, while no host store file can be read. The namespace is also re-rooted on a
+`sl root` still works, while no host store file can be read; Sapling commands that read the store
+— status, diffs, commits — therefore don't work in this view yet (#1567), which is what `cgroup`
+is for. The namespace is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same
 way: Sapling walks those ancestors checking that each is owned by the user or by root, a check a
@@ -4790,8 +4799,28 @@ host root-owned directory always fails inside a user namespace, which is what ma
 exit 77 before this view existed. With `--checkout-alias PATH` (`run` and `shell-command`), the
 slot's own Eden checkout is bound a second time at `PATH`, writable, for tools that expect the
 checkout at a fixed location; `PATH` must be an existing empty directory on the host (created
-once by the host owner) or a path below the box's fresh `/tmp`, and a missing host directory is
-refused naming the `sudo mkdir` that creates it.
+once by the host owner) or a path below the box's fresh `/tmp`, where the view creates the
+mount point in its own tmpfs at any depth, and a missing host
+directory is refused naming the `sudo mkdir` that creates it. Validation is the view's own in
+both editions, and
+it judges where the path really leads: a directory one of the masks above would cover refuses,
+because masks land last and would quietly take the bind away, and so does a symlinked parent that
+leads into `/tmp`, the slot or the checkout. That matters more now that a launcher may make the
+alias a lane's working directory rather than an extra path beside it.
+
+`shell-command` runs that validation before it prints, refuses a slot-type mismatch, and its JSON
+names `cwd` for every slot plus `checkout` and `checkout_alias` for an Eden one, with `run --cwd`
+in the printed line (#3195 agentctl-eden-slot-launch), so a launcher never guesses the mount from
+the slot directory; both editions answer the same way, and the other edition's loader judges
+an Eden backing by the Eden rule rather than the Git sibling one, so one Eden slot can't refuse
+another slot's launch. A direct `run` shares the one-Eden-checkout guard, since the view keeps
+one mount and a second would silently lose a checkout, and a direct `run` under `root` refuses
+an Eden slot outright, as above. Root stays printable from `shell-command` alone, because
+agentctl's other edition may still coerce a non-relay harness's write-sandbox root launch to
+`userns` after this call; the Python edition doesn't implement `write_sandbox` at all, so it
+refuses a profile declaring that key instead, and each edition then refuses everything that
+remains root itself, before it creates a record or a pane. The Eden daemon keeps running
+outside the slot's caps either way (#1423).
 
 `env` adds variables to COMMAND's environment (a leading `~` in a value is your `$HOME`). The
 network is not changed. Commands that need a path this view hides should list it in `read_write`

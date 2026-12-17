@@ -23,7 +23,7 @@ from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable,
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
-    _PinnedAgentDirectory, _WorkspaceClient, _differing_session_selectors,
+    _PinnedAgentDirectory, _WorkspaceClient, _differing_session_selectors, _existing_slot_directory,
     _missing_target, _name, _native_session, _recorded_session_selectors,
     _refuse_native_session_disagreement, _rename_directory_noreplace_at,
     _slot_shell_command, _spec_native_session, _spec_native_source, _with_model_override,
@@ -567,6 +567,16 @@ def _refuse_rust_only_launch(record: AgentRecord, selected: LaunchProfile) -> No
             f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
             "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
         )
+    # #1205: a write sandbox leaves no record field of its own for a
+    # check like the masked record's below -- the Rust edition records
+    # only the slot it derived -- so the profile is where this edition
+    # sees it, whether it launched the lane or gained the key since.
+    if selected.write_sandbox:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares write_sandbox, "
+            "which only the Rust edition of agentctl implements; relaunch it with the Rust agentctl "
+            "rather than launching it unboxed"
+        )
     # #3036: masks a profile gained since launch, unless the record's
     # override already decides (its empty form is the recorded unmask).
     if selected.masked_paths and record.masked_paths_override is None:
@@ -762,6 +772,9 @@ def _policy(
         if (spec["cwd"] != record.cwd or spec["profile"] != record.profile
                 or (spec["slot"], spec["slot_project"], spec["slot_isolation"])
                 != (record.slot, record.slot_project, record.slot_isolation)
+                or ("slot_path" in spec and spec["slot_path"] != record.slot_path)
+                or ("slot_checkout_alias" in spec
+                    and spec["slot_checkout_alias"] != record.slot_checkout_alias)
                 or spec["environment_names"] != sorted(record.environment_names)):
             raise AgentDeliveryError("recorded launch spec contradicts its record (cwd, profile, slot, or environment names)")
         if not launch_spec.program_matches(record.harness, cast("str | None", spec["executable"])):
@@ -816,17 +829,46 @@ def _policy(
         # double-nests, so retry unforced from the slot and record the
         # discovered holding root in the new generation.
         project, explicit = record.slot_project, True
-        if str(Path(record.slot_project).resolve()) == record.cwd:
-            discovered = discovered_slot_project(record.cwd)
+        slot_dir = record.slot_path or record.cwd
+        if str(Path(record.slot_project).resolve()) == str(Path(slot_dir).resolve()):
+            discovered = discovered_slot_project(slot_dir)
             if discovered is not None:
-                project, explicit, healed_slot_project = record.cwd, False, discovered
-        slot_command, cwd, isolation = _slot_shell_command(record.slot, isolation=record.slot_isolation,
-            project=project, explicit_project=explicit, registry=manager.registry)
-        if str(Path(cwd).resolve()) != record.cwd or isolation != record.slot_isolation:
+                project, explicit, healed_slot_project = slot_dir, False, discovered
+        slot_command, held_slot, isolation, cwd, eden_checkout = _slot_shell_command(record.slot, isolation=record.slot_isolation,
+            project=project, explicit_project=explicit, registry=manager.registry,
+            checkout_alias=record.slot_checkout_alias)
+        # Root first (#3195 agentctl-eden-slot-launch review): an old
+        # Eden record's cwd is its slot directory, so the mapping check
+        # below would otherwise answer a root lane with the wrong
+        # refusal and no remedy.
+        if eden_checkout is not None and isolation == "root":
+            raise AgentDeliveryError(
+                "the recorded slot is an Eden slot under root isolation, which can't enter one (#3195); "
+                f"stop it with `agentctl stop {record.name} --keep-slot` and start it again with "
+                "cgroup or userns isolation")
+        if (eden_checkout is not None and record.slot_path is None
+                and str(Path(held_slot).resolve()) == record.cwd
+                and str(Path(cwd).resolve()) != record.cwd):
+            # A record from before an Eden lane worked in its checkout:
+            # it recorded the slot directory beside the mount, and no
+            # relaunch may quietly move the lane's cwd for it.
+            raise AgentDeliveryError(
+                "the recorded slot is an Eden slot from before #3195 agentctl-eden-slot-launch, so the "
+                f"record works in its slot directory ({record.cwd}) instead of its checkout ({cwd}); "
+                f"stop it with `agentctl stop {record.name} --keep-slot` and start it again with "
+                f"--slot {record.slot}, which records the checkout and the slot path")
+        if (str(Path(held_slot).resolve()) != str(Path(slot_dir).resolve())
+                or str(Path(cwd).resolve()) != record.cwd or isolation != record.slot_isolation):
             raise AgentDeliveryError("recorded slot mapping or isolation changed")
+        if eden_checkout is not None:
+            # The recorded cwd already had to stand, but an alias can
+            # stand empty while the mount behind it is dead.
+            _existing_slot_directory(
+                eden_checkout, "the Eden checkout",
+                "; its mount is missing or dead, so restore the mount and retry")
         if isolation == "root":
             executable = manager.client._harness_executable(record.harness)
-            relay_command, relay_cwd, relay_isolation = _slot_shell_command(record.slot, isolation=isolation,
+            relay_command, _held, relay_isolation, relay_cwd, _eden = _slot_shell_command(record.slot, isolation=isolation,
                 project=project, explicit_project=explicit, command=(executable, *arguments),
                 registry=manager.registry)
             if str(Path(relay_cwd).resolve()) != record.cwd or relay_isolation != isolation:
@@ -1291,6 +1333,11 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
         executable=policy.relay_executable, argv=policy.arguments, cwd=old.cwd, profile=old.profile,
         environment_names=candidate.environment_names, slot=old.slot, slot_project=slot_project,
         slot_isolation=old.slot_isolation,
+        # Both new fields ride along (#3195 agentctl-eden-slot-launch
+        # review): the record keeps them through replace(), so a spec
+        # without them contradicted its own generation and no lane
+        # revived twice, Git slots included.
+        slot_path=old.slot_path, slot_checkout_alias=old.slot_checkout_alias,
         workspace_label=None if previous is None else cast("str | None", previous["workspace_label"]),
         native_session=(conversation, "asserted"),
     )
@@ -1307,9 +1354,13 @@ def _slot_project_matches(candidate: AgentRecord, old: AgentRecord) -> bool:
     healing a self-referential recording (#1140)."""
     if candidate.slot_project == old.slot_project:
         return True
-    if old.slot_project is None or str(Path(old.slot_project).resolve()) != old.cwd:
+    # The slot directory decides, as in _policy: an Eden cwd is the
+    # mount outside the slot (#3195 agentctl-eden-slot-launch), so
+    # comparing against it never recognised the heal it verified.
+    slot_dir = old.slot_path or old.cwd
+    if old.slot_project is None or str(Path(old.slot_project).resolve()) != str(Path(slot_dir).resolve()):
         return False
-    return candidate.slot_project == discovered_slot_project(old.cwd)
+    return candidate.slot_project == discovered_slot_project(slot_dir)
 
 
 def _same_policy(candidate: AgentRecord, old: AgentRecord,
@@ -1339,7 +1390,10 @@ def _same_policy_recorded(candidate: AgentRecord, old: AgentRecord,
             or candidate.reasoning_effort != (old.reasoning_effort if refresh is None else refresh.reasoning_effort)
             or candidate.environment_names != (list(old.environment_names) if refresh is None else list(refresh.environment_names))
             or candidate.slot != old.slot or not _slot_project_matches(candidate, old)
-            or candidate.slot_isolation != old.slot_isolation or candidate.paused != old.paused):
+            or candidate.slot_isolation != old.slot_isolation
+            or candidate.slot_path != old.slot_path
+            or candidate.slot_checkout_alias != old.slot_checkout_alias
+            or candidate.paused != old.paused):
         return False
     conversation = _revive_conversation(old, pinned)
     if candidate.resume != conversation or _conversation(candidate) != conversation:

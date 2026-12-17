@@ -1400,16 +1400,48 @@ fn ensure_spec_directory(directory: &Path, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// One spelling for a path, mirroring Python `_lexical_path`:
+/// `Path` collapses repeated slashes, `.` components and a trailing
+/// slash before Python judges anything, and the leading `//` it keeps
+/// collapses too, so `/x/`, `/x//y`, `/x/./y` and `//tmp/x` mean the
+/// same here as in the Python `run` the printed line names. `..`
+/// survives, for the caller to refuse.
+fn lexical_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if raw.starts_with('/') {
+        PathBuf::from(format!("/{}", parts.join("/")))
+    } else if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(parts.join("/"))
+    }
+}
+
 /// Validate `view.checkout_alias`, mirroring Python
-/// `_checkout_alias_bind`: the (Eden checkout, alias target) bind, or
-/// None when no alias is set. A missing host mount point is refused
-/// naming the `sudo mkdir` that creates it.
-fn checkout_alias_bind(
+/// `checkout_alias_bind`: the (Eden checkout, alias target) bind, or
+/// None when no alias is set. `masks` is the mask list the view itself
+/// will apply (`spec_masks`, never a hand-copied list of prefixes),
+/// because the view masks last and an alias at, below or above a
+/// masked path would lose its bind. Containment is judged in two
+/// spellings -- the target as spelled, and the target with its parents
+/// resolved -- with the roots resolved the same way, so a symlinked
+/// parent into the slot, the checkout, a mask or the host `/tmp`
+/// refuses while a benign one stays allowed. A missing host mount
+/// point is refused naming the `sudo mkdir` that creates it; below
+/// the fresh `/tmp` the view creates it at any depth. An unreadable
+/// alias directory fails rather than reading as empty. This is the
+/// one validator: `build_spec` and `shell-command` both call it.
+pub(crate) fn checkout_alias_bind(
     view: &SlotView,
     settings: &SandboxSettings,
     slot_writable: bool,
+    masks: &[String],
 ) -> Result<Option<(PathBuf, PathBuf)>, String> {
-    let Some(target) = &view.checkout_alias else {
+    let Some(given) = &view.checkout_alias else {
         return Ok(None);
     };
     let Some(checkout) = &view.eden_checkout else {
@@ -1420,42 +1452,76 @@ fn checkout_alias_bind(
             "--checkout-alias needs a file-system view; isolation cgroup has none".to_string(),
         );
     }
-    let target_text = target.to_string_lossy();
-    let mut components = 0usize;
-    let mut clean = target.is_absolute() && target_text != "/";
-    for part in target_text.split('/') {
-        match part {
-            "" => {}
-            "." | ".." => clean = false,
-            _ => components += 1,
-        }
-    }
-    if !clean || components == 0 {
+    let target = lexical_path(given);
+    let target_text = target.to_string_lossy().into_owned();
+    // Python: absolute, `normpath` unchanged (so no `..`), and not `/`.
+    if !target.is_absolute()
+        || target_text == "/"
+        || target_text.split('/').any(|part| part == "..")
+    {
         return Err(format!(
             "--checkout-alias must be an absolute path below /, not {target_text}"
         ));
     }
-    let is_inside = |path: &Path, root: &Path| path == root || path.starts_with(root);
-    if is_inside(target, checkout) || is_inside(checkout, target) {
+    // Parents resolved, the final component left alone: the alias
+    // itself gets its own symlink refusal below.
+    let resolved =
+        crate::config_validate::resolve_existing_prefix(target.parent().unwrap_or(Path::new("/")))
+            .join(target.file_name().unwrap_or_default());
+    let detail = if resolved != target {
+        format!(" (its parents resolve to {})", resolved.display())
+    } else {
+        String::new()
+    };
+    let overlaps = |root: &Path| {
+        let lexical = lexical_path(root);
+        let real = crate::config_validate::resolve_existing_prefix(root);
+        [(target.as_path(), &lexical), (resolved.as_path(), &real)]
+            .iter()
+            .any(|(path, other)| path.starts_with(other) || other.starts_with(path))
+    };
+    if overlaps(checkout) {
         return Err(format!(
-            "--checkout-alias {target_text} must not overlap the Eden checkout {}",
+            "--checkout-alias {target_text}{detail} must not overlap the Eden checkout {}",
             checkout.display()
         ));
     }
-    if target == &view.slot_path || is_inside(target, &view.slot_path) {
+    if overlaps(&view.slot_path) {
         return Err(format!(
-            "--checkout-alias {target_text} must not overlap the slot {}",
+            "--checkout-alias {target_text}{detail} must not overlap the slot {}",
             view.slot_path.display()
         ));
     }
-    match std::fs::symlink_metadata(target) {
+    for mask in masks {
+        if overlaps(Path::new(mask)) {
+            return Err(format!(
+                "--checkout-alias {target_text}{detail} must not overlap the masked path {mask}, which the view masks after binding the alias"
+            ));
+        }
+    }
+    let tmp = Path::new("/tmp");
+    let below_tmp = target != tmp && target.starts_with(tmp);
+    // Resolved too: where /tmp is itself a link, a parent that lands
+    // under its destination names a covered host directory just the
+    // same. Spelled below /tmp, the alias is the view's own
+    // fresh-tmpfs mount point instead.
+    if !below_tmp
+        && (resolved.starts_with(tmp)
+            || resolved.starts_with(crate::config_validate::resolve_existing_prefix(tmp)))
+    {
+        return Err(format!(
+            "--checkout-alias {target_text} resolves into /tmp ({}), which the box replaces with a fresh tmpfs; spell an alias below /tmp itself, or choose a host directory outside /tmp",
+            resolved.display()
+        ));
+    }
+    match std::fs::symlink_metadata(&target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(format!(
                     "--checkout-alias {target_text} is not a real directory; remove it and retry"
                 ));
             }
-            let mut entries = std::fs::read_dir(target)
+            let mut entries = std::fs::read_dir(&target)
                 .map_err(|error| format!("--checkout-alias {target_text}: {error}"))?;
             if entries.next().is_some() {
                 return Err(format!(
@@ -1464,7 +1530,7 @@ fn checkout_alias_bind(
             }
         }
         Err(_) => {
-            if target.parent() != Some(Path::new("/tmp")) {
+            if !below_tmp {
                 return Err(format!(
                     "--checkout-alias {target_text} does not exist: create the mount point once on the host with `sudo mkdir {target_text}` (an empty root-owned directory), then retry"
                 ));
@@ -1476,7 +1542,103 @@ fn checkout_alias_bind(
             "--checkout-alias binds the checkout writable and refuses a closed set".to_string(),
         );
     }
-    Ok(Some((checkout.clone(), target.clone())))
+    Ok(Some((checkout.clone(), target)))
+}
+
+/// The masks the view applies, in order, plus the isolated Git
+/// policy's own paths, mirroring Python `spec_masks`. The one place
+/// the mask set is built: `build_spec` puts this list in the spec, and
+/// an alias preflight judges the alias against the same list, so the
+/// check and the view can't drift apart. `aliases` is $HOME followed
+/// by the other mount paths that expose it (`path_aliases`).
+pub(crate) fn spec_masks(
+    view: &SlotView,
+    settings: &SandboxSettings,
+    aliases: &[PathBuf],
+    git_config_policy: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut masks: Vec<String> = Vec::new();
+    for base in aliases {
+        for relative in &settings.home_hidden {
+            masks.push(base.join(relative).to_string_lossy().into_owned());
+        }
+    }
+    let private_state: [&str; 3] = if view.coordinator {
+        ["slot-state", "box-state", ""]
+    } else {
+        ["slot-images", "slot-state", "box-state"]
+    };
+    for name in private_state {
+        if !name.is_empty() {
+            masks.push(
+                view.control_directory
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    if view.eden_checkout.is_some() {
+        for relative in ["local/.eden", ".eden"] {
+            for base in aliases {
+                masks.push(base.join(relative).to_string_lossy().into_owned());
+            }
+        }
+        for path in &view.eden_hidden {
+            masks.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(backing) = &view.eden_backing {
+            masks.push(backing.to_string_lossy().into_owned());
+        }
+    }
+    let mut git_masks: Vec<String> = Vec::new();
+    if git_config_policy == "isolated" {
+        git_masks = git_config_mask_paths(aliases);
+        for path in &git_masks {
+            if !masks.contains(path) {
+                masks.push(path.clone());
+            }
+        }
+    } else if git_config_policy != "inherit" {
+        return Err(format!(
+            "--git-config-policy must be one of inherit, isolated, not '{git_config_policy}'"
+        ));
+    }
+    Ok((masks, git_masks))
+}
+
+fn check_home(home: &Path) -> Result<(), String> {
+    if home == Path::new("/") || !home.is_absolute() {
+        return Err(format!(
+            "refusing to box a command with HOME={}",
+            home.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a bad alias before a command is printed, mirroring Python
+/// `preflight_checkout_alias`: the same `checkout_alias_bind` the
+/// spec uses, judged against `spec_masks` for this view, settings
+/// and $HOME (with the injected mount table naming its aliases).
+pub(crate) fn preflight_checkout_alias(
+    view: &SlotView,
+    settings: &SandboxSettings,
+    home: &Path,
+    mountinfo: Option<&str>,
+    git_config_policy: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if view.checkout_alias.is_none() {
+        return Ok(None);
+    }
+    check_home(home)?;
+    let (masks, _git_masks) = spec_masks(
+        view,
+        settings,
+        &path_aliases(home, mountinfo),
+        git_config_policy,
+    )?;
+    checkout_alias_bind(view, settings, true, &masks)
 }
 
 /// Describe the view the helper must build, as plain JSON,
@@ -1494,12 +1656,7 @@ pub(crate) fn build_spec(
     git_config_policy: &str,
     facts: &SpecFacts,
 ) -> Result<Value, String> {
-    if home == Path::new("/") || !home.is_absolute() {
-        return Err(format!(
-            "refusing to box a command with HOME={}",
-            home.display()
-        ));
-    }
+    check_home(home)?;
     let user = if facts.user.is_empty() {
         home.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1508,6 +1665,10 @@ pub(crate) fn build_spec(
         facts.user.clone()
     };
     let aliases = path_aliases(home, facts.mountinfo.as_deref());
+    // Before the binds, because the alias is judged against this
+    // very list: the view masks last, so it decides what an alias
+    // may name.
+    let (masks, git_masks) = spec_masks(view, settings, &aliases, git_config_policy)?;
     let mut binds: Vec<[String; 2]> = Vec::new();
     let mut add = |source: &Path, target: &Path| {
         let pair = [
@@ -1531,11 +1692,19 @@ pub(crate) fn build_spec(
     }
     if slot_writable {
         add(&view.slot_path, &view.slot_path);
+        if let Some(checkout) = &view.eden_checkout {
+            if !checkout.starts_with(&view.slot_path) {
+                // An Eden mount outside the slot (#1730) is not under
+                // the slot bind; bind it at its own recorded path, as
+                // Python does.
+                add(checkout, checkout);
+            }
+        }
         for directory in view.git_directories.iter().chain(view.writable.iter()) {
             add(directory, directory);
         }
     }
-    if let Some((checkout, target)) = checkout_alias_bind(view, settings, slot_writable)? {
+    if let Some((checkout, target)) = checkout_alias_bind(view, settings, slot_writable, &masks)? {
         add(&checkout, &target);
     }
     if let Some(root) = &view.project_root {
@@ -1570,53 +1739,6 @@ pub(crate) fn build_spec(
             ensure_spec_directory(&directory, facts.uid)?;
             read_only.push(directory.to_string_lossy().into_owned());
         }
-    }
-    let mut masks: Vec<String> = Vec::new();
-    for base in &aliases {
-        for relative in &settings.home_hidden {
-            masks.push(base.join(relative).to_string_lossy().into_owned());
-        }
-    }
-    let private_state: [&str; 3] = if view.coordinator {
-        ["slot-state", "box-state", ""]
-    } else {
-        ["slot-images", "slot-state", "box-state"]
-    };
-    for name in private_state {
-        if !name.is_empty() {
-            masks.push(
-                view.control_directory
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
-    if view.eden_checkout.is_some() {
-        for relative in ["local/.eden", ".eden"] {
-            for base in &aliases {
-                masks.push(base.join(relative).to_string_lossy().into_owned());
-            }
-        }
-        for path in &view.eden_hidden {
-            masks.push(path.to_string_lossy().into_owned());
-        }
-        if let Some(backing) = &view.eden_backing {
-            masks.push(backing.to_string_lossy().into_owned());
-        }
-    }
-    let mut git_masks: Vec<String> = Vec::new();
-    if git_config_policy == "isolated" {
-        git_masks = git_config_mask_paths(&aliases);
-        for path in &git_masks {
-            if !masks.contains(path) {
-                masks.push(path.clone());
-            }
-        }
-    } else if git_config_policy != "inherit" {
-        return Err(format!(
-            "--git-config-policy must be one of inherit, isolated, not '{git_config_policy}'"
-        ));
     }
     let mut spec = json!({
         "home": home.to_string_lossy(),
@@ -2729,6 +2851,7 @@ if case in ("runtime", "bad-runtime"):
 else:
     os.environ.pop("XDG_RUNTIME_DIR", None)
 coordinator = case == "coordinator"
+eden = case.startswith("eden")
 view = sandbox.SlotView(
     slot="box-a" if coordinator else "slot-a",
     slot_type="box" if coordinator else "agent",
@@ -2741,8 +2864,12 @@ view = sandbox.SlotView(
     coordinator=coordinator,
     writable=(root / "project",) if coordinator else (),
     propagate=(root / "control",) if coordinator else (),
+    eden_checkout=root / "mounts/lane-a" if eden else None,
+    eden_backing=root / "host-backing/eden-backing" if eden else None,
+    eden_hidden=(root / "other/.eden-state",) if eden else (),
+    checkout_alias=(root / "host-backing/eden-backing/alias" if case == "eden-masked" else root / "checkout") if eden else None,
 )
-raw = {"home": "hidden"} if case == "agent-hidden" else {}
+raw = {"home": "hidden"} if case == "agent-hidden" else {"home_hidden": [".ssh", "private-thing"]} if eden else {}
 settings = sandbox.settings_from_obj(raw)
 policy = "isolated" if case == "agent-isolated" else "inherit"
 if case == "bad-policy":
@@ -2834,6 +2961,15 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             .expect("repo root")
             .to_path_buf();
         let root = spec_fixture("oracle");
+        for dir in [
+            root.join("mounts/lane-a"),
+            root.join("host-backing/eden-backing/alias"),
+            root.join("other/.eden-state"),
+            root.join("checkout"),
+            root.join("home/private-thing"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("eden fixture dir");
+        }
         let driver_path = root.join("spec_driver.py");
         std::fs::write(&driver_path, SPEC_DRIVER).expect("driver");
         let uid = {
@@ -2849,6 +2985,12 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             ("bad-policy", false, false, false, "bogus"),
             ("runtime", false, false, false, "inherit"),
             ("bad-runtime", false, false, false, "inherit"),
+            // #3195: an Eden mount outside the slot with an alias, and
+            // an alias under the masked backing store, which the view
+            // would cover after binding it. The refusal text has to
+            // agree exactly, not merely both refuse.
+            ("eden-alias", false, false, false, "inherit"),
+            ("eden-masked", false, false, false, "inherit"),
         ] {
             if case == "bad-runtime" {
                 use std::os::unix::fs::PermissionsExt;
@@ -2868,9 +3010,22 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             assert!(output.status.success(), "case {case}: {:?}", output.stderr);
             let text = String::from_utf8(output.stdout).expect("utf8");
             let (head, rest) = text.split_once('\n').expect("marker");
-            let view = spec_view(&root, coordinator);
+            let mut view = spec_view(&root, coordinator);
+            if case.starts_with("eden") {
+                view.eden_checkout = Some(root.join("mounts/lane-a"));
+                view.eden_backing = Some(root.join("host-backing/eden-backing"));
+                view.eden_hidden = vec![root.join("other/.eden-state")];
+                view.checkout_alias = Some(if case == "eden-masked" {
+                    root.join("host-backing/eden-backing/alias")
+                } else {
+                    root.join("checkout")
+                });
+            }
             let settings = if hidden {
                 settings_from_obj(&json!({"home": "hidden"})).expect("settings")
+            } else if case.starts_with("eden") {
+                settings_from_obj(&json!({"home_hidden": [".ssh", "private-thing"]}))
+                    .expect("settings")
             } else {
                 SandboxSettings::default()
             };

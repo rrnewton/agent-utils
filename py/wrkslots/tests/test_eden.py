@@ -6079,3 +6079,261 @@ def test_nfs_protocol_refuses_a_fuse_mount(
     with pytest.raises(wrkslots_cli._EdenProvisionFailure, match="not NFS"):
         wrkslots_cli._provision_eden_slot(config, args, slot_path)
     assert not slot_path.exists()
+
+
+def _eden_launch_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, wrkslots_cli.Config, wrkslots_cli.ActiveRecord, Path, Path, Path, Path]:
+    """A real project holding one Eden slot, as create records it (#3195).
+
+    The mount sits outside the slot, the backing outside the project and
+    no direct sibling of it, and the configuration hides a home directory
+    of its own choosing, so a mask check that read defaults instead of
+    the configured settings would miss it. Nothing calls Eden: the mount
+    and backing are ordinary directories.
+    """
+
+    root, _upstream = _absent_project(tmp_path)
+    mounts = tmp_path / "eden-mounts"
+    config_path = root / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text()
+        + f"eden_mount_root: {mounts}\n"
+        + "sandbox:\n  home_hidden:\n    - .ssh\n    - private-thing\n"
+    )
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    mount = wrkslots_cli._eden_mount_path(config, "lane-a", "agent")
+    mount.mkdir(parents=True)
+    backing = tmp_path / "host-backing" / "eden-backing"
+    backing.mkdir(parents=True)
+    slot = wrkslots_cli._slot_directory(config, "lane-a", "agent")
+    (slot / ".eden-state").mkdir(parents=True)
+    (config.worktrees / "other" / ".eden-state").mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    held = _eden_validate_record(config, str(backing), slot="lane-a")
+    record = dataclasses.replace(
+        held,
+        slot_type="agent",
+        checkouts=(dataclasses.replace(held.checkouts[0], path=str(mount)),),
+    )
+    _write_row(config, record)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    return root, config, record, slot, mount, backing, home
+
+
+def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3195: the launch guard runs for real, containment included.
+
+    No slot directory or stored path is monkeypatched away here: the
+    record, the mount root, the backing and the configured settings are
+    the ones the printed run would read, which is the only way the mask
+    cases below can prove anything.
+    """
+
+    from wrkslots import imagecmd
+
+    _root, config, record, slot, mount, backing, home = _eden_launch_project(tmp_path, monkeypatch)
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+    git = dataclasses.replace(
+        record, checkouts=(dataclasses.replace(record.checkouts[0], vcs="git"),)
+    )
+    launch = imagecmd._shell_launch
+
+    assert launch(config, record, "cgroup", None) == (slot, mount, mount)
+    assert launch(config, record, "userns", str(alias)) == (slot, mount, alias)
+    # Root stays printable: the Rust agentctl may coerce it, and each
+    # edition refuses what remains root itself.
+    assert launch(config, record, "root", None)[2] == mount
+    assert launch(config, git, "cgroup", None) == (slot, None, slot)
+    # Spellings Path collapses mean the same alias, a leading // included.
+    for spelling in (f"/{alias}", f"{tmp_path}//checkout/", f"{tmp_path}/./checkout"):
+        assert launch(config, record, "userns", spelling)[2] == alias, spelling
+    # A benign symlinked parent stays allowed, and a missing alias below
+    # the fresh /tmp works at any depth, as the guides have always said.
+    real = tmp_path / "real"
+    (real / "checkout").mkdir(parents=True)
+    (tmp_path / "link-real").symlink_to(real, target_is_directory=True)
+    assert launch(config, record, "userns", str(tmp_path / "link-real" / "checkout"))[2] == (
+        tmp_path / "link-real" / "checkout"
+    )
+    fresh = tmp_path / "fresh" / "deep" / "checkout"
+    assert launch(config, record, "userns", str(fresh))[2] == fresh
+
+    def empty(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    masked = (
+        empty(backing / "alias"),
+        empty(config.control / "slot-state" / "alias"),
+        empty(home / "private-thing" / "alias"),
+        empty(home / "local" / ".eden" / "alias"),
+        empty(config.worktrees / "other" / ".eden-state" / "alias"),
+        backing.parent,  # above a mask: the mask would poke a hole in the bind
+    )
+    in_slot = empty(slot / "alias")
+    in_mount = empty(mount / "alias")
+    nonempty = empty(tmp_path / "nonempty")
+    (nonempty / "file").write_text("x\n")
+    final_link = tmp_path / "link-alias"
+    final_link.symlink_to(alias, target_is_directory=True)
+    for name, destination in (
+        ("link-slot", slot), ("link-mount", mount), ("link-backing", backing)
+    ):
+        (tmp_path / name).symlink_to(destination, target_is_directory=True)
+    cases: list[tuple[wrkslots_cli.ActiveRecord, str, str | None, str]] = [
+        (record, "cgroup", str(alias), "needs a file-system view"),
+        (git, "userns", str(alias), "this slot has none"),
+        (dataclasses.replace(record, checkouts=record.checkouts * 2), "cgroup", None, "one checkout"),
+        (dataclasses.replace(record, checkouts=(*record.checkouts, *git.checkouts)), "cgroup", None, "one checkout"),
+        # The view masks last, so each of these would lose its bind and
+        # the lane's chdir would fail inside the pane.
+        *[(record, "userns", str(path), "masked path") for path in masked],
+        (record, "userns", f"/{backing / 'alias'}", "masked path"),
+        (record, "userns", str(in_slot), "overlap the slot"),
+        (record, "userns", str(in_mount), "overlap the Eden checkout"),
+        # Only the final component used to get a symlink check.
+        (record, "userns", str(tmp_path / "link-slot" / "alias"), "overlap the slot"),
+        (record, "userns", str(tmp_path / "link-mount" / "alias"), "overlap the Eden checkout"),
+        (record, "userns", str(tmp_path / "link-backing" / "alias"), "masked path"),
+        (record, "userns", str(nonempty), "not empty"),
+        (record, "userns", str(final_link), "not a real directory"),
+        (record, "userns", "/wrkslots-alias-missing-3195", "does not exist"),
+        (record, "userns", "relative-alias", "absolute path"),
+        (record, "userns", f"{tmp_path}/../checkout", "absolute path"),
+    ]
+    assert not Path("/wrkslots-alias-missing-3195").exists()
+    for held, isolation, given, message in cases:
+        with pytest.raises(wrkslots_cli.Refusal, match=message):
+            launch(config, held, isolation, given)
+    if os.getuid() != 0:
+        # An unreadable directory fails; it never reads as empty.
+        unreadable = empty(tmp_path / "unreadable")
+        unreadable.chmod(0)
+        try:
+            with pytest.raises(wrkslots_cli.Refusal, match="unreadable"):
+                launch(config, record, "userns", str(unreadable))
+        finally:
+            unreadable.chmod(0o755)
+    # The isolated Git policy's masks are in the same list, so an alias
+    # under one refuses in build_spec even though inherit would take it.
+    from wrkslots import sandbox
+
+    view = dataclasses.replace(
+        imagecmd.slot_view(config, "lane-a", "agent"),
+        checkout_alias=empty(home / ".config" / "git" / "alias"),
+    )
+    with pytest.raises(sandbox.SandboxError, match="masked path"):
+        sandbox.build_spec(
+            view, config.sandbox_settings, home, mount, git_config_policy="isolated"
+        )
+    # The mount itself goes through the stored-path rule, which looks at
+    # the filesystem: a symlinked component refuses here, not in the pane.
+    shutil.rmtree(mount)
+    empty(tmp_path / "real-mount")
+    mount.symlink_to(tmp_path / "real-mount", target_is_directory=True)
+    with pytest.raises(wrkslots_cli.Refusal, match="crosses a symlink"):
+        launch(config, record, "cgroup", None)
+
+
+def test_eden_alias_symlinked_parent_into_tmp_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host alias reached through a link into /tmp names a covered directory.
+
+    The fixture itself sits below /tmp, so the link has to stand outside
+    it for the spelling to be a host one at all; /dev/shm serves.
+    """
+
+    import tempfile
+
+    from wrkslots import imagecmd
+
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or not os.access(shm, os.W_OK):
+        pytest.skip("no writable /dev/shm outside /tmp here")
+    _root, config, record, _slot, _mount, _backing, _home = _eden_launch_project(
+        tmp_path, monkeypatch
+    )
+    (tmp_path / "checkout").mkdir()
+    outside = Path(tempfile.mkdtemp(prefix="wrkslots-alias-3195-", dir=shm))
+    try:
+        (outside / "link").symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(wrkslots_cli.Refusal, match="resolves into /tmp"):
+            imagecmd._shell_launch(config, record, "userns", str(outside / "link" / "checkout"))
+        with pytest.raises(wrkslots_cli.Refusal, match="resolves into /tmp"):
+            imagecmd._shell_launch(config, record, "userns", str(outside / "link" / "missing"))
+    finally:
+        shutil.rmtree(outside)
+
+
+def test_eden_alias_cli_json_run_and_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3195 through the CLI: the JSON payload, the run --cwd line, direct run.
+
+    Only the user D-Bus probe is stubbed, since it says whether this host
+    has a user manager and nothing about the alias; loading, slot_view
+    and the guard all run, so the payload case doesn't skip on a host
+    without D-Bus.
+    """
+
+    from wrkslots import sandbox
+
+    root, _config, _record, slot, mount, backing, _home = _eden_launch_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(sandbox, "scope_in_place_available", lambda: True)
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+    (backing / "alias").mkdir()
+    (tmp_path / "link-slot").symlink_to(slot, target_is_directory=True)
+    (slot / "alias").mkdir()
+
+    def main(*args: str) -> tuple[int, str, str]:
+        code = wrkslots_cli.main(["--project-root", str(root), *args])
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    code, out, _err = main(
+        "shell-command", "lane-a", "--format", "json",
+        "--checkout-alias", str(alias), "--", "/bin/echo", "x",
+    )
+    assert code == 0
+    payload = json.loads(out)
+    assert {key: payload[key] for key in payload if key != "command"} == {
+        "slot_path": str(slot),
+        "isolation": "userns",
+        "cwd": str(alias),
+        "checkout": {"kind": "eden", "path": str(mount)},
+        "checkout_alias": str(alias),
+    }
+    assert (
+        f" run lane-a --slot-type agent --cwd {alias} --checkout-alias {alias} -- /bin/echo x"
+        in payload["command"]
+    )
+    code, out, _err = main("shell-command", "lane-a", "--isolation", "cgroup", "--format", "json")
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["cwd"] == str(mount) and payload["checkout_alias"] is None
+    assert f" run lane-a --slot-type agent --cwd {mount} --isolation cgroup -- " in payload["command"]
+    # The box shape carries no cwd; slot_path is where the pane lands.
+    code, out, _err = main("shell-command", "--box", "--format", "json", "--", "/bin/echo", "x")
+    assert code == 0
+    payload = json.loads(out)
+    assert "cwd" not in payload and payload["slot_path"] == str(root) and payload["box"] == "coordinator"
+
+    for args, message in (
+        (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "masked path"),
+        (("run", "lane-a", "--print", "--checkout-alias", str(backing / "alias"), "--", "true"), "masked path"),
+        (("run", "lane-a", "--print", "--checkout-alias", str(tmp_path / "link-slot" / "alias"), "--", "true"), "overlap the slot"),
+        # No --print: cgroup builds no spec, so this is the entry that
+        # used to ignore an alias altogether.
+        (("run", "lane-a", "--isolation", "cgroup", "--checkout-alias", str(alias), "--", "true"), "needs a file-system view"),
+        (("shell-command", "lane-a", "--slot-type", "validate", "--format", "json"), "is a agent slot, not validate"),
+        (("run", "lane-a", "--slot-type", "validate", "--print", "--", "true"), "is a agent slot, not validate"),
+    ):
+        code, _out, err = main(*args)
+        assert code == 3, (args, err)
+        assert message in err, (args, err)

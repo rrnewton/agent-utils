@@ -346,6 +346,8 @@ fn a_spec_only_session_is_neither_an_initial_capture_nor_a_free_record() {
                 slot: None,
                 slot_project: None,
                 slot_isolation: None,
+                slot_path: None,
+                slot_checkout_alias: None,
                 workspace_label: None,
                 native_session: Some(("sess-old", "caller")),
             })

@@ -8,11 +8,13 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import cast
+from typing import NamedTuple, cast
 
 import pytest
 
@@ -1114,14 +1116,22 @@ def test_invalid_turn_boundaries_are_refused_before_worker_dispatch(output: str,
     assert not calls
 
 
-def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Path:
-    """A stand-in wrkslots that records its cwd and argv, then answers shell-command."""
+def _fake_wrkslots(
+    tmp_path: Path, slot_path: Path, behaviour: str = "ok",
+    *, payload: dict[str, object] | None = None,
+) -> Path:
+    """A stand-in wrkslots that records its cwd and argv, then answers shell-command.
+
+    ``payload`` is the Eden cases' exact reply (#3195
+    agentctl-eden-slot-launch); the argv file still records the latest
+    shell-command call, so a revive's replay is what a test reads next.
+    """
     script = tmp_path / f"fake-wrkslots-{behaviour}"
     answers = {
-        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path)})),
+        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path)})),
         "fail": "echo 'unknown slot s9' >&2; exit 3",
         "root": "printf '%s\\n' " + repr(json.dumps(
-            {"command": "exec boxed-shell", "slot_path": str(slot_path), "isolation": "root"})),
+            {"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path), "isolation": "root"})),
         "junk": "echo 'not json'",
     }
     # `status` and `transfer-owner` (the owner binding after a slot launch) append to
@@ -1151,7 +1161,8 @@ def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Pa
         "#!/bin/sh\n"
         + owner
         + f"printf '%s\\n' \"$PWD\" \"$@\" > {str(tmp_path / f'argv-{behaviour}')!r}\n"
-        f"{answers[behaviour]}\n",
+        + (answers[behaviour] if payload is None
+           else "printf '%s\\n' " + repr(json.dumps(payload))) + "\n",
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -1161,6 +1172,121 @@ def _fake_wrkslots(tmp_path: Path, slot_path: Path, behaviour: str = "ok") -> Pa
 def _owner_calls(tmp_path: Path, behaviour: str) -> list[str]:
     path = tmp_path / f"owner-calls-{behaviour}"
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+class _EdenLayout(NamedTuple):
+    """One Eden slot as wrkslots lays it out: the mount sits outside the slot."""
+
+    project: Path
+    slot: Path
+    mount: Path
+
+
+def _eden_layout(tmp_path: Path, *, make_slot: bool = True, make_mount: bool = True) -> _EdenLayout:
+    project = tmp_path / "project"
+    slot = project / "worktrees/slots/eden-slot"
+    mount = tmp_path / "mounts/eden-slot"
+    project.mkdir(parents=True, exist_ok=True)
+    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
+    if make_slot:
+        slot.mkdir(parents=True)
+        (slot / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+    if make_mount:
+        mount.mkdir(parents=True)
+    return _EdenLayout(project.resolve(), slot.resolve(), mount.resolve())
+
+
+def _eden_payload(
+    layout: _EdenLayout, isolation: str, *, alias: Path | None = None,
+) -> dict[str, object]:
+    """The shell-command reply both wrkslots editions print for an Eden slot."""
+    landing = alias if alias is not None else layout.mount
+    line = (f"exec boxed-shell run eden-slot --cwd {shlex.quote(str(landing))}"
+            + (f" --checkout-alias {shlex.quote(str(alias))}" if alias is not None else "")
+            + f" --isolation {isolation}")
+    return {
+        "command": line, "slot_path": str(layout.slot), "isolation": isolation,
+        "cwd": str(landing), "checkout": {"kind": "eden", "path": str(layout.mount)},
+        "checkout_alias": None if alias is None else str(alias),
+    }
+
+
+@contextmanager
+def _host_alias(tmp_path: Path) -> Iterator[Path]:
+    """An existing empty host directory a /tmp refusal won't catch.
+
+    Validation numbers its temp roots under a private directory, but a
+    direct pytest run puts ``tmp_path`` under /tmp itself, where the
+    lane refusal rightly bites. The alias then lives in a throwaway
+    directory under the home directory, removed on the way out.
+    """
+    if not tmp_path.resolve().is_relative_to(Path("/tmp").resolve()):
+        alias = tmp_path / "host-alias"
+        alias.mkdir()
+        yield alias.resolve()
+        return
+    with tempfile.TemporaryDirectory(prefix=".agentctl-eden-test-", dir=Path.home()) as held:
+        alias = Path(held) / "host-alias"
+        alias.mkdir()
+        yield alias.resolve()
+
+
+def _muse_slot_fake(
+    fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Record the boxed shell and Muse's own launch form, session included.
+
+    Muse runs its runtime directly with its sandbox off inside a userns
+    box, which is a different client method from the plain pane launch;
+    the second list names the panes that took that branch. Each launch
+    pins a fresh process, as a revive's generations need.
+    """
+    entered: list[tuple[str, str]] = []
+    boxed: list[str] = []
+
+    def enter(pane_id: str, command_line: str, *, timeout: float = 30.0) -> int:
+        assert timeout > 0
+        entered.append((pane_id, command_line))
+        return 4242
+
+    monkeypatch.setattr(fake, "enter_slot_sandbox", enter, raising=False)
+    original = fake.start_pane_agent
+
+    def custom(
+        name: str, kind: str, pane_id: str, arguments: tuple[str, ...], *, timeout: float,
+        on_observed: Callable[[CustomProcessIdentity], None] | None = None,
+        hooks_trust: str | None = None,
+        on_hooks_trust: object = None,
+        on_hooks_trust_refused: object = None,
+    ) -> CustomProcessIdentity:
+        fake.custom_identity = replace(
+            fake.custom_identity, pid=200 + fake.serial, starttime_ticks=200 + fake.serial)
+        identity = original(
+            name, kind, pane_id, arguments, timeout=timeout, on_observed=on_observed,
+            hooks_trust=hooks_trust, on_hooks_trust=on_hooks_trust,
+            on_hooks_trust_refused=on_hooks_trust_refused)
+        conversation = (arguments[-1] if len(arguments) >= 2 and arguments[-2] == "resume"
+                        else "muse-native")
+        fake.infos[pane_id] = replace(
+            fake.infos[pane_id], session_agent="muse", session_value=conversation)
+        return identity
+
+    def in_box(
+        name: str, kind: str, pane_id: str, arguments: tuple[str, ...], *, timeout: float,
+        on_observed: Callable[[CustomProcessIdentity], None] | None = None,
+        hooks_trust: str | None = None,
+        on_hooks_trust: object = None,
+        on_hooks_trust_refused: object = None,
+    ) -> CustomProcessIdentity:
+        boxed.append(pane_id)
+        return custom(
+            name, kind, pane_id, arguments, timeout=timeout, on_observed=on_observed,
+            hooks_trust=hooks_trust, on_hooks_trust=on_hooks_trust,
+            on_hooks_trust_refused=on_hooks_trust_refused)
+
+    monkeypatch.setattr(fake, "start_pane_agent", custom)
+    monkeypatch.setattr(fake, "start_pane_agent_in_box", in_box, raising=False)
+    return entered, boxed
 
 
 def _record_bind_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
@@ -1290,8 +1416,9 @@ def test_slot_start_leaves_isolation_to_the_project_configuration(tmp_path: Path
     from agentctl.subagents import _slot_shell_command
 
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path / "slot")))
-    line, slot_path, isolation = _slot_shell_command("s2", isolation=None, project=str(tmp_path))
+    line, slot_path, isolation, cwd, eden = _slot_shell_command("s2", isolation=None, project=str(tmp_path))
     assert (line, slot_path, isolation) == ("exec boxed-shell", str(tmp_path / "slot"), "userns")
+    assert cwd == str(tmp_path / "slot") and eden is None
     argv = (tmp_path / "argv-ok").read_text(encoding="utf-8").splitlines()
     assert argv[1:] == ["shell-command", "s2", "--format", "json"]
 
@@ -1318,6 +1445,192 @@ def test_slot_failures_are_refused_before_registry_or_tab_creation(
         sessions.start_session("worker", cwd=str(tmp_path), harness=harness, slot="s9",
                                slot_isolation=isolation, slot_project=str(project))
     assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == []
+
+
+def test_eden_cgroup_muse_start_works_in_the_mount_not_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3195 agentctl-eden-slot-launch, the matrix's Muse cell: the mount
+    # sits outside the slot and the caller stands elsewhere again, so
+    # the pane, the record and its spec can only agree by each taking
+    # the landing directory wrkslots named.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    entered, boxed = _muse_slot_fake(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    payload = _eden_payload(layout, "cgroup")
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN",
+        str(_fake_wrkslots(tmp_path, layout.slot, "eden", payload=payload)))
+    status = sessions.start_session(
+        "worker", cwd=str(tmp_path), harness="muse",
+        harness_args=("--approval-mode=never",), slot="eden-slot",
+        slot_isolation="cgroup", slot_project=str(layout.project))
+    assert status["lifecycle"] == "running" and status["harness"] == "muse"
+    assert status["cwd"] == str(layout.mount)
+    assert status["slot"] == "eden-slot" and status["slot_isolation"] == "cgroup"
+    assert status["slot_project"] == str(layout.project)
+    assert status["slot_path"] == str(layout.slot) and status["slot_checkout_alias"] is None
+    pane = status["pane_id"]
+    assert isinstance(pane, str)
+    assert fake.infos[pane].cwd == str(layout.mount), "the tab itself opened at the mount"
+    assert entered == [(pane, payload["command"])]
+    # Cgroup has no view to enter differently: Muse takes its plain pane
+    # launch and keeps its own sandbox, unlike the userns form.
+    assert boxed == []
+    assert [(name, kind) for name, kind, _pane, _args in fake.launched] == [("worker", "muse")]
+    assert "--disable-sandbox" not in fake.launched[0][3]
+    record = sessions.get("worker")
+    assert record.adapter == "herdr-pane" and record.cwd == str(layout.mount)
+    assert (record.slot_path, record.slot_checkout_alias) == (str(layout.slot), None)
+    assert record.launch_spec is not None
+    assert record.launch_spec["cwd"] == str(layout.mount)
+    assert record.launch_spec["slot_path"] == str(layout.slot)
+    assert record.launch_spec["slot_checkout_alias"] is None
+    argv = (tmp_path / "argv-eden").read_text(encoding="utf-8").splitlines()
+    assert Path(argv[0]).resolve() == layout.project
+    assert argv[1:] == [
+        "--project-root", str(layout.project), "shell-command", "eden-slot",
+        "--isolation", "cgroup", "--format", "json",
+    ]
+    owner = status["slot_owner"]
+    assert isinstance(owner, dict) and owner["action"] == "transferred"
+
+
+@pytest.mark.parametrize("requested", [None, "root"])
+def test_eden_root_refuses_before_a_record_or_a_tab(
+    requested: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Configured root refuses just as explicit root does: the effective
+    # isolation wrkslots reports is what agentctl judges.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    entered, _boxed = _muse_slot_fake(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+            tmp_path, layout.slot, "eden", payload=_eden_payload(layout, "root"))))
+    with pytest.raises(AgentDeliveryError, match="root isolation can't enter one"):
+        sessions.start_session(
+            "worker", cwd=str(tmp_path), harness="muse",
+            harness_args=("--approval-mode=never",), slot="eden-slot",
+            slot_isolation=requested, slot_project=str(layout.project))
+    assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == [] and fake.launched == [] and entered == []
+
+
+@pytest.mark.parametrize("missing", ["mount", "slot", "mount-behind-alias", "mount-file"])
+def test_eden_start_refuses_a_missing_mount_slot_or_landing_before_anything(
+    missing: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Rust edition canonicalised these while Python resolved them
+    # happily (#3195 agentctl-eden-slot-launch review), so a dead mount
+    # used to fail in the pane. An alias standing empty on the host
+    # doesn't cover for the checkout behind it either.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    entered, _boxed = _muse_slot_fake(fake, monkeypatch)
+    layout = _eden_layout(
+        tmp_path, make_slot=missing != "slot",
+        make_mount=missing not in ("mount", "mount-behind-alias", "mount-file"))
+    if missing == "mount-file":
+        layout.mount.parent.mkdir(parents=True)
+        layout.mount.write_text("not a mount\n", encoding="utf-8")
+    expected = {
+        "mount": "the slot's landing directory is not a directory",
+        "slot": "slot directory is not a directory",
+        "mount-behind-alias": "the Eden checkout is not a directory.*mount is missing or dead",
+        "mount-file": "the slot's landing directory is not a directory",
+    }[missing]
+    with _host_alias(tmp_path) as alias:
+        held = alias if missing == "mount-behind-alias" else None
+        isolation = "userns" if held is not None else "cgroup"
+        monkeypatch.setenv(
+            "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+                tmp_path, layout.slot, "eden",
+                payload=_eden_payload(layout, isolation, alias=held))))
+        with pytest.raises(AgentDeliveryError, match=expected):
+            sessions.start_session(
+                "worker", cwd=str(tmp_path), harness="muse",
+                harness_args=("--approval-mode=never",), slot="eden-slot",
+                slot_isolation=isolation, slot_project=str(layout.project),
+                slot_checkout_alias=None if held is None else str(held))
+    assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == [] and fake.launched == [] and entered == []
+
+
+@pytest.mark.parametrize("spelling", ["plain", "double-slash", "symlinked-parent"])
+def test_eden_alias_below_tmp_refuses_however_it_is_spelt(
+    spelling: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The lexical check let //tmp/x through and never saw a symlinked
+    # parent pointing in (#3195 agentctl-eden-slot-launch review).
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+            tmp_path, layout.slot, "eden", payload=_eden_payload(layout, "userns"))))
+    if spelling == "symlinked-parent":
+        link = tmp_path / "into-tmp"
+        link.symlink_to("/tmp", target_is_directory=True)
+        alias = str(link / "agentctl-eden-alias")
+    else:
+        alias = "/tmp/agentctl-eden-alias" if spelling == "plain" else "//tmp/agentctl-eden-alias"
+    with pytest.raises(AgentDeliveryError, match="below /tmp isn't supported"):
+        sessions.start_session(
+            "worker", cwd=str(tmp_path), harness="muse",
+            harness_args=("--approval-mode=never",), slot="eden-slot",
+            slot_isolation="userns", slot_project=str(layout.project),
+            slot_checkout_alias=alias)
+    assert not (tmp_path / "argv-eden").exists(), "the refusal precedes the slot manager"
+    assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == []
+
+
+@pytest.mark.parametrize("reply", ["slot-as-cwd", "mount-instead-of-alias", "other-alias", "no-path"])
+def test_eden_start_refuses_a_reply_that_lands_the_lane_elsewhere(
+    reply: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defence in depth: the record carries what the caller asked for, so
+    # a slot manager bug landing the lane in its slot -- the original
+    # bug's shape -- shouldn't record a wrong cwd quietly.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    with _host_alias(tmp_path) as alias:
+        asked = alias if reply in ("mount-instead-of-alias", "other-alias") else None
+        payload = _eden_payload(
+            layout, "userns" if asked is not None else "cgroup", alias=asked)
+        if reply == "slot-as-cwd":
+            payload["cwd"] = str(layout.slot)
+        elif reply == "mount-instead-of-alias":
+            payload["cwd"] = str(layout.mount)
+        elif reply == "other-alias":
+            payload["checkout_alias"] = str(layout.project)
+        else:
+            payload["checkout"] = {"kind": "eden"}
+        monkeypatch.setenv(
+            "AGENTCTL_WRKSLOTS_BIN",
+            str(_fake_wrkslots(tmp_path, layout.slot, "eden", payload=payload)))
+        with pytest.raises(AgentDeliveryError, match="returned invalid JSON"):
+            sessions.start_session(
+                "worker", cwd=str(tmp_path), harness="muse",
+                harness_args=("--approval-mode=never",), slot="eden-slot",
+                slot_isolation="userns" if asked is not None else "cgroup",
+                slot_project=str(layout.project),
+                slot_checkout_alias=None if asked is None else str(asked))
+    assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == []
+
+
+def test_slot_help_names_eden_the_landing_directory_and_muse_root(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["start", "--help"])
+    assert exited.value.code == 0
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "plain-worktree, image-backed, or Eden" in shown
+    assert "an Eden slot's mount (its alias with --slot-checkout-alias)" in shown
+    assert "claude, codex and muse only, and never an Eden slot" in shown
+    assert "the agent's cwd is the slot directory." not in shown
 
 
 def test_slot_needs_wrkslots_and_slot_options_need_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1705,10 +2018,11 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
     def slot_shell(
         slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
         registry: object = None,
-    ) -> tuple[str, str, str]:
+        checkout_alias: str | None = None,
+    ) -> tuple[str, str, str, str, str | None]:
         assert slot == "worker-slot" and isolation == "userns"
         assert project == str(tmp_path) and explicit_project
-        return "exec boxed-shell", str(slot_path), "userns"
+        return "exec boxed-shell", str(slot_path), "userns", str(slot_path), None
 
     def enter(pane_id: str, command_line: str, *, timeout: float) -> int:
         assert fake.launched == [] and timeout > 0
@@ -2183,6 +2497,52 @@ def test_masked_profile_is_refused_at_launch_by_the_python_edition(tmp_path: Pat
         code = cli.main(["start", "trial-agent", "--cwd", str(tmp_path), "--profile", "trial"])
     assert code == 2
     assert "only the Rust edition" in stderr.getvalue()
+
+
+def test_write_sandbox_profile_is_refused_at_launch_by_the_python_edition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # #1205, caught by #3195: the key used to be unknown here, so the
+    # loader warned once and the start ran unboxed. Only the Rust
+    # edition derives the slot and coerces a configured root isolation,
+    # and this one now refuses by name instead. It still parses and
+    # lists the key, since a shared profiles file loads in both.
+    import agentctl.profiles as profiles_module
+    monkeypatch.setattr(profiles_module, "_warned_unknown_keys", False)
+    _write_profiles(tmp_path, {
+        "boxed": {"harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+                  "argv": ["--yolo"], "write_sandbox": True},
+        "plain": {"harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+                  "argv": ["--yolo"], "write_sandbox": False},
+    })
+    _path, profiles = load_profiles(tmp_path)
+    assert "does not know" not in capsys.readouterr().err
+    assert profiles["boxed"].write_sandbox is True
+    assert profiles["boxed"].public()["write_sandbox"] is True
+    assert profiles["boxed"].public()["requires_edition"] == "rust"
+    assert profiles["plain"].write_sandbox is False
+    assert "write_sandbox" not in profiles["plain"].public()
+    # cli.main reports a usage refusal as exit 2 with the reason on stderr.
+    import io, contextlib
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        code = cli.main(["start", "boxed-agent", "--cwd", str(tmp_path), "--profile", "boxed"])
+    assert code == 2
+    assert "write_sandbox" in stderr.getvalue()
+    assert "only the Rust edition" in stderr.getvalue()
+    assert "unboxed" in stderr.getvalue()
+    # The shape is judged as the Rust edition judges it.
+    for label, profile, match in [
+        ("bad", {"harness": "codex", "mode": "interactive", "argv": ["--yolo"],
+                 "write_sandbox": "on"}, "write_sandbox must be true or false"),
+        ("cloud", {**_CLOUD_PROFILE, "write_sandbox": True},
+         "write_sandbox does not apply to agentcloud"),
+    ]:
+        root = tmp_path / label
+        root.mkdir()
+        _write_profiles(root, {"bad": profile})
+        with pytest.raises(AgentDeliveryError, match=match):
+            load_profiles(root)
 
 
 def test_lean_profile_is_refused_at_launch_by_the_python_edition(tmp_path: Path) -> None:

@@ -2716,10 +2716,14 @@ fn project_image_row<'a>(by_project: &'a [Value], project: &Path) -> Option<&'a 
 const EDEN_PER_SLOT_TIMEOUT_SECONDS: u64 = 200;
 
 /// The slot directory of `slot` as restore can derive it without a
-/// wrkslots call (#1977): the nearest ancestor of an agent's recorded
-/// working directory named for the slot, or an image-status location
-/// named for the slot (the same location `verify_slot_bind` checks),
-/// provided it canonicalises inside the restore project. An Eden
+/// wrkslots call (#1977): a recorded slot path named for the slot
+/// (#3195), the nearest ancestor of an agent's recorded working
+/// directory named for the slot, or an image-status location named
+/// for the slot (the same location `verify_slot_bind` checks),
+/// provided it canonicalises inside the restore project. Every
+/// candidate carries the slot's name, so a stale or wrong recorded
+/// path inside the project can't make restore probe another
+/// directory's `.eden-state` and skip the daemon restart. An Eden
 /// mount outside the project is never mistaken for its slot
 /// directory. `None` means restore cannot tell where the slot lives.
 fn eden_slot_dir(
@@ -2730,6 +2734,13 @@ fn eden_slot_dir(
 ) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for agent in agents {
+        if let Some(slot_path) = agent
+            .slot_path
+            .as_deref()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(slot))
+        {
+            candidates.push(slot_path.to_path_buf());
+        }
         if let Some(cwd) = agent.cwd.as_deref() {
             for ancestor in cwd.ancestors() {
                 if ancestor.file_name().and_then(|name| name.to_str()) == Some(slot) {
@@ -4204,6 +4215,8 @@ struct SlotAgent {
     /// The recorded working directory, checked against the slot's mounted
     /// location before a revive (#1130 D3), never used to resolve the slot.
     cwd: Option<PathBuf>,
+    /// The slot directory (#3195); an Eden cwd is its mount outside it.
+    slot_path: Option<PathBuf>,
     /// A running record whose harness may have died; a failed launch is not held.
     running: bool,
 }
@@ -4227,8 +4240,14 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
             // project root reads the slot's config copy and double-nests.
             let recorded = PathBuf::from(record["slot_project"].as_str()?);
             let cwd = Path::new(record["cwd"].as_str()?);
-            let project = if fs::canonicalize(&recorded).ok().as_deref() == Some(cwd) {
-                crate::subagents::discovered_slot_project(cwd).unwrap_or(recorded)
+            // The slot directory decides, as revive's plan does: an
+            // Eden cwd is the mount outside it (#3195).
+            let slot_dir = record["slot_path"]
+                .as_str()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .unwrap_or_else(|| cwd.to_path_buf());
+            let project = if fs::canonicalize(&recorded).ok().as_ref() == Some(&slot_dir) {
+                crate::subagents::discovered_slot_project(&slot_dir).unwrap_or(recorded)
             } else {
                 recorded
             };
@@ -4237,6 +4256,7 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
                 slot: record["slot"].as_str()?.to_owned(),
                 project,
                 cwd: record["cwd"].as_str().map(PathBuf::from),
+                slot_path: record["slot_path"].as_str().map(PathBuf::from),
                 running: lifecycle == "running",
             })
         })
@@ -4518,9 +4538,11 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
 /// slot the project's (successful) image status does not list is not
 /// image-backed — a plain worktree — so there is no bind to verify. The
 /// slot is resolved from its recorded name and project (see
-/// `slot_agents`), never from the stored working directory; the directory
-/// is only checked to be the mounted slot itself, not a bare mount point
-/// or a stale original.
+/// `slot_agents`), never from the stored working directory; the recorded
+/// slot directory — the working directory itself on an older record,
+/// since a new Eden cwd is the mount outside the slot (#3195) — is only
+/// checked to be the mounted slot itself, not a bare mount point or a
+/// stale original.
 fn verify_slot_bind(
     host: &dyn Host,
     agent: &SlotAgent,
@@ -4597,11 +4619,16 @@ fn verify_slot_bind(
             "wrkslots image status reports the slot's bind at {location} as {phase}"
         )));
     }
-    if let Some(cwd) = agent.cwd.as_deref() {
-        if !cwd.starts_with(Path::new(location)) {
+    let recorded = agent
+        .slot_path
+        .as_deref()
+        .map(|path| ("slot directory", path))
+        .or_else(|| agent.cwd.as_deref().map(|path| ("working directory", path)));
+    if let Some((what, directory)) = recorded {
+        if !directory.starts_with(Path::new(location)) {
             return Err(refuse(format!(
-                "the recorded working directory {} is not the mounted slot at {location}",
-                cwd.display()
+                "the recorded {what} {} is not the mounted slot at {location}",
+                directory.display()
             )));
         }
     }
@@ -13685,6 +13712,7 @@ mod tests {
             slot: "slot-b".to_owned(),
             project: PathBuf::from("/projects/b"),
             cwd: None,
+            slot_path: None,
             running: true,
         };
         let missing = verify_slot_bind(&host, &agent, None).unwrap_err();
@@ -13709,6 +13737,98 @@ mod tests {
     }
 
     #[test]
+    fn restore_derives_an_eden_slot_from_its_recorded_slot_path() {
+        // #3195: the cwd is the mount outside the project, so the
+        // recorded slot path is the only thing naming the slot
+        // directory — and only while it carries the slot's name. A
+        // stale path inside the project must not make restore probe
+        // another directory's `.eden-state` and skip the daemon
+        // restart, and a self-referential project heals from the
+        // slot directory rather than the mount.
+        let root =
+            std::env::temp_dir().join(format!("restore-eden-slot-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let slot = project.join("worktrees/slots/s1");
+        let other = project.join("worktrees/slots/other");
+        let mount = root.join("eden-mounts/agent/s1");
+        for directory in [&slot, &other, &mount] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
+        fs::create_dir_all(slot.join(".eden-state")).unwrap();
+        let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+        let (project, slot, other, mount) = (
+            canonical(&project),
+            canonical(&slot),
+            canonical(&other),
+            canonical(&mount),
+        );
+        let registry = root.join("registry");
+        let record_dir = registry.join("agents/worker");
+        fs::create_dir_all(&record_dir).unwrap();
+        fs::write(
+            record_dir.join("agent.json"),
+            json!({
+                "lifecycle": "running", "slot": "s1",
+                "slot_project": slot, "slot_path": slot, "cwd": mount,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = RestoreConfig::load(&registry).unwrap();
+        let agents = slot_agents(&registry, &["worker".to_owned()], &config);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].project, project, "the heal found the root");
+        assert_eq!(agents[0].slot_path.as_deref(), Some(slot.as_path()));
+        assert_eq!(agents[0].cwd.as_deref(), Some(mount.as_path()));
+
+        let images = json!({"action": "ran", "status": 0, "warnings": [], "slots": []});
+        assert_eq!(
+            eden_slot_dir("s1", &[&agents[0]], &images, &project),
+            Some(slot.clone())
+        );
+        let mut stale = agents[0].clone();
+        stale.slot_path = Some(other);
+        assert_eq!(
+            eden_slot_dir("s1", &[&stale], &images, &project),
+            None,
+            "a path named for another slot names nothing here"
+        );
+        // With no directory it can derive, restore passes the slot
+        // to the verb instead of synthesising a skipped row from the
+        // wrong directory's missing `.eden-state`.
+        let host = BusyOnceHost {
+            status_calls: RefCell::new(0),
+        };
+        let covered = vec![json!({
+            "action": "ran", "project": project, "slots": [], "warnings": [],
+        })];
+        let rows = restart_eden_daemons(
+            &host,
+            Some(Path::new("/opt/wrkslots")),
+            std::slice::from_ref(&stale),
+            &covered,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0]["status"], "skipped", "{rows:?}");
+
+        // The bind check names the slot directory it checked, never
+        // the mount the lane works in.
+        let listed = json!({
+            "action": "ran", "status": 0, "warnings": [],
+            "slots": [{"slot": "s1", "location": project.join("elsewhere"), "phase": "ready"}],
+        });
+        let refused = verify_slot_bind(&host, &agents[0], Some(&listed)).unwrap_err();
+        assert!(
+            refused.contains(&format!("the recorded slot directory {}", slot.display())),
+            "{refused}"
+        );
+        assert!(!refused.contains("working directory"), "{refused}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn eden_refuses_a_slot_recorded_under_no_covered_project() {
         // #2089: a slot whose project has no covered image row is
         // refused and never passed to the verb, which starts processes.
@@ -13720,6 +13840,7 @@ mod tests {
             slot: "slot-b".to_owned(),
             project: PathBuf::from("/projects/b"),
             cwd: None,
+            slot_path: None,
             running: true,
         };
         let covered =

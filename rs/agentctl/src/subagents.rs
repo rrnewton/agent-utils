@@ -3066,6 +3066,13 @@ struct AgentRecord {
     slot_project: Option<String>,
     #[serde(default)]
     slot_isolation: Option<String>,
+    /// The slot directory itself (#3195), where `cwd` may be an Eden mount
+    /// or its alias outside it. Absent on older records, whose cwd is it.
+    #[serde(default)]
+    slot_path: Option<String>,
+    /// The checkout alias this launch asked for (#3195), replayed on revive.
+    #[serde(default)]
+    slot_checkout_alias: Option<String>,
     /// Requested structured effort, separate from a harness's effective fallback.
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -3709,6 +3716,13 @@ impl AgentRecord {
                 .slot_isolation
                 .as_deref()
                 .is_some_and(|value| !SLOT_ISOLATIONS.contains(&value))
+            || [&self.slot_path, &self.slot_checkout_alias]
+                .iter()
+                .any(|held| {
+                    held.as_deref().is_some_and(|value| {
+                        !valid_metadata_text(value) || !Path::new(value).is_absolute()
+                    })
+                })
             || self.reasoning_effort.as_deref().is_some_and(|value| {
                 !matches!(
                     value,
@@ -8699,6 +8713,79 @@ pub struct SlotLaunch {
     /// The launch came from a profile's opt-in `write_sandbox` (#1205): a `root`
     /// effective isolation is coerced to `userns` for a harness with no root relay.
     pub write_sandbox: bool,
+    /// An Eden slot's checkout alias (#3195): an existing empty host directory
+    /// the box binds the checkout at, and where the agent then works.
+    pub checkout_alias: Option<PathBuf>,
+}
+
+/// What the slot manager reported for one launch (#3195).
+#[derive(Clone, Debug)]
+pub struct SlotShell {
+    /// The exec-only line that enters the box.
+    pub line: String,
+    /// The slot directory.
+    pub slot_path: PathBuf,
+    /// The effective isolation.
+    pub isolation: String,
+    /// Where the pane lands: the slot, an Eden mount, or its alias.
+    pub cwd: PathBuf,
+    /// An Eden slot's mount, kept beside the landing directory because
+    /// an alias can stand empty while the checkout behind it is gone.
+    pub eden_checkout: Option<PathBuf>,
+}
+
+/// Canonicalise a directory wrkslots named, refusing one that isn't
+/// there (#3195). Canonicalisation alone isn't the check the message
+/// promises, since a regular file canonicalises happily; the other
+/// edition's `_existing_slot_directory` draws the line in the same place.
+fn existing_slot_directory(path: &Path, label: &str, detail: &str) -> Result<PathBuf> {
+    fs::canonicalize(path)
+        .ok()
+        .filter(|resolved| resolved.is_dir())
+        .ok_or_else(|| {
+            fail(format!(
+                "{label} is not a directory: {}{detail}",
+                path.display()
+            ))
+        })
+}
+
+/// Whether a checkout alias names a directory below `/tmp`, however
+/// it's spelt (#3195). A lexical `starts_with` caught `//tmp/x` but
+/// never a symlinked parent pointing in, so the longest ancestor that
+/// exists is canonicalised and the missing tail -- which can't hold a
+/// link of its own -- is folded back on. That still isn't a full
+/// resolution, which follows a dangling link too; wrkslots judges
+/// the alias again with its own resolver one layer down, so the case
+/// this misses refuses there rather than launching. A relative spelling
+/// stays wrkslots' refusal, since only it knows what it'd be relative to.
+fn alias_below_tmp(alias: &Path) -> bool {
+    if !alias.is_absolute() {
+        return false;
+    }
+    let mut ancestor = alias;
+    let (mut resolved, tail) = loop {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            break (
+                canonical,
+                alias.strip_prefix(ancestor).unwrap_or(Path::new("")),
+            );
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => return alias.starts_with("/tmp"),
+        }
+    };
+    for part in tail.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    resolved.starts_with(fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp")))
 }
 
 /// The slot a `--cwd` inside a flat slot directory names: the directory itself
@@ -8712,9 +8799,11 @@ pub(crate) fn slot_from_cwd(cwd: &Path) -> Option<String> {
 }
 
 /// The isolation a boxed launch may use, given the effective isolation the slot
-/// manager reported. Muse has no root relay, so an opt-in `write_sandbox`
-/// launch whose project config says `root` runs under `userns` instead; an
-/// explicit root request for Muse is still refused, as before.
+/// manager reported. A harness with no root relay — every harness outside
+/// [`RELAY_HARNESSES`], and Muse is inside it — can't run behind sudo, so an
+/// opt-in `write_sandbox` launch whose project config says `root` runs under
+/// `userns` instead; an explicit root request for one is still refused, as
+/// before, and a relay harness keeps root either way.
 pub(crate) fn resolve_box_isolation(
     harness: &str,
     effective: &str,
@@ -8832,7 +8921,7 @@ pub fn slot_shell_command(
     launch: &SlotLaunch,
     project: &Path,
     command_argv: &[String],
-) -> Result<(String, PathBuf, String)> {
+) -> Result<SlotShell> {
     let flag = if launch.project_box {
         "--box-isolation"
     } else {
@@ -8874,6 +8963,9 @@ pub fn slot_shell_command(
         }
     } else {
         command.args(["shell-command", slot]);
+        if let Some(alias) = launch.checkout_alias.as_ref() {
+            command.arg("--checkout-alias").arg(alias);
+        }
     }
     if let Some(isolation) = launch.isolation.as_deref() {
         command.args(["--isolation", isolation]);
@@ -8955,11 +9047,84 @@ pub fn slot_shell_command(
     if !SLOT_ISOLATIONS.contains(&effective) {
         return Err(invalid(&format!("unknown isolation {effective:?}")));
     }
-    Ok((
-        line.to_owned(),
-        PathBuf::from(slot_path),
-        effective.to_owned(),
-    ))
+    // #3195: a slot manager that doesn't name the landing directory
+    // would quietly put an Eden lane in its slot directory, which is
+    // the bug itself, so it refuses here rather than falling back.
+    // A coordinator box's slot_path already is its cwd.
+    let cwd = match object.get("cwd").and_then(Value::as_str) {
+        Some(cwd) if Path::new(cwd).is_absolute() => PathBuf::from(cwd),
+        Some(_) => return Err(invalid("cwd is not absolute")),
+        None if launch.project_box => PathBuf::from(slot_path),
+        None => {
+            return Err(fail(format!(
+                "wrkslots shell-command '{slot}' named no landing directory; that slot manager predates #3195, and an Eden lane would start in its slot directory instead of its checkout. Update wrkslots and retry"
+            )))
+        }
+    };
+    let eden = object
+        .get("checkout")
+        .and_then(|held| held.get("kind"))
+        .and_then(Value::as_str)
+        == Some("eden");
+    // Defence in depth (#3195): the slot manager is trusted, but the
+    // record copies what the caller asked for beside where the reply
+    // lands, so a reply that lands somewhere else refuses here
+    // rather than recording a lane in the wrong checkout quietly.
+    // Directories compare canonicalised where they exist, as written
+    // where they don't, so a resolved spelling of the same directory
+    // still matches and a missing mount keeps its own refusal.
+    let same = |left: &Path, right: &Path| {
+        fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf())
+            == fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf())
+    };
+    let mut eden_checkout = None;
+    if eden {
+        let checkout = object
+            .get("checkout")
+            .and_then(|held| held.get("path"))
+            .and_then(Value::as_str)
+            .filter(|path| Path::new(path).is_absolute())
+            .ok_or_else(|| invalid("the Eden checkout names no absolute path"))?;
+        eden_checkout = Some(PathBuf::from(checkout));
+        match launch.checkout_alias.as_deref() {
+            Some(alias) => {
+                let replied = object.get("checkout_alias").and_then(Value::as_str);
+                if replied.is_none_or(|replied| !same(Path::new(replied), alias))
+                    || !same(&cwd, alias)
+                {
+                    return Err(invalid(&format!(
+                        "the reply lands at {} rather than the checkout alias {} that was asked for",
+                        cwd.display(),
+                        alias.display()
+                    )));
+                }
+            }
+            None => {
+                if object
+                    .get("checkout_alias")
+                    .and_then(Value::as_str)
+                    .is_some()
+                    || !same(&cwd, Path::new(checkout))
+                {
+                    return Err(invalid(&format!(
+                        "the reply lands at {} rather than its Eden checkout {checkout}",
+                        cwd.display()
+                    )));
+                }
+            }
+        }
+    } else if launch.checkout_alias.is_some() {
+        return Err(invalid(
+            "an alias was asked for and no Eden checkout came back",
+        ));
+    }
+    Ok(SlotShell {
+        line: line.to_owned(),
+        slot_path: PathBuf::from(slot_path),
+        isolation: effective.to_owned(),
+        cwd,
+        eden_checkout,
+    })
 }
 
 impl Default for StartOptions {
@@ -11872,6 +12037,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            slot_path: record.slot_path.as_deref(),
+            slot_checkout_alias: record.slot_checkout_alias.as_deref(),
             workspace_label: label.as_deref(),
             native_session: Some((&id, "argv")),
         })?;
@@ -12162,6 +12329,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            slot_path: record.slot_path.as_deref(),
+            slot_checkout_alias: record.slot_checkout_alias.as_deref(),
             workspace_label: label.as_deref(),
             native_session: Some((session, if names_session { "argv" } else { "asserted" })),
         })?);
@@ -14902,6 +15071,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let mut relay_executable = None;
         let mut slot_project = None;
         let mut slot_isolation = None;
+        let mut slot_path_recorded = None;
+        let mut slot_checkout_alias = None;
         // (wrkslots, project, slot) for a slot launch, so the launched harness can be bound
         // as the slot's owner; a coordinator box is not a wrkslots slot row.
         let mut slot_owner_target: Option<(PathBuf, PathBuf, String)> = None;
@@ -14932,10 +15103,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     launch.box_cwd = Some(cwd.clone());
                 }
                 let launch = &launch;
-                let (line, slot_path, isolation) = slot_shell_command(launch, &project, &[])?;
-                // #1205: an opt-in write-sandbox Muse launch whose project config
-                // says root runs under userns (Muse has no root relay).
-                let (line, isolation) = match resolve_box_isolation(
+                if launch
+                    .checkout_alias
+                    .as_deref()
+                    .is_some_and(alias_below_tmp)
+                {
+                    return Err(fail(
+                        "--slot-checkout-alias below /tmp isn't supported for an agent lane (#3195): the box creates that mount point in its own tmpfs, while the pane, revive and restart need the recorded directory on the host. Use an existing empty host directory",
+                    ));
+                }
+                let shell = slot_shell_command(launch, &project, &[])?;
+                let isolation = shell.isolation.clone();
+                // #1205: an opt-in write-sandbox launch of a harness with no
+                // root relay, whose project config says root, runs under
+                // userns. A relay harness such as Muse keeps root.
+                let (shell, isolation) = match resolve_box_isolation(
                     &options.harness,
                     &isolation,
                     launch.isolation.as_deref() == Some("root"),
@@ -14944,18 +15126,38 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     Ok(resolved) if resolved != isolation => {
                         let mut coerced = launch.clone();
                         coerced.isolation = Some(resolved.clone());
-                        let (line, _path, _iso) = slot_shell_command(&coerced, &project, &[])?;
-                        (line, resolved)
+                        (slot_shell_command(&coerced, &project, &[])?, resolved)
                     }
-                    Ok(resolved) => (line, resolved),
+                    Ok(resolved) => (shell, resolved),
                     Err(error) => return Err(error),
                 };
-                let slot_path = fs::canonicalize(&slot_path).map_err(|_| {
-                    fail(format!(
-                        "slot directory is not a directory: {}",
-                        slot_path.display()
-                    ))
-                })?;
+                // Root refuses here, after coercion and before a record or
+                // pane exists (#3195): wrkslots keeps root printable, since a
+                // write-sandbox launch configured for root becomes userns
+                // above, and refusing there would break it.
+                if shell.eden_checkout.is_some() && isolation == "root" {
+                    return Err(fail(format!(
+                        "--slot {:?} is an Eden slot, and root isolation can't enter one (#3195): the relay can't reach the checkout through the root view, and Sapling's shared store isn't bound. Use --slot-isolation cgroup for monorepo work, or userns for the confined view",
+                        launch.slot
+                    )));
+                }
+                let line = shell.line.clone();
+                // A landing directory, slot or Eden mount that isn't
+                // there -- a dead FUSE mount, or a regular file where a
+                // directory should be -- refuses here, before a record
+                // or a tab exists (#3195). The mount gets its own check,
+                // as in Python, because an alias can stand empty on the
+                // host while the checkout behind it is gone.
+                let slot_cwd =
+                    existing_slot_directory(&shell.cwd, "the slot's landing directory", "")?;
+                let slot_path = existing_slot_directory(&shell.slot_path, "slot directory", "")?;
+                if let Some(checkout) = shell.eden_checkout.as_deref() {
+                    existing_slot_directory(
+                        checkout,
+                        "the Eden checkout",
+                        "; its mount is missing or dead, so restore the mount and retry",
+                    )?;
+                }
                 // The recorded project must be the root holding the slot, never
                 // the slot directory itself (#1140): revive forces the recorded
                 // root, so a self-referential record reads the slot's own config
@@ -14989,6 +15191,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 } else {
                     slot_project = Some(recorded_project.display().to_string());
                     slot_isolation = Some(isolation.clone());
+                    slot_path_recorded = Some(slot_path.display().to_string());
+                    slot_checkout_alias = launch
+                        .checkout_alias
+                        .as_ref()
+                        .map(|alias| alias.display().to_string());
                     if let Some(wrkslots) = launch.executable.clone().or_else(wrkslots_executable) {
                         slot_owner_target =
                             Some((wrkslots, recorded_project.clone(), launch.slot.clone()));
@@ -15001,7 +15208,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     &options,
                     native_session.as_ref(),
                     &structured_arguments,
-                    Some(&slot_path),
+                    Some(&slot_cwd),
                 )?;
                 if isolation == "root" {
                     // sudo stays the pane's foreground process under root isolation, so Herdr
@@ -15022,13 +15229,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     let executable = self.client.harness_executable(&options.harness)?;
                     let mut argv = vec![executable.display().to_string()];
                     argv.extend(arguments.iter().cloned());
-                    let (relay_line, _path, _isolation) =
-                        slot_shell_command(launch, &project, &argv)?;
-                    relay_command = Some(relay_line);
+                    relay_command = Some(slot_shell_command(launch, &project, &argv)?.line);
                     relay_executable = Some(executable.display().to_string());
-                    (slot_path, None)
+                    (slot_cwd, None)
                 } else {
-                    (slot_path, Some(line))
+                    (slot_cwd, Some(line))
                 }
             }
             None => {
@@ -15123,6 +15328,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|launch| launch.slot.clone()),
             slot_project,
             slot_isolation,
+            slot_path: slot_path_recorded,
+            slot_checkout_alias,
             masked_paths: Vec::new(),
             masked_paths_override: options.masked_paths_override.clone(),
             reasoning_effort: reasoning_effort.map(str::to_owned),
@@ -15188,6 +15395,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            slot_path: record.slot_path.as_deref(),
+            slot_checkout_alias: record.slot_checkout_alias.as_deref(),
             workspace_label: project_workspace.as_deref(),
             native_session: record
                 .native_session
@@ -15862,6 +16071,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            slot_path: None,
+            slot_checkout_alias: None,
             masked_paths: Vec::new(),
             masked_paths_override: None,
             reasoning_effort: None,
@@ -24593,11 +24804,11 @@ its drain would also type, so it was not queued",
         let Some(slot) = record.slot.as_deref().filter(|slot| !slot.is_empty()) else {
             return Ok(None);
         };
-        let project = record
-            .slot_project
-            .clone()
-            .map(PathBuf::from)
-            .or_else(|| discovered_slot_project(Path::new(&record.cwd)));
+        let project = record.slot_project.clone().map(PathBuf::from).or_else(|| {
+            discovered_slot_project(Path::new(
+                record.slot_path.as_deref().unwrap_or(&record.cwd),
+            ))
+        });
         let executable = project_wrkslots(&self.registry);
         let (Some(executable), Some(project)) = (executable, project) else {
             return Err(fail(format!(
@@ -25051,7 +25262,7 @@ its drain would also type, so it was not queued",
                 json!({
                     "slot": record.slot,
                     "project": record.slot_project.clone().map(PathBuf::from)
-                        .or_else(|| discovered_slot_project(Path::new(&record.cwd))),
+                        .or_else(|| discovered_slot_project(Path::new(record.slot_path.as_deref().unwrap_or(&record.cwd)))),
                     "kept": true,
                     "awaiting": "coordinator",
                 }),
@@ -25607,6 +25818,8 @@ pub(crate) mod tests {
                     pane_info_calls: AtomicU64::new(0),
                     runs: Mutex::new(Vec::new()),
                     slot_commands: Mutex::new(Vec::new()),
+                    tab_cwds: Mutex::new(Vec::new()),
+                    boxed_launches: Mutex::new(Vec::new()),
                     launch_shell_lines: Mutex::new(Vec::new()),
                     environments: Mutex::new(Vec::new()),
                     closed: Mutex::new(Vec::new()),
@@ -26198,6 +26411,14 @@ pub(crate) mod tests {
         /// each agent state reported to herdr.
         pub(crate) runs: Mutex<Vec<String>>,
         slot_commands: Mutex<Vec<(String, String)>>,
+        /// `(pane, cwd)` of every tab created, so a test can say where
+        /// the pane actually landed rather than only what the record
+        /// claims (#3195).
+        tab_cwds: Mutex<Vec<(String, String)>>,
+        /// `(pane, harness)` of every launch that took the in-box form
+        /// — for Muse, its runtime directly with its own sandbox off
+        /// (#1583) — beside the plain pane launches in `launches`.
+        boxed_launches: Mutex<Vec<(String, String)>>,
         launch_shell_lines: Mutex<Vec<(String, String)>>,
         environments: Mutex<Vec<Vec<String>>>,
         closed: Mutex<Vec<String>>,
@@ -27294,7 +27515,7 @@ pub(crate) mod tests {
             &self,
             workspace: &str,
             label: &str,
-            _: &str,
+            cwd: &str,
             environment: &[String],
         ) -> AdapterResult<(String, String)> {
             if self.fail_create_tab.load(Ordering::Relaxed) {
@@ -27326,6 +27547,10 @@ pub(crate) mod tests {
                 tab_id: tab.clone(),
                 workspace_id: workspace.to_owned(),
             });
+            self.tab_cwds
+                .lock()
+                .unwrap()
+                .push((pane.clone(), cwd.to_owned()));
             Ok((tab, pane))
         }
         fn move_pane_to_new_tab(
@@ -27834,6 +28059,21 @@ pub(crate) mod tests {
                 return Ok(Some(39));
             }
             Ok(None)
+        }
+        fn start_pane_agent_in_box(
+            &self,
+            name: &str,
+            kind: &str,
+            pane: &str,
+            arguments: &[String],
+            timeout: Duration,
+            persist_identity: &mut dyn FnMut(CustomProcessIdentity) -> AdapterResult<()>,
+        ) -> AdapterResult<()> {
+            self.boxed_launches
+                .lock()
+                .unwrap()
+                .push((pane.to_owned(), kind.to_owned()));
+            self.start_pane_agent(name, kind, pane, arguments, timeout, persist_identity)
         }
         fn start_pane_agent(
             &self,
@@ -28684,12 +28924,12 @@ pub(crate) mod tests {
         let script = root.join(format!("fake-wrkslots-{behaviour}"));
         let body = match behaviour {
             "ok" => format!(
-                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{}\"}}\\n'",
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\"}}\\n'",
                 slot_path.display()
             ),
             "fail" => "echo 'unknown slot s9' >&2; exit 3".to_owned(),
             "root" => format!(
-                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{}\", \"isolation\": \"root\"}}\\n'",
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\", \"isolation\": \"root\"}}\\n'",
                 slot_path.display()
             ),
             _ => "echo 'not json'".to_owned(),
@@ -28754,6 +28994,173 @@ fi
             .expect("send the script");
         let status = writer.wait().expect("wait for the script writer");
         assert!(status.success(), "could not write {}", path.display());
+    }
+
+    /// An Eden slot shaped like a real one (#3195): the slot directory
+    /// sits in the project, the mount sits outside it under its own
+    /// root, and the alias is a third, empty host directory. The alias
+    /// can't share the fixture's temporary root, because a lane's
+    /// alias below `/tmp` is exactly what agentctl refuses, so it
+    /// lives under the build tree for the life of the test. The fake
+    /// slot manager, at the team folder's `bin/wrkslots` so owner
+    /// transfers find it too, logs every call and answers
+    /// `shell-command` from what it was asked — the mount, or the
+    /// alias when one was named, under the isolation named or the
+    /// configured one — with `run --cwd` in the printed line.
+    pub(super) struct EdenSlot {
+        pub(super) project: PathBuf,
+        pub(super) slot_path: PathBuf,
+        pub(super) mount: PathBuf,
+        pub(super) alias: PathBuf,
+        pub(super) script: PathBuf,
+        calls: PathBuf,
+        alias_root: PathBuf,
+    }
+
+    impl Drop for EdenSlot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.alias_root);
+        }
+    }
+
+    impl EdenSlot {
+        pub(super) fn new(fixture: &Fixture, configured_isolation: &str) -> Self {
+            let project = fixture.root.join("project");
+            let slot_path = project.join("worktrees/slots/s1");
+            let mount = fixture.root.join("eden-mounts/agent/s1");
+            let alias_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/agentctl-eden-tests")
+                .join(format!(
+                    "{}-{}",
+                    std::process::id(),
+                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                ));
+            let alias = alias_root.join("checkout-alias");
+            for directory in [&slot_path, &mount, &alias] {
+                fs::create_dir_all(directory).unwrap();
+            }
+            fs::set_permissions(&alias_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
+            fs::write(slot_path.join(".wrkslots.yml"), "slot copy\n").unwrap();
+            fs::create_dir_all(slot_path.join(".eden-state")).unwrap();
+            let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+            let (project, slot_path, mount, alias) = (
+                canonical(&project),
+                canonical(&slot_path),
+                canonical(&mount),
+                canonical(&alias),
+            );
+            let calls = fixture.root.join("eden-wrkslots-calls");
+            let bin = fixture.root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let script = bin.join("wrkslots");
+            let body = r#"#!/bin/sh
+printf '%s\n' "$*" >> '@CALLS@'
+case "$*" in
+  *transfer-owner*) echo transferred; exit 0 ;;
+  *" status "*) printf '%s\n' '{"active": [{"slot": "s1", "generation": 3, "agent": "slot-agent", "purpose": "the slot purpose"}]}'; exit 0 ;;
+esac
+mode='@DEFAULT@'; alias=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --isolation) mode=$2; shift 2 ;;
+    --checkout-alias) alias=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cwd='@MOUNT@'; alias_json=null; extra=
+if [ -n "$alias" ]; then cwd=$alias; alias_json="\"$alias\""; extra=" --checkout-alias $alias"; fi
+printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":"@SLOT@","cwd":"%s","isolation":"%s","checkout":{"kind":"eden","path":"@MOUNT@"},"checkout_alias":%s}\n' "$cwd" "$mode" "$extra" "$cwd" "$mode" "$alias_json"
+"#
+            .replace("@CALLS@", &calls.display().to_string())
+            .replace("@DEFAULT@", configured_isolation)
+            .replace("@MOUNT@", &mount.display().to_string())
+            .replace("@SLOT@", &slot_path.display().to_string());
+            write_executable(&script, &body);
+            Self {
+                project,
+                slot_path,
+                mount,
+                alias,
+                script,
+                calls,
+                alias_root,
+            }
+        }
+
+        pub(super) fn launch(
+            &self,
+            isolation: Option<&str>,
+            alias: bool,
+            write_sandbox: bool,
+        ) -> SlotLaunch {
+            SlotLaunch {
+                slot: "s1".to_owned(),
+                isolation: isolation.map(str::to_owned),
+                project: Some(self.project.clone()),
+                executable: Some(self.script.clone()),
+                write_sandbox,
+                checkout_alias: alias.then(|| self.alias.clone()),
+                ..SlotLaunch::default()
+            }
+        }
+
+        pub(super) fn calls(&self) -> Vec<String> {
+            fs::read_to_string(&self.calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        pub(super) fn shell_calls(&self) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|call| call.contains("shell-command"))
+                .collect()
+        }
+    }
+
+    /// Start `name` in the Eden slot, with the fake Herdr reporting
+    /// its pane at `landing` — where a real pane would sit once the
+    /// tab is created there and the box entered. Muse reports no
+    /// session to Herdr, so the fake doesn't either.
+    pub(super) fn start_in_eden_slot(
+        fixture: &Fixture,
+        eden: &EdenSlot,
+        name: &str,
+        harness: &str,
+        launch: SlotLaunch,
+        landing: &Path,
+    ) -> Result<Value> {
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        *fixture.client.reported_cwd.lock().unwrap() = Some(landing.display().to_string());
+        let rule = "─".repeat(40);
+        *fixture.client.screen.lock().unwrap() = Some(format!(
+            "old transcript\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+        ));
+        fixture.manager().start(
+            name,
+            &eden.project,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: harness.to_owned(),
+                slot: Some(launch),
+                harness_args: vec![if harness == "muse" {
+                    "--approval-mode=never".to_owned()
+                } else {
+                    "--dangerously-skip-permissions".to_owned()
+                }],
+                ..StartOptions::default()
+            },
+        )
     }
 
     #[test]
@@ -28865,6 +29272,345 @@ fi
             fs::canonicalize(lines[0]).unwrap(),
             fs::canonicalize(&project).unwrap()
         );
+    }
+
+    /// #3195: the matrix's partial Eden cell is Muse's, so Muse is
+    /// what runs here. A cgroup lane works at the mount with Muse's
+    /// ordinary launcher form, and a userns lane works through its
+    /// alias in the boxed form, its runtime directly with its own
+    /// sandbox off. The mount sits outside the project, as a real one
+    /// does, and each case says where the tab, the boxed shell and
+    /// the record actually landed.
+    #[test]
+    fn an_eden_muse_lane_works_at_its_mount_or_through_its_alias() {
+        for (mode, with_alias) in [("cgroup", false), ("userns", true)] {
+            let fixture = Fixture::new();
+            let eden = EdenSlot::new(&fixture, "userns");
+            assert!(
+                !eden.mount.starts_with(&eden.project) && !eden.alias.starts_with(&eden.project),
+                "the mount and alias sit outside the project"
+            );
+            let landing = if with_alias {
+                eden.alias.clone()
+            } else {
+                eden.mount.clone()
+            };
+            let status = start_in_eden_slot(
+                &fixture,
+                &eden,
+                "worker",
+                "muse",
+                eden.launch(Some(mode), with_alias, false),
+                &landing,
+            )
+            .unwrap();
+            let record = fixture.manager().load("worker").unwrap();
+            let pane = record.pane_id.clone().unwrap();
+            assert_eq!(status["lifecycle"], "running", "{mode}: {status}");
+            assert_eq!(record.harness, "muse");
+            assert_eq!(record.adapter, "herdr-pane");
+            assert_eq!(record.cwd, landing.display().to_string(), "{mode}");
+            assert_eq!(
+                record.slot_path.as_deref(),
+                Some(eden.slot_path.display().to_string().as_str())
+            );
+            assert_eq!(
+                record.slot_checkout_alias,
+                with_alias.then(|| eden.alias.display().to_string())
+            );
+            assert_eq!(record.slot_isolation.as_deref(), Some(mode));
+            assert_eq!(
+                record.slot_project.as_deref(),
+                Some(eden.project.display().to_string().as_str())
+            );
+            let spec = record.launch_spec.as_ref().unwrap();
+            assert_eq!(spec["cwd"], json!(record.cwd));
+            assert_eq!(spec["slot_path"], json!(record.slot_path));
+            assert_eq!(
+                spec["slot_checkout_alias"],
+                json!(record.slot_checkout_alias)
+            );
+            // The tab was created at the landing directory, and the
+            // shell that entered the box carries the same directory
+            // in its `run --cwd`, so the pane and the record can't
+            // drift apart.
+            assert_eq!(
+                *fixture.client.tab_cwds.lock().unwrap(),
+                [(pane.clone(), landing.display().to_string())],
+                "{mode}"
+            );
+            let alias_arg = if with_alias {
+                format!(" --checkout-alias {}", eden.alias.display())
+            } else {
+                String::new()
+            };
+            assert_eq!(
+                *fixture.client.slot_commands.lock().unwrap(),
+                [(
+                    pane.clone(),
+                    format!(
+                        "exec wrkslots run s1 --cwd {} --isolation {mode}{alias_arg}",
+                        landing.display()
+                    )
+                )],
+                "{mode}"
+            );
+            assert_eq!(
+                eden.shell_calls(),
+                [format!(
+                    "--project-root {} shell-command s1{alias_arg} --isolation {mode} --format json",
+                    eden.project.display()
+                )],
+                "{mode}"
+            );
+            // Userns takes Muse's boxed form; cgroup leaves its
+            // launcher and its own sandbox alone.
+            let (kind, arguments) = fixture.client.launches.lock().unwrap()[&pane].clone();
+            assert_eq!(kind, "muse");
+            assert_eq!(
+                arguments.iter().any(|arg| arg == "--disable-sandbox"),
+                mode == "userns",
+                "{mode}: {arguments:?}"
+            );
+            assert_eq!(record.arguments, arguments, "{mode}");
+            assert_eq!(
+                *fixture.client.boxed_launches.lock().unwrap(),
+                if mode == "userns" {
+                    vec![(pane.clone(), "muse".to_owned())]
+                } else {
+                    Vec::new()
+                },
+                "{mode}"
+            );
+            assert_eq!(status["slot_owner"]["action"], "transferred", "{status}");
+        }
+    }
+
+    /// #3195: root, a `/tmp` alias however it's reached, and a mount
+    /// that's missing or isn't a directory all refuse in agentctl
+    /// before a record or a tab stands -- behind an empty alias
+    /// included, which the landing directory alone can't see. A reply
+    /// that lands somewhere other than what was asked for refuses too.
+    #[test]
+    fn an_eden_muse_lane_refuses_root_and_a_missing_mount_early() {
+        let fixture = Fixture::new();
+        let eden = EdenSlot::new(&fixture, "userns");
+        let mut tmp_alias = eden.launch(Some("userns"), false, false);
+        tmp_alias.checkout_alias = Some(PathBuf::from("/tmp/checkout"));
+        for (name, launch, needle) in [
+            (
+                "rooted",
+                eden.launch(Some("root"), false, false),
+                "root isolation can't enter one",
+            ),
+            ("tmpalias", tmp_alias, "below /tmp isn't supported"),
+        ] {
+            let error =
+                start_in_eden_slot(&fixture, &eden, name, "muse", launch, &eden.mount).unwrap_err();
+            assert!(error.to_string().contains(needle), "{name}: {error}");
+            assert!(
+                fixture.manager().load(name).is_err(),
+                "{name} left a record"
+            );
+        }
+        // The alias doesn't have to be spelt below /tmp to name a
+        // directory there: a symlinked parent outside it, with a tail
+        // that doesn't exist yet, is the case a lexical check misses.
+        // The refusal also comes first, so wrkslots hears nothing.
+        let link = eden.alias.parent().unwrap().join("link-to-tmp");
+        std::os::unix::fs::symlink("/tmp", &link).unwrap();
+        let mut linked = eden.launch(Some("userns"), false, false);
+        linked.checkout_alias = Some(link.join("agentctl-eden-alias-3195-missing"));
+        let calls = eden.shell_calls().len();
+        let error =
+            start_in_eden_slot(&fixture, &eden, "linked", "muse", linked, &eden.mount).unwrap_err();
+        assert!(
+            error.to_string().contains("below /tmp isn't supported"),
+            "{error}"
+        );
+        assert!(fixture.manager().load("linked").is_err());
+        assert_eq!(eden.shell_calls().len(), calls, "wrkslots wasn't asked");
+        // The mount is gone: the landing directory doesn't exist, so
+        // nothing is created for a lane that could only fail in its pane.
+        fs::remove_dir_all(&eden.mount).unwrap();
+        let error = start_in_eden_slot(
+            &fixture,
+            &eden,
+            "gone",
+            "muse",
+            eden.launch(Some("cgroup"), false, false),
+            &eden.mount,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("landing directory is not a directory"),
+            "{error}"
+        );
+        assert!(fixture.manager().load("gone").is_err());
+        // Behind an alias, the landing directory is a real empty host
+        // directory and canonicalises fine, so only a check on the
+        // checkout path itself sees that the mount isn't there. A
+        // regular file where the mount should be refuses the same way,
+        // because it canonicalises fine too.
+        for name in ["behind-alias", "file-behind-alias"] {
+            let error = start_in_eden_slot(
+                &fixture,
+                &eden,
+                name,
+                "muse",
+                eden.launch(Some("userns"), true, false),
+                &eden.alias,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "the Eden checkout is not a directory: {}; its mount is missing or dead",
+                    eden.mount.display()
+                )),
+                "{name}: {error}"
+            );
+            assert!(
+                fixture.manager().load(name).is_err(),
+                "{name} left a record"
+            );
+            if name == "behind-alias" {
+                fs::write(&eden.mount, "not a mount\n").unwrap();
+            }
+        }
+        assert!(fixture.client.tab_cwds.lock().unwrap().is_empty());
+        assert!(fixture.client.slot_commands.lock().unwrap().is_empty());
+
+        // An old slot manager names no landing directory.
+        let old = fixture.root.join("old-wrkslots");
+        write_executable(
+            &old,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"command\":\"exec x\",\"slot_path\":\"{}\"}}'\n",
+                eden.slot_path.display()
+            ),
+        );
+        let error = slot_shell_command(
+            &SlotLaunch {
+                slot: "s1".to_owned(),
+                executable: Some(old),
+                ..SlotLaunch::default()
+            },
+            &eden.project,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("predates #3195"), "{error}");
+
+        // A reply landing at the slot directory, with or without an
+        // alias asked for, is the bug itself coming back through a
+        // slot-manager mistake; the caller hears about it here.
+        let wrong = fixture.root.join("wrong-wrkslots");
+        write_executable(
+            &wrong,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"command\":\"exec x\",\"slot_path\":\"{0}\",\"cwd\":\"{0}\",\"isolation\":\"userns\",\"checkout\":{{\"kind\":\"eden\",\"path\":\"{1}\"}},\"checkout_alias\":null}}'\n",
+                eden.slot_path.display(),
+                eden.mount.display()
+            ),
+        );
+        for alias in [None, Some(eden.alias.clone())] {
+            let error = slot_shell_command(
+                &SlotLaunch {
+                    slot: "s1".to_owned(),
+                    executable: Some(wrong.clone()),
+                    checkout_alias: alias,
+                    ..SlotLaunch::default()
+                },
+                &eden.project,
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("the reply lands at"), "{error}");
+        }
+    }
+
+    /// #3195: a real coerced write-sandbox launch. The project says
+    /// root and the caller named no isolation, so a harness with no
+    /// root relay asks again under userns and works at the mount —
+    /// which is why wrkslots keeps root printable and agentctl
+    /// refuses it only afterwards. Muse has a relay, so the same
+    /// launch keeps root for it and refuses instead.
+    #[test]
+    fn a_coerced_write_sandbox_eden_launch_runs_under_userns() {
+        let fixture = Fixture::new();
+        let eden = EdenSlot::new(&fixture, "root");
+        let status = start_in_eden_slot(
+            &fixture,
+            &eden,
+            "worker",
+            "agy",
+            eden.launch(None, false, true),
+            &eden.mount,
+        )
+        .unwrap();
+        let record = fixture.manager().load("worker").unwrap();
+        let pane = record.pane_id.clone().unwrap();
+        assert_eq!(status["lifecycle"], "running", "{status}");
+        assert_eq!(record.slot_isolation.as_deref(), Some("userns"));
+        assert_eq!(record.cwd, eden.mount.display().to_string());
+        // Two calls prove the order: the configured root first, then
+        // the coerced userns the lane actually entered.
+        assert_eq!(
+            eden.shell_calls(),
+            [
+                format!(
+                    "--project-root {} shell-command s1 --format json",
+                    eden.project.display()
+                ),
+                format!(
+                    "--project-root {} shell-command s1 --isolation userns --format json",
+                    eden.project.display()
+                ),
+            ]
+        );
+        assert_eq!(
+            *fixture.client.tab_cwds.lock().unwrap(),
+            [(pane.clone(), eden.mount.display().to_string())]
+        );
+        assert_eq!(
+            *fixture.client.slot_commands.lock().unwrap(),
+            [(
+                pane,
+                format!(
+                    "exec wrkslots run s1 --cwd {} --isolation userns",
+                    eden.mount.display()
+                )
+            )]
+        );
+        assert!(
+            record
+                .arguments
+                .iter()
+                .any(|arg| arg.contains(&eden.mount.display().to_string())),
+            "the harness trusts the mount it works in: {:?}",
+            record.arguments
+        );
+
+        let fixture = Fixture::new();
+        let eden = EdenSlot::new(&fixture, "root");
+        let error = start_in_eden_slot(
+            &fixture,
+            &eden,
+            "worker",
+            "muse",
+            eden.launch(None, false, true),
+            &eden.mount,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("root isolation can't enter one"),
+            "a relay harness doesn't coerce: {error}"
+        );
+        assert_eq!(eden.shell_calls().len(), 1, "no second, coerced call");
+        assert!(fixture.manager().load("worker").is_err());
+        assert!(fixture.client.tab_cwds.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -29060,7 +29806,12 @@ fi
         let slot_path = fixture.root.join("slots/s2");
         fs::create_dir_all(&slot_path).unwrap();
         let executable = fake_wrkslots(&fixture.root, &slot_path, "ok");
-        let (line, path, isolation) = slot_shell_command(
+        let SlotShell {
+            line,
+            slot_path: path,
+            isolation,
+            ..
+        } = slot_shell_command(
             &SlotLaunch {
                 slot: "s2".to_owned(),
                 executable: Some(executable),
@@ -29081,7 +29832,7 @@ fi
     }
 
     #[test]
-    fn write_sandbox_slot_is_derived_from_cwd_and_muse_root_coerces() {
+    fn write_sandbox_slot_is_derived_from_cwd_and_only_a_non_relay_root_coerces() {
         // #1205 lane-write-sandbox: the opt-in profile flag boxes Muse too.
         assert_eq!(
             slot_from_cwd(Path::new("/p/worktrees/slots/sandbox")).as_deref(),
@@ -29110,6 +29861,14 @@ fi
             resolve_box_isolation("muse", "userns", false, false).unwrap(),
             "userns"
         );
+        // A harness with no relay is the one that coerces, and only
+        // when root came from the project's config rather than the caller.
+        assert_eq!(
+            resolve_box_isolation("agy", "root", false, true).unwrap(),
+            "userns"
+        );
+        assert!(resolve_box_isolation("agy", "root", true, true).is_err());
+        assert!(resolve_box_isolation("agy", "root", false, false).is_err());
     }
 
     #[test]
