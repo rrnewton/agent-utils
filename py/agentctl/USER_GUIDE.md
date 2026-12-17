@@ -748,7 +748,7 @@ agentctl profiles --cwd .
 agentctl start reviewer --cwd . --profile preferred-reviewer
 ```
 
-To resume a saved local interactive Claude, Codex, Muse, or agy conversation with
+To resume a saved local interactive Claude, Codex, Muse, agy, or Pi conversation with
 a project profile's launch settings, combine `--profile` with `--resume`:
 
 ```sh
@@ -784,8 +784,31 @@ agy mints each new conversation's id itself; agentctl reads it from the
 conversation files the running process holds, so `--resume`, `restart` and
 `revive` replay it with `--conversation ID`.
 
+**Pi (`pi`), Rust edition.** A Pi profile needs no permission flag, because
+Pi doesn't ask before tool calls. agentctl assigns the session, trusts the
+launch directory for that run, and maps `reasoning_effort` to `--thinking`.
+Exclude the question tool for an unattended lane, since agentctl doesn't
+answer Pi forms and a question in a pane waits for a person:
+
+```json
+"pi-lane": {
+  "harness": "pi",
+  "mode": "interactive",
+  "model": "provider/model-id",
+  "reasoning_effort": "high",
+  "argv": ["--exclude-tools", "ask_question"]
+}
+```
+
+`agentctl start NAME --mode headless --harness pi` runs the same harness
+over RPC through the headless wrapper. Approvals never wait there: extension
+dialogs are cancelled at once, so the default unit needs no
+`--no-approvals`. Cloud profiles can also name `"harness": "pi"` in their
+`agentcloud` block. The harness support matrix's Pi section says which
+rows a live pane, a live wrapper turn, and a live cloud session still owe.
+
 `agentctl skill install` installs the bundled `agentctl` skill for Codex,
-Claude, and Muse. A byte-identical installation is left unchanged. Divergent
+Claude, Muse, and Pi (with `--harness pi`). A byte-identical installation is left unchanged. Divergent
 content and symlink destinations are refused unless a regular file is replaced
 with explicit `--force`; symlinks are never followed. Select one or more targets
 with repeatable `--harness`. Codex and Claude receive the file directly in
@@ -5127,7 +5150,7 @@ The same launch without a profile uses explicit flags:
 `--harness agentcloud --cloud-harness claude-code --provision --envspec
 <envspec> --purpose <purpose>`, plus `--cloud-workspace /absolute/path` or
 `--node-id ID` where needed. The `agentcloud` block accepts `harness`
-(`native`, `claude-code`, `codex`, or `muse-code`; omitted means the server
+(`native`, `claude-code`, `codex`, `muse-code`, or `pi`; omitted means the server
 default), `provision`, `envspec` and `purpose` (both require `provision`),
 `workspace` (an absolute path on the node), `node_id` (which conflicts with
 `provision`), and `title` (default: the agent name; `--cloud-title` on the

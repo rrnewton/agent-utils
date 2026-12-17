@@ -36,6 +36,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod muse;
+pub mod pi;
 pub mod transcript;
 pub mod unknown;
 
@@ -262,13 +263,14 @@ pub trait HarnessAdapter: Sync {
 }
 
 /// Every adapter, in the order the cross-harness tables list their phrases.
-pub fn all() -> [&'static dyn HarnessAdapter; 5] {
+pub fn all() -> [&'static dyn HarnessAdapter; 6] {
     [
         &claude::ClaudeCode,
         &codex::Codex,
         &muse::Muse,
         &agentcloud::AgentCloud,
         &agy::Agy,
+        &pi::Pi,
     ]
 }
 

@@ -370,7 +370,7 @@ pub(crate) fn install(harnesses: &[String], force: bool) -> Result<InstallResult
     let invalid: std::collections::BTreeSet<&str> = selected
         .iter()
         .map(String::as_str)
-        .filter(|harness| !matches!(*harness, "codex" | "claude" | "muse"))
+        .filter(|harness| !matches!(*harness, "codex" | "claude" | "muse" | "pi"))
         .collect();
     if !invalid.is_empty() {
         return Err(fail(format!(

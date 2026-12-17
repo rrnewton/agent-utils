@@ -13726,7 +13726,7 @@ class ManagedAgents:
             return warning
         # One wording in both editions: the evidence each can use
         # differs, so the warning claims only the shared outcome.
-        if record.harness in ("claude", "codex", "muse", "agy", "agentcloud") \
+        if record.harness in ("claude", "codex", "muse", "agy", "pi", "agentcloud") \
                 or record.mode == "headless":
             return (
                 f"native conversation of {record.name} is unknown: no session was "

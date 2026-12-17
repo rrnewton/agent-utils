@@ -111,6 +111,7 @@
         "py/tests/test_agentctl_mcp_rust.py",
         "py/tests/test_agentctl_migrate_rust.py",
         "py/tests/test_agentctl_panedead.py",
+        "py/tests/test_agentctl_pi_profiles.py",
         "py/tests/test_agentctl_pidns.py",
         "py/tests/test_agentctl_prompt_time.py",
         "py/tests/test_agentctl_queued_input.py",

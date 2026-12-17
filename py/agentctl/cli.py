@@ -984,6 +984,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "agentctl implements; start it with the Rust agentctl, or choose a Codex, "
                     f"Claude, or Muse profile from agentctl profiles --cwd {args.cwd}"
                 )
+            if harness == "pi":
+                selected = f"profile {profile.name!r}" if profile else "--harness pi"
+                raise ValueError(
+                    f"{selected} uses the Pi adapter, which only the Rust edition of "
+                    "agentctl implements; start it with the Rust agentctl"
+                )
             if getattr(args, "masked_paths", None):
                 raise ValueError(
                     "--masked-paths is supported only by the Rust edition of agentctl; "

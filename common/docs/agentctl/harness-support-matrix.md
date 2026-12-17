@@ -47,7 +47,12 @@ Columns:
   glyph, launch argument, or transcript of the program it drives.
 - **Headless**: a harness driven over its structured protocol instead of
   a terminal (#565 headless-coordinator). Today this build runs Claude
-  Code and Muse headless; the cell says so wherever it matters.
+  Code, Muse and Pi headless; the cell says so wherever it matters.
+- **Pi**: a terminal harness Herdr knows by that kind, plus a headless
+  RPC adapter and an agentcloud driver. It has its own section below
+  rather than a seventh column, because most of its rows were written
+  against fixtures and short live probes and the section says, row by
+  row, which ones a live pane or a live wrapper still owes.
 
 Every cell names its code path. Paths are relative to this repository;
 `rs/` is the Rust edition, `py/` the Python edition.
@@ -56,17 +61,17 @@ Every cell names its code path. Paths are relative to this repository;
 
 | Capability | Claude Code | Codex | Muse | Unknown TUI | Headless |
 | --- | --- | --- | --- | --- | --- |
-| Send: typing + submit | supported | supported | supported | partial | supported (Claude and Muse) |
+| Send: typing + submit | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Second Enter after delivery (#1691) | supported | supported | supported (delayed re-check, #1732) | none | n/a (no composer) |
-| Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (Claude and Muse) |
-| Send: delivery receipts | supported | supported | supported | partial | supported (Claude and Muse) |
+| Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (Claude, Muse and Pi) |
+| Send: delivery receipts | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Cancel a queued prompt (#1312) | supported | supported | supported | supported | supported (Claude and Muse) |
-| Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (Claude and Muse) |
+| Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Follow-up while working | partial | supported | supported | none | n/a (queued turns) |
 | Stuck-paste / Enter backstop | supported | partial | supported | partial | n/a (no composer) |
 | Composer / draft detection | supported | supported | supported | none | n/a |
 | Busy / idle detection | supported | supported | supported | partial | supported (event log) |
-| Interrupt a running turn | supported | supported | supported | partial | supported (Claude and Muse) |
+| Interrupt a running turn | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Approvals relay to chat | none | none | none | none | supported (Claude and Muse) |
 | Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | supported (Claude) |
 | Forms / questions (`prompts`, `answer`) | supported | supported | none (detect only) | none | n/a |
@@ -75,21 +80,21 @@ Every cell names its code path. Paths are relative to this repository;
 | Transcript reading | supported | supported | supported | none | supported (typed events) |
 | `--trace-thread` harvesting | supported | supported | supported | none | supported (typed events) |
 | `tail` / `console` / `read` | partial | partial | partial | partial | supported |
-| Session identity | supported | supported | supported | none | supported (Claude and Muse) |
+| Session identity | supported | supported | supported | none | supported (Claude, Muse and Pi) |
 | Takeover / handback | n/a (is the target) | none | none | none | supported (Claude and Muse) |
-| Restore / revive (launch replay) | supported | supported | partial | none | supported (Claude and Muse) |
+| Restore / revive (launch replay) | supported | supported | partial | none | supported (Claude, Muse and Pi) |
 | Profile refresh on revive (#1928) | supported | supported | supported | none | none |
-| Effort control | supported | supported | supported | none | supported (Claude and Muse) |
-| Model selection | supported | supported | supported | none | supported (Claude and Muse) |
+| Effort control | supported | supported | supported | none | supported (Claude, Muse and Pi) |
+| Model selection | supported | supported | supported | none | supported (Claude, Muse and Pi) |
 | Launch-env replay | supported | supported | supported | partial | supported |
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
-| Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
+| Chat-bridge delivery | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | supported (event log) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
 | Chat authorship stamp (#3060 chat-authorship-events) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | partial (capture, proved registered command; no trace) | supported (log capture, proved command, trace; approval is bridge) |
 | Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | partial (Muse typed error, #3091) |
-| Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
+| Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
 | Proved raw slash (`send --raw-slash`, #2838) | supported | supported | supported | none | none |
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
@@ -101,7 +106,7 @@ Every cell names its code path. Paths are relative to this repository;
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
 | Command guard (`command_guard`, #2994, roots #2999) | supported | none | none | none | partial (Claude only) |
-| Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude and Muse) |
+| Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude, Muse and Pi) |
 | Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
@@ -1383,7 +1388,7 @@ and `py/agentctl/cli.py`, `py/agentctl/revive.py`).
   appends the Codex bypass flag itself
   (`py/agentctl/foreign/agent_runner.py`), and this edition runs no
   headless Claude at all.
-- **agentcloud** (not a column; see [agentcloud](#agentcloud)): no
+- **agentcloud** (not a column; see [agentcloud](#agentcloud)): drivers include `pi` (#3126 agentctl-pi-driver); no
   bypass flag known — `agentcloudctl create` offers only
   `--dangerously-skip-sandbox`, a sandbox switch, not permissions, so
   agentctl requires nothing and invents no flag; the profile listing
@@ -2227,6 +2232,102 @@ env file, and the rest relaunch.
    composer and footer — the same footer whose 0.169 form currently
    breaks Codex sends (#1553).
 
+## Pi
+
+Pi 1.10.0, in the Rust edition only (#3126 agentctl-pi-driver for the
+pane and the cloud driver, #3128 agentctl-pi-headless for RPC). The
+adapter is `rs/agentctl/src/harness/pi.rs`, the shared session reader
+is `rs/agent-harness/src/pi.rs`, and the RPC adapter is
+`rs/agentctl/src/headless/pi.rs`. Facts came from `pi --help`, Pi's
+bundled session-format, RPC and security references, disposable live
+panes, and live RPC probes that made no model call. No full live
+wrapper run or live cloud session has happened yet, and the rows below
+say where that matters.
+
+| Capability | Pi pane | Pi headless (RPC) |
+| --- | --- | --- |
+| Launch, model, effort | supported | supported |
+| Session identity, resume, revive, restart | supported | supported |
+| Send and delivery receipts | supported | supported |
+| Follow-up while working | partial (opt-in, unproved) | supported (steer) |
+| Interrupt a running turn | partial | supported |
+| Composer / draft detection | supported | n/a |
+| Busy / idle detection | supported | supported (event log) |
+| Approvals | none needed; dialogs wait | none; dialogs cancelled |
+| Forms / questions (`prompts`, `answer`) | none | n/a |
+| Trust dialogs | supported (`--approve`) | partial |
+| Transcript, reply harvesting, watcher | supported | supported (typed events) |
+| Takeover / handback | n/a | none, refused by name |
+| Skill installation | supported | n/a |
+| Boxed launch, masked paths | none | none |
+| No MCP servers | supported (`--no-mcp`) | supported (`--no-mcp`) |
+| Harness switch in place, replace | none, refused by name | n/a |
+
+The details a reader needs before trusting a cell:
+
+- **Launch and effort.** Herdr already reports the `pi` kind, so a pane
+  needs no custom-process identity. Structured model and effort map to
+  `--model` and `--thinking`, with agentctl's `none` translated to Pi's
+  `off`, because Pi silently reads `none` as `minimal`. Raw
+  `--thinking` and raw session selectors refuse beside the structured
+  fields in both editions.
+- **Sessions.** agentctl assigns the id (`--session-id`), resumes with
+  `--session`, and reads the JSONL from the working directory's own
+  group under the sessions directory. An id that exists in several
+  groups, with nothing to choose between them, finds no transcript
+  rather than proving a delivery from another directory's session.
+  `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` move the
+  lookup with the launch.
+- **Receipts.** A transcript receipt matches the whole decoded user
+  message exactly, in either content form Pi writes, at or after the
+  send. Headless recovery proves an input by that same exact prompt,
+  since Pi never records the caller's input id; a combined batch
+  therefore fails closed, as it does for Muse serve.
+- **Working, drafts and interrupt.** The `Working` rule is Pi's only
+  running-turn row, so the adapter, `turn_state` and the submission
+  markers all share one predicate. A live offline pane proved Escape
+  preserves a draft, and a real turn interrupted with Escape showed
+  `Operation aborted` with an empty composer. The urgent-interrupt
+  path now sees the turn and the draft, but nobody has run
+  `send --urgent` against a live Pi pane, and whether Pi steers or
+  queues a typed follow-up is likewise unproved, which is why
+  follow-ups stay opt-in. The second Enter and the stuck-paste
+  backstop run through the generic verified-submission code; a bare
+  Enter on an empty Pi composer has not been verified harmless live.
+- **Approvals never wait headless, and can wait in a pane.** Pi does not
+  ask before tool calls, so no bypass flag exists to require and
+  `--approve` is project trust only. Over RPC an extension dialog does
+  block, and the prompt's own response waits behind it — a live probe
+  with Pi's demo extension showed exactly that order — so the adapter
+  answers every dialog at once with a cancellation, approvals stay off
+  however the profile or command line spelled them, and the default
+  unit runs without `--no-approvals`. In a pane agentctl answers no Pi
+  forms, so a question tool can park a turn until a person answers; a
+  profile that does not exclude `ask_question` carries that warning.
+- **RPC lifecycle.** `get_state` opens the session, a mid-stream input
+  steers, a queued input starts when Pi writes its exact user message,
+  a handled extension command settles instead of holding the wrapper
+  busy, a refusal returns the input while a run streams and ends it at
+  idle, `abort` answers the waiting interrupt caller, `/compact`
+  becomes the compact command, and `agent_settled` ends the turn.
+  Fake-RPC fixtures cover each of those, and the live probes covered
+  `get_state`, dialog cancellation, `handled`, `abort` and thinking
+  levels. A disposable wrapper with a real model turn — brief, reply,
+  urgent steer, interrupt, restart and recovery — still owes proof.
+- **What is not there.** Forms, goal commands, transient-failure
+  recovery, stalled-goal resume, coordinator-lean and strict MCP pins
+  are none. Boxed and masked launches have no declared Pi form and the
+  launcher's sandbox step is unproved inside either namespace, so
+  neither is claimed. Root slot relay does not list Pi. Takeover
+  refuses a Pi record by name, because its holder runs Claude Code.
+  Harness switch in place (#3090) and replace (#3137) landed for Muse,
+  Claude Code, Codex and agy while Pi was unlanded, and Pi does not join
+  either list here: both refuse a Pi record and a Pi target profile by
+  name, because nobody has proved the exit, draft and fresh-session
+  steps against a live Pi pane. Restart, revive and the stop-time
+  native-session capture (#2731) do list it.
+
+
 ## The Python edition
 
 The Python edition (`py/agentctl/`) still ships and is kept in
@@ -2327,6 +2428,10 @@ differential lockstep for the interactive core, but it is not identical:
   `permission_deny_after_s`, `approval_timeout_s`) are validated at load in
   both editions, but only the Rust edition acts on them: this edition has
   no `watch-agents` sweep and no headless Claude.
+- Pi profiles load and are checked here, cloud `pi` driver included,
+  but only the Rust edition launches Pi: the public profile says
+  `requires_edition: rust` and a Python start refuses by name
+  (#3126 agentctl-pi-driver).
 - Its headless workers are a different mechanism — resumable Codex, AGY,
   and Muse structured turns driven per turn (`py/agentctl/foreign/`),
   not the Rust wrapper's persistent Claude process. The user guide's
@@ -2348,7 +2453,12 @@ differential lockstep for the interactive core, but it is not identical:
 
 A remote agentcloud session has no local screen at all: it takes prompts
 through its journal, and the driver inside the session (Claude Code,
-Codex, or Muse) is chosen at creation (`rs/agentctl/src/harness/agentcloud.rs`).
+Codex, Muse, or Pi over Pi's RPC mode) is chosen at creation
+(`rs/agentctl/src/harness/agentcloud.rs`, `CLOUD_DRIVERS` in
+`rs/agentctl/src/subagents/cloud.rs`). Hosted tool approvals have no
+create flag, so an unattended cloud Pi still needs the platform's
+answer; agentctl neither invents a flag nor claims the session cannot
+wait.
 It supports send, status, read, wait, stop, attach, pause, resume, and
 final-output; it has no composer, no turn to interrupt, no takeover, and
 the watcher skips it. Plain and live `set-model` refuse it, because
@@ -2414,8 +2524,3 @@ the way they check for a test. When a lane's work changes a cell —
 #1553 (Codex footer), #1560 (general backstop), #1234 (headless Muse)
 as of this writing — whichever lands later updates the row in its own
 commit and says so in its issue's Notes.
-
-
-
-
-

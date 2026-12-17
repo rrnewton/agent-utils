@@ -1445,6 +1445,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             config.approval_cgroup_check = approvals.cgroup_check;
         }
+        if record.harness == "pi" {
+            // Pi asks nothing before tool calls, and the adapter
+            // cancels extension dialogs at once (#3128
+            // agentctl-pi-headless). Approvals stay off however the
+            // profile or command line spelled them, because the
+            // default unit passes no --no-approvals and must still run.
+            config.approvals = false;
+            config.approval_timeout = Duration::ZERO;
+        }
         let hooks = RecordIdentity {
             manager: self,
             name: agent_name.to_owned(),

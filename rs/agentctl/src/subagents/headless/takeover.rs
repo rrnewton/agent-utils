@@ -212,6 +212,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} is not a running headless agent"
             )));
         }
+        if record.harness != "claude" {
+            // The holder runs Claude Code on the session, so another
+            // harness has no takeover until it gets a holder of its
+            // own. Say that, rather than reporting a missing Muse
+            // Code transcript for a Pi or Muse session.
+            return Err(fail(format!(
+                "takeover opens a Claude Code session, and {agent_name:?} runs {:?};                  there is no interactive takeover for that harness yet",
+                record.harness
+            )));
+        }
         if let Some(marker) = takeover_marker(&record) {
             return Err(fail(format!(
                 "agent {agent_name:?} is already taken over (tab {}); use agentctl handback {agent_name}",

@@ -291,6 +291,7 @@ pub(super) fn resumed_session(
             "muse" => actual[actual.len() - 2] == "resume",
             "claude" => actual[actual.len() - 2] == "--resume",
             "agy" => actual[actual.len() - 2] == "--conversation",
+            "pi" => actual[actual.len() - 2] == "--session",
             _ => false,
         };
     if !tail || !valid_metadata_text(&id) {
@@ -545,7 +546,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if argv.is_empty() || !bounded_arguments(&argv[1..]) {
             return Ok(None);
         }
-        let selected = if matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy") {
+        let selected = if matches!(
+            record.harness.as_str(),
+            "claude" | "codex" | "muse" | "agy" | "pi"
+        ) {
             argv_conversation(&record.harness, &argv[1..]).unwrap_or(None)
         } else {
             None

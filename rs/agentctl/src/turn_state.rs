@@ -386,11 +386,15 @@ pub fn read_screen(screen: &str) -> ScreenTurn {
     } else {
         // Claude Code says `esc to interrupt` in the footer under its input box while a turn
         // runs, also when its running row is out of view (a view scrolled up).
+        // Pi draws neither: its `Working` rule above the composer is the
+        // only running-turn row it has (#3126 agentctl-pi-driver).
         turn.running = window[window.len().saturating_sub(FOOTER_ROWS)..]
             .iter()
             .any(|line| {
-                line.split(['·', '(', ')'])
-                    .any(|segment| segment.trim() == "esc to interrupt")
+                crate::harness::pi::working_rule(line)
+                    || line
+                        .split(['·', '(', ')'])
+                        .any(|segment| segment.trim() == "esc to interrupt")
             });
     }
     let mut queues: Vec<HarnessQueue> = Vec::new();
@@ -479,15 +483,22 @@ use crate::harness::composer_placeholders;
 /// The text waiting in the harness's input box, when it holds a draft: the last row that opens
 /// with a composer marker (`»` or `›` for Codex, `❯` for Claude Code and Muse) and its indented
 /// continuation rows. After Escape interrupts a Codex turn, Codex moves its queued follow-up
-/// inputs into this box, where Enter submits them all.
+/// inputs into this box, where Enter submits them all. Pi draws no prompt glyph, so a screen
+/// with no marker falls back to its ruled composer (#3126 agentctl-pi-driver): the urgent
+/// interrupt must see that draft before it presses Escape over it.
 #[must_use]
 pub fn composer_draft(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let start = lines.len().saturating_sub(TURN_WINDOW_ROWS);
-    let index = start
-        + lines[start..]
-            .iter()
-            .rposition(|line| line.starts_with(['»', '›', '❯']))?;
+    let Some(index) = lines[start..]
+        .iter()
+        .rposition(|line| line.starts_with(['»', '›', '❯']))
+        .map(|index| start + index)
+    else {
+        let view = crate::submission::composer_view("pi", screen)?;
+        let text = view.composer_solid.trim().to_owned();
+        return (!text.is_empty()).then_some(text);
+    };
     let first = lines[index]
         .trim_start_matches(['»', '›', '❯'])
         .trim_matches([' ', '\u{a0}']);

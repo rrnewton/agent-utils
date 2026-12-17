@@ -44,7 +44,7 @@ pub const SEPARATOR: &str = " · ";
 /// Harness programs whose process, found among the caller's ancestors, names an unregistered
 /// agent as the sender. Every supported pane harness, `agy` included: an
 /// ancestor this list misses could pass an owner-terminal proof.
-const HARNESSES: [&str; 4] = ["claude", "codex", "muse", "agy"];
+const HARNESSES: [&str; 5] = ["claude", "codex", "muse", "agy", "pi"];
 
 /// Who sent a prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]

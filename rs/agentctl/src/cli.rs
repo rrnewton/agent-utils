@@ -358,7 +358,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
     )]
     Turnover(Turnover),
-    /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code stream-json) that is the only drainer of the agent's queue; normally run by a systemd user unit
+    /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code stream-json, Muse serve, or Pi RPC) that is the only drainer of the agent's queue; normally run by a systemd user unit
     #[command(
         after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit."
     )]
@@ -2598,7 +2598,7 @@ struct Start {
     #[arg(long)]
     harness: Option<String>,
     /// agentcloud only: session driver passed to agentcloudctl create --harness (default: server default)
-    #[arg(long, value_name = "KIND", value_parser = ["native", "claude-code", "codex", "muse-code"])]
+    #[arg(long, value_name = "KIND", value_parser = ["native", "claude-code", "codex", "muse-code", "pi"])]
     cloud_harness: Option<String>,
     /// agentcloud only: provision a fresh node for the session; the orchestrator holds its lease while the session is live and releases it once idle
     #[arg(long)]
@@ -2726,7 +2726,7 @@ enum SkillCommand {
 #[derive(Args)]
 struct SkillInstall {
     /// Target harness; repeat; omission installs all supported harnesses
-    #[arg(long, value_parser = ["codex", "claude", "muse", "agy"])]
+    #[arg(long, value_parser = ["codex", "claude", "muse", "agy", "pi"])]
     harness: Vec<String>,
     /// Replace divergent regular content; symlinks are always refused
     #[arg(long)]
@@ -11461,7 +11461,7 @@ fn capabilities_document(
     json!({
         "interactive": {
             "backends": ["herdr"],
-            "harnesses": ["codex", "claude", "muse", "agy"]
+            "harnesses": ["codex", "claude", "muse", "agy", "pi"]
         },
         "term_backends": {
             "available": ["herdr", "tmux"],
