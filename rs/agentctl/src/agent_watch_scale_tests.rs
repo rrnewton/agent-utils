@@ -757,7 +757,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         observer.read(&pane_of(1), "visible", Some(200)).unwrap(),
         earlier
     );
-    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
         (rows[0]["queued"].as_u64(), rows[0]["typed"].as_u64()),
@@ -770,7 +770,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         earlier,
         "a check-only drain reset the observer"
     );
-    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 1, "{rows:?} calls {:?}", team.calls());
     assert_eq!(rows[0]["typed"], rows[0]["queued"], "{rows:?}");
     assert_eq!(rows[0]["remaining"], 0, "{rows:?}");
@@ -796,7 +796,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
     ));
     team.clear_calls();
-    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, true, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(
         rows.iter()
@@ -811,7 +811,7 @@ fn a_spent_observation_budget_still_drains_every_queued_lane_and_reads_fresh_aft
         "a check-only drain cleared the spent deadline: {refused}"
     );
 
-    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis());
+    let rows = probe.drain_queues(stale, false, crate::prompt_time::now_millis(), None);
     assert_eq!(rows.len(), 2, "{rows:?} calls {:?}", team.calls());
     for (_, name, _, _) in prompts {
         let row = rows

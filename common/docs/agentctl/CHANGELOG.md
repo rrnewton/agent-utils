@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [Unreleased]
+
+## [0.34.0] - 2026-12-16
+
+### Added
+
+- Message pacing (#3131 message-pacing), first slice: Rust watcher
+  drains space tier 1 updates and tier 2 blockers, which carry a
+  reason, while owner directives proved by bridge or console
+  provenance never wait. No flag claims owner standing, though the
+  provenance shapes stay as spoofable as the queue ordering they
+  came from. An exhausted owner budget reminds the recipient lane,
+  or a stamped agent sender, once per calendar hour through the
+  watcher digest. Spacing delays rather than coalesces; the plan
+  lists what remains.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

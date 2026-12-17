@@ -84,7 +84,7 @@ fn watch_pass(manager: &ManagedAgents<'_, Fake>, check_only: bool) -> Vec<Value>
 }
 
 fn watch_pass_at(manager: &ManagedAgents<'_, Fake>, check_only: bool, now: u64) -> Vec<Value> {
-    manager.drain_pending(Duration::from_secs(600), check_only, now)
+    manager.drain_pending(Duration::from_secs(600), check_only, now, None)
 }
 
 /// The Unix milliseconds at which `id` was claimed, from its own stamp.

@@ -105,6 +105,7 @@ fn a_watchers_drain_types_a_queued_prompt_into_a_busy_muse() {
         std::time::Duration::from_secs(600),
         false,
         crate::agent::now_millis(),
+        None,
     );
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["name"], "worker");

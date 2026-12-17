@@ -1248,7 +1248,7 @@ fn deliver_while_working_queues_behind_a_working_claude_behind_a_root_slot_relay
     };
     let refused = fixture
         .manager()
-        .send("worker", "steer the busy lane", waiting)
+        .send("worker", "steer the busy lane", waiting.clone())
         .unwrap_err();
     assert!(
         refused.to_string().contains("remains pending")
@@ -1305,7 +1305,7 @@ fn a_relayed_codex_that_herdr_reads_as_unknown_is_idle_on_an_empty_composer() {
         Some("• Done.\n\n» draft text\n  ? for shortcuts\n".to_owned());
     let refused = fixture
         .manager()
-        .send("worker", "first relay prompt", waiting)
+        .send("worker", "first relay prompt", waiting.clone())
         .unwrap_err();
     assert!(
         refused.to_string().contains("remains pending")
@@ -1351,7 +1351,7 @@ fn a_working_relayed_codex_takes_a_follow_up_that_steers_its_turn() {
                 text,
                 agent::DrainOptions {
                     deliver_while_working,
-                    ..options
+                    ..options.clone()
                 },
             )
             .unwrap();

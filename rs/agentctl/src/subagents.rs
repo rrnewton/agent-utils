@@ -9151,6 +9151,9 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     /// The names a bound reader resolved, current and stored, and the token it
     /// resolved to (#3073): see [`Self::expect_agent`].
     expected_agent: Mutex<Option<(Vec<String>, String)>>,
+    /// The pacing tier and reason the current send asked for
+    /// (#3131), stamped on what it queues and nothing else.
+    pacing: Mutex<Option<(String, Option<String>)>>,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -9257,6 +9260,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             start_edges: Mutex::new(control::StartEdges::default()),
             uncertain_deliveries: Mutex::new(BTreeSet::new()),
             expected_agent: Mutex::new(None),
+            pacing: Mutex::new(None),
             #[cfg(test)]
             revive_wrkslots_executable: None,
             #[cfg(test)]
@@ -9341,6 +9345,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .clone();
         !matches!(&expected, Some((held, _)) if held.iter().any(|held| held == name))
             || self.load(name).is_ok()
+    }
+
+    /// Stamp `tier` and `reason` on what this manager queues next
+    /// (#3131). One send sets it; internal enqueues through another
+    /// manager carry nothing.
+    pub fn set_pacing(&self, tier: Option<&str>, reason: Option<&str>) {
+        *self
+            .pacing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tier.map(|tier| (tier.to_owned(), reason.map(str::to_owned)));
     }
 
     /// Select the `agentcloudctl` and `agentterm` executables for agentcloud agents.
@@ -10204,7 +10219,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .saturating_sub(started.elapsed())
                     .max(Duration::from_millis(1)),
             ),
-            ..options
+            ..options.clone()
         };
         let (first, headless) = {
             let (_lock, probe_options) =
@@ -18274,6 +18289,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         stale: std::time::Duration,
         check_only: bool,
         now_millis: u64,
+        pacing_state_dir: Option<Arc<Path>>,
     ) -> Vec<Value> {
         let mut rows = Vec::new();
         let Ok(agents) = self.watch_rows() else {
@@ -18414,6 +18430,33 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     "check-only",
                 )
             } else {
+                // One registry budget and one pacing root for the drain
+                // and its retry, so the retry cannot judge the same
+                // prompt against a default budget or another file.
+                let pacing_budget = {
+                    let record = self.load(name).ok();
+                    let chat = record.as_ref().is_some_and(|r| {
+                        !self
+                            .scan_chat_bindings(name, &Self::binding_tokens(r), &[])
+                            .map(|s| s.matched)
+                            .unwrap_or_default()
+                            .is_empty()
+                    });
+                    let mut height = 0;
+                    let mut current =
+                        record.and_then(|r| r.edge(control::MANAGED_BY).map(|e| e.agent));
+                    while let Some(parent) = current {
+                        height += 1;
+                        current = self
+                            .load(&parent)
+                            .ok()
+                            .and_then(|r| r.edge(control::MANAGED_BY).map(|e| e.agent));
+                        if height > 64 {
+                            break;
+                        }
+                    }
+                    agent_queue::pacing::Tier::tier3_budget(chat, height)
+                };
                 let drained = self.drain(
                     name,
                     DrainOptions {
@@ -18422,6 +18465,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         working_timeout: std::time::Duration::from_secs(10),
                         deadline: Some(std::time::Duration::from_secs(30)),
                         deliver_while_working: true,
+                        pace_messages: true,
+                        pacing_budget,
+                        pacing_state_dir: pacing_state_dir.clone(),
                         ..DrainOptions::default()
                     },
                 );
@@ -18482,27 +18528,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 // is not.
                 let harness = row["harness"].as_str().unwrap_or_default();
                 if remaining > 0 && (harness == "muse" || harness.starts_with("claude")) {
-                    if let Some((identifier, _)) = self
-                        .pending_prompts(name)
-                        .ok()
-                        .and_then(|left| left.into_iter().next())
-                        .filter(|(identifier, _)| Some(identifier) != digest_id.as_ref())
-                    {
+                    let retry_options = DrainOptions {
+                        ready_timeout: std::time::Duration::from_secs(60),
+                        working_timeout: std::time::Duration::from_secs(10),
+                        deadline: Some(std::time::Duration::from_secs(75)),
+                        deliver_while_working: true,
+                        max_attempts: 1,
+                        pace_messages: true,
+                        pacing_budget,
+                        pacing_state_dir: pacing_state_dir.clone(),
+                        ..DrainOptions::default()
+                    };
+                    // The retry chooses a prompt pacing allows, owner's
+                    // first (#3131): spending it on a held update would
+                    // delay the owner by indirection.
+                    let (candidate, pacing_held) = self
+                        .queue(name)
+                        .map(|queue| {
+                            agent::pacing_retry_candidate(
+                                &queue,
+                                digest_id.as_deref(),
+                                &retry_options,
+                                Some(name),
+                            )
+                        })
+                        .unwrap_or_default();
+                    if let Some(identifier) = candidate {
                         // The retry is part of this pass, so what it types
                         // or quarantines counts for the pass too, and so
                         // does the reason it leaves behind.
-                        match self.drain_one(
-                            name,
-                            &identifier,
-                            DrainOptions {
-                                ready_timeout: std::time::Duration::from_secs(60),
-                                working_timeout: std::time::Duration::from_secs(10),
-                                deadline: Some(std::time::Duration::from_secs(75)),
-                                deliver_while_working: true,
-                                max_attempts: 1,
-                                ..DrainOptions::default()
-                            },
-                        ) {
+                        match self.drain_one(name, &identifier, retry_options) {
                             Ok(result) => {
                                 reason = inflight_reason(&Ok(&result));
                                 blocked.clone_from(&result.blocked);
@@ -18510,6 +18565,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 match &mut results {
                                     Some(earlier) => earlier.absorb(result),
                                     None => results = Some(result),
+                                }
+                                // The retry judged one prompt; the held
+                                // update beside it keeps its reason.
+                                if let Some(merged) = &mut results {
+                                    agent::restore_pacing_block(merged, &pacing_held);
+                                    blocked.clone_from(&merged.blocked);
+                                    blocked_id.clone_from(&merged.blocked_id);
                                 }
                             }
                             Err(error) => {
@@ -18684,7 +18746,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         record.input_allowed()?;
         let queue = self.queue(&record.name)?;
-        let stamps = Self::enqueue_stamps_with_provenance(&record, provenance);
+        let stamps = self.enqueue_stamps_with_provenance(&record, provenance);
         // A raw slash id another item holds refuses first (#2838): the
         // failed-filing recheck below would otherwise requeue that other
         // command (a failed untyped `/compact` answered as this `/clear`).
@@ -18853,7 +18915,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             runtime,
             Some(message_id),
             None,
-            &Self::enqueue_stamps_with_provenance(&record, provenance),
+            &self.enqueue_stamps_with_provenance(&record, provenance),
         )
     }
 
@@ -18948,7 +19010,7 @@ its drain would also type, so it was not queued",
             &withdrawing,
             Some(message_id),
             None,
-            &Self::enqueue_stamps(&record),
+            &self.enqueue_stamps(&record),
         ) {
             Ok(_) => return Ok(None),
             Err(error) => error,
@@ -20024,7 +20086,7 @@ its drain would also type, so it was not queued",
             ready_timeout: options.ready_timeout.min(boundary_wait),
             deliver_while_working: true,
             idle_only: options.idle_only || blocked_pane,
-            ..options
+            ..options.clone()
         };
         let system = agent::SystemRuntime::default();
         let runtime: &dyn agent::AgentRuntime = &system;
@@ -20757,14 +20819,15 @@ its drain would also type, so it was not queued",
     /// The recipient stamps a send to `record`'s agent records at enqueue (#2874): its
     /// name and generation (the marker is computed at the stamp; the raw token is never
     /// written). The sender is derived at enqueue from the prompt's sender header.
-    fn enqueue_stamps(record: &AgentRecord) -> agent::EnqueueStamps {
-        Self::enqueue_stamps_with_provenance(record, None)
+    fn enqueue_stamps(&self, record: &AgentRecord) -> agent::EnqueueStamps {
+        self.enqueue_stamps_with_provenance(record, None)
     }
 
     /// [`Self::enqueue_stamps`] for a raw slash command (#2838): the bare command carries
     /// no sender header to derive a sender from, so the sender is the provenance's, and
     /// only where its token proves that generation; the marker itself travels whole.
     fn enqueue_stamps_with_provenance(
+        &self,
         record: &AgentRecord,
         provenance: Option<&RawSlashProvenance>,
     ) -> agent::EnqueueStamps {
@@ -20775,6 +20838,20 @@ its drain would also type, so it was not queued",
                 .filter(|provenance| provenance.sender_token.is_some())
                 .map(|provenance| provenance.sender.clone()),
             raw_slash: provenance.cloned(),
+            pacing_tier: self
+                .pacing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|_| provenance.is_none())
+                .map(|(tier, _)| tier.clone()),
+            pacing_reason: self
+                .pacing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|_| provenance.is_none())
+                .and_then(|(_, reason)| reason.clone()),
         }
     }
 
@@ -21179,7 +21256,7 @@ its drain would also type, so it was not queued",
                 options,
                 identifier,
                 supersede_key,
-                &Self::enqueue_stamps_with_provenance(record, provenance),
+                &self.enqueue_stamps_with_provenance(record, provenance),
             ),
             None => agent::send_managed(
                 &client,
@@ -21188,7 +21265,7 @@ its drain would also type, so it was not queued",
                 text,
                 options,
                 supersede_key,
-                &Self::enqueue_stamps_with_provenance(record, provenance),
+                &self.enqueue_stamps_with_provenance(record, provenance),
             ),
         }
     }
@@ -21225,7 +21302,7 @@ its drain would also type, so it was not queued",
             text,
             options,
             message_id,
-            &Self::enqueue_stamps(record),
+            &self.enqueue_stamps(record),
         )
     }
 
@@ -21533,7 +21610,7 @@ its drain would also type, so it was not queued",
                         .saturating_sub(started.elapsed())
                         .max(Duration::from_millis(1)),
                 ),
-                ..options
+                ..options.clone()
             };
             let queue = self.queue(agent_name)?;
             let result = {
@@ -21717,7 +21794,7 @@ its drain would also type, so it was not queued",
                 max_items: options
                     .max_items
                     .map(|limit| limit.saturating_sub(typed).max(1)),
-                ..options
+                ..options.clone()
             };
             let queue = self.queue(agent_name)?;
             let result = {
@@ -22653,7 +22730,7 @@ its drain would also type, so it was not queued",
             options,
             &identifier,
             None,
-            &Self::enqueue_stamps(&record),
+            &self.enqueue_stamps(&record),
         );
         match outcome {
             Ok(delivered) => {
@@ -25737,7 +25814,9 @@ pub(crate) mod tests {
             ..DrainOptions::default()
         };
         fixture.client.runs.lock().unwrap().clear();
-        let send = |text, id| manager.send_once_with_runtime("worker", text, options, id, &runtime);
+        let send = |text, id| {
+            manager.send_once_with_runtime("worker", text, options.clone(), id, &runtime)
+        };
 
         // A ready agent is typed the prompt.
         assert_eq!(send("first reminder", "chat-reminder-1").unwrap(), None);

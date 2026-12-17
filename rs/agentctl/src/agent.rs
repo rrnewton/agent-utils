@@ -10,8 +10,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -183,7 +184,9 @@ impl QueueResult {
         // folding probes may not downgrade it to a wait.
         self.outcome = if !self.unknown.is_empty() {
             QueueOutcome::Unknown
-        } else if self.blocked.is_some() {
+        } else if self.blocked.is_some() || !self.pending.is_empty() {
+            // Work still queued is never Delivered (#3131): a retry
+            // that typed one prompt judged nothing about the rest.
             QueueOutcome::Pending
         } else if self.quarantined.is_empty() {
             QueueOutcome::Delivered
@@ -949,7 +952,7 @@ impl PromptTerminal for HerdrTerminal<'_> {
 }
 
 /// Timing and retry controls for one queue drain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DrainOptions {
     /// Maximum pre-injection wait for idle/done readiness.
     pub ready_timeout: Duration,
@@ -1001,6 +1004,15 @@ pub struct DrainOptions {
     /// ago (see [`expire_pending`]). `None`, the default, sets nothing aside this way; the
     /// managed send and drain paths pass the registry's setting.
     pub pending_expiry: Option<Duration>,
+    /// Watcher-only pacing; synchronous sends and manual drains leave it off.
+    pub pace_messages: bool,
+    /// Registry-derived owner budget for this recipient.
+    pub pacing_budget: u32,
+    /// Watcher state directory that owns pacing reminders and telemetry.
+    /// `None` outside a watcher drain; pacing then writes neither file,
+    /// so a manual drain cannot strand reminders in a queue root that
+    /// the digest never reads (#3131 message-pacing).
+    pub pacing_state_dir: Option<Arc<Path>>,
 }
 
 /// Bounded backoff between composer-unreadable re-probes within one drain.
@@ -1032,6 +1044,9 @@ impl Default for DrainOptions {
             batch_working_backlog: false,
             raw_prompt: false,
             pending_expiry: None,
+            pace_messages: false,
+            pacing_budget: 12,
+            pacing_state_dir: None,
         }
     }
 }
@@ -2425,6 +2440,13 @@ pub struct EnqueueStamps {
     /// the item goes to `inbox.v2/` marked `raw`, with this provenance
     /// recorded additively as `raw_slash`, however it was queued.
     pub raw_slash: Option<crate::sender_header::RawSlashProvenance>,
+    /// The pacing tier this send asked for (#3131), carried here
+    /// rather than in the environment, so an inherited value can
+    /// neither stamp internal enqueues nor write a tier the typed
+    /// queue item refuses. Only `update` and `blocker` are written.
+    pub pacing_tier: Option<String>,
+    /// Why a blocker is time-sensitive; written only beside a tier.
+    pub pacing_reason: Option<String>,
 }
 
 /// Why `provenance` is not one a raw slash command may carry, if it isn't:
@@ -2766,6 +2788,16 @@ fn enqueue_internal(
             }
             if let Some(sender) = stamped_sender(stamps, text) {
                 item["sender_agent"] = json!(sender);
+            }
+            if let Some(tier) = stamps
+                .pacing_tier
+                .as_deref()
+                .filter(|tier| matches!(*tier, "update" | "blocker"))
+            {
+                item["pacing_tier"] = json!(tier);
+                if let Some(reason) = &stamps.pacing_reason {
+                    item["pacing_reason"] = json!(reason);
+                }
             }
             if let Some(provenance) = &stamps.raw_slash {
                 item["raw_slash"] = raw_slash_value(provenance);
@@ -3123,22 +3155,51 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             .into_iter()
             .filter(|path| message_id_from_path(path).is_ok_and(|id| id == *identifier))
             .collect(),
-        None => owner_first(pending_in_queue_order(&directories)?),
+        None => drain_order(pending_in_queue_order(&directories)?),
     };
-    // A prompt stranded because the pane never drew its paste goes first, ahead of the owner's:
-    // until it shows or is reported lost, every other prompt waits behind it (#1085
-    // muse-send-staged-unsubmitted), so it must be looked at before they are.
-    let (stalled, others): (Vec<PathBuf>, Vec<PathBuf>) =
-        pending_paths.into_iter().partition(|path| {
-            load_message(path).is_ok_and(|document| {
-                document.contains_key("stranded_at")
-                    && document
-                        .get("delivery_error")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::submission::is_input_stalled)
+    // Pacing (#3131): owner directives always pass; updates and
+    // blockers wait for recipient spacing from processed receipts.
+    let mut pacing_held: Vec<String> = Vec::new();
+    let pending_paths: Vec<PathBuf> = if !options.pace_messages {
+        pending_paths
+    } else {
+        let processed: Vec<serde_json::Map<String, Value>> =
+            std::fs::read_dir(&directories.processed)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| load_message(&e.path()).ok())
+                .collect();
+        let now = unix_seconds();
+        let mut judged_owner = 0_u32;
+        pending_paths
+            .into_iter()
+            .filter(|path| {
+                let Ok(doc) = load_message(path) else {
+                    return true;
+                };
+                let id = message_id_from_path(path).unwrap_or_default();
+                let owner = pacing_owner(&id, &doc);
+                let due = pacing_due(
+                    &id,
+                    &doc,
+                    &processed,
+                    now,
+                    &options,
+                    target.session_agent.as_deref(),
+                    true,
+                    judged_owner,
+                );
+                if owner && due {
+                    judged_owner += 1;
+                }
+                if !due {
+                    pacing_held.push(id);
+                }
+                due
             })
-        });
-    let pending_paths: Vec<PathBuf> = stalled.into_iter().chain(others).collect();
+            .collect()
+    };
     // Prompts a working-pane batch already typed as one combined prompt.
     let mut batched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     'message: for path_ref in &pending_paths {
@@ -4785,7 +4846,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     } else {
         QueueOutcome::PossiblySubmitted
     };
-    Ok(QueueResult {
+    let mut result = QueueResult {
         message_id: String::new(),
         delivered,
         quarantined,
@@ -4797,7 +4858,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         blocked_id,
         reclassified,
         outcome,
-    })
+    };
+    restore_pacing_block(&mut result, &pacing_held);
+    Ok(result)
 }
 
 /// Durably enqueue one prompt, drain its bound FIFO, and require confirmed delivery.
@@ -9169,6 +9232,249 @@ pub(crate) fn raw_prompt(document: &Map<String, Value>) -> bool {
     document.get("raw").and_then(Value::as_bool) == Some(true)
 }
 
+/// Append one body-free pacing row under the watcher state directory.
+/// Best effort by design: pacing bookkeeping must never hold a prompt
+/// the drain already judged, so a directory that cannot be made or
+/// written loses the row and nothing else.
+pub(crate) fn append_pacing_row(directory: &Path, file: &str, row: &Value) {
+    use std::io::Write as _;
+    if fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(mut handle) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(directory.join(file))
+    {
+        let _ = writeln!(handle, "{row}");
+    }
+}
+
+/// Who a pacing row names as the sender: the stamped sender, else the
+/// sender header (`human@...` for owner console input), else `owner`
+/// for a bridge request that carries neither. The digest can only
+/// message a registered agent, so it routes the last two to the
+/// recipient instead of dropping them.
+pub(crate) fn pacing_sender(document: &Map<String, Value>) -> String {
+    document
+        .get("sender_agent")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            message_text(document)
+                .ok()
+                .and_then(|text| header_sender(&text))
+        })
+        .unwrap_or_else(|| "owner".to_owned())
+}
+
+/// Record one exhausted owner budget for the watcher's digest. The
+/// drain and the digest test share this writer, so the row shape
+/// cannot drift between them.
+pub(crate) fn record_pacing_budget(
+    directory: &Path,
+    sender: &str,
+    recipient: Option<&str>,
+    spent: u32,
+    budget: u32,
+    now: f64,
+) {
+    append_pacing_row(
+        directory,
+        "pacing-reminders.jsonl",
+        &json!({
+            "sender": sender,
+            "recipient": recipient,
+            "spent": spent,
+            "budget": budget,
+            "at": now,
+        }),
+    );
+}
+
+/// Whether pacing lets one prompt go now (#3131), shared by the drain
+/// filter and the watcher's retry choice so the retry cannot spend
+/// itself on a prompt the filter would hold. `record` writes the
+/// telemetry and any budget reminder; the retry choice judges without
+/// recording, because the drain it starts records for itself.
+/// `judged_owner` counts owner prompts this drain already let through,
+/// so a burst judged against one snapshot still spends as it goes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pacing_due(
+    identifier: &str,
+    document: &Map<String, Value>,
+    processed: &[Map<String, Value>],
+    now: f64,
+    options: &DrainOptions,
+    recipient: Option<&str>,
+    record: bool,
+    judged_owner: u32,
+) -> bool {
+    if document.contains_key("stranded_at") {
+        // Delivery recovery, not a new interruption: it passes and
+        // spends no budget.
+        return true;
+    }
+    if document.get(crate::failed_digest::DIGEST_FLAG) == Some(&Value::Bool(true))
+        && identifier.starts_with(crate::failed_digest::DIGEST_ID_PREFIX)
+        && !document.contains_key("raw_slash")
+    {
+        // The failed-message digest is best effort at most once: its
+        // entries are recorded shown when it queues, so holding it
+        // for spacing would destroy the only notice they get.
+        return true;
+    }
+    let owner_slash = valid_raw_slash(document)
+        .ok()
+        .flatten()
+        .filter(|provenance| provenance.proof == "owner-console");
+    if owner_prompt(identifier, document) || owner_slash.is_some() {
+        // Owner provenance never waits, a valid owner-console slash
+        // command included. The budget counts owner deliveries in
+        // the last hour alone, and exhaustion only reminds.
+        if record {
+            if let Some(directory) = options.pacing_state_dir.as_deref() {
+                let sender = owner_slash
+                    .as_ref()
+                    .map(|provenance| provenance.sender.clone())
+                    .unwrap_or_else(|| pacing_sender(document));
+                append_pacing_row(
+                    directory,
+                    "pacing-telemetry.jsonl",
+                    &json!({"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
+                );
+                let spent = processed
+                    .iter()
+                    .filter(|done| {
+                        done.get("confirmed_at")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|t| (0.0..3600.0).contains(&(now - t)))
+                            && pacing_owner(
+                                done.get("id").and_then(Value::as_str).unwrap_or_default(),
+                                done,
+                            )
+                    })
+                    .count() as u32
+                    + judged_owner;
+                if spent + 1 > options.pacing_budget {
+                    record_pacing_budget(
+                        directory,
+                        &sender,
+                        recipient,
+                        spent + 1,
+                        options.pacing_budget,
+                        now,
+                    );
+                }
+            }
+        }
+        return true;
+    }
+    let tier = match document.get("pacing_tier").and_then(Value::as_str) {
+        Some("blocker")
+            if document
+                .get("pacing_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.trim().is_empty()) =>
+        {
+            agent_queue::pacing::Tier::Blocker
+        }
+        _ => agent_queue::pacing::Tier::Update,
+    };
+    let last = processed
+        .iter()
+        .filter_map(|d| d.get("confirmed_at").and_then(Value::as_f64))
+        .max_by(f64::total_cmp);
+    let sender = document.get("sender_agent").and_then(Value::as_str);
+    let last_sender = processed
+        .iter()
+        .filter(|d| sender.is_some() && d.get("sender_agent").and_then(Value::as_str) == sender)
+        .filter_map(|d| d.get("confirmed_at").and_then(Value::as_f64))
+        .max_by(f64::total_cmp);
+    let due = tier.due(last, last_sender, now);
+    if record {
+        if let Some(directory) = options.pacing_state_dir.as_deref() {
+            append_pacing_row(
+                directory,
+                "pacing-telemetry.jsonl",
+                &json!({"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
+            );
+        }
+    }
+    due
+}
+
+/// The prompt the watcher's retry should spend itself on (#3131): the
+/// first one pacing allows in drain order, owner's first, rather than
+/// the oldest pending. `None` when pacing holds everything, so the
+/// retry ends the pass instead of emptying a drain.
+pub(crate) fn pacing_retry_candidate(
+    root: &Path,
+    exclude: Option<&str>,
+    options: &DrainOptions,
+    recipient: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let directories = QueueDirectories::new(root);
+    let processed: Vec<Map<String, Value>> = std::fs::read_dir(&directories.processed)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| load_message(&e.path()).ok())
+        .collect();
+    let now = unix_seconds();
+    let mut candidate = None;
+    let mut held = Vec::new();
+    let Ok(paths) = pending_in_queue_order(&directories) else {
+        return (None, held);
+    };
+    for path in drain_order(paths) {
+        let Ok(id) = message_id_from_path(&path) else {
+            continue;
+        };
+        if exclude == Some(id.as_str()) {
+            continue;
+        }
+        let Ok(document) = load_message(&path) else {
+            continue;
+        };
+        if pacing_due(
+            &id, &document, &processed, now, options, recipient, false, 0,
+        ) {
+            candidate.get_or_insert(id);
+        } else {
+            held.push(id);
+        }
+    }
+    (candidate, held)
+}
+
+/// Name pacing in `result` when nothing else blocks it and a held
+/// prompt still waits (#3131). The drain and the watcher pass share
+/// this, because a retry that delivers the owner's prompt judged
+/// nothing about the update beside it.
+pub(crate) fn restore_pacing_block(result: &mut QueueResult, held: &[String]) {
+    if result.blocked.is_none() {
+        if let Some(first) = held.iter().find(|id| result.pending.contains(id)) {
+            result.blocked = Some(format!(
+                "pacing held {} prompt(s) for recipient spacing; \
+                 they stay pending for a later drain",
+                held.len()
+            ));
+            result.blocked_id = Some(first.clone());
+            if result.unknown.is_empty() {
+                result.outcome = QueueOutcome::Pending;
+            }
+        }
+    }
+}
+
 pub(crate) fn owner_prompt(identifier: &str, document: &Map<String, Value>) -> bool {
     // #2838: a caller-chosen chat-shaped id never buys a raw slash
     // command the owner's place (or raw owner-prompt handling at all).
@@ -9194,6 +9500,36 @@ pub(crate) fn owner_prompt(identifier: &str, document: &Map<String, Value>) -> b
 /// pane can take. A raw prompt is the exception (#1136 raw-message-bridge): marked `raw`, it
 /// stays among the owner prompts in queue order even when it opens with `/`, because its
 /// place among the owner's requests is the order the owner sent them in.
+/// Drain order (#3131): an input-stalled stranded prompt first,
+/// because nothing behind it can move, then the owner's prompts,
+/// then the backlog. The drain and the retry choice share it, so
+/// the retry can't spend itself behind a stalled paste.
+fn drain_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (stalled, others): (Vec<PathBuf>, Vec<PathBuf>) =
+        owner_first(paths).into_iter().partition(|path| {
+            load_message(path).is_ok_and(|document| {
+                document.contains_key("stranded_at")
+                    && document
+                        .get("delivery_error")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::submission::is_input_stalled)
+            })
+        });
+    stalled.into_iter().chain(others).collect()
+}
+
+/// Owner standing for pacing: bridge or console provenance, or a
+/// valid owner-console slash command. One judgment for the prompt,
+/// its processed receipts, and the burst count, so slash commands
+/// accumulate toward the budget they spend.
+pub(crate) fn pacing_owner(identifier: &str, document: &Map<String, Value>) -> bool {
+    owner_prompt(identifier, document)
+        || valid_raw_slash(document)
+            .ok()
+            .flatten()
+            .is_some_and(|provenance| provenance.proof == "owner-console")
+}
+
 fn owner_first(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let (owner, backlog): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| {
         message_id_from_path(path).is_ok_and(|identifier| {
@@ -9633,6 +9969,270 @@ exit 2
             ready_timeout: Duration::ZERO,
             ..DrainOptions::default()
         }
+    }
+
+    #[test]
+    fn pacing_holds_an_update_never_the_owner_or_the_failed_digest() {
+        // #3131 drain level: receipts, sender, spend, and root all
+        // come from a real queue and drain, not from the test calling
+        // the reminder writer itself.
+        let directory = TestDirectory::new("pacing-drain");
+        let state = TestDirectory::new("pacing-drain-state");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        let owner_done = format!("chat-{}", "a".repeat(64));
+        for (lane, id, document) in [
+            (
+                "processed",
+                owner_done.as_str(),
+                json!({"id": owner_done, "text": "earlier owner", "confirmed_at": now - 5.0}),
+            ),
+            (
+                "processed",
+                "agent-done",
+                json!({"id": "agent-done", "text": "earlier agent", "confirmed_at": now - 5.0, "sender_agent": "lane"}),
+            ),
+            (
+                "inbox",
+                "update-1",
+                json!({"id": "update-1", "text": "held update", "queued_at": now, "delivery_attempts": 0, "sender_agent": "lane"}),
+            ),
+            (
+                "inbox",
+                "failed-digest-1",
+                json!({"id": "failed-digest-1", "text": "[agentctl failed-digest]\none failure", "queued_at": now, "delivery_attempts": 0, "failed_digest": true}),
+            ),
+            (
+                "inbox",
+                "console-1",
+                json!({"id": "console-1", "text": "[from human@host-a via agentctl]\nplease now", "queued_at": now, "delivery_attempts": 0}),
+            ),
+        ] {
+            fs::write(
+                directory.path().join(format!("{lane}/{id}.json")),
+                document.to_string(),
+            )
+            .unwrap();
+        }
+        let options = DrainOptions {
+            pace_messages: true,
+            pacing_budget: 1,
+            pacing_state_dir: Some(Arc::from(state.path())),
+            ..quick_2804()
+        };
+        // The retry choice shares the judgment: the owner's prompt,
+        // never the held update queued ahead of it.
+        assert_eq!(
+            pacing_retry_candidate(directory.path(), None, &options, Some("codex"))
+                .0
+                .as_deref(),
+            Some("console-1")
+        );
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            options,
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(
+            result.delivered.contains(&"console-1".to_owned()),
+            "{result:?}"
+        );
+        assert!(
+            result.delivered.contains(&"failed-digest-1".to_owned()),
+            "{result:?}"
+        );
+        assert_eq!(result.pending, ["update-1"], "{result:?}");
+        assert!(
+            result
+                .blocked
+                .as_deref()
+                .is_some_and(|why| why.contains("pacing held")),
+            "{result:?}"
+        );
+        assert_eq!(result.blocked_id.as_deref(), Some("update-1"));
+        // One owner receipt plus this delivery spends past a budget
+        // of one; the agent receipt does not count.
+        let reminder: Value = serde_json::from_str(
+            fs::read_to_string(state.path().join("pacing-reminders.jsonl"))
+                .unwrap_or_else(|_| panic!("no reminder: {result:?}"))
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(reminder["sender"], "human@host-a", "{reminder}");
+        assert_eq!(reminder["recipient"], "codex", "{reminder}");
+        assert_eq!(reminder["spent"], 2, "{reminder}");
+        assert!(!directory.path().join("pacing-reminders.jsonl").exists());
+    }
+
+    #[test]
+    fn a_retry_that_delivers_the_owner_keeps_the_held_update_named() {
+        // #3131 pass shape: the main drain can't type because the
+        // pane isn't ready, the retry delivers the owner alone, and
+        // the absorbed pass must not end quiet beside held work.
+        let directory = TestDirectory::new("pacing-retry-pass");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        for (lane, id, document) in [
+            (
+                "processed",
+                "done-1",
+                json!({"id": "done-1", "text": "earlier", "confirmed_at": now - 5.0}),
+            ),
+            (
+                "inbox",
+                "update-1",
+                json!({"id": "update-1", "text": "held update", "queued_at": now, "delivery_attempts": 0}),
+            ),
+            (
+                "inbox",
+                "console-1",
+                json!({"id": "console-1", "text": "[from human@host-a via agentctl]\nplease now", "queued_at": now, "delivery_attempts": 0}),
+            ),
+        ] {
+            fs::write(
+                directory.path().join(format!("{lane}/{id}.json")),
+                document.to_string(),
+            )
+            .unwrap();
+        }
+        let options = DrainOptions {
+            pace_messages: true,
+            ..quick_2804()
+        };
+        let busy = FakeAgent::new(&["working"]);
+        let mut merged = drain_with_runtime(
+            &busy,
+            &target(),
+            directory.path(),
+            options.clone(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(merged.delivered.is_empty(), "{merged:?}");
+        let (candidate, held) =
+            pacing_retry_candidate(directory.path(), None, &options, Some("codex"));
+        assert_eq!(candidate.as_deref(), Some("console-1"));
+        assert_eq!(held, ["update-1"]);
+        let idle = FakeAgent::new(&["idle"]);
+        let retry = drain_with_runtime_binding(
+            &idle,
+            &target(),
+            directory.path(),
+            options,
+            &FakeRuntime::default(),
+            false,
+            candidate,
+        )
+        .unwrap();
+        assert_eq!(retry.delivered, ["console-1"], "{retry:?}");
+        merged.absorb(retry);
+        restore_pacing_block(&mut merged, &held);
+        assert_eq!(merged.pending, ["update-1"], "{merged:?}");
+        assert_eq!(merged.outcome, QueueOutcome::Pending, "{merged:?}");
+        assert!(
+            merged
+                .blocked
+                .as_deref()
+                .is_some_and(|why| why.contains("pacing held")),
+            "{merged:?}"
+        );
+        assert_eq!(merged.blocked_id.as_deref(), Some("update-1"));
+    }
+
+    #[test]
+    fn the_retry_chooses_a_stalled_stranded_prompt_before_the_owner() {
+        // #3131 causal choice: without drain order the owner's
+        // prompt wins this queue, and the retry would spend itself
+        // behind a paste nothing can move past.
+        let directory = TestDirectory::new("pacing-retry-stalled");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        for (id, document) in [
+            (
+                "console-1",
+                json!({"id": "console-1", "text": "[from human@host-a via agentctl]\nplease now", "queued_at": now, "delivery_attempts": 0}),
+            ),
+            (
+                "stalled-1",
+                json!({"id": "stalled-1", "text": "staged paste", "queued_at": now + 1.0, "delivery_attempts": 0, "stranded_at": now, "delivery_error": "input_stalled: pane w1:p1 never drew it"}),
+            ),
+            (
+                "update-1",
+                json!({"id": "update-1", "text": "later update", "queued_at": now + 2.0, "delivery_attempts": 0}),
+            ),
+        ] {
+            fs::write(
+                directory.path().join(format!("inbox/{id}.json")),
+                document.to_string(),
+            )
+            .unwrap();
+        }
+        let options = DrainOptions {
+            pace_messages: true,
+            ..quick_2804()
+        };
+        let (candidate, _) =
+            pacing_retry_candidate(directory.path(), None, &options, Some("codex"));
+        assert_eq!(candidate.as_deref(), Some("stalled-1"));
+    }
+
+    #[test]
+    fn owner_console_slash_accumulates_toward_the_budget() {
+        // #3131: a processed owner-console slash command and a
+        // pending one are two owner deliveries against a budget of
+        // one, so the drain writes the reminder.
+        let directory = TestDirectory::new("pacing-slash-budget");
+        let state = TestDirectory::new("pacing-slash-state");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        let slash = |id: &str, text: &str| {
+            json!({
+                "id": id, "text": text, "raw": true, "queued_at": now,
+                "delivery_attempts": 0,
+                "raw_slash": {"sender": "human@host-a", "proof": "owner-console"}
+            })
+        };
+        let mut done = slash("slash-done", "/compact");
+        done["confirmed_at"] = json!(now - 5.0);
+        fs::write(
+            directory.path().join("processed/slash-done.json"),
+            done.to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(directory.path().join("inbox.v2")).unwrap();
+        fs::write(
+            directory.path().join("inbox.v2/slash-1.json"),
+            slash("slash-1", "/clear").to_string(),
+        )
+        .unwrap();
+        let options = DrainOptions {
+            pace_messages: true,
+            pacing_budget: 1,
+            pacing_state_dir: Some(Arc::from(state.path())),
+            ..quick_2804()
+        };
+        assert!(pacing_owner("slash-1", slash("slash-1", "/clear").as_object().unwrap()));
+        let busy = FakeAgent::new(&["working"]);
+        let result = drain_with_runtime(
+            &busy,
+            &target(),
+            directory.path(),
+            options,
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        let reminder: Value = serde_json::from_str(
+            fs::read_to_string(state.path().join("pacing-reminders.jsonl"))
+                .unwrap_or_else(|_| panic!("no reminder: {result:?}"))
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(reminder["sender"], "human@host-a", "{reminder}");
+        assert_eq!(reminder["spent"], 2, "{reminder}");
     }
 
     /// Whether `text` holds a control character other than a line feed or tab.
@@ -15929,7 +16529,7 @@ exit 2
             &target,
             directory.path(),
             "never accepted",
-            options,
+            options.clone(),
             &asking,
             Some("reminder-3"),
         )

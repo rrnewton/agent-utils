@@ -1378,6 +1378,7 @@ fn watch_types_a_queued_prompt_and_reports_a_stale_one() {
             &host,
             &config,
             &WatchOptions {
+                agent_watch_state_dir: None,
                 interval: Duration::from_secs(60),
                 once: true,
                 check_only: false,
@@ -1422,6 +1423,7 @@ fn watch_types_a_queued_prompt_and_reports_a_stale_one() {
         &host,
         &config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: true,
@@ -1928,6 +1930,7 @@ fn watch_restarts_a_timer_that_never_fires_and_starts_its_service_when_needed() 
             ..config
         },
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -1974,6 +1977,7 @@ fn timer_pass(
         host,
         config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -2363,6 +2367,7 @@ fn watch_reports_a_failed_unit_it_cannot_start() {
         &host,
         &config(&fixture, None),
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -2504,6 +2509,7 @@ fn watch_tells_a_live_coordinator_once_an_hour_about_what_it_could_not_repair() 
     }
     let config = config(&fixture, Some("coordinator"));
     let options = WatchOptions {
+        agent_watch_state_dir: None,
         interval: Duration::from_secs(60),
         once: true,
         check_only: false,
@@ -2580,6 +2586,7 @@ fn watch_reports_a_timer_whose_service_fails_on_every_run_without_restarting_it(
         &host,
         &config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -4892,6 +4899,7 @@ fn slot_image_finding(fixture: &Fixture, host: &ScriptedHost) -> Value {
             ..config(fixture, None)
         },
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -5036,6 +5044,7 @@ fn watch_pass(fixture: &Fixture, host: &ScriptedHost, config: &RestoreConfig) ->
         host,
         config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -5111,6 +5120,7 @@ fn watch_never_repairs_or_alerts_on_a_unit_it_could_not_check() {
         &host,
         &config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -5527,6 +5537,7 @@ fn pin_pass(
         host,
         config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only,
@@ -6768,6 +6779,7 @@ fn watch_pin_notice_survives_a_restart_through_health_json() {
     let registry = fixture.root.join("registry");
     write_turnover_pin(&registry, "bridge.service", "held for the window");
     let options = WatchOptions {
+        agent_watch_state_dir: None,
         interval: Duration::from_secs(60),
         once: true,
         check_only: false,
@@ -8683,6 +8695,7 @@ fn a_recycled_viewer_id_holding_a_live_seat_survives_a_watch_pass() {
     let host = ScriptedHost::new();
     let config = policy_config(&fixture, true);
     let options = WatchOptions {
+        agent_watch_state_dir: None,
         interval: Duration::from_secs(60),
         once: true,
         check_only: false,
@@ -9114,6 +9127,7 @@ fn refused_watch_pass(
         host,
         config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -9287,6 +9301,7 @@ fn watcher_names_workspaces_it_could_not_process_after_a_refused_restore() {
             &host,
             &config,
             &WatchOptions {
+                agent_watch_state_dir: None,
                 interval: Duration::from_secs(60),
                 once: true,
                 check_only,
@@ -9511,6 +9526,7 @@ fn viewer_and_promotion_parts_are_named_when_they_cannot_run() {
         &host,
         &config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -9598,6 +9614,7 @@ fn dead_viewer_world() -> (Fixture, ScriptedHost, RestoreConfig) {
 
 fn viewer_watch_options(fixture: &Fixture, check_only: bool) -> WatchOptions {
     WatchOptions {
+        agent_watch_state_dir: None,
         interval: Duration::from_secs(60),
         once: true,
         check_only,
@@ -10036,6 +10053,7 @@ fn non_observing_passes_do_not_launder_grace_clocks() {
                 &host,
                 config,
                 &WatchOptions {
+                    agent_watch_state_dir: None,
                     interval: Duration::from_secs(60),
                     once: true,
                     check_only,
@@ -10192,6 +10210,7 @@ fn watch_sends_duplicate_notices_only_with_the_notify_duty() {
         let host = ScriptedHost::new();
         let config = notify_config(&fixture, notify);
         let options = WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -10401,6 +10420,7 @@ fn watch_notify_off_and_tab_hygiene_off_report_skipped_in_health() {
         &host,
         &cfg,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: true,
@@ -10541,6 +10561,7 @@ fn watch_finds_a_headless_coordinator_alive_and_may_notify_it() {
         &host,
         &config(&fixture, Some("coordinator")),
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: true,
@@ -10599,6 +10620,7 @@ fn watch_answers_a_managed_muse_hooks_dialog() {
         &host,
         &config,
         &WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: false,
@@ -10805,6 +10827,7 @@ fn watch_answers_a_lane_at_the_hooks_dialog_and_never_reads_a_hooks_directory_as
                 ..config(&fixture, None)
             },
             &WatchOptions {
+                agent_watch_state_dir: None,
                 interval: Duration::from_secs(60),
                 once: true,
                 check_only: false,

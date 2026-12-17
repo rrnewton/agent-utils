@@ -6619,6 +6619,11 @@ pub struct WatchOptions {
     pub state_dir: Option<PathBuf>,
     /// A queued prompt pending longer than this is a finding, with its age (#804).
     pub queue_stale: Duration,
+    /// The agent watcher's state directory, where pacing reminders
+    /// go because that watcher owns the digest (#3131); `None` means
+    /// its default, so a custom watch-agents `--state-dir` must be
+    /// named here too or reminders would strand.
+    pub agent_watch_state_dir: Option<PathBuf>,
 }
 
 /// Seconds a finding waits before the coordinator is told about it again.
@@ -8421,7 +8426,13 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
             }
             let now_millis = (host.now() * 1000.0) as u64;
             for row in if duties.queue_drain {
-                manager.drain_pending(options.queue_stale, options.check_only, now_millis)
+                manager.drain_pending(
+                    options.queue_stale,
+                    options.check_only,
+                    now_millis,
+                    crate::agent_watch::watch_agents_state_dir(&options.agent_watch_state_dir)
+                        .map(std::sync::Arc::from),
+                )
             } else {
                 Vec::new()
             } {
@@ -13112,6 +13123,7 @@ mod tests {
             boot: "boot-a".to_owned(),
         };
         let options = WatchOptions {
+            agent_watch_state_dir: None,
             interval: Duration::from_secs(60),
             once: true,
             check_only: true,
