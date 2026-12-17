@@ -62,6 +62,9 @@ copying its manual.
 
 ## Shared practice skills
 
+- `shared-chats` — audit every post to a chat shared with people outside the team: topical,
+  concise, self-contained, checked and safe, with the collaborator's questions answered first.
+
 - `testing-principles` — tool-agnostic testing rules that follow from running at high load:
   CPU-primary budgets, memory headroom, counted FLAKY results, named skips, no weakened
   assertions. `testing-with-dagrun` and `testing-with-buck` apply them per test runner. A product
