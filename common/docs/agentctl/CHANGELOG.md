@@ -7,6 +7,21 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-17
+
+### Fixed
+
+- `services team-pin` carries a bridge's outbound helper when the unit
+  names its state through a link this user owns (#3158
+  team-pin-symlinked-bridge-state). `chat migrate-state` leaves that link
+  at the old path and the bridge follows it, but services discovery kept
+  the unit's spelling, so the durable write renamed `bridge.json` into
+  place and then failed with `Not a directory` while syncing the link
+  itself. Discovery now resolves the state exactly as `--bridge-state`
+  does and leaves the unit as written. A linked `bridge.json` is still
+  refused, at the census and again under the state lock, and
+  `ROLLBACK.sh` replaces a planted leaf rather than writing through it.
+
 ## [0.38.0] - 2026-12-17
 
 ### Added

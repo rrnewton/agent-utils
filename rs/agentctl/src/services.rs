@@ -234,15 +234,18 @@ pub(crate) fn outbound_state(host: &dyn Host, service: &Service) -> Outbound {
         return Outbound::Absent;
     };
     let path = state.join("bridge.json");
+    // The state directory may stand behind the bridge's own link
+    // (#3158), but `bridge.json` itself may not be one: the runtime
+    // opens it without following links, and a deploy that read
+    // through a linked leaf would judge, back up, and finally
+    // replace a document outside the state it proved.
     match fs::symlink_metadata(&path) {
-        Ok(_) => {}
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Outbound::Unreadable(format!("{} is not a regular file", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Outbound::Absent,
         Err(error) => {
             return Outbound::Unreadable(format!("{} cannot be read: {error}", path.display()))
         }
-    }
-    if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return Outbound::Unreadable(format!("{} is not a regular file", path.display()));
     }
     let Some(bytes) = host.read_file(&path) else {
         return Outbound::Unreadable(format!("{} cannot be read", path.display()));

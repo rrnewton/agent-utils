@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1991,7 +1991,28 @@ fn bridge_state_lock(outbound: &OutboundMove) -> Result<agent_queue::fsio::HeldL
 
 fn read_bridge_json(outbound: &OutboundMove) -> Result<(Vec<u8>, Value), String> {
     let path = outbound.bridge_state.join("bridge.json");
-    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // Without following links, and from the opened file (#3158):
+    // a leaf swapped for a link since the census refuses here,
+    // under the state lock, instead of letting the backup or the
+    // write reach a document outside the proved state. The
+    // atomic write renames over the name itself, so it cannot
+    // follow a link planted after this read either.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not JSON: {error}", path.display()))?;
     Ok((bytes, document))
@@ -2148,7 +2169,9 @@ fn rollback_block(
     let mut block = format!("\n# {unit}: back to {}\n", plan.service.binary.display());
     let helper = outbound.map(|outbound| {
         format!(
-            "cp {} {}\n",
+            // --remove-destination: a linked leaf planted since
+            // the run is replaced, never written through (#3158).
+            "cp --remove-destination {} {}\n",
             shell_quote(
                 &directory
                     .path()
