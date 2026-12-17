@@ -242,10 +242,34 @@ fn build_cache_admission(config: &Value) -> Result<Option<BuildCacheAdmission>> 
     Ok(Some(admission))
 }
 
+/// Which configured line free space sits under. The lines are strict
+/// below-threshold states, so free space exactly on a line reports the
+/// state above it; admission still needs the whole reservation on top.
+fn build_cache_disk_state(admission: &BuildCacheAdmission, free: i64) -> &'static str {
+    if free < admission.hard_stop_floor_bytes {
+        "hard-stop"
+    } else if free < admission.pause_floor_bytes {
+        "pause"
+    } else if free < admission.new_step_floor_bytes {
+        "no-new-step"
+    } else {
+        "healthy"
+    }
+}
+
+/// Does one whole reservation fit above the new-step floor? Equality
+/// fits, because the floor is what must remain afterwards.
+fn build_cache_reservation_fits(floor: i64, reservation: i64, free: i64) -> bool {
+    // Both values can approach i64::MAX, so the sum stays exact.
+    free as i128 >= floor as i128 + reservation as i128
+}
+
 /// The linked-cache filesystem against its configured lines,
 /// mirroring Python `_build_cache_disk_status`. `healthy` only means
-/// free space hasn't crossed the new-step floor; pause and hard-stop
-/// are facts for the operator, never a licence to signal a build.
+/// free space hasn't crossed the new-step floor. Pause and hard-stop
+/// are configured lines reported here and nothing more in this slice:
+/// no monitor enforces them, and a crossing never pauses, stops, or
+/// signals a build on its own.
 pub(crate) fn build_cache_disk_status(cfg: &Cfg, config: &Value) -> Result<Value> {
     let Some(admission) = build_cache_admission(config)? else {
         return Ok(json!({
@@ -271,15 +295,7 @@ pub(crate) fn build_cache_disk_status(cfg: &Cfg, config: &Value) -> Result<Value
                 format!("cannot measure free space on {}: {error}", anchor.display())
             })?;
             let free = (stat.f_bavail * stat.f_frsize) as i64;
-            let state = if free < admission.hard_stop_floor_bytes {
-                "hard-stop"
-            } else if free < admission.pause_floor_bytes {
-                "pause"
-            } else if free < admission.new_step_floor_bytes {
-                "no-new-step"
-            } else {
-                "healthy"
-            };
+            let state = build_cache_disk_state(&admission, free);
             (Some(free), state)
         }
     };
@@ -297,7 +313,9 @@ pub(crate) fn build_cache_disk_status(cfg: &Cfg, config: &Value) -> Result<Value
 
 /// Refuse a new slot whose linked cache doesn't fit above the floor,
 /// mirroring Python `_assert_build_cache_admission`, including why
-/// this judges the marginal slot rather than an aggregate ledger.
+/// this judges the marginal slot rather than an aggregate ledger. It
+/// reserves nothing across concurrent admissions, so a filesystem
+/// quota remains the only hard aggregate bound.
 /// Missing-root admission at `run` stays Python-only, since `run`
 /// itself is; this edition's shell-command only prints that line.
 pub(crate) fn assert_build_cache_admission(
@@ -329,11 +347,11 @@ pub(crate) fn assert_build_cache_admission(
         _ => return Err("slot type must be one of agent, validate".to_owned()),
     };
     let floor = admission.new_step_floor_bytes;
-    // Both values can approach i64::MAX, so the sum stays exact.
-    let needed = floor as i128 + reservation as i128;
-    if free as i128 >= needed {
+    if build_cache_reservation_fits(floor, reservation, free) {
         return Ok(());
     }
+    // Both values can approach i64::MAX, so the sum stays exact.
+    let needed = floor as i128 + reservation as i128;
     let state = status
         .get("state")
         .and_then(Value::as_str)
@@ -2509,6 +2527,55 @@ mod build_cache_admission_tests {
                 .expect("a malformed section must refuse");
             assert!(error.contains("refusing rather than"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_configured_real_scale_lines_judge_both_reservations() {
+        // Configured values, not code defaults: 197e9 new-step, 195e9
+        // pause, 190e9 hard stop, a 64 GiB validate cache and a
+        // 128 GiB lane cache. Pause and hard-stop come out as reported
+        // states here and nowhere else, since no monitor enforces them.
+        const NEW_STEP: i64 = 197_000_000_000;
+        const PAUSE: i64 = 195_000_000_000;
+        const HARD_STOP: i64 = 190_000_000_000;
+        const LANE: i64 = 128 * 1024 * 1024 * 1024;
+        const VALIDATE: i64 = 64 * 1024 * 1024 * 1024;
+        assert_eq!((VALIDATE, LANE), (68_719_476_736, 137_438_953_472));
+        let configured = json!({"build_cache_admission": {
+            "semantics": "marginal-only",
+            "new_step_floor_bytes": NEW_STEP,
+            "pause_floor_bytes": PAUSE,
+            "hard_stop_floor_bytes": HARD_STOP,
+            "agent_reservation_bytes": LANE,
+            "validate_reservation_bytes": VALIDATE,
+        }});
+        let admission = build_cache_admission(&configured)
+            .expect("valid")
+            .expect("configured");
+        for (free, state) in [
+            (HARD_STOP - 1, "hard-stop"),
+            (HARD_STOP, "pause"),
+            (PAUSE - 1, "pause"),
+            (PAUSE, "no-new-step"),
+            (NEW_STEP - 1, "no-new-step"),
+            (NEW_STEP, "healthy"),
+        ] {
+            assert_eq!(build_cache_disk_state(&admission, free), state, "{free}");
+        }
+        for reservation in [VALIDATE, LANE] {
+            let needed = NEW_STEP + reservation;
+            // Exactly on the floor, 10.4e9 above it, and one byte
+            // short all refuse; equality with the whole sum fits.
+            for free in [NEW_STEP, 207_400_000_000, needed - 1] {
+                assert!(
+                    !build_cache_reservation_fits(NEW_STEP, reservation, free),
+                    "{reservation} at {free}"
+                );
+            }
+            assert!(build_cache_reservation_fits(NEW_STEP, reservation, needed));
+        }
+        assert_eq!(NEW_STEP + VALIDATE, 265_719_476_736);
+        assert_eq!(NEW_STEP + LANE, 334_438_953_472);
     }
 }
 

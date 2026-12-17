@@ -217,8 +217,9 @@ That ladder judges the slot filesystem only. The linked per-slot build cache sit
 slot quota and often on another filesystem, so `build_cache_admission` gives it its own lines:
 create refuses a new slot, and `run` refuses to create a missing cache root, when that slot
 type's whole reservation doesn't fit above the new-step floor, and there's no override for
-either. A slot whose root already exists is never gated, audit reports the pause and hard-stop
-lines as `build_cache_disk`, and wrkslots signals nothing. Don't read "reservation" as a
+either. A slot whose root already exists is never gated. Audit reports the pause and hard-stop
+lines as `build_cache_disk`, but those are configured lines it reads only: no monitor in this
+slice enforces them, so nothing is paused, stopped, or signalled. Don't read "reservation" as a
 ledger: the section requires `semantics: "marginal-only"` because each check judges one slot or
 root against free space now and reserves nothing in aggregate, so several slots admitted while
 space is plentiful can still fill the filesystem together. A hard aggregate bound needs a quota

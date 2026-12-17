@@ -1272,12 +1272,19 @@ ask for.
 min_wrkslots_version: "0.18.0"
 build_cache_admission:
   semantics: "marginal-only"
-  new_step_floor_bytes: 200000000000
-  pause_floor_bytes: 180000000000
-  hard_stop_floor_bytes: 160000000000
+  new_step_floor_bytes: 197000000000
+  pause_floor_bytes: 195000000000
+  hard_stop_floor_bytes: 190000000000
   agent_reservation_bytes: 137438953472
   validate_reservation_bytes: 68719476736
 ```
+
+Those are configured values, not defaults and not lines wrkslots knows about any host: a
+197 GB new-step floor with pause at 195 GB and hard stop at 190 GB, budgeting 128 GiB for a
+lane and 64 GiB for a validate slot. The reservation has to fit above the new-step floor, so
+under that configuration a new validate cache needs at least 265,719,476,736 bytes free and a
+new lane cache at least 334,438,953,472. Free space sitting exactly on the 197 GB floor, or
+some way above it, admits neither one until the whole reservation fits.
 
 Admission then measures the filesystem the cache base lives on — its nearest existing ancestor
 when the base doesn't exist yet — and admits a new slot only when free space covers the
@@ -1294,9 +1301,11 @@ lives, so admission can't tell you the unmounted filesystem would have fit.
 `audit` reports the same filesystem as `build_cache_disk`, with state `healthy`,
 `no-new-step`, `pause` or `hard-stop` (`unconfigured` without the section, `unavailable`
 when no root can be derived). Healthy only means free space hasn't crossed the new-step
-floor — a reservation may still not fit above it. The pause and hard-stop lines are facts
-for the operator or a monitor. Wrkslots signals nothing, and active builds and existing
-caches stay untouched.
+floor — a reservation may still not fit above it. Pause and hard-stop are configured lines
+audit reads and reports only, because this slice has no monitor enforcing either one: nothing
+in wrkslots pauses work at the pause line or stops it at the hard-stop
+line, and no build gets signalled. Only the new-step floor refuses new work. Active builds
+and existing caches stay untouched throughout.
 
 Create isn't the only door, though. `run` creates `<root>/cargo` whenever the root is
 missing, so a slot made months ago, or brought in through import, would otherwise start a

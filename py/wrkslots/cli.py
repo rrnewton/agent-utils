@@ -807,13 +807,14 @@ BUILD_CACHE_ADMISSION_DOCS: dict[str, str] = {
         "with no override."
     ),
     "pause_floor_bytes": (
-        "Free bytes below which audit reports the build cache filesystem as pause, "
-        "so the operator stops starting work there. wrkslots signals nothing."
+        "Free bytes below which audit reports the build cache filesystem as "
+        "pause. It's a configured line audit reads, not enforcement: wrkslots "
+        "has no monitor in this slice, pauses nothing, and signals nothing."
     ),
     "hard_stop_floor_bytes": (
         "Free bytes below which audit reports hard-stop. The three floors must "
-        "satisfy hard-stop < pause < new-step; wrkslots still never signals an "
-        "active build."
+        "satisfy hard-stop < pause < new-step; like pause it's reported only, "
+        "since no monitor here stops or signals an active build."
     ),
     "agent_reservation_bytes": (
         "Bytes budgeted for one new agent slot's or missing cache root's "
@@ -1093,7 +1094,9 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "that nothing is reserved in aggregate. Create refuses a new slot, and "
         "run refuses to create a missing cache root, when that slot type's "
         "reservation doesn't fit above the new-step floor; audit reports the "
-        "pause and hard-stop lines for the operator. Existing roots, active "
+        "pause and hard-stop lines for the operator. Those two are configured "
+        "lines this slice reads and reports only — no monitor in wrkslots "
+        "enforces them, so nothing is paused or stopped. Existing roots, active "
         "builds and caches are never touched. Setting it requires "
         "min_wrkslots_version at or above the first build that understands it, "
         "and ignorable_keys must not list it, because an older reader must "
@@ -1934,8 +1937,10 @@ class BuildCacheAdmission:
     cache root, only when the whole reservation fits above
     ``new_step_floor_bytes``. ``semantics`` is always
     ``"marginal-only"``: the operator signed off that each check
-    reserves nothing in aggregate. The pause and hard-stop lines are
-    reported for the operator; wrkslots doesn't signal builds.
+    reserves nothing in aggregate. Pause and hard-stop are configured
+    lines audit reads and reports only. This slice has no monitor that
+    enforces either one, so wrkslots pauses nothing, stops nothing, and
+    signals no build; only the new-step floor refuses new work.
     """
 
     semantics: str
@@ -56318,8 +56323,9 @@ def _build_cache_disk_status(config: Config) -> dict[str, object]:
 
     ``healthy`` only means free space hasn't crossed the new-step
     floor; it doesn't promise that a slot's reservation fits above
-    that floor. Pause and hard-stop are facts for the operator or a
-    monitor to act on, never a licence for wrkslots to signal a build.
+    that floor. Pause and hard-stop are configured lines reported here
+    and nothing more in this slice: no monitor enforces them, and a
+    crossing never pauses, stops, or signals a build on its own.
     """
 
     admission = config.build_cache_admission
@@ -56375,7 +56381,9 @@ def _assert_build_cache_admission(
     projects, wrkslots has no quota or marker that could prove
     another registry's unspent bytes, and walking every cargo and
     buck-out tree under the registry lock would make the check pay for
-    the caches it's trying to protect. Operators who need a hard
+    the caches it's trying to protect. Nothing is held across
+    concurrent admissions either, so two checks that each fit against
+    the same free space both pass. Operators who need a hard
     aggregate bound still need a quota on the cache filesystem
     itself; these floors stop the next slot or root from starting
     work the filesystem plainly can't hold.

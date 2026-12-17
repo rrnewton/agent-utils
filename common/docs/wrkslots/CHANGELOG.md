@@ -13,7 +13,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   cache its own floors on its own filesystem. Create refuses a new slot when
   that slot type's whole reservation doesn't fit above the new-step floor,
   with no override, while audit reports the pause and hard-stop lines as
-  `build_cache_disk` for the operator. `run` meets the same check when it
+  `build_cache_disk` for the operator. Those two are configured lines
+  audit reads only, since this slice carries no monitor that enforces
+  them and nothing is paused or stopped. `run` meets the same check when it
   would create a missing cache root, so an old or imported slot can't start
   a brand-new cache below the floor, while a slot whose root already exists
   is never gated and cleanup keeps working; recycle and import aren't

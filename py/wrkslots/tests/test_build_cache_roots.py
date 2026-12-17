@@ -699,3 +699,98 @@ def test_build_cache_admission_judges_a_missing_root_at_run(
     assert (root / "cargo").is_dir()
     free["bytes"] = 0
     assert imagecmd.slot_view(config, "slot01", "agent").build_cache_root == root
+
+
+def test_build_cache_admission_at_the_configured_real_scale_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The lines an operator actually agreed, in the configuration
+    # rather than in code: no new step below 197e9 free, pause below
+    # 195e9, hard stop below 190e9, with a 64 GiB validate cache and a
+    # 128 GiB lane cache. Scaled-down fixtures above can't catch a
+    # bytes-versus-GiB slip, and this case can't catch a monitor that
+    # doesn't exist -- pause and hard-stop stay states audit reports.
+    from wrkslots import imagecmd
+
+    new_step = 197_000_000_000
+    pause = 195_000_000_000
+    hard_stop = 190_000_000_000
+    lane = 128 * cli.GIB
+    validate = 64 * cli.GIB
+    assert (validate, lane) == (68_719_476_736, 137_438_953_472)
+
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    (root / "buck-out").mkdir(parents=True)
+    artifact = root / "buck-out" / "artifact"
+    artifact.write_bytes(b"active")
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + _admission_text(
+            new_step=new_step,
+            pause=pause,
+            hard_stop=hard_stop,
+            agent=lane,
+            validate=validate,
+        ),
+        encoding="utf-8",
+    )
+    config = cli._load_config(str(project), "testhost")
+    assert config.build_cache_admission == cli.BuildCacheAdmission(
+        "marginal-only", new_step, pause, hard_stop, lane, validate
+    )
+    free = {"bytes": 0}
+    monkeypatch.setattr(cli, "_free_bytes", lambda _path: free["bytes"])
+
+    # Each line is strict: sitting exactly on it reports the state
+    # above, which is why exactly 197e9 reads healthy and still
+    # admits nothing below.
+    for value, state in (
+        (hard_stop - 1, "hard-stop"),
+        (hard_stop, "pause"),
+        (pause - 1, "pause"),
+        (pause, "no-new-step"),
+        (new_step - 1, "no-new-step"),
+        (new_step, "healthy"),
+    ):
+        free["bytes"] = value
+        status = cli._build_cache_disk_status(config)
+        assert status["state"] == state, value
+        assert status["free_bytes"] == value
+        assert status["new_step_floor_bytes"] == new_step
+        assert status["pause_floor_bytes"] == pause
+        assert status["hard_stop_floor_bytes"] == hard_stop
+
+    for slot_type, reservation in (("validate", validate), ("agent", lane)):
+        needed = new_step + reservation
+        # Exactly on the floor, and 10.4e9 above it, the whole
+        # reservation still doesn't fit; only equality with the
+        # floor plus the reservation does.
+        for value in (new_step, 207_400_000_000, needed - 1):
+            free["bytes"] = value
+            with pytest.raises(cli.Refusal) as caught:
+                cli._assert_build_cache_admission(config, slot_type)
+            message = str(caught.value)
+            assert f"refuses a new {slot_type} slot" in message
+            assert f"reservation of {reservation} bytes" in message
+            assert f"new-step floor of {new_step} bytes" in message
+            assert f"with {value} bytes free" in message
+            assert f"needs at least {needed} bytes free" in message
+            assert "Active slots, builds and caches are untouched" in message
+        free["bytes"] = needed
+        cli._assert_build_cache_admission(config, slot_type)
+        # Marginal, not a ledger: the same free space admits the same
+        # reservation again, because nothing was held between checks.
+        cli._assert_build_cache_admission(config, slot_type)
+
+    assert new_step + validate == 265_719_476_736
+    assert new_step + lane == 334_438_953_472
+    # Refusals and a filesystem under every line leave the active
+    # slot's cache exactly as it was, and its existing root stays
+    # ungated at run so cleanup and recovery keep working.
+    free["bytes"] = 0
+    assert imagecmd.slot_view(config, "slot01", "agent").build_cache_root == root
+    assert artifact.read_bytes() == b"active"
