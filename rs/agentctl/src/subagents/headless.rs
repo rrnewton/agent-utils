@@ -809,10 +809,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        mut options: HeadlessStart,
+        options: HeadlessStart,
     ) -> Result<Value> {
         name(agent_name)?;
-        options.brief = options.brief.as_deref().map(Self::with_verdict_instruction);
         // #2590: a brief's sender is refused before any record or queue
         // change, never after the agent is half registered.
         if options

@@ -14499,19 +14499,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         duplicates
     }
 
-    /// The managed lifecycle instruction a brief carries once
-    /// (#3131, owner 252): lanes end a finished turn with a verdict
-    /// line the daemon can read. Start and replacement go through
-    /// here; a resume doesn't repeat it into the same conversation.
-    pub(crate) fn with_verdict_instruction(brief: &str) -> String {
-        const INSTRUCTION: &str = "End a finished turn with one verdict line, `DONE: <what landed or is ready>` or `BLOCKED: <what you need>`, so the daemon can report it without guessing.";
-        if brief.contains(INSTRUCTION) {
-            brief.to_owned()
-        } else {
-            format!("{brief}\n\n{INSTRUCTION}")
-        }
-    }
-
     /// Start one fresh tab and retain failed launch artifacts for diagnosis.
     pub fn start(&self, agent_name: &str, cwd: &Path, options: StartOptions) -> Result<Value> {
         let brief = options.brief.clone();
@@ -14665,7 +14652,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // #3015: the cap preflight, unlocked, before the cloud
         // branch, any slot query, settings render, pane, or record.
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
-        options.brief = options.brief.as_deref().map(Self::with_verdict_instruction);
         if options.harness == cloud::CLOUD_HARNESS {
             if options.slot.is_some() {
                 return Err(fail("--slot does not apply to harness agentcloud"));

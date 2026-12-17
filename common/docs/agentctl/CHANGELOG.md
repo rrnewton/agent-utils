@@ -18,7 +18,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
   spacing never waived. Queued copies are revalidated before a
   drain, telemetry logs the releasing gate, and notices now say
   `[agentctl daemon]` while historical parsers accept the old
-  prefix. A managed brief teaches the verdict line once.
+  prefix.
 
 ## [0.35.0] - 2026-12-16
 

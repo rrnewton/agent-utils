@@ -175,10 +175,7 @@ accounting behind it.
 Deadlines order eligible work and never waive spacing (owner
 250-252): an overdue backlog still interrupts at pacing's rate, and
 tier0's cap waives only its quiet bound while its digest waits out
-ordinary recipient spacing and idleness. The verdict convention
-rides the managed brief once, in `with_verdict_instruction`, so
-start and replacement teach `DONE:`/`BLOCKED:` and a resume doesn't
-repeat it.
+ordinary recipient spacing and idleness. The verdict convention stays undesigned here (owner254): no live envelope prose changes until the owner accepts the lifecycle design.
 
 ### Verification for lifecycle and ownership state (owner 262)
 
