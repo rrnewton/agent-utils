@@ -20,6 +20,17 @@ Two safety properties, both covered by `--self-test`:
 * **Ordinary English is not a violation.** The pattern is anchored so that `thermite` and
   `hermitage` pass while `dev-hermit` and `DeepScryFoo` do not.
 
+Commit messages are judged over the landing range, `merge-base(base, HEAD)..HEAD`, and the
+run prints the base it used, that merge base and the count, because a stale remote ref
+otherwise turns hundreds of already-landed messages into a lane's failures with nothing in
+the output saying which range was read. `--base` wins, then `$VALIDATE_BASE` (which
+validate.py sets for its children and gate.py now sets for its preflight too); either one
+must name a commit that shares history with HEAD or the check fails, never skipping the
+messages and never falling back to a guess. With neither set, the check picks between
+`github/main` and `origin/main` by their merge bases with HEAD, so whichever ref a host
+fetched last can't matter. The confidential-name checker imports this same code, so the
+two guards can't judge different ranges again.
+
 See `#86 scrub-client-names`.
 
 The same scan refuses one company's internal tooling named in public text: its command-line client
@@ -35,9 +46,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -141,7 +154,7 @@ def repo_files(root: Path = REPO_ROOT) -> list[str]:
         ("git", "ls-files", "-z"),
         ("git", "ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        done = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False, env=_clean_git_env())
+        done = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False, env=clean_git_env())
         if done.returncode != 0:
             raise SystemExit(
                 f"check-client-names: `{' '.join(argv)}` failed:\n{done.stderr.strip()}"
@@ -248,11 +261,10 @@ def commit_message_violations(text: str) -> int:
     return sum(len(p.findall(text)) for p in (FORBIDDEN, INTERNAL, SCRUBBED_EVERYWHERE))
 
 
-def _clean_git_env() -> dict[str, str]:
+def clean_git_env() -> dict[str, str]:
     """The caller's environment without git location/config variables:
     an ambient GIT_DIR must not redirect a scan or a fixture into
     somebody else's repository."""
-    import os
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -261,30 +273,137 @@ def _clean_git_env() -> dict[str, str]:
 
 def _git(*argv: str, root: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
     return subprocess.run(("git", *argv), cwd=root, capture_output=True, text=True,
-                          check=False, env=_clean_git_env())
+                          check=False, env=clean_git_env())
 
 
-def landing_messages(explicit: str | None, root: Path = REPO_ROOT) -> tuple[str, list[tuple[str, str]]] | None:
-    """Messages in merge-base(base, HEAD)..HEAD, as the confidential
-    checker scans them; None when no base resolves."""
-    import os
-    explicit = explicit or os.environ.get("VALIDATE_BASE")
-    candidates = [explicit] if explicit else ["origin/main"]
-    base = next((c for c in candidates if c and _git("rev-parse", "--verify", c, root=root).returncode == 0), None)
-    if base is None:
-        return ("unresolvable:" + str(explicit), []) if explicit else None
-    mb = _git("merge-base", base, "HEAD", root=root)
-    if mb.returncode != 0 or not mb.stdout.strip():
-        return ("unresolvable:" + str(explicit or base), [])
-    listed = _git("rev-list", f"{mb.stdout.strip() or base}..HEAD", root=root)
+#: The remote mains a checker may judge against when nobody named a base,
+#: in tie-break order only: `landing_range` picks between them by history,
+#: never by which one happens to come first here.
+BASE_CANDIDATES = ("github/main", "origin/main")
+
+
+class LandingRangeError(Exception):
+    """The landing range can't be known, so the messages can't be judged."""
+
+
+@dataclass(frozen=True)
+class LandingRange:
+    """The commits a name checker judges, and how it chose them."""
+
+    base: str
+    base_sha: str
+    merge_base: str
+    messages: tuple[tuple[str, str], ...]
+
+    def describe(self, checker: str) -> str:
+        """The one line every run prints, green or red.
+
+        A stale base reads as a large count beside an old merge base, which
+        a bare list of offending commits never showed. Short shas are
+        enough to look up and keep the line to one line.
+        """
+        return (f"{checker}: commit messages base={self.base} ({self.base_sha[:12]}) "
+                f"merge-base={self.merge_base[:12]} count={len(self.messages)}")
+
+
+def _commit_sha(ref: str, root: Path) -> str | None:
+    """The commit `ref` names, or None. A tree, a blob, an empty string and
+    a name git would read as an option all count as naming nothing."""
+    if not ref or ref.startswith("-"):
+        return None
+    done = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", root=root)
+    sha = done.stdout.strip()
+    return sha if done.returncode == 0 and sha else None
+
+
+def _merge_base(a: str, b: str, root: Path) -> str | None:
+    done = _git("merge-base", a, b, root=root)
+    sha = done.stdout.strip()
+    return sha if done.returncode == 0 and sha else None
+
+
+def _is_ancestor(a: str, b: str, root: Path) -> bool:
+    return _git("merge-base", "--is-ancestor", a, b, root=root).returncode == 0
+
+
+def _range_from(base: str, base_sha: str, merge_base: str, head: str,
+                root: Path) -> LandingRange:
+    listed = _git("rev-list", f"{merge_base}..{head}", root=root)
     if listed.returncode != 0:
-        return ("unresolvable:" + str(explicit or base), [])
-    out = []
+        raise LandingRangeError(f"git rev-list {merge_base[:12]}..HEAD failed")
+    messages = []
     for sha in listed.stdout.splitlines():
         shown = _git("log", "-1", "--format=%B", sha, root=root)
-        if shown.returncode == 0:
-            out.append((sha, shown.stdout))
-    return base, out
+        if shown.returncode != 0:
+            raise LandingRangeError(f"the message of commit {sha[:12]} can't be read")
+        messages.append((sha, shown.stdout))
+    return LandingRange(base, base_sha, merge_base, tuple(messages))
+
+
+def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
+    """Messages in `merge-base(base, HEAD)..HEAD`, for both name checkers.
+
+    `--base` wins, then `$VALIDATE_BASE`. A named base is the caller's
+    word, so it must resolve to a commit that shares history with HEAD:
+    anything else raises LandingRangeError, because falling back to a
+    remote ref would judge a range nobody asked for and skipping the
+    messages would pass a naming commit in silence. An empty named base
+    counts as named, since `--base=` and a poisoned `$VALIDATE_BASE=` are
+    mistakes to report rather than defaults to guess around.
+
+    With no named base, every candidate that resolves and shares history
+    with HEAD is comparable, and the winner is the one whose merge base
+    with HEAD descends from the others'. That merge base is all the range
+    depends on, so a stale `github/main` beside a fresh `origin/main`
+    gives the same answer as the reverse, and neither one can pull
+    already-landed commits in behind the branch point. Candidates that
+    share a merge base tie and the earlier one is named. No comparable
+    candidate, or merge bases that don't compare (HEAD merges histories
+    the candidates each see half of), also raises: the caller names a
+    base instead of the checker inventing one.
+    """
+    head = _commit_sha("HEAD", root)
+    if head is None:
+        raise LandingRangeError("HEAD doesn't name a commit")
+    named = explicit if explicit is not None else os.environ.get("VALIDATE_BASE")
+    if named is not None:
+        source = "--base" if explicit is not None else "$VALIDATE_BASE"
+        base_sha = _commit_sha(named, root)
+        if base_sha is None:
+            raise LandingRangeError(
+                f"{source} {named!r} doesn't name a commit; pass a base that "
+                "resolves, such as a freshly fetched origin/main")
+        merge_base = _merge_base(base_sha, head, root)
+        if merge_base is None:
+            raise LandingRangeError(
+                f"{source} {named!r} shares no history with HEAD, so there's "
+                "no landing range to judge")
+        return _range_from(named, base_sha, merge_base, head, root)
+
+    comparable: list[tuple[str, str, str]] = []
+    for candidate in BASE_CANDIDATES:
+        candidate_sha = _commit_sha(candidate, root)
+        if candidate_sha is None:
+            continue
+        candidate_merge_base = _merge_base(candidate_sha, head, root)
+        if candidate_merge_base is not None:
+            comparable.append((candidate, candidate_sha, candidate_merge_base))
+    if not comparable:
+        raise LandingRangeError(
+            "no base candidate resolves and shares history with HEAD (tried "
+            + ", ".join(BASE_CANDIDATES)
+            + "); pass --base REF so the messages are judged against a real main")
+    # Keep a candidate only when no other merge base descends from its own.
+    maximal = [entry for entry in comparable
+               if not any(other[2] != entry[2] and _is_ancestor(entry[2], other[2], root)
+                          for other in comparable)]
+    if len({entry[2] for entry in maximal}) != 1:
+        raise LandingRangeError(
+            "the base candidates give merge bases that don't compare ("
+            + ", ".join(f"{name} at {mb[:12]}" for name, _sha, mb in maximal)
+            + "); pass --base REF to say which main this lands on")
+    base, base_sha, merge_base = maximal[0]
+    return _range_from(base, base_sha, merge_base, head, root)
 
 
 def self_test() -> int:
@@ -379,38 +498,102 @@ def self_test() -> int:
         (root / "scripts/check_rust_packages.py").write_text("Hermit the meta slack CLI\n", encoding="utf-8")
         expect(bool(violations(["scripts/check_rust_packages.py"], root)[0]), "guards not exempt for internal")
         repo = root / "repo"; repo.mkdir()
-        env = {**_clean_git_env(), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        env = {**clean_git_env(), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-        def _run(*a: str) -> None:
-            subprocess.run(("git", *a), cwd=repo, env=env, capture_output=True, check=True)
-        _run("init", "-q"); _run("commit", "-q", "--allow-empty", "-m", "base")
-        _run("commit", "-q", "--allow-empty", "-m", "#86 x: devbig999.com")
-        landed = landing_messages("HEAD~1", root=repo)
-        expect(landed is not None and len(landed[1]) == 1
-               and bool(commit_message_violations(landed[1][0][1])), "landing range fixture")
-        bogus = landing_messages("bogus", root=repo)
-        expect(bogus is not None and bogus[0].startswith("unresolvable:"), "explicit base fails closed")
+        def _run(*a: str) -> str:
+            return subprocess.run(("git", *a), cwd=repo, env=env, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+        def _commit(message: str) -> str:
+            _run("commit", "-q", "--allow-empty", "-m", message)
+            return _run("rev-parse", "HEAD")
+        def _ref(name: str, sha: str) -> None:
+            _run("update-ref", f"refs/remotes/{name}", sha)
+        def _refuses(explicit: str | None = None, where: Path | None = None) -> bool:
+            try:
+                landing_range(explicit, root=where or repo)
+            except LandingRangeError:
+                return True
+            return False
+        # A bad message that already landed, a branch point after it, a main
+        # that moved on, and one clean lane commit. A stale remote ref sits
+        # before the bad commit, which is how a lane used to inherit it.
+        _run("init", "-q", "-b", "main")
+        stale_sha = _commit("old main")
+        historical = _commit("#86 x: devbig999.com")
+        branch_point = _commit("branch point")
+        main_tip = _commit("main moves on")
+        _run("checkout", "-q", "-b", "lane", branch_point)
+        lane_sha = _commit("lane work")
         tree = subprocess.run(("git", "mktree"), cwd=repo, env=env, input="",
                               capture_output=True, text=True, check=True).stdout.strip()
         orphan_sha = subprocess.run(("git", "commit-tree", tree, "-m", "orphan"), cwd=repo,
                                     env=env, capture_output=True, text=True, check=True).stdout.strip()
-        orphan = landing_messages(orphan_sha, root=repo)
-        expect(orphan is not None and orphan[0].startswith("unresolvable:"),
-               "a real orphan base fails closed, not open")
-        import os as _os2
-        _saved = _os2.environ.pop("VALIDATE_BASE", None)
+        _saved = os.environ.pop("VALIDATE_BASE", None)
         try:
-            expect(landing_messages(None, root=repo) is None, "absent default base means not scanned")
+            expect(_refuses(), "no comparable candidate fails closed, not unscanned")
+            _ref("github/main", stale_sha); _ref("origin/main", main_tip)
+            got = landing_range(None, root=repo)
+            expect(got.base == "origin/main" and got.merge_base == branch_point
+                   and [s for s, _m in got.messages] == [lane_sha]
+                   and not any(commit_message_violations(m) for _s, m in got.messages),
+                   f"a stale github/main can't pull landed commits in, got {got}")
+            expect(got.describe("check-client-names") ==
+                   f"check-client-names: commit messages base=origin/main ({main_tip[:12]}) "
+                   f"merge-base={branch_point[:12]} count=1",
+                   f"the range line names base, merge base and count, got {got.describe('x')}")
+            os.environ["VALIDATE_BASE"] = "github/main"
+            named = landing_range(None, root=repo)
+            expect(named.base == "github/main" and named.merge_base == stale_sha
+                   and historical in [s for s, _m in named.messages],
+                   "$VALIDATE_BASE is honoured exactly, stale or not")
+            os.environ["VALIDATE_BASE"] = "poisoned-bogus"
+            expect(_refuses(), "a poisoned $VALIDATE_BASE fails closed, with no fallback")
+            expect(landing_range("origin/main", root=repo).merge_base == branch_point,
+                   "--base beats a poisoned $VALIDATE_BASE")
+            os.environ["VALIDATE_BASE"] = ""
+            expect(_refuses(), "an empty $VALIDATE_BASE is a named base, not a default")
+            os.environ.pop("VALIDATE_BASE")
+            _ref("github/main", main_tip); _ref("origin/main", stale_sha)
+            expect(landing_range(None, root=repo).base == "github/main",
+                   "the reverse stale ref gives the same range")
+            _ref("github/main", orphan_sha); _ref("origin/main", main_tip)
+            expect(landing_range(None, root=repo).base == "origin/main",
+                   "a candidate sharing no history isn't comparable")
+            new_bad = _commit("#86 x: also devbig999.com")
+            got = landing_range(None, root=repo)
+            expect([s for s, m in got.messages if commit_message_violations(m)] == [new_bad]
+                   and historical not in [s for s, _m in got.messages],
+                   f"a new bad message fails while the landed one stays out, got {got}")
+            expect(_refuses("bogus") and _refuses(orphan_sha) and _refuses("")
+                   and _refuses("HEAD^{tree}"),
+                   "a named base must name a commit sharing history with HEAD")
+            # HEAD merges two histories and each candidate sees half of it,
+            # so their merge bases don't compare and neither may be guessed.
+            merged = root / "merged"; merged.mkdir()
+            def _run2(*a: str) -> str:
+                return subprocess.run(("git", *a), cwd=merged, env=env, capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            _run2("init", "-q", "-b", "main")
+            _run2("commit", "-q", "--allow-empty", "-m", "root")
+            root_sha = _run2("rev-parse", "HEAD")
+            _run2("checkout", "-q", "-b", "one"); _run2("commit", "-q", "--allow-empty", "-m", "one")
+            _run2("update-ref", "refs/remotes/github/main", _run2("rev-parse", "HEAD"))
+            _run2("checkout", "-q", "-b", "two", root_sha)
+            _run2("commit", "-q", "--allow-empty", "-m", "two")
+            _run2("update-ref", "refs/remotes/origin/main", _run2("rev-parse", "HEAD"))
+            _run2("merge", "-q", "--no-edit", "one")
+            expect(_refuses(where=merged), "incomparable merge bases fail closed")
         finally:
+            os.environ.pop("VALIDATE_BASE", None)
             if _saved is not None:
-                _os2.environ["VALIDATE_BASE"] = _saved
+                os.environ["VALIDATE_BASE"] = _saved
         (repo / "tracked.txt").write_text("x", encoding="utf-8")
-        _os2.environ["GIT_DIR"] = str(root / "elsewhere" / ".git")
+        os.environ["GIT_DIR"] = str(root / "elsewhere" / ".git")
         try:
             expect("tracked.txt" in repo_files(root=repo),
                    "repo_files judges its own root under an ambient GIT_DIR")
         finally:
-            _os2.environ.pop("GIT_DIR", None)
+            os.environ.pop("GIT_DIR", None)
         hits, stale = violations(
             ["clean.md", "dirty.md", "wrapped.md", "scripts/check_client_names.py"], root
         )
@@ -438,7 +621,7 @@ def self_test() -> int:
     if failures:
         print(f"\n{len(failures)} self-test failure(s)", file=sys.stderr)
         return 1
-    print("check-client-names --self-test: PASSED (52 controls)")
+    print("check-client-names --self-test: PASSED (60 controls)")
     return 0
 
 
@@ -448,7 +631,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--self-test", action="store_true", help="check the guard offline, then exit")
     parser.add_argument("--base", default=None,
-                        help="landing-range base for the commit-message scan (default $VALIDATE_BASE, then origin/main)")
+                        help="landing-range base for the commit-message scan (default $VALIDATE_BASE, else the "
+                        "github/main or origin/main whose merge base with HEAD descends from the "
+                        "other's; a base that can't be judged fails the check)")
     parser.add_argument("--drift-report", action="store_true",
                         help="print the weekly markdown drift table (allowed classes included), then exit")
     args = parser.parse_args(argv)
@@ -461,17 +646,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.drift_report:
         print(drift_report(names, REPO_ROOT), end="")
         return 0
-    hits, stale = violations(names, REPO_ROOT)
-    landing = landing_messages(args.base)
-    if landing is None:
-        print("check-client-names: commit messages not scanned (no base ref resolves)", file=sys.stderr)
-    elif landing[0].startswith("unresolvable:"):
-        print(f"check-client-names: FAIL explicit base {landing[0][13:]} does not resolve", file=sys.stderr)
+    # The range first, and printed either way: a bad base shouldn't cost a
+    # tree scan, and a red run has to say which commits it judged.
+    try:
+        landing = landing_range(args.base)
+    except LandingRangeError as error:
+        print(f"check-client-names: FAIL {error}", file=sys.stderr)
         return 1
-    if landing is not None:
-        _base, messages = landing
-        hits += [f"commit {sha[:12]}: {n} banned form(s) in the message"
-                 for sha, text in messages if (n := commit_message_violations(text))]
+    print(landing.describe("check-client-names"), flush=True)
+    hits, stale = violations(names, REPO_ROOT)
+    hits += [f"commit {sha[:12]}: {n} banned form(s) in the message"
+             for sha, text in landing.messages if (n := commit_message_violations(text))]
 
     if hits or stale:
         print("check-client-names: FAIL", file=sys.stderr)
@@ -494,7 +679,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 1
 
-    print(f"check-client-names: ok — {len(names)} files name no consuming project")
+    print(f"check-client-names: ok — {len(names)} files and {len(landing.messages)} "
+          "commit message(s) name no consuming project")
     return 0
 
 
