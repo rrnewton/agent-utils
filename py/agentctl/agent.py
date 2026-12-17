@@ -5289,7 +5289,7 @@ def _pacing_due(identifier: str, document: dict[str, object],
         if state_dir is not None:
             sender = _pacing_sender(document)
             _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
-                               {"sender": sender, "recipient": recipient, "tier": "owner",
+                               {"message_id": identifier, "queued_at": document.get("queued_at"), "sender": sender, "recipient": recipient, "tier": "owner",
                                 "due": True, "delayed": False, "at": now})
             spent = len([done for done in processed
                         if isinstance(done.get("confirmed_at"), (int, float))
@@ -5313,7 +5313,7 @@ def _pacing_due(identifier: str, document: dict[str, object],
         (not from_sender or now - max(from_sender) >= cooldown)
     if state_dir is not None:
         _append_pacing_row(state_dir, "pacing-telemetry.jsonl",
-                           {"sender": sender_value, "recipient": recipient,
+                           {"message_id": identifier, "queued_at": document.get("queued_at"), "sender": sender_value, "recipient": recipient,
                             "tier": "blocker" if blocker else "update",
                             "due": due, "delayed": not due, "at": now})
     return due

@@ -10,7 +10,7 @@ def test_owner_never_waits_and_spends_only_owner_budget(tmp_path: Path) -> None:
         {"id": "chat-" + "a" * 64, "text": "owner", "confirmed_at": now - 1},
         {"id": "m1", "text": "agent", "confirmed_at": now - 1},
     ]
-    document: dict[str, object] = {"id": "chat-" + "b" * 64, "text": "please", "sender_agent": "lane"}
+    document: dict[str, object] = {"id": "chat-" + "b" * 64, "text": "please", "sender_agent": "lane", "queued_at": now - 3}
     assert _pacing_due(str(document["id"]), document, processed, now,
                        budget=1, state_dir=str(tmp_path), recipient="coordinator")
     reminder = json.loads((tmp_path / "pacing-reminders.jsonl").read_text())
@@ -18,6 +18,7 @@ def test_owner_never_waits_and_spends_only_owner_budget(tmp_path: Path) -> None:
                         "spent": 2, "budget": 1, "at": now}
     telemetry = json.loads((tmp_path / "pacing-telemetry.jsonl").read_text())
     assert telemetry["sender"] == "lane" and telemetry["tier"] == "owner"
+    assert telemetry["message_id"] == document["id"] and telemetry["queued_at"] == now - 3
 
 
 def test_console_owner_and_spacing(tmp_path: Path) -> None:
