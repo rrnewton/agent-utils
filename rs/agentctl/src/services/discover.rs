@@ -99,7 +99,13 @@ pub struct Service {
     pub working_directory: PathBuf,
     /// The registry, resolved.
     pub registry: PathBuf,
-    /// `chat run --bridge-state`.
+    /// `chat run --bridge-state`, through a link this user owns,
+    /// exactly as the bridge's own command line reads it (#3158).
+    /// A state moved by `chat migrate-state` leaves that link at
+    /// the old path, and a unit may keep naming it; the unit's
+    /// spelling stays in [`Service::args`] and its definition,
+    /// while every service read and write names the real
+    /// directory the bridge itself opens.
     pub bridge_state: Option<PathBuf>,
     /// The watcher's state directory: `--state-dir`, else its default.
     pub state_dir: Option<PathBuf>,
@@ -485,7 +491,10 @@ pub fn read_service_any(
         environment,
         working_directory,
         registry: service_registry,
-        bridge_state: reading.bridge_state.as_deref().map(resolve),
+        bridge_state: reading
+            .bridge_state
+            .as_deref()
+            .map(|value| crate::chat_lookup::follow_own_link(&resolve(value))),
         state_dir,
         agent: reading.agent,
         log,

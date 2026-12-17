@@ -34,6 +34,29 @@ fn content_sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Whether a unit definition's `--bridge-state` names the same
+/// directory a health check asks about, however either side spells
+/// it. The real check reads the directory itself, so a unit keeping
+/// the link `chat migrate-state` left behind (#3158) answers for
+/// the real directory discovery resolved it to; comparing the two
+/// spellings as text would make the fake lose a bridge the product
+/// finds.
+fn bridge_state_matches(loaded: &str, state_dir: &str) -> bool {
+    let mut words = loaded.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "--bridge-state" {
+            let Some(named) = words.next() else {
+                return false;
+            };
+            return match (fs::canonicalize(named), fs::canonicalize(state_dir)) {
+                (Ok(named), Ok(asked)) => named == asked,
+                _ => named == state_dir,
+            };
+        }
+    }
+    false
+}
+
 struct Tables;
 
 impl OptionTables for Tables {
@@ -769,7 +792,7 @@ impl Host for Fake {
                 .find(|(_, unit)| {
                     unit.loaded.contains("chat run")
                         && unit.active == "active"
-                        && unit.loaded.contains(state_dir)
+                        && bridge_state_matches(&unit.loaded, state_dir)
                 })
                 .map(|(name, _)| name.clone());
             if let Some(unit) = unit {
@@ -788,7 +811,7 @@ impl Host for Fake {
             .find(|unit| {
                 unit.loaded.contains("chat run")
                     && unit.active == "active"
-                    && unit.loaded.contains(state_dir)
+                    && bridge_state_matches(&unit.loaded, state_dir)
             })
             .and_then(|unit| unit.pid);
         if self.bridge_down.get() {
@@ -7169,6 +7192,163 @@ fn a_failed_bridge_rolls_its_helper_back_to_a_real_file() {
         json!(canonical(&destination.join(snapshot::OUTBOUND))),
         "{row}"
     );
+}
+
+#[test]
+fn a_pin_carries_the_helper_through_a_linked_bridge_state() {
+    // #3158: `chat migrate-state` leaves a link at a bridge's old
+    // path, and its unit may keep naming that path, because the
+    // bridge's own command line follows a link this user owns.
+    // Discovery kept the unit's spelling, so the helper write
+    // renamed `bridge.json` into place and then failed with
+    // `Not a directory` when the durable writer opened the link
+    // itself without following it to sync it. The deploy rolled
+    // the bridge back for a state the bridge opens perfectly well.
+    let (world, checkout, old, _new, superproject, destination) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("registry/bridges/coordinator");
+    write_bridge_json(
+        &state,
+        &canonical(&old_destination.join(snapshot::OUTBOUND)),
+        &[],
+    );
+    let linked = world._temporary.0.join("old-bridge-state");
+    std::os::unix::fs::symlink(&state, &linked).unwrap();
+    add_pinned_bridge(&world, &linked, false);
+    let pinned = canonical(&destination.join(snapshot::OUTBOUND));
+
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    assert_eq!(bridge_executable(&state), pinned.display().to_string());
+    assert!(
+        fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the operator's link stands; the deploy didn't rewrite the unit around it"
+    );
+    assert!(
+        world
+            .fake
+            .service_text("bridge.service")
+            .contains(&linked.display().to_string()),
+        "the unit still names the old path: {}",
+        world.fake.service_text("bridge.service")
+    );
+    let row = applied.document["refresh"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["action"], "refreshed", "{row}");
+    assert_eq!(
+        row["outbound_helper"]["bridge_state"],
+        json!(canonical(&state)),
+        "every service read and write names the real directory: {row}"
+    );
+    let run = PathBuf::from(
+        applied.document["refresh"]["run_directory"]
+            .as_str()
+            .unwrap(),
+    );
+    let script = fs::read_to_string(run.join("ROLLBACK.sh")).unwrap();
+    assert!(
+        script.contains("cp --remove-destination")
+            && script.contains(&canonical(&state).join("bridge.json").display().to_string()),
+        "the emergency path replaces the leaf in the real state: {script}"
+    );
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Status),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 0, "{}", status.text);
+
+    // The directory link is the bridge's own contract; a linked
+    // `bridge.json` isn't. The runtime opens that leaf without
+    // following links, so a census that read through one would
+    // judge and back up a document outside the proved state.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let outside = world._temporary.0.join("outside");
+    write_bridge_json(
+        &outside,
+        &canonical(&old_destination.join(snapshot::OUTBOUND)),
+        &[],
+    );
+    fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(outside.join("bridge.json"), state.join("bridge.json")).unwrap();
+    let outside_before = fs::read(outside.join("bridge.json")).unwrap();
+    add_pinned_bridge(&world, &state, false);
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("not a regular file"),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        fs::read(outside.join("bridge.json")).unwrap(),
+        outside_before
+    );
+    assert!(fs::symlink_metadata(state.join("bridge.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // A leaf swapped for a link after the census doesn't escape
+    // either: the write path reads `bridge.json` again under the
+    // state lock without following links, so the bridge stops
+    // untouched and the outside document keeps its bytes.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let old_helper = canonical(&old_destination.join(snapshot::OUTBOUND));
+    write_bridge_json(&state, &old_helper, &[]);
+    let outside = world._temporary.0.join("outside");
+    write_bridge_json(&outside, &old_helper, &[]);
+    let outside_before = fs::read(outside.join("bridge.json")).unwrap();
+    add_pinned_bridge(&world, &state, false);
+    let bridge_pid = world.fake.pid("bridge.service");
+    let swapped = state.clone();
+    let target = outside.join("bridge.json");
+    *world.fake.stop_hook.borrow_mut() = Some(Box::new(move || {
+        fs::remove_file(swapped.join("bridge.json")).unwrap();
+        std::os::unix::fs::symlink(&target, swapped.join("bridge.json")).unwrap();
+    }));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert_eq!(
+        fs::read(outside.join("bridge.json")).unwrap(),
+        outside_before
+    );
+    assert_eq!(world.fake.pid("bridge.service"), bridge_pid);
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
 }
 
 #[test]

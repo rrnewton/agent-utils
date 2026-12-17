@@ -870,6 +870,17 @@ couldn't start from; `ROLLBACK.sh` copies a prepared
 isn't overwritten in either direction, and a final census that still
 finds drift holds `current` where it was.
 
+A unit may name its bridge state through the link `chat migrate-state`
+left at the old path, and the deploy reads that spelling the way the
+bridge's own command line does: a link this user owns gives the real
+directory, while the unit's definition stays as written (#3158). The
+census, the lock, the backup, the write, `ROLLBACK.sh`, and the health
+check therefore all name the directory the bridge opens. `bridge.json`
+itself is stricter, because the runtime opens that leaf without following
+links: a linked leaf blocks at the census, the write path reads it again
+under the state lock without following links, and the rollback copy
+replaces a leaf planted since the run instead of writing through it.
+
 Two states block the move by name. A pinned helper the runtime would
 refuse — group or world writable, hard-linked, or resolving outside this
 root's snapshots — is a snapshot to rebuild, not a bridge to restart.
