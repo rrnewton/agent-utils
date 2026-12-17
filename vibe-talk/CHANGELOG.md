@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.10.2 — 2026-12-16
+
+A thread entered on held rows with nothing unread leaves its landing to the read behind them, and that landing now skips anything that stood read when it was left owed. A message the read flips back therefore stays where it is instead of pulling the reader to it, while an unread the read genuinely brings still lands (#3234 vibe-talk-unread-flip-scroll).
+
 ## 0.10.1 — 2026-12-16
 
 The counts line is shorter and the summary pane keeps a taller floor, so its first citation no longer sits behind the sticky header or below the pane. The short-refs route also joins both route inventories, and the saved coverage sentence comes off the drawn tree rather than the server's render (#3232, #3196).

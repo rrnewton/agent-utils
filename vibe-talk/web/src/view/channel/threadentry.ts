@@ -26,6 +26,8 @@ export interface DrillAnchor {
 export interface EntryState {
   threadOwed: string | null;
   threadAwaitsRead: boolean;
+  /** Messages that stood read when the landing was left to the read (`#3234`): a read that flips one back never lands on it. */
+  heldRead: ReadonlySet<string>;
   readOwed: string | null;
   landing: { key: string; row: HTMLElement; first: HTMLElement; at: number } | null;
   backGesture: GestureStart | null;
@@ -37,7 +39,7 @@ export interface EntryState {
 
 /** A fresh record of entering a view (`freshEntryState`). */
 export function freshEntryState(): EntryState {
-  return { threadOwed: null, threadAwaitsRead: false, readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false };
+  return { threadOwed: null, threadAwaitsRead: false, heldRead: new Set(), readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false };
 }
 
 /** The landing a read is about to rebuild the rows under (`entryLandingMark`). */
@@ -335,11 +337,21 @@ export function createThreadEntry(deps: ThreadEntryDependencies): ThreadEntry {
     entryState().threadOwed = null;
     entryState().threadAwaitsRead = false;
     if (awaited && !deps.atBottom(deps.el("scroll-area"))) return;
+    const heldRead = awaited ? entryState().heldRead : new Set<string>();
     // The thread's runs were forgotten on entry; a view this page held was drawn before that.
     deps.applyReadRuns();
     // On rows drawn from the store ahead of the thread's read (`drawHeldRows`) the landing is made now,
     // and that read keeps it (`keepEntryLanding`). With nothing unread among them, the read pays it.
-    if (!landOnFirstUnread() && !covered) {
+    if (!landOnFirstUnread(heldRead) && !covered && !awaited) {
+      // `#3234`: what stood read here stays out of the landing the read
+      // pays. A read may flip one of these back — another device, a write
+      // that never landed, a saved copy ahead of the server — and landing
+      // on it takes the reader back to a message they had dealt with and
+      // loses their place. What the read genuinely brings still lands.
+      entryState().heldRead = new Set(
+        ([...deps.el("discord-log").children] as HTMLElement[])
+          .filter((row) => deps.rowIsRead(row))
+          .flatMap((row) => idsOf(row)));
       entryState().threadOwed = deps.channelContextKey();
       entryState().threadAwaitsRead = true;
     }
@@ -455,8 +467,9 @@ export function createThreadEntry(deps: ThreadEntryDependencies): ThreadEntry {
    * Put the first unread message of the list on screen, unfolded. False, and nothing moved, when the
    * list holds nothing unread that is drawn.
    */
-  function landOnFirstUnread(): boolean {
-    const first = ([...deps.el("discord-log").children] as HTMLElement[]).find((row) => drawnOnItsOwn(row) && !deps.rowIsRead(row));
+  function landOnFirstUnread(heldRead: ReadonlySet<string> = new Set()): boolean {
+    const first = ([...deps.el("discord-log").children] as HTMLElement[]).find((row) =>
+      drawnOnItsOwn(row) && !deps.rowIsRead(row) && !idsOf(row).some((id) => heldRead.has(id)));
     if (!first) return landOnPendingBox();
     // Opened by its own control, as a tap opens it. (It went by the control when the page also kept a
     // list of folds, which a view held and drawn again came back missing from; the rows are the one

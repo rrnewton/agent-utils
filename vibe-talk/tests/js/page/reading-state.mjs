@@ -755,6 +755,24 @@ test("...held rows with nothing unread leave the landing to the read, which find
   assert.ok(atTheHead(page, answer), `the answer landed at ${answer.getBoundingClientRect().top}px`);
 });
 
+test("`#3234`: a read that flips a held message back to unread never takes the reader to it", async () => {
+  const page = newPage();
+  const messages = runThread(page, { tail: [["own", true], ["agent", true], ["own", true]] });
+  page.dealtWith.add(runId(500));
+  const { hold, entering } = await enterFromHeldRows(page, messages, 6);
+  const area = page.el("scroll-area");
+  assert.ok(atBottomOf(area), "held rows with nothing unread did not open on the newest line");
+  // The read behind them says the answer isn't dealt with after all: another
+  // device, a write that never landed, a saved copy ahead of the server.
+  page.dealtWith.delete(runId(500));
+  hold.release();
+  await entering;
+  await page.settle();
+  assert.equal(rowWithId(page, runId(500)).getAttribute("data-archived"), "false",
+    "the read didn't flip it back; this proves nothing");
+  assert.ok(atBottomOf(area), "the flip took the reader back to the flipped message");
+});
+
 test("...but not for a reader who has scrolled since the held rows were drawn", async () => {
   const page = newPage();
   const messages = runThread(page, { tail: [["own", true], ["agent", true], ["own", true]] });
