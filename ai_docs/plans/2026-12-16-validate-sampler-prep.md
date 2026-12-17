@@ -125,3 +125,18 @@ survived a bad week stay a biased sample however many good weeks follow.
   of the natural red rate, so nobody should promise a date from gate counts.
 - Somebody has to own the CPU budget and say where the sampler runs. The
   design doesn't need the answer, but the slice can't start without it.
+
+- **Default-base identity and rerun identity come before submission.** Both
+  gaps fail closed today, which is why the counting core can land without
+  them, but a slice that submits work can't inherit either one. Without an
+  explicit `--base`, the local receipt carries `base_ref_sha` and
+  `merge_base_sha` as null while the translator fills both from the
+  effective-base facts, so a shadow receipt that honestly names the pinned
+  base declines on identity: the submission slice has to bind the receipt,
+  the spool entry, and the translated request to one identity first, or it
+  spends CPU on pairs that can only drop. A dagrun rerun has no validate
+  facts and no explicit base, so the translator refuses it with
+  `missing-identity:base_ref_sha` and the rerun stratum isn't reachable
+  from real spool entries yet. The rerun expiry ordering is correct as code;
+  it isn't evidence that reruns sample until the spool records an identity
+  a rerun can travel under.
