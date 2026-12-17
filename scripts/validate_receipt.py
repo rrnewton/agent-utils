@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -302,6 +303,9 @@ def build_receipt(
         reasons.append(f"venue {venue!r} is not local or shadow")
     if kind not in KINDS:
         reasons.append(f"ledger kind {kind!r} is not a gate, rerun, or preflight refusal")
+    if rescues_run_id is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", rescues_run_id):
+        reasons.append("rescues_run_id is not a bounded run id")
     if kind == "exclusive-rerun" and not rescues_run_id:
         reasons.append("a rerun receipt must name the gate run it rescues")
     if kind == "preflight-refused" and row.get("preflight") != "failed":
@@ -461,7 +465,7 @@ def compare_receipts(
         if receipt.get("receipt_sha256") != _canonical_hash(body):
             return _answer("declined", "none",
                            [f"the {venue} receipt does not match its hash"])
-    contexts = [_dict(local.get("context")), _dict(shadow.get("context"))]
+    contexts = [dict(_dict(local.get("context"))), dict(_dict(shadow.get("context")))]
     # A local receipt built beside its spool entry predates any cohort, so
     # the sampler's frozen ids fill what the run couldn't know. A value the
     # receipt already carries is never overwritten.
@@ -626,12 +630,19 @@ def compare_receipts(
                     blockers.append(f"{tag} {field} shrank {a} to {b}")
                 elif isinstance(a, int) and isinstance(b, int) and b > a:
                     more.append(f"{tag} {field} grew {a} to {b}")
-            for field in ("skipped_tests", "diagnostic_test_failures"):
-                a, b = local_step.get(field), shadow_step.get(field)
-                if isinstance(a, int) and isinstance(b, int) and b > a:
-                    blockers.append(f"{tag} {field} grew {a} to {b}")
-                elif isinstance(a, int) and isinstance(b, int) and b < a:
-                    more.append(f"{tag} {field} shrank {a} to {b}")
+            # More skips is missing work. Diagnostic failures are failures
+            # a runner reported without failing its step, so more of them
+            # can mean the shadow measured more; either direction is
+            # discordant triage, not a blocker by itself.
+            a, b = local_step.get("skipped_tests"), shadow_step.get("skipped_tests")
+            if isinstance(a, int) and isinstance(b, int) and b > a:
+                blockers.append(f"{tag} skipped_tests grew {a} to {b}")
+            elif isinstance(a, int) and isinstance(b, int) and b < a:
+                more.append(f"{tag} skipped_tests shrank {a} to {b}")
+            a, b = (local_step.get("diagnostic_test_failures"),
+                    shadow_step.get("diagnostic_test_failures"))
+            if isinstance(a, int) and isinstance(b, int) and a != b:
+                discordant.append(tag)
         if local_outcome in NOT_EXECUTED or shadow_outcome in NOT_EXECUTED:
             continue
         if local_outcome in NONPASS and shadow_outcome == "passed":

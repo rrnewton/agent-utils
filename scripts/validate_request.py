@@ -217,7 +217,8 @@ def _rerun_request(entry: Mapping[str, object], command: list[str]) -> dict[str,
         raise Refusal("rerun-step-tag")
     if INELIGIBLE_STEPS & set(tags):
         raise Refusal(f"ineligible-step:{sorted(INELIGIBLE_STEPS & set(tags))[0]}")
-    if not entry.get("rescues_run_id"):
+    if not isinstance(entry.get("rescues_run_id"), str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(entry.get("rescues_run_id"))):
         raise Refusal("rerun-rescues-nothing")
     request = _common(entry)
     request.update({

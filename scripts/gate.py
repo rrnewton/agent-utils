@@ -5143,7 +5143,6 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         evidence_path = keep_red_evidence(run_id, log_dir, failed_steps, incomplete_steps)
         # After the slot is released, so no other gate waits on it (#940). A
         # nested gate leaves it to its parent, which is still building.
-        prune_gate_logs()
         pruned = None if nested or getattr(args, "no_prune", False) else _prune_after_gate()
         if pruned is not None and last_line:
             # The run's verdict stays the log's last line (`tail -1 LOG`).
@@ -5166,6 +5165,9 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        # has. An abort before the spawn leaves proc None,
                        # and so does a spawn that raised.
                        payload_started=proc is not None, evidence_dir=evidence_dir, spool_facts=spool_facts)
+        # Logs and evidence prune only now: the receipt above had to read
+        # this run's journal and records before retention could take them.
+        prune_gate_logs()
         # #2114: say at once when nothing red is news, so the
         # coordinator can waive without a solo rerun; name expired
         # entries that matched, so they get renewed or removed. #2536: a
@@ -5530,7 +5532,8 @@ def _spool_run(
         "evidence_dir": str(evidence_dir) if evidence_dir else None,
         "log_path": row.get("log_path"),
         "gate_date": _known_red_today().isoformat(),
-        "granted_cpus": (facts or {}).get("granted_cpus") or host_cpu_quota_cpus(),
+        "granted_cpus": (facts or {}).get("granted_cpus") or (
+            host_cpu_quota_cpus() if row.get("preflight") in ("passed", "failed") else None),
         "rescues_run_id": getattr(args, "rescues", None),
         "plan": plan,
         "plan_unavailable": plan_unavailable,
@@ -5544,7 +5547,7 @@ def _spool_run(
         receipt_module = _sibling_module("validate_receipt")
         entry["receipt"] = receipt_module.build_receipt(
             row, venue="local", evidence_dir=evidence_dir,
-            granted_cpus=int(entry["granted_cpus"]),  # type: ignore[arg-type]
+            granted_cpus=entry["granted_cpus"] if isinstance(entry["granted_cpus"], int) else None,
             known_red_date=str(entry["gate_date"]),
             rescues_run_id=getattr(args, "rescues", None))
         entry["receipt_unavailable"] = None

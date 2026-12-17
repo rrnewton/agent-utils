@@ -4790,3 +4790,45 @@ def test_completed_gate_row_is_not_incomplete(tmp_path: Path) -> None:
                    env=env, capture_output=True, text=True, timeout=60, check=True)
     [row] = [json.loads(x) for x in ledger.read_text().splitlines()]
     assert row["suite_incomplete"] is False and row["incomplete_details"] == {}
+
+
+def test_the_receipt_builds_before_retention_prunes_the_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3145 review: with retention keeping nothing, the spool entry still
+    carries a receipt, because gate.py reads the journal and records
+    before it prunes them."""
+    root, _ = _gated_repo(tmp_path)
+    script = root / "scripts" / "validate.py"
+    script.parent.mkdir()
+    script.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "evidence = Path(sys.argv[sys.argv.index('--evidence-dir') + 1])\n"
+        "(evidence / 'case-timings').mkdir(parents=True, exist_ok=True)\n"
+        "(evidence / 'cross-coverage').mkdir(exist_ok=True)\n"
+        "(evidence / 'plan.json').write_text(json.dumps({\n"
+        " 'schema': 'agent-utils-validate-plan/v1', 'mode': 'path',\n"
+        " 'options': {'keep_going': True},\n"
+        " 'phases': {'main': ['a.step'], 'gate_exclusive': []}}))\n"
+        "(evidence / 'records.json').write_text(json.dumps({\n"
+        " 'schema': 'agent-utils-validate-records/v1', 'verdict': 'pass',\n"
+        " 'cross_coverage': {}, 'case_timings': {}, 'files': []}))\n"
+        "logs = Path(os.environ['DAGRUN_LOG_DIR']); logs.mkdir(parents=True)\n"
+        "(logs / 'journal.jsonl').write_text(json.dumps({\n"
+        " 'event': 'step_end', 'step': 'a.step', 'ok': True}) + '\\n')\n"
+        "print('validate: OK')\n",
+        encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "validate")
+    gate, args = _gate_in_process(tmp_path, monkeypatch, root, "true")
+    monkeypatch.setenv("GATE_LOG_KEEP", "0")
+    args.no_local_preflight = "fixture"
+    monkeypatch.chdir(root)
+    assert gate.run_admitted(
+        args, [PY, "scripts/validate.py", "--keep-going"]) == 0
+    [entry_path] = [p for p in (tmp_path / "gate-spool").glob("*.json")
+                    if p.name != "counters.json"]
+    entry = json.loads(entry_path.read_text())
+    assert entry["receipt"] is not None, entry["receipt_unavailable"]
+    assert entry["receipt"]["steps"]["a.step"]["outcome"] == "passed"
+    assert entry["granted_cpus"] > 0
