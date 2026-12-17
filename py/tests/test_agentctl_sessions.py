@@ -27,6 +27,8 @@ from agentctl.profiles import (
     LaunchProfile,
     blocking_question_warning,
     check_required_env,
+    check_set_allow_list,
+    check_stored_override_allow_list,
     configuration_root,
     effective_environment,
     hooks_trust_policy,
@@ -387,6 +389,112 @@ def test_interactive_profiles_require_a_permission_bypass_flag(tmp_path: Path) -
     _path, profiles = load_profiles(cloudy)
     warning = profiles["cloud"].public()["permission_bypass_warning"]
     assert isinstance(warning, str) and "no bypass flag known" in warning
+
+
+def test_headless_muse_profiles_require_an_effective_bypass(tmp_path: Path) -> None:
+    # Muse is the one headless harness whose profile may carry argv, so
+    # it's judged at load; the last approval selector decides, because
+    # that's the mode the turn runs on. A headless profile uses the =
+    # form, since a split form's bare value is refused as a positional.
+    for index, argv in enumerate((
+        [],
+        ["--image=first.png"],
+        ["--approval-mode=on-request"],
+        ["--yolo", "--approval-mode=on-request"],
+        ["--approval-mode=never", "--approval-mode=untrusted"],
+        ["--approval-mode=bogus"],
+    )):
+        root = tmp_path / f"refused-{index}"
+        root.mkdir()
+        _write_profiles(root, {"lane": {"harness": "muse", "mode": "headless", "argv": argv}})
+        with pytest.raises(AgentDeliveryError, match="--disable-approval"):
+            load_profiles(root)
+    for index, argv in enumerate((
+        ["--approval-mode=never"],
+        ["--yolo"],
+        ["--disable-approval"],
+        ["--approval-mode=on-request", "--disable-approval"],
+    )):
+        root = tmp_path / f"accepted-{index}"
+        root.mkdir()
+        _write_profiles(root, {"lane": {"harness": "muse", "mode": "headless", "argv": argv}})
+        load_profiles(root)
+    # Their argv is empty by rule, so both stay loadable.
+    for harness in ("codex", "agy"):
+        root = tmp_path / f"headless-{harness}"
+        root.mkdir()
+        _write_profiles(root, {"lane": {"harness": harness, "mode": "headless"}})
+        load_profiles(root)
+    # Both spellings, and a harness the rule knows no flag for.
+    assert permission_bypass_flag("muse", ["--approval-mode", "never"]) is None
+    assert permission_bypass_flag("muse", ["--yolo", "--approval-mode", "on-request"])
+    assert permission_bypass_flag("muse", ["--yolo=yes"])
+    assert permission_bypass_flag("agentcloud", []) is None
+    assert permission_bypass_flag("unknown", []) is None
+
+
+def test_the_set_allow_list_admits_only_a_one_way_bypass_repair() -> None:
+    # A repaired override has to survive the revive recheck, but nothing
+    # else may ride along and a bypass can't be removed or weakened.
+    for harness, old, new in (
+        ("muse", [], ["--approval-mode=never"]),
+        ("muse", ["--yolo", "--approval-mode=on-request"], ["--yolo"]),
+        ("muse", ["--approval-mode", "on-request"], ["--approval-mode=never"]),
+        ("claude", ["--permission-mode=dontAsk"], ["--permission-mode=bypassPermissions"]),
+        ("claude", [], ["--strict-mcp-config", "--permission-mode=bypassPermissions"]),
+    ):
+        check_set_allow_list(harness, old, new)
+    for harness, old, new in (
+        ("muse", ["--approval-mode=never"], []),
+        ("muse", ["--approval-mode=never"], ["--approval-mode=on-request"]),
+        ("muse", [], ["--approval-mode=on-request", "--yolo"]),
+        ("muse", [], ["--approval-mode=never", "--verbose"]),
+        ("muse", [], ["--yolo", "bare"]),
+        ("claude", ["--dangerously-skip-permissions"],
+         ["--dangerously-skip-permissions", "--permission-mode=dontAsk"]),
+        ("codex", [], ["--yolo"]),
+        ("muse", [], ["--yolo"]),
+        ("muse", ["--approval-mode=never"], ["--yolo"]),
+        ("muse", [], ["--approval-mode=never", "--disable-sandbox"]),
+        ("claude", [], ["--dangerously-skip-permissions"]),
+    ):
+        with pytest.raises(AgentDeliveryError):
+            check_set_allow_list(harness, old, new)
+    # The stored recheck admits selector-only divergence either way.
+    for harness, old, new in (
+        ("muse", ["--yolo"], ["--approval-mode=never"]),
+        ("muse", ["--approval-mode=never"], ["--yolo"]),
+        ("claude", ["--dangerously-skip-permissions"],
+         ["--strict-mcp-config", "--permission-mode=bypassPermissions"]),
+    ):
+        check_stored_override_allow_list(harness, old, new)
+    with pytest.raises(AgentDeliveryError):
+        check_stored_override_allow_list("muse", ["--yolo"], ["--approval-mode=on-request"])
+    assert permission_bypass_flag(
+        "claude", ["--dangerously-skip-permissions", "--permission-mode=dontAsk"],
+    )
+
+
+def test_headless_muse_start_requires_an_effective_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The runner passes these arguments to each turn verbatim, so the
+    # refusal has to come before anything is allocated.
+    sessions, fake, calls = setup(tmp_path, monkeypatch)
+    for arguments in ((), ("--yolo", "--approval-mode=on-request")):
+        with pytest.raises(AgentDeliveryError, match="no permission-bypass flag"):
+            sessions.start_session(
+                "worker", cwd=str(tmp_path), mode="headless", harness="muse",
+                harness_args=arguments,
+            )
+    assert not (tmp_path / "registry").exists()
+    assert fake.environments == []
+    assert calls == []
+    sessions.start_session(
+        "worker", cwd=str(tmp_path), mode="headless", harness="muse",
+        harness_args=("--disable-approval",),
+    )
+    assert calls[0] == "start"
 
 
 def test_project_configuration_exposes_a_bounded_workspace_policy(tmp_path: Path) -> None:
@@ -776,7 +884,7 @@ def test_cli_headless_muse_profile_reaches_worker_with_exact_structured_argument
                 "mode": "headless",
                 "model": "kiki_gb300_mxfp8_6p2_840_nwr",
                 "reasoning_effort": "ultra",
-                "argv": ["--image=first.png", "--image=second.png"],
+                "argv": ["--image=first.png", "--image=second.png", "--approval-mode=never"],
                 "env": {},
             },
         },
@@ -818,7 +926,7 @@ def test_cli_headless_muse_profile_reaches_worker_with_exact_structured_argument
     assert captured[0]["harness"] == "muse"
     assert captured[0]["model"] == "kiki_gb300_mxfp8_6p2_840_nwr"
     assert captured[0]["harness_args"] == [
-        "--reasoning-effort", "ultra", "--image=first.png", "--image=second.png",
+        "--reasoning-effort", "ultra", "--image=first.png", "--image=second.png", "--approval-mode=never",
     ]
     assert captured[0]["brief"] == "return PROFILE_OK"
     assert fake.launched == []
@@ -2165,6 +2273,7 @@ def test_profile_resume_cli_keeps_headless_resume_out_of_scope(
     profile: dict[str, object] = {"harness": harness, "mode": "headless", "env": {}}
     if harness == "muse":
         profile["reasoning_effort"] = "medium"
+        profile["argv"] = ["--approval-mode=never"]
     _write_profiles(tmp_path, {"headless": profile})
     monkeypatch.setattr(cli, "HerdrClient", lambda **_kwargs: cast(HerdrClient, fake))
     monkeypatch.setattr(Sessions, "_worker", lambda *_args, **_kwargs: pytest.fail("no worker dispatch"))

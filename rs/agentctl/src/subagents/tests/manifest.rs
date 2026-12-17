@@ -218,6 +218,35 @@ fn manifest_facts_read_headless_session_and_bypass() {
     assert_eq!(facts.declared_effort.as_deref(), Some("xhigh"));
     assert!(facts.native_session_present, "{facts:?}");
     assert_eq!(facts.missing_bypass_flag, None, "{facts:?}");
+    // A stale headless Muse record is judged too (#3176 headless-muse-bypass),
+    // on its effective selector, so record_gaps can name it.
+    manager
+        .start_headless(
+            "muse-lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                arguments: strings(&["--approval-mode=never"]),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let mut record = manager.load("muse-lead").unwrap();
+    record.arguments = strings(&["--effort", "high", "--yolo", "--approval-mode=on-request"]);
+    manager.save(&record).unwrap();
+    let facts = manager.manifest_record_facts("muse-lead").unwrap();
+    assert_eq!(
+        facts.missing_bypass_flag,
+        Some("--approval-mode never (or --disable-approval, or --yolo)"),
+        "{facts:?}"
+    );
+    assert_eq!(
+        manager.load("muse-lead").unwrap().arguments,
+        record.arguments,
+        "judging a record rewrites nothing"
+    );
 }
 
 #[test]

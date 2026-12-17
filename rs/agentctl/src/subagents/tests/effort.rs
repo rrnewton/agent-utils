@@ -212,7 +212,7 @@ fn run_headless_declared_refuses_an_agent_with_no_declared_effort() {
 
 #[test]
 fn headless_claude_start_refuses_without_the_bypass() {
-    // #1822 (coordb): no headless carve-out; the same message as interactive.
+    // #1822: no headless carve-out; the same message as interactive.
     let fixture = Fixture::new();
     let manager = fixture.manager();
     let error = manager
@@ -286,6 +286,7 @@ fn headless_start_refuses_a_harness_with_no_adapter_naming_the_matrix() {
             &fixture.root,
             HeadlessStart {
                 harness: "muse".to_owned(),
+                arguments: vec!["--approval-mode=never".to_owned()],
                 reasoning_effort: Some("high".to_owned()),
                 launch: false,
                 ..HeadlessStart::default()

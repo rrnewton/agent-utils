@@ -12,6 +12,7 @@ fn headless_lead(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
             &fixture.root,
             HeadlessStart {
                 harness: "muse".to_owned(),
+                arguments: vec!["--approval-mode=never".to_owned()],
                 launch: false,
                 ..HeadlessStart::default()
             },

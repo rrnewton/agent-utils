@@ -260,28 +260,92 @@ _MAX_CONFIG_BYTES = 256 * 1024
 _SYSTEM_GIT = Path("/usr/bin/git")
 
 
+def _approval_selectors(harness: str, argv: Sequence[str]) -> list[tuple[int, int, bool]]:
+    """Every approval selector in *argv* as (start, end, bypass), in order.
+
+    Only Muse and Claude have selectors agentctl judges this way. Muse
+    takes ``--yolo``, ``--disable-approval``, and ``--approval-mode`` with
+    a value; Claude takes ``--dangerously-skip-permissions`` and
+    ``--permission-mode`` with a value. The valued option consumes the
+    next token only when that token isn't another ``--`` option, as the
+    Rust edition's serve launch reads it. A selector that can't be read
+    as a bypass — an unknown mode, no value, a bare flag given ``=value``
+    — counts against the bypass, since the harness would refuse it or ask.
+    """
+    bare: tuple[str, ...]
+    if harness == "muse":
+        bare, option, bypass_value = (
+            ("--yolo", "--disable-approval"), "--approval-mode", "never",
+        )
+    elif harness == "claude":
+        bare, option, bypass_value = (
+            ("--dangerously-skip-permissions",), "--permission-mode", "bypassPermissions",
+        )
+    else:
+        return []
+    selectors: list[tuple[int, int, bool]] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item in bare:
+            selectors.append((index, index + 1, True))
+        elif any(item.startswith(f"{flag}=") for flag in bare):
+            selectors.append((index, index + 1, False))
+        elif item == option:
+            value = (
+                argv[index + 1]
+                if index + 1 < len(argv) and not argv[index + 1].startswith("--")
+                else None
+            )
+            end = index + 2 if value is not None else index + 1
+            selectors.append((index, end, value == bypass_value))
+            index = end
+            continue
+        elif item.startswith(f"{option}="):
+            selectors.append((index, index + 1, item[len(option) + 1:] == bypass_value))
+        index += 1
+    return selectors
+
+
+def repaired_permission_bypass(harness: str, argv: Sequence[str]) -> list[str] | None:
+    """*argv* repaired onto a bypass, or None for a harness with no repair form.
+
+    Selectors that aren't a bypass go, a bypass the operator chose stays
+    exactly as chosen, and the plain bypass is added only when nothing
+    bypassing remains. The Rust repair and the turn-runner repair in both
+    editions all share this shape.
+    """
+    addition = {"muse": "--approval-mode=never", "claude": "--permission-mode=bypassPermissions"}.get(harness)
+    if addition is None:
+        return None
+    selectors = _approval_selectors(harness, argv)
+    out = list(argv)
+    for start, end, bypass in reversed(selectors):
+        if not bypass:
+            del out[start:end]
+    if not any(bypass for _s, _e, bypass in selectors):
+        out.append(addition)
+    return out
+
+
 def permission_bypass_flag(harness: str, argv: Sequence[str]) -> str | None:
     """The bypass flag to add for *harness*, or None when *argv* carries one (#1822).
 
     Verified against each harness's real ``--help``: claude takes
     ``--dangerously-skip-permissions`` or ``--permission-mode bypassPermissions``,
     codex takes ``--dangerously-bypass-approvals-and-sandbox`` or ``--yolo``, and
-    muse takes ``--approval-mode never`` or ``--yolo``. Harnesses with no known requirement
-    (agentcloud, agy, unknown) return None here; agentcloud's gap is reported
-    by :func:`permission_bypass_warning` instead.
+    muse takes an effective ``--approval-mode never``, ``--disable-approval``, or
+    ``--yolo``, Claude and Muse are both judged on the last approval
+    selector, because that's the one the launch runs on. Harnesses with no known requirement (agentcloud,
+    agy in this edition, and anything agentctl knows no approval flag for)
+    return None here; agentcloud's gap is reported by
+    :func:`permission_bypass_warning` instead.
     """
     arguments = tuple(argv)
 
-    def has_value(option: str, wanted: str) -> bool:
-        return any(
-            arguments[index] == option and arguments[index + 1] == wanted
-            for index in range(len(arguments) - 1)
-        ) or any(item == f"{option}={wanted}" for item in arguments)
-
     if harness == "claude":
-        if "--dangerously-skip-permissions" in arguments or has_value(
-            "--permission-mode", "bypassPermissions"
-        ):
+        selectors = _approval_selectors("claude", arguments)
+        if selectors and selectors[-1][2]:
             return None
         return "--dangerously-skip-permissions (or --permission-mode bypassPermissions)"
     if harness == "codex":
@@ -289,9 +353,12 @@ def permission_bypass_flag(harness: str, argv: Sequence[str]) -> str | None:
             return None
         return "--dangerously-bypass-approvals-and-sandbox (or --yolo)"
     if harness == "muse":
-        if has_value("--approval-mode", "never") or "--yolo" in arguments:
+        # The last selector is the mode the wire runs on, so a later
+        # on-request undoes an earlier bypass (#3176 headless-muse-bypass).
+        selectors = _approval_selectors("muse", arguments)
+        if selectors and selectors[-1][2]:
             return None
-        return "--approval-mode never (or --yolo)"
+        return "--approval-mode never (or --disable-approval, or --yolo)"
     return None
 
 
@@ -304,6 +371,23 @@ def require_permission_bypass(label: str, harness: str, argv: Sequence[str]) -> 
             "to its argv (every agent runs on bypass permissions; without it the "
             "harness can park on a permission prompt with nobody answering)"
         )
+
+
+def turn_runner_bypass_refusal(name: str, argv: Sequence[str]) -> str | None:
+    """Why a turn-runner Muse worker can't take a turn, when it's stale.
+
+    Both real repairs are named, because the row may belong to a
+    standalone runtime or to an agentctl-managed one in its own home;
+    ``set`` itself is Rust-only, and the message says so.
+    """
+    flag = permission_bypass_flag("muse", argv)
+    if flag is None:
+        return None
+    return (
+        f'headless Muse worker "{name}" has no effective permission-bypass flag ({flag}): '
+        f"repair it with `herdr-subagents repair-permission-bypass {name}`, or with "
+        f"`agentctl set {name} --repair-permission-bypass` in the Rust edition when agentctl manages it, then try again"
+    )
 
 
 def permission_bypass_warning(harness: str) -> str | None:
@@ -935,10 +1019,13 @@ def _profile(name: str, raw: object) -> LaunchProfile:
     hooks_trust = _hooks_trust_setting(raw.get("muse_hooks_trust"), f"profile {name!r}")
     # #2421: checked at load in both editions; only the Rust edition acts on them.
     _permission_settings(raw, f"profile {name!r}")
-    # #1822: every interactive launch carries its harness's bypass flag.
-    # Headless profiles are exempt at load: codex/agy headless argv is
-    # empty by rule, and this edition runs no headless Claude.
-    if mode == "interactive":
+    # #1822, #3176 headless-muse-bypass: every interactive launch carries its
+    # harness's bypass flag, and so does every Muse profile, because Muse
+    # is the one headless harness whose profile may carry argv. Headless
+    # codex/agy profiles stay loadable, since their argv is empty by rule
+    # and their runners own the permission story; this edition runs no
+    # headless Claude.
+    if mode == "interactive" or harness == "muse":
         require_permission_bypass(f'profile "{name}"', harness, argv)
     no_mcp = raw.get("no_mcp_servers")
     if no_mcp is not None and not isinstance(no_mcp, bool):
@@ -1631,13 +1718,64 @@ def _allowed_unit(harness: str, unit: list[str]) -> bool:
     )
 
 
+def _approval_selector_unit(harness: str, unit: list[str]) -> bool:
+    """Whether one whole unit is a single approval selector, nothing riding along."""
+    selectors = _approval_selectors(harness, unit)
+    return len(selectors) == 1 and selectors[0][0] == 0 and selectors[0][1] == len(unit)
+
+
+def _plain_bypass_unit(harness: str, unit: list[str]) -> bool:
+    """The bypass ordinary `set` may introduce: approvals off, sandbox left alone."""
+    if harness == "muse":
+        return unit in (["--approval-mode=never"], ["--approval-mode", "never"], ["--disable-approval"])
+    if harness == "claude":
+        return unit in (["--permission-mode=bypassPermissions"], ["--permission-mode", "bypassPermissions"])
+    return False
+
+
 def check_set_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -> None:
     """Refuse a launch-argument change outside `set`'s allow-list (#2558)."""
+    _check_allow_list(harness, old, new, stored=False)
+
+
+def check_stored_override_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -> None:
+    """The stored-override recheck, which admits selector-only divergence."""
+    _check_allow_list(harness, old, new, stored=True)
+
+
+def _check_allow_list(harness: str, old: Sequence[str], new: Sequence[str], *, stored: bool) -> None:
+    """Refuse a change outside the allow-list, repair exception included.
+
+    When the new base bypasses with no non-bypass selector left, selector
+    units may change beside the listed ones. Ordinary `set` may only
+    introduce the plain bypass, so it can't escalate a stale record to
+    ``--yolo``. The stored recheck admits either spelling, because the
+    natural recovery order produces it: the operator fixes the profile
+    to ``--yolo`` and repair turns a stale override into
+    ``--approval-mode=never``, or repair keeps a ``--yolo`` the old
+    record chose. Removing or weakening a bypass still refuses.
+    """
+    selectors = _approval_selectors(harness, new)
+    divergence = (
+        bool(selectors)
+        and permission_bypass_flag(harness, new) is None
+        and all(bypass for _start, _end, bypass in selectors)
+    )
+
+    def added(unit: list[str]) -> bool:
+        return _allowed_unit(harness, unit) or (
+            divergence
+            and (_approval_selector_unit(harness, unit) if stored else _plain_bypass_unit(harness, unit))
+        )
+
+    def removed(unit: list[str]) -> bool:
+        return _allowed_unit(harness, unit) or (divergence and _approval_selector_unit(harness, unit))
+
     remaining = _arg_units(old)
     for unit in _arg_units(new):
         if unit in remaining:
             remaining.remove(unit)
-        elif not _allowed_unit(harness, unit):
+        elif not added(unit):
             raise AgentDeliveryError(
                 f"changing {unit[0]!r} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead"
             )
@@ -1685,7 +1823,7 @@ def check_set_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -
                     f"{value!r}"
                 )
     for unit in remaining:
-        if not _allowed_unit(harness, unit):
+        if not removed(unit):
             raise AgentDeliveryError(
                 f"removing {unit[0]!r} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead"
             )
@@ -1845,7 +1983,7 @@ def check_stored_override(
     """Refuse a stored launch-argument override a relaunch would refuse
     (#2558): outside the allow-list against ``base``, or carrying effort."""
     try:
-        check_set_allow_list(harness, base, override)
+        check_stored_override_allow_list(harness, base, override)
     except AgentDeliveryError as error:
         raise AgentDeliveryError(
             f"{error}; clear the override with `agentctl set {name} --clear-args` or restore the launch profile"

@@ -21,6 +21,7 @@ from agentctl.profiles import (
     check_required_env,
     effective_environment,
     reasoning_arguments,
+    require_permission_bypass,
     required_env_for_launch,
     validate_muse_headless_arguments,
     validate_structured_harness_argument_conflicts,
@@ -154,6 +155,12 @@ class Sessions(ManagedAgents):
         arguments = (*reasoning_arguments(harness, reasoning_effort), *harness_args)
         if harness == "muse":
             validate_muse_headless_arguments(list(arguments))
+            # Headless Muse has no bypass carve-out (#3176 headless-muse-bypass):
+            # the runner passes these arguments to each turn verbatim, so
+            # the effective selector has to bypass before anything is
+            # allocated. Headless codex/agy carry no raw arguments and
+            # their runners own the permission story.
+            require_permission_bypass(f'agent "{name}" launch', harness, list(arguments))
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")

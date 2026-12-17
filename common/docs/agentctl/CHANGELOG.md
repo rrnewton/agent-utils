@@ -7,6 +7,67 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-17
+
+### Changed
+
+- **Breaking: headless Muse has no permission-bypass carve-out any
+  more** (#3176 headless-muse-bypass, closing the hole #1822
+  agentctl-profile-requires-bypass left; the workspace half was #3154
+  headless-muse-workspace-roots). A headless Muse profile without an
+  effective bypass now refuses to load, and that refusal takes the
+  whole profiles file with it, while headless codex and agy profiles
+  still load because their arguments are empty by rule. A headless
+  start in either edition, Rust's wrapper launch behind `run-headless`
+  (Python has no wrapper), restore, turnover and handback, a relaunch
+  client, and the wrapper's own relaunch operation all refuse a record
+  with no effective bypass. The turn-runner does too, in both editions:
+  creation, queueing a turn, and the runner itself. Surfaces with no
+  argv of their own — MCP, and Python's `up` and auto-creating `turn`
+  — record the plain `--approval-mode=never` explicitly in the row,
+  while Rust's `up` takes harness arguments after `--` and its caller
+  chooses. Claude and Muse are judged on their last
+  approval selector, since that's the mode the wire runs on, so a
+  later `--approval-mode=on-request` undoes an earlier `--yolo`;
+  `--disable-approval` counts as the bypass it always was. Records
+  that launched before will refuse until they're repaired, and the
+  wrapper refusal names the command that does it.
+- The Muse exec transport carries the record's effective approval
+  selector into each `muse exec`, which used to run at Muse's
+  on-request default whatever the record said. Your own selector is
+  kept, so `--yolo` still drops the sandbox and
+  `--approval-mode=never` still leaves it on, and the relay reports
+  the mode it actually runs. Serve and the wire default don't change:
+  a resume still gets `allowAll` through `session/setApprovalMode`.
+- The harness support matrix stops claiming the Codex turn-runner
+  appends a bypass itself. Neither edition's does, since
+  `SUBAGENTS_CODEX_BYPASS_PERMISSIONS` defaults to native
+  permissions, and flipping it would drop the sandbox too, so that
+  decision stays with its own issue.
+
+### Added
+
+- `agentctl set NAME --repair-permission-bypass` puts a stale
+  headless Claude or Muse record back on a bypass. It loads no
+  profiles, so it works when the profiles file won't load or the
+  record names none, and it invents none either. Selectors that
+  aren't a bypass go, a bypass you chose stays as chosen, and the
+  plain one is added only when nothing bypassing remains. It writes
+  the recorded user arguments and the composed launch, updates an
+  existing override, and logs the change like every other `set`; a
+  second repair changes nothing, and a launch vector that diverged
+  from its base gets rewritten rather than looping. It also reaches a
+  managed turn-runner, while `herdr-subagents
+  repair-permission-bypass NAME` covers a standalone runtime in both
+  editions. Ordinary `set` may only introduce the plain bypass, so it
+  can't escalate a stale record to `--yolo`; the stored-override
+  recheck admits selector-only divergence either way, in both
+  editions, because fixing the profile first is the natural recovery
+  order. Removing a bypass still refuses, and `--clear-args` can't
+  land back on a stale base. The team manifest judges every wrapper
+  record, so
+  `record_gaps` names the lanes still to repair.
+
 ## [0.38.0] - 2026-12-17
 
 ### Added

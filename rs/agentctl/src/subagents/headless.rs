@@ -843,16 +843,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         adapter
             .validate_arguments(&options.arguments)
             .map_err(fail)?;
-        // #1822 (coordb): headless Claude has no bypass carve-out; the
-        // launch's own harness args must carry it, alongside the wrapper's
-        // --permission-prompts mediation.
-        if options.harness == "claude" {
-            crate::profiles::require_permission_bypass(
-                &format!("agent {agent_name:?} launch"),
-                &options.harness,
-                &options.arguments,
-            )?;
-        }
+        // #1822, #3176 headless-muse-bypass: no headless carve-out. The launch's
+        // own harness args must carry an effective bypass, alongside the
+        // wrapper's --permission-prompts mediation for Claude. The check
+        // names no harness, so one the rule knows no approval flag for
+        // passes naturally if an adapter for it ever lands.
+        crate::profiles::require_permission_bypass(
+            &format!("agent {agent_name:?} launch"),
+            &options.harness,
+            &options.arguments,
+        )?;
         let cwd = fs::canonicalize(cwd)
             .map_err(|error| fail(format!("working directory {}: {error}", cwd.display())))?;
         // #3015: the cap preflight, unlocked, before any record or queue.
@@ -1387,15 +1387,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             config.command = crate::masked::wrap_command(&prepared, config.command);
         }
         config.unset_env = self.profile_unset_env(&record);
-        // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
-        // revive — refuses when the recorded harness args lack the bypass.
-        if record.harness == "claude" {
-            crate::profiles::require_permission_bypass(
-                &format!("agent {agent_name:?} launch"),
-                &record.harness,
-                &config.arguments,
-            )?;
-        }
+        // #1822, #3176 headless-muse-bypass: a wrapper (re)launch — run-headless
+        // and everything that funnels into it, the systemd unit, handback,
+        // turnover and restore included — refuses when the rendered args
+        // lack an effective bypass, and the refusal names the repair
+        // command. Claude can't really fire here, because the renderer
+        // above re-appended its bypass; Muse is the record this catches.
+        crate::profiles::require_headless_permission_bypass(
+            agent_name,
+            &record.harness,
+            &config.arguments,
+        )?;
         // The recorded launch environment, re-read from the launch profile by name
         // (#1412 revive-profile-env); a headless record that names no profile and
         // recorded no names carries none, as its first launch did.
@@ -1753,6 +1755,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
         let arguments =
             self.rendered_launch_arguments(&record, declared_arguments(&record), agent_name)?;
+        // Judged here, before the socket is touched, and again by the
+        // wrapper itself (#3176 headless-muse-bypass). A harness with no
+        // wrapper adapter can't be running one, so it gets no
+        // unrepairable bypass refusal on top of whatever the socket says.
+        if crate::headless::adapter::adapter_for(&record.harness).is_some() {
+            crate::profiles::require_headless_permission_bypass(
+                agent_name,
+                &record.harness,
+                &arguments,
+            )?;
+        }
         let body = json!({"op": "relaunch", "arguments": arguments});
         let answer = hcontrol::request(&socket, &body, CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;

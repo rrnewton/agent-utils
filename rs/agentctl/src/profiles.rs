@@ -84,39 +84,148 @@ pub(crate) const ROLES: [&str; 4] = ["coordinator", "liaison", "coordinator-hand
 /// hands them to other agents (#897).
 pub(crate) const PROTOCOLS: [&str; 2] = ["self-tooling", "hands-delegating"];
 
-/// Why a launch with these arguments can still park its turn on a blocking
-/// question tool, when agentctl can tell from the arguments alone (#1158
-/// coordinator-never-blocks). Only Muse is detectable here: its
-/// `request_user_input` is withheld per run by `--disable-request-user-input`
-/// and Muse has no persistent settings key for it. Claude Code's
-/// AskUserQuestion is denied in its own settings files and Codex's
-/// request_user_input in its host config (`tools.experimental_request_user_input`),
-/// neither of which a profile's arguments show; the userguide names both.
+/// One approval selector in launch arguments, as the token range it
+/// covers and whether it selects a bypass. Only Muse and Claude have
+/// selectors agentctl judges this way: their `set` repair and its
+/// allow-list exception both work selector by selector, while the
+/// other harnesses keep the plain flag rule below.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ApprovalSelector {
+    start: usize,
+    end: usize,
+    bypass: bool,
+}
+
+/// Every approval selector in `argv`, in order. Muse takes `--yolo`,
+/// `--disable-approval`, and `--approval-mode` with a value; Claude
+/// takes `--dangerously-skip-permissions` and `--permission-mode` with
+/// a value. The valued option consumes the next token only when that
+/// token isn't another `--` option, as `serve_launch` reads it, so a
+/// bare `--approval-mode --yolo` still sees the `--yolo`. A selector
+/// agentctl can't read as a bypass — an unknown mode, no value at all,
+/// a bare flag given `=value` — counts as a non-bypass selector, which
+/// is the safe reading: the harness would refuse it or ask.
+fn approval_selectors(harness: &str, argv: &[String]) -> Vec<ApprovalSelector> {
+    let (bare, option, bypass_value): (&[&str], &str, &str) = match harness {
+        "muse" => (
+            &["--yolo", "--disable-approval"],
+            "--approval-mode",
+            "never",
+        ),
+        "claude" => (
+            &["--dangerously-skip-permissions"],
+            "--permission-mode",
+            "bypassPermissions",
+        ),
+        _ => return Vec::new(),
+    };
+    let mut selectors = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let item = &argv[index];
+        if bare.contains(&item.as_str()) {
+            selectors.push(ApprovalSelector {
+                start: index,
+                end: index + 1,
+                bypass: true,
+            });
+        } else if bare.iter().any(|flag| {
+            item.strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            selectors.push(ApprovalSelector {
+                start: index,
+                end: index + 1,
+                bypass: false,
+            });
+        } else if item == option {
+            let value = argv.get(index + 1).filter(|value| !value.starts_with("--"));
+            let end = if value.is_some() {
+                index + 2
+            } else {
+                index + 1
+            };
+            selectors.push(ApprovalSelector {
+                start: index,
+                end,
+                bypass: value.is_some_and(|value| value == bypass_value),
+            });
+            index = end;
+            continue;
+        } else if let Some(value) = item
+            .strip_prefix(option)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            selectors.push(ApprovalSelector {
+                start: index,
+                end: index + 1,
+                bypass: value == bypass_value,
+            });
+        }
+        index += 1;
+    }
+    selectors
+}
+
+/// The selector a Muse launch actually runs on, as one argument (a split
+/// `--approval-mode never` joins to `--approval-mode=never`). Order
+/// matters here, because the last approval flag wins on the wire, so
+/// this is never merely the first bypass the arguments mention.
+pub(crate) fn muse_effective_approval_selector(argv: &[String]) -> Option<String> {
+    let selector = *approval_selectors("muse", argv).last()?;
+    let tokens = &argv[selector.start..selector.end];
+    Some(if tokens.len() == 2 {
+        format!("{}={}", tokens[0], tokens[1])
+    } else {
+        tokens[0].clone()
+    })
+}
+
+/// `argv` repaired onto a permission bypass (#3176 headless-muse-bypass), or
+/// `None` for a harness with no repair form. Selectors that aren't a
+/// bypass go, a bypass the operator chose stays exactly as chosen —
+/// `--yolo` drops the sandbox while `--approval-mode=never` doesn't —
+/// and the plain bypass is added only when nothing bypassing remains.
+pub(crate) fn repaired_permission_bypass(harness: &str, argv: &[String]) -> Option<Vec<String>> {
+    let addition = match harness {
+        "muse" => "--approval-mode=never",
+        "claude" => "--permission-mode=bypassPermissions",
+        _ => return None,
+    };
+    let selectors = approval_selectors(harness, argv);
+    let bypassing = selectors.iter().any(|selector| selector.bypass);
+    let mut out = argv.to_vec();
+    for selector in selectors.iter().rev().filter(|selector| !selector.bypass) {
+        drop(out.drain(selector.start..selector.end));
+    }
+    if !bypassing {
+        out.push(addition.to_owned());
+    }
+    Some(out)
+}
+
 /// The permission-bypass flag each harness must carry (#1822
 /// agentctl-profile-requires-bypass, owner rule 2026-11-17), as verified
 /// against the harness's real `--help`: claude takes
 /// `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`,
-/// codex takes `--dangerously-bypass-approvals-and-sandbox` or `--yolo`, and
-/// muse takes `--approval-mode never` or `--yolo`. `None` means no requirement is known
-/// for the harness: agentcloud has no permission-bypass equivalent
+/// codex takes `--dangerously-bypass-approvals-and-sandbox` or `--yolo`, agy
+/// takes `--dangerously-skip-permissions`, and muse takes an effective
+/// `--approval-mode never`, `--disable-approval`, or `--yolo`. Claude and
+/// Muse are both judged on the last approval selector, since that's the
+/// one the launch runs on.
+/// `None` means the arguments already bypass, or that no requirement is
+/// known for the harness: agentcloud has no permission-bypass equivalent
 /// (`agentcloudctl create --dangerously-skip-sandbox` is a sandbox switch,
-/// not permissions), and agy/unknown launches are not judged here.
+/// not permissions), and a harness agentctl knows no approval flag for
+/// isn't judged here.
 pub(crate) fn permission_bypass_flag(harness: &str, argv: &[String]) -> Option<&'static str> {
-    let has_value = |option: &str, wanted: &str| {
-        argv.windows(2)
-            .any(|pair| pair[0] == option && pair[1] == wanted)
-            || argv.iter().any(|item| {
-                item.strip_prefix(option)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .is_some_and(|value| value == wanted)
-            })
-    };
     match harness {
         "claude" => {
-            if argv
-                .iter()
-                .any(|item| item == "--dangerously-skip-permissions")
-                || has_value("--permission-mode", "bypassPermissions")
+            // Last selector, as for Muse: a later dontAsk isn't kept
+            // harmless only by the renderer's good manners.
+            if approval_selectors("claude", argv)
+                .last()
+                .is_some_and(|selector| selector.bypass)
             {
                 None
             } else {
@@ -143,10 +252,15 @@ pub(crate) fn permission_bypass_flag(harness: &str, argv: &[String]) -> Option<&
             }
         }
         "muse" => {
-            if has_value("--approval-mode", "never") || argv.iter().any(|item| item == "--yolo") {
+            // The last selector is the mode the wire runs on, so a later
+            // `on-request` undoes an earlier bypass (#3176 headless-muse-bypass).
+            if approval_selectors("muse", argv)
+                .last()
+                .is_some_and(|selector| selector.bypass)
+            {
                 None
             } else {
-                Some("--approval-mode never (or --yolo)")
+                Some("--approval-mode never (or --disable-approval, or --yolo)")
             }
         }
         _ => None,
@@ -168,6 +282,37 @@ pub(crate) fn require_permission_bypass(
     }
 }
 
+/// Refuse a recorded headless launch with no effective bypass
+/// (#3176 headless-muse-bypass). Unlike a start, a wrapper launch runs a
+/// record somebody already made, often under `Restart=on-failure`, so
+/// the journal line names the repair command rather than a flag to add
+/// to argv the operator may not even have a profile for. A harness the
+/// rule knows no flag for passes naturally.
+pub(crate) fn require_headless_permission_bypass(
+    name: &str,
+    harness: &str,
+    argv: &[String],
+) -> Result<(), AgentError> {
+    match permission_bypass_flag(harness, argv) {
+        Some(flag) => Err(fail(format!(
+            "headless agent {name:?} (harness {harness:?}) has no effective permission-bypass flag ({flag}): repair the record with `agentctl set {name} --repair-permission-bypass`, then try again (every agent runs on bypass permissions; without it the harness asks before tool calls and nobody answers)"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Why a turn-runner Muse worker can't take a turn, when its recorded
+/// arguments have no effective bypass (#3176 headless-muse-bypass). The
+/// message names both real repairs, because this row may belong to a
+/// standalone runtime or to an agentctl-managed one in its own home.
+pub(crate) fn turn_runner_bypass_refusal(name: &str, argv: &[String]) -> Option<String> {
+    permission_bypass_flag("muse", argv).map(|flag| {
+        format!(
+            "headless Muse worker {name:?} has no effective permission-bypass flag ({flag}): repair it with `herdr-subagents repair-permission-bypass {name}`, or with `agentctl set {name} --repair-permission-bypass` in the Rust edition when agentctl manages it, then try again"
+        )
+    })
+}
+
 /// Why no permission-bypass flag can be required of this harness (#1822):
 /// a warning, never a refusal. Only agentcloud is known to have no
 /// equivalent; other unlisted harnesses return `None`.
@@ -177,6 +322,14 @@ pub(crate) fn permission_bypass_warning(harness: &str) -> Option<&'static str> {
     )
 }
 
+/// Why a launch with these arguments can still park its turn on a blocking
+/// question tool, when agentctl can tell from the arguments alone (#1158
+/// coordinator-never-blocks). Only Muse is detectable here: its
+/// `request_user_input` is withheld per run by `--disable-request-user-input`
+/// and Muse has no persistent settings key for it. Claude Code's
+/// AskUserQuestion is denied in its own settings files and Codex's
+/// request_user_input in its host config (`tools.experimental_request_user_input`),
+/// neither of which a profile's arguments show; the userguide names both.
 pub(crate) fn blocking_question_warning(harness: &str, argv: &[String]) -> Option<&'static str> {
     if harness == "muse"
         && !argv
@@ -1316,11 +1469,13 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
     permission_prompts_setting(raw.permission_prompts.as_ref(), &label)?;
     deny_after_setting(raw.permission_deny_after_s.as_ref(), &label)?;
     approval_timeout_setting(raw.approval_timeout_s.as_ref(), &label)?;
-    // #1822: every interactive launch carries its harness's bypass flag.
-    // Headless profiles are exempt at load: codex/agy headless argv is
-    // empty by rule, and headless Claude is refused at start/run-headless
-    // unless its harness args carry the bypass (no carve-out).
-    if raw.mode == "interactive" {
+    // #1822, #3176 headless-muse-bypass: every interactive launch carries its
+    // harness's bypass flag, and so does every Muse profile, because
+    // Muse is the one headless harness whose profile may carry argv.
+    // Headless codex/agy profiles stay loadable: their argv is empty by
+    // rule, and their runners own the permission story. Headless Claude
+    // has no profile form and is refused at start instead.
+    if raw.mode == "interactive" || raw.harness == "muse" {
         require_permission_bypass(&format!("profile {name:?}"), &raw.harness, &raw.argv)?;
     }
     let masked_paths = crate::masked::masked_paths_from_value(
@@ -4146,6 +4301,211 @@ mod tests {
         require_permission_bypass("agent \"lane\" launch", "codex", &["--yolo".to_owned()])
             .expect("ad-hoc launch with flag");
     }
+
+    #[test]
+    fn headless_muse_profiles_require_an_effective_bypass() {
+        // #3176 headless-muse-bypass: Muse is the one headless harness whose
+        // profile may carry argv, so it's judged at load like an
+        // interactive one. A headless profile uses the = form, since the
+        // split form's bare value is refused as a positional.
+        for argv in [
+            vec![],
+            vec!["--image=first.png"],
+            vec!["--approval-mode=on-request"],
+            vec!["--yolo", "--approval-mode=on-request"],
+            vec!["--approval-mode=never", "--approval-mode=untrusted"],
+            vec!["--approval-mode=bogus"],
+        ] {
+            let message =
+                parse(serde_json::json!({"harness": "muse", "mode": "headless", "argv": argv}))
+                    .expect_err("refused headless muse profile")
+                    .to_string();
+            assert!(message.contains("--approval-mode never"), "{message}");
+            assert!(message.contains("--disable-approval"), "{message}");
+        }
+        for argv in [
+            vec!["--approval-mode=never"],
+            vec!["--yolo"],
+            vec!["--disable-approval"],
+            vec!["--approval-mode=on-request", "--disable-approval"],
+            vec!["--image=first.png", "--approval-mode=never"],
+        ] {
+            parse(serde_json::json!({"harness": "muse", "mode": "headless", "argv": argv}))
+                .unwrap_or_else(|error| panic!("{argv:?} refused: {error}"));
+        }
+        // Their argv is empty by rule, so both stay loadable.
+        for harness in ["codex", "agy"] {
+            parse(serde_json::json!({"harness": harness, "mode": "headless"}))
+                .unwrap_or_else(|error| panic!("headless {harness} refused: {error}"));
+        }
+        // The rule reads both spellings and the last selector, and a
+        // harness it knows no flag for has no requirement.
+        let strings = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for argv in [
+            strings(&["--approval-mode", "never"]),
+            strings(&["--approval-mode", "on-request", "--yolo"]),
+            strings(&["--disable-approval"]),
+        ] {
+            assert_eq!(permission_bypass_flag("muse", &argv), None, "{argv:?}");
+        }
+        for argv in [
+            strings(&["--yolo", "--approval-mode", "on-request"]),
+            strings(&["--approval-mode"]),
+            strings(&["--yolo=yes"]),
+            strings(&["--disable-approval", "--approval-mode=bogus"]),
+        ] {
+            assert!(permission_bypass_flag("muse", &argv).is_some(), "{argv:?}");
+        }
+        assert_eq!(permission_bypass_flag("agentcloud", &[]), None);
+        assert_eq!(permission_bypass_flag("unknown", &[]), None);
+        assert_eq!(
+            muse_effective_approval_selector(&strings(&["--yolo", "--approval-mode", "never"]))
+                .as_deref(),
+            Some("--approval-mode=never")
+        );
+        assert_eq!(
+            muse_effective_approval_selector(&strings(&["--model", "m"])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_set_allow_list_admits_only_a_one_way_bypass_repair() {
+        // #3176 headless-muse-bypass: a repaired override has to survive the
+        // relaunch recheck, but nothing else may ride along and a bypass
+        // can't be removed or weakened through set.
+        let strings = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for (harness, old, new) in [
+            ("muse", vec![], vec!["--approval-mode=never"]),
+            (
+                "muse",
+                vec!["--yolo", "--approval-mode=on-request"],
+                vec!["--yolo"],
+            ),
+            (
+                "muse",
+                vec!["--approval-mode", "on-request"],
+                vec!["--approval-mode=never"],
+            ),
+            (
+                "claude",
+                vec!["--permission-mode=dontAsk"],
+                vec!["--permission-mode=bypassPermissions"],
+            ),
+            // A listed unit may differ beside the selectors: a repaired
+            // override keeps its strict-MCP pin.
+            (
+                "claude",
+                vec![],
+                vec!["--strict-mcp-config", "--permission-mode=bypassPermissions"],
+            ),
+        ] {
+            check_set_allow_list(harness, &strings(&old), &strings(&new))
+                .unwrap_or_else(|error| panic!("{harness} {old:?} -> {new:?}: {error}"));
+        }
+        for (harness, old, new) in [
+            ("muse", vec!["--approval-mode=never"], vec![]),
+            (
+                "muse",
+                vec!["--approval-mode=never"],
+                vec!["--approval-mode=on-request"],
+            ),
+            // No non-bypass selector may be left behind.
+            ("muse", vec![], vec!["--approval-mode=on-request", "--yolo"]),
+            ("muse", vec![], vec!["--approval-mode=never", "--verbose"]),
+            ("muse", vec![], vec!["--yolo", "bare"]),
+            (
+                "claude",
+                vec!["--dangerously-skip-permissions"],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--permission-mode=dontAsk",
+                ],
+            ),
+            ("codex", vec![], vec!["--yolo"]),
+            // Ordinary set can't escalate: no new --yolo, sandbox switch,
+            // or dangerously-skip, stale record or not.
+            ("muse", vec![], vec!["--yolo"]),
+            ("muse", vec!["--approval-mode=never"], vec!["--yolo"]),
+            (
+                "muse",
+                vec![],
+                vec!["--approval-mode=never", "--disable-sandbox"],
+            ),
+            ("claude", vec![], vec!["--dangerously-skip-permissions"]),
+        ] {
+            assert!(
+                check_set_allow_list(harness, &strings(&old), &strings(&new)).is_err(),
+                "{harness} {old:?} -> {new:?} must refuse"
+            );
+        }
+        // The stored recheck admits selector-only divergence either way:
+        // a profile fixed to --yolo against a repaired never override
+        // with its pin, and a --yolo repair kept against a never profile.
+        for (harness, old, new) in [
+            ("muse", vec!["--yolo"], vec!["--approval-mode=never"]),
+            ("muse", vec!["--approval-mode=never"], vec!["--yolo"]),
+            (
+                "claude",
+                vec!["--dangerously-skip-permissions"],
+                vec!["--strict-mcp-config", "--permission-mode=bypassPermissions"],
+            ),
+        ] {
+            check_stored_override_allow_list(harness, &strings(&old), &strings(&new))
+                .unwrap_or_else(|error| panic!("stored {harness} {old:?} -> {new:?}: {error}"));
+        }
+        // Stored or not, weakening and smuggling still refuse.
+        for (harness, old, new) in [
+            ("muse", vec!["--yolo"], vec!["--approval-mode=on-request"]),
+            (
+                "muse",
+                vec!["--yolo"],
+                vec!["--approval-mode=never", "--verbose"],
+            ),
+            (
+                "claude",
+                vec!["--dangerously-skip-permissions"],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--permission-mode=dontAsk",
+                ],
+            ),
+        ] {
+            assert!(
+                check_stored_override_allow_list(harness, &strings(&old), &strings(&new)).is_err(),
+                "stored {harness} {old:?} -> {new:?} must refuse"
+            );
+        }
+        // Claude is judged on its last selector too.
+        assert!(permission_bypass_flag(
+            "claude",
+            &strings(&[
+                "--dangerously-skip-permissions",
+                "--permission-mode=dontAsk"
+            ])
+        )
+        .is_some());
+        assert_eq!(
+            repaired_permission_bypass(
+                "claude",
+                &strings(&[
+                    "--dangerously-skip-permissions",
+                    "--permission-mode=dontAsk"
+                ])
+            ),
+            Some(strings(&["--dangerously-skip-permissions"]))
+        );
+    }
     #[test]
     fn shared_profiles_merge_local_fields_and_dead_models_refuse() {
         let root = std::env::temp_dir().join(format!(
@@ -4275,21 +4635,101 @@ pub(crate) fn effort_unit_flag(harness: &str, argv: &[String]) -> Option<String>
         .and_then(|unit| unit.first().cloned())
 }
 
+/// Whether one whole unit is a single approval selector, with nothing
+/// riding along: `--yolo` or `--approval-mode never`, never a selector
+/// with a bare token after it.
+fn approval_selector_unit(harness: &str, unit: &[String]) -> bool {
+    matches!(
+        approval_selectors(harness, unit).as_slice(),
+        [selector] if selector.start == 0 && selector.end == unit.len()
+    )
+}
+
+/// The bypass ordinary `set` may introduce: approvals off, sandbox and
+/// everything else left alone. `--yolo` and
+/// `--dangerously-skip-permissions` aren't here, because dropping the
+/// sandbox is the escalation #2558 sends to the launch profile.
+fn plain_bypass_unit(harness: &str, unit: &[String]) -> bool {
+    let items: Vec<&str> = unit.iter().map(String::as_str).collect();
+    match harness {
+        "muse" => matches!(
+            items.as_slice(),
+            ["--approval-mode=never"] | ["--approval-mode", "never"] | ["--disable-approval"]
+        ),
+        "claude" => matches!(
+            items.as_slice(),
+            ["--permission-mode=bypassPermissions"] | ["--permission-mode", "bypassPermissions"]
+        ),
+        _ => false,
+    }
+}
+
 /// Refuse a `set` change that touches anything outside the allow-list
 /// (#2558 policy): the differing units between the old and new base
 /// must all be listed. Escalation goes through the launch profile.
+///
+/// The one exception is a permission-bypass repair
+/// (#3176 headless-muse-bypass). When the new base bypasses with no
+/// non-bypass selector left in it, selector units may change beside
+/// the listed ones, but ordinary `set` may only introduce the plain
+/// bypass: it can add `--approval-mode=never`, strip an `on-request`,
+/// or swap `--yolo` for `never`, and it can't introduce `--yolo`.
+/// Removing or weakening a bypass refuses, because then the new base
+/// doesn't bypass or still carries a non-bypass selector.
 pub(crate) fn check_set_allow_list(
     harness: &str,
     old: &[String],
     new: &[String],
 ) -> Result<(), AgentError> {
+    check_allow_list(harness, old, new, false)
+}
+
+/// [`check_set_allow_list`] for a stored override at relaunch. This one
+/// admits selector-only divergence in either direction of spelling,
+/// because the natural recovery order produces it: the operator fixes
+/// the profile to `--yolo`, repair turns a stale override into
+/// `--approval-mode=never`, and clearing the override to escape would
+/// drop the strict-MCP pin repair preserved. A `--yolo` repair kept
+/// from the old record is indistinguishable here from one edited in by
+/// hand, and the record store isn't a security boundary; ordinary
+/// `set` is where escalation is refused.
+pub(crate) fn check_stored_override_allow_list(
+    harness: &str,
+    old: &[String],
+    new: &[String],
+) -> Result<(), AgentError> {
+    check_allow_list(harness, old, new, true)
+}
+
+fn check_allow_list(
+    harness: &str,
+    old: &[String],
+    new: &[String],
+    stored: bool,
+) -> Result<(), AgentError> {
+    let selectors = approval_selectors(harness, new);
+    let bypass_divergence = !selectors.is_empty()
+        && permission_bypass_flag(harness, new).is_none()
+        && selectors.iter().all(|selector| selector.bypass);
+    let added = |unit: &[String]| {
+        allowed_unit(harness, unit)
+            || (bypass_divergence
+                && if stored {
+                    approval_selector_unit(harness, unit)
+                } else {
+                    plain_bypass_unit(harness, unit)
+                })
+    };
+    let removed = |unit: &[String]| {
+        allowed_unit(harness, unit) || (bypass_divergence && approval_selector_unit(harness, unit))
+    };
     let old_units = arg_units(old);
     let new_units = arg_units(new);
     let mut remaining = old_units.clone();
     for unit in &new_units {
         if let Some(index) = remaining.iter().position(|old| old == unit) {
             remaining.remove(index);
-        } else if !allowed_unit(harness, unit) {
+        } else if !added(unit) {
             return Err(fail(format!(
                 "changing {:?} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead",
                 unit.first().cloned().unwrap_or_default()
@@ -4345,7 +4785,7 @@ pub(crate) fn check_set_allow_list(
         }
     }
     for unit in &remaining {
-        if !allowed_unit(harness, unit) {
+        if !removed(unit) {
             return Err(fail(format!(
                 "removing {:?} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead",
                 unit.first().cloned().unwrap_or_default()

@@ -325,6 +325,16 @@ pub fn enqueue_message_at(
             });
         }
         let record = agents.get_mut(name).expect("presence checked");
+        if record.harness == "muse" && record.mode == "headless" {
+            if let Some(message) =
+                crate::profiles::turn_runner_bypass_refusal(name, &record.harness_args)
+            {
+                return Err(ForeignOwnershipError {
+                    code: "permission_bypass_required",
+                    message,
+                });
+            }
+        }
         let seq = record.next_seq;
         record.next_seq += 1;
         Ok(seq)
@@ -3834,6 +3844,79 @@ pub fn recreate_window_at(
     })
 }
 
+/// What a turn-runner permission-bypass repair changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairBypassResult {
+    /// Worker name.
+    pub name: String,
+    /// Whether anything was written.
+    pub repaired: bool,
+    /// Recorded harness arguments before the repair.
+    pub previous: Vec<String>,
+    /// Recorded harness arguments now.
+    pub arguments: Vec<String>,
+}
+
+/// The plain Muse bypass a creation surface with no argv of its own
+/// records explicitly (MCP in both editions, and Python's `up` and
+/// auto-creating `turn`). It isn't a runner default: the row carries it,
+/// status can show it, and an operator who wants `--yolo` uses a surface
+/// that takes harness arguments.
+pub fn plain_muse_harness_args(harness: &str) -> Vec<String> {
+    if harness == "muse" {
+        vec!["--approval-mode=never".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Repair one headless Muse turn-runner row onto an effective bypass
+/// (#3176 headless-muse-bypass), under the runtime's own registry lock. A
+/// bypass the operator chose stays as chosen, and a second repair writes
+/// nothing. Codex and agy refuse by name, because their runners own the
+/// permission story and their rows carry no harness arguments.
+pub fn repair_permission_bypass_at(
+    base: &Path,
+    name: &str,
+) -> Result<RepairBypassResult, ForeignOwnershipError> {
+    let valid_name = super::registry::require_valid_name(name)?.to_string();
+    with_registry_lock_at(base, |agents| {
+        let Some(record) = agents.get_mut(&valid_name) else {
+            return Err(ForeignOwnershipError {
+                code: "unknown_agent",
+                message: format!("unknown agent '{valid_name}'"),
+            });
+        };
+        if record.harness != "muse" || record.mode != "headless" {
+            return Err(ForeignOwnershipError {
+                code: "unsupported_harness",
+                message: format!(
+                    "repair-permission-bypass applies to headless Muse turn-runner workers; '{valid_name}' is {} in {} mode, and its runner owns the permission story",
+                    record.harness, record.mode
+                ),
+            });
+        }
+        let previous = record.harness_args.clone();
+        if crate::profiles::permission_bypass_flag("muse", &previous).is_none() {
+            return Ok(RepairBypassResult {
+                name: valid_name.clone(),
+                repaired: false,
+                previous: previous.clone(),
+                arguments: previous,
+            });
+        }
+        let arguments = crate::profiles::repaired_permission_bypass("muse", &previous)
+            .expect("Muse has a repair form");
+        record.harness_args = arguments.clone();
+        Ok(RepairBypassResult {
+            name: valid_name.clone(),
+            repaired: true,
+            previous,
+            arguments,
+        })
+    })
+}
+
 /// New worker status, the optional first-turn sequence, and cleanup notes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpResult {
@@ -3874,6 +3957,20 @@ pub fn bring_up_agent_at(
             code: "unsupported_harness_arguments",
             message: "headless harness arguments currently apply only to Muse".to_string(),
         });
+    }
+    // No headless Muse lane starts into on-request by omission, whatever
+    // mechanism starts it (#3176 headless-muse-bypass). Surfaces with no argv
+    // of their own record the plain bypass explicitly before they get
+    // here, so this check never synthesizes one in runner argv alone.
+    if harness == "muse" {
+        if let Some(flag) = crate::profiles::permission_bypass_flag("muse", harness_args) {
+            return Err(ForeignOwnershipError {
+                code: "permission_bypass_required",
+                message: format!(
+                    "headless Muse worker {name:?} has no effective permission-bypass flag: pass {flag} in its harness arguments (every agent runs on bypass permissions; without it Muse asks before tool calls and nobody answers)"
+                ),
+            });
+        }
     }
     // Consumer policy modules remain a dynamic-language hook this edition
     // refuses rather than silently skipping a launch check.
@@ -5573,6 +5670,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn headless_muse_creation_turns_and_repair_require_a_bypass() {
+        let base = fake_base("muse-bypass");
+        for args in [
+            Vec::new(),
+            vec![
+                "--yolo".to_string(),
+                "--approval-mode=on-request".to_string(),
+            ],
+        ] {
+            let error = bring_up_agent_at(
+                &base,
+                Path::new("/proc"),
+                "lane",
+                "/nonexistent",
+                None,
+                None,
+                "muse",
+                None,
+                None,
+                &args,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "permission_bypass_required", "{error:?}");
+        }
+        assert_eq!(plain_muse_harness_args("muse"), ["--approval-mode=never"]);
+        assert!(plain_muse_harness_args("codex").is_empty());
+        with_registry_lock_at(&base, |agents| {
+            agents.insert(
+                "lane".to_string(),
+                AgentRecord {
+                    name: "lane".to_string(),
+                    harness: "muse".to_string(),
+                    status: "idle".to_string(),
+                    created_at: "2026-11-07T00:00:00Z".to_string(),
+                    harness_args: vec![
+                        "--yolo".to_string(),
+                        "--approval-mode=on-request".to_string(),
+                    ],
+                    ..AgentRecord::default()
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let error = enqueue_message_at(&base, "lane", "x", None).unwrap_err();
+        assert_eq!(error.code, "permission_bypass_required");
+        assert!(error.message.contains("repair-permission-bypass lane"));
+        assert_eq!(read_registry_at(&base).unwrap()["lane"].next_seq, 0);
+        let repaired = repair_permission_bypass_at(&base, "lane").unwrap();
+        assert!(repaired.repaired);
+        assert_eq!(repaired.arguments, ["--yolo"], "the chosen bypass stays");
+        assert!(!repair_permission_bypass_at(&base, "lane").unwrap().repaired);
+        enqueue_message_at(&base, "lane", "x", None).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn seed_record(base: &Path, name: &str) {

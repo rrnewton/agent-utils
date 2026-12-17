@@ -66,6 +66,7 @@ def subagent_up(
         harness=harness,
         backend=backend,
         mode=mode,
+        harness_args=lib.plain_muse_harness_args(harness),
     )
 
 

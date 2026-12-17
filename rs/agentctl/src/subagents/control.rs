@@ -5224,6 +5224,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} is starting (lifecycle 'starting'); wait for its launch to finish, or stop it if the launch is wedged, before changing its launch arguments"
             )));
         }
+        if matches!(change, LaunchArgsChange::RepairPermissionBypass)
+            && record.adapter == "turn-runner"
+        {
+            // The runtime row in its own home is the record the runner
+            // reads, so the runtime's own repair runs in process, as
+            // reset and migrate already do. The managed record's user
+            // arguments follow it, without the effort the runtime row
+            // also carries.
+            let home = record
+                .runtime_home
+                .clone()
+                .ok_or_else(|| fail("turn-runner session has no runtime directory"))?;
+            let result = crate::foreign::lifecycle::repair_permission_bypass_at(
+                Path::new(&home),
+                &record.name,
+            )
+            .map_err(|error| fail(error.message))?;
+            if result.repaired {
+                record.user_args = Some(without_structured_headless_arguments(&result.arguments));
+                self.save(&record)?;
+            }
+            return Ok(super::launch_spec::redact_document(&json!({
+                "name": record.name,
+                "arguments": result.arguments,
+                "previous": result.previous,
+                "repaired": result.repaired,
+                "previous_effort": record.reasoning_effort,
+                "declared_effort": record.reasoning_effort,
+            })));
+        }
+        if matches!(change, LaunchArgsChange::RepairPermissionBypass) && !record.is_headless() {
+            return Err(fail(format!(
+                "--repair-permission-bypass applies to headless agents; {agent_name:?} is not headless, so fix its bypass flag in the launch profile (.agentctl/profiles.json) instead"
+            )));
+        }
         // Narrowed scope (#2558 round 4): only profiled interactive
         // records with a launch spec, and headless records, can prove
         // their next launch end to end. Everything else refuses by name.
@@ -5260,11 +5295,129 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // effort (round-12 MUST): the effort a clear of the EXISTING
         // override chain would restore, if any.
         let carried_effort_origin = effort_a_clear_restores(&record);
+        if let LaunchArgsChange::RepairPermissionBypass = change {
+            // A repair loads no profiles (#3176 headless-muse-bypass): one
+            // headless Muse profile without the flag makes the whole file
+            // unloadable, and a profile-less record has no profile to
+            // edit, so the record alone has to be enough. It invents no
+            // profile either, and it composes the launch the way a
+            // headless start does — declared model, declared effort, then
+            // the base — rather than through the profile-aware renderer.
+            // The next real launch still renders profile policy itself.
+            let previous = match (&record.args_override, &record.user_args) {
+                (Some(existing), _) => existing.clone(),
+                (None, Some(user)) => user.clone(),
+                (None, None) => without_structured_headless_arguments(&record.arguments),
+            };
+            // The base and the launch vector are both judged. A record
+            // whose user arguments bypass while the vector the wrapper
+            // launches ends in on-request would otherwise loop: the
+            // wrapper names repair, and repair writes nothing.
+            let launch = super::headless::declared_arguments(&record);
+            if crate::profiles::permission_bypass_flag(&record.harness, &previous).is_none()
+                && crate::profiles::permission_bypass_flag(&record.harness, &launch).is_none()
+            {
+                // Already on a bypass, or a harness the rule knows no
+                // flag for: nothing is written and nothing is logged, so
+                // a second repair changes nothing at all.
+                return Ok(super::launch_spec::redact_document(&json!({
+                    "name": record.name,
+                    "arguments": previous.clone(),
+                    "previous": previous,
+                    "repaired": false,
+                    "previous_effort": record.reasoning_effort,
+                    "declared_effort": record.reasoning_effort,
+                })));
+            }
+            let Some(next) =
+                (if crate::profiles::permission_bypass_flag(&record.harness, &previous).is_none() {
+                    // Only the launch vector diverged; the base stands as
+                    // chosen and the composed vector is rewritten from it.
+                    Some(previous.clone())
+                } else {
+                    crate::profiles::repaired_permission_bypass(&record.harness, &previous)
+                })
+            else {
+                return Err(fail(format!(
+                    "headless agent {agent_name:?} runs harness {:?}, which has no permission-bypass repair; agentctl can repair claude and muse records, the harnesses its headless wrapper runs",
+                    record.harness
+                )));
+            };
+            let previous_reasoning_effort = record.reasoning_effort.clone();
+            let mut composed = Vec::new();
+            if let Some(model) = record.declared_model() {
+                composed.extend(["--model".to_owned(), model]);
+            }
+            if let Some(effort) = record.reasoning_effort.clone() {
+                composed.extend(["--effort".to_owned(), effort]);
+            }
+            composed.extend(next.iter().cloned());
+            let composed =
+                crate::profiles::enforce_safety_arguments(&record.harness, &composed, false);
+            record.user_args = Some(next.clone());
+            if record.args_override.is_some() {
+                record.args_override = Some(next.clone());
+            }
+            record.arguments = composed.clone();
+            // Logged like every other set, effort origin included, so a
+            // later clear restores exactly what it would have before.
+            let effort_before_override =
+                carried_effort_origin.unwrap_or_else(|| previous_reasoning_effort.clone());
+            record.args_change = Some(json!({
+                "change": CHANGE_SET,
+                "by": std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "cli".to_owned()),
+                "at": SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+                "previous": previous.clone(),
+                "arguments": next.clone(),
+                "previous_reasoning_effort": previous_reasoning_effort,
+                "reasoning_effort": record.reasoning_effort,
+                "effort_before_override": effort_before_override,
+            }));
+            rewrite_spec_tail(&mut record, &composed);
+            if record.args_override.is_some() {
+                if let Some(spec) = record
+                    .launch_spec
+                    .as_mut()
+                    .and_then(|spec| spec.as_object_mut())
+                {
+                    spec.insert(
+                        "schema".to_owned(),
+                        Value::String(super::launch_spec::SCHEMA_SET.to_owned()),
+                    );
+                }
+            }
+            self.save(&record)?;
+            return Ok(super::launch_spec::redact_document(&json!({
+                "name": record.name,
+                "arguments": next,
+                "previous": previous,
+                "repaired": true,
+                "previous_effort": previous_reasoning_effort,
+                "declared_effort": record.reasoning_effort,
+            })));
+        }
         if let LaunchArgsChange::Clear = change {
             // No override: the lane already launches its base arguments.
             // Such a clear changes nothing and logs nothing, so it can
             // never become the effort source of a later clear.
             let Some(previous) = record.args_override.clone() else {
+                // A no-op clear on a stale launch vector still refuses,
+                // by name, rather than reporting success over it.
+                if let Some(flag) =
+                    crate::profiles::permission_bypass_flag(&record.harness, &record.arguments)
+                {
+                    return Err(fail(format!(
+                        "--clear-args changes nothing for agent {agent_name:?} (harness {:?}), whose recorded arguments have no effective permission-bypass flag ({flag}); {}",
+                        record.harness,
+                        if record.is_headless() {
+                            format!("repair the record with `agentctl set {agent_name} --repair-permission-bypass`")
+                        } else {
+                            "fix the launch profile's argv first".to_owned()
+                        }
+                    )));
+                }
                 return Ok(super::launch_spec::redact_document(&json!({
                     "name": record.name,
                     "arguments": record.arguments,
@@ -5298,6 +5451,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "agent {agent_name:?} has no recorded user arguments or launch profile to clear back to; restart the lane so they are recorded"
                 )));
             };
+            // A clear can't undo a bypass (#3176 headless-muse-bypass): the
+            // base it would land on is judged before anything is written,
+            // because this branch used to check nothing at all.
+            if let Some(flag) = crate::profiles::permission_bypass_flag(&record.harness, &base) {
+                return Err(fail(format!(
+                    "--clear-args would land agent {agent_name:?} (harness {:?}) back on arguments with no effective permission-bypass flag ({flag}); nothing was changed, so keep the override or fix the launch profile's argv first",
+                    record.harness
+                )));
+            }
             // Effort reverts only through the override chain's own log
             // (round-12 MUST): to the effort before the chain's sets, when
             // the last change was a SET and the lane's effort still equals
@@ -5440,6 +5602,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             LaunchArgsChange::Remove(flag) => remove_launch_arg(&base, flag)?,
             LaunchArgsChange::Clear => unreachable!("clear returns above"),
+            LaunchArgsChange::RepairPermissionBypass => {
+                unreachable!("repair returns above")
+            }
         };
         if next.iter().any(|arg| arg.is_empty()) {
             return Err(fail(
@@ -5560,13 +5725,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ))
                 })?;
             adapter.validate_arguments(&composed).map_err(fail)?;
-            if record.harness == "claude" {
-                crate::profiles::require_permission_bypass(
-                    &format!("agent {agent_name:?} launch"),
-                    &record.harness,
-                    &composed,
-                )?;
-            }
+            crate::profiles::require_permission_bypass(
+                &format!("agent {agent_name:?} launch"),
+                &record.harness,
+                &composed,
+            )?;
         }
         // Store the rendered vector (MUST2): MCP, strict and safety
         // arguments, so relaunch paths that replay record.arguments keep
@@ -6447,6 +6610,9 @@ pub enum LaunchArgsChange {
     Remove(String),
     /// Clear the override, back to the launch profile's arguments.
     Clear,
+    /// Repair a headless record onto an effective permission bypass
+    /// (#3176 headless-muse-bypass), loading no profiles.
+    RepairPermissionBypass,
 }
 
 /// Flags that take the following token as their value; removing one
@@ -6465,6 +6631,32 @@ const VALUE_TAKING_FLAGS: [&str; 8] = [
 /// Flags whose value is every following non-flag token (`--mcp-config`
 /// and `--add-dir` accept several files): removing one removes them all.
 const MULTI_VALUE_FLAGS: [&str; 2] = ["--mcp-config", "--add-dir"];
+
+/// A recorded headless vector with its structured model and effort
+/// removed, in either spelling (#3176 headless-muse-bypass). A headless start
+/// writes `--effort` for every harness, which the `set` effort extractor
+/// doesn't recognise for Muse, so a repair that reused that extractor
+/// would keep the effort in the base and compose it twice.
+fn without_structured_headless_arguments(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut items = argv.iter().peekable();
+    while let Some(item) = items.next() {
+        if matches!(item.as_str(), "--model" | "--effort" | "--reasoning-effort") {
+            if items.peek().is_some_and(|value| !value.starts_with('-')) {
+                items.next();
+            }
+            continue;
+        }
+        if ["--model=", "--effort=", "--reasoning-effort="]
+            .iter()
+            .any(|prefix| item.starts_with(prefix))
+        {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out
+}
 
 pub(crate) fn remove_launch_arg(argv: &[String], flag: &str) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(argv.len());

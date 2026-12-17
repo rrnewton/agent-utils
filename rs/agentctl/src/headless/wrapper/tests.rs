@@ -6311,3 +6311,40 @@ fn a_damaged_stop_marker_refuses_the_start_by_name() {
         "damage stands for a person"
     );
 }
+
+#[test]
+fn the_wrapper_validates_its_own_relaunch_arguments() {
+    // #3176 headless-muse-bypass: an older client or any same-user socket
+    // caller can't relaunch this wrapper onto an asking mode.
+    let strings = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (harness, arguments) in [
+        ("muse", strings(&[])),
+        ("muse", strings(&["--model", "m1"])),
+        ("muse", strings(&["--yolo", "--approval-mode=on-request"])),
+        ("claude", strings(&["--permission-mode=dontAsk"])),
+        ("claude", strings(&[""])),
+    ] {
+        assert!(
+            validate_relaunch_arguments("lane", harness, &arguments).is_err(),
+            "{harness} {arguments:?} must refuse"
+        );
+    }
+    let error =
+        validate_relaunch_arguments("lane", "muse", &strings(&["--model", "m1"])).unwrap_err();
+    assert!(
+        error.contains("agentctl set lane --repair-permission-bypass"),
+        "{error}"
+    );
+    validate_relaunch_arguments("lane", "muse", &strings(&["--approval-mode=never"])).unwrap();
+    validate_relaunch_arguments(
+        "lane",
+        "claude",
+        &strings(&["--permission-mode=bypassPermissions"]),
+    )
+    .unwrap();
+}

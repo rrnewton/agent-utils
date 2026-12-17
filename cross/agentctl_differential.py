@@ -1516,7 +1516,7 @@ def _profiles(harness: Harness, report: Report) -> None:
             "watermelon-exec": {
                 "harness": "muse", "mode": "headless",
                 "model": "kiki_gb300_mxfp8_6p2_840_nwr", "reasoning_effort": "ultra",
-                "argv": ["--image=private-fixture.png"], "env": {},
+                "argv": ["--image=private-fixture.png", "--approval-mode=never"], "env": {},
             },
             "muse-literal": {
                 "harness": "muse", "mode": "interactive", "reasoning_effort": "medium",
@@ -1602,7 +1602,7 @@ def _profiles(harness: Harness, report: Report) -> None:
                     item.get("name") == "watermelon-exec"
                     and item.get("harness") == "muse"
                     and item.get("mode") == "headless"
-                    and item.get("argv_count") == 1
+                    and item.get("argv_count") == 2
                     and item.get("environment") == []
                     for item in public.get("profiles", [])
                 ),

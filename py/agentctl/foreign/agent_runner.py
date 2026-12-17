@@ -38,6 +38,7 @@ from typing import Iterator, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from agentctl.foreign import lib, ownership
+from agentctl.profiles import turn_runner_bypass_refusal
 
 _STOP_REQUESTED = False
 # After the harness leader exits, how long its leftovers may keep the output
@@ -345,6 +346,10 @@ def _build_muse_argv(rec: lib.AgentRecord, msg: lib.Message) -> list[str]:
     """
     if not rec.session_id:
         raise ValueError("Muse worker has no caller-owned session id")
+    # The runner is the last line, for a turn queued by an older build.
+    refusal = turn_runner_bypass_refusal(rec.name, rec.harness_args)
+    if refusal is not None:
+        raise ValueError(refusal)
     for item in rec.harness_args:
         key = item.split("=", 1)[0]
         if key in _MUSE_RUNNER_OWNED_OPTIONS or item in ("exec", "resume"):

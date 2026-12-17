@@ -144,7 +144,7 @@ enum Commands {
     Org(Org),
     /// Change a registered agent's durable settings: whether it is a standing agent, or which tab views it
     #[command(
-        after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent under the owner ordering, so a designated\ncoordinator's or liaison's viewer stays at the front and a worker's viewer ranks as that worker,\nwhere an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow or\nconsole run inside Herdr records its own tab this way; --no-viewer-tab clears the name."
+        after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n  agentctl set coordinator --repair-permission-bypass\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent under the owner ordering, so a designated\ncoordinator's or liaison's viewer stays at the front and a worker's viewer ranks as that worker,\nwhere an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow or\nconsole run inside Herdr records its own tab this way; --no-viewer-tab clears the name.\n\n--repair-permission-bypass puts a headless record that predates the bypass rule back on one,\nloading no profiles; run-headless and relaunch name it when they refuse such a record."
     )]
     Set(SetArgs),
     /// Show, set, or clear the one-line purpose recorded for an agent: what it is for, displayed by status and !who but never sent to the harness
@@ -710,7 +710,7 @@ enum OrgSpeakerCommand {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab", "args", "add_arg", "remove_arg", "clear_args"])))]
+#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab", "args", "add_arg", "remove_arg", "clear_args", "repair_permission_bypass"])))]
 struct SetArgs {
     #[command(flatten)]
     agent: Named,
@@ -729,15 +729,18 @@ struct SetArgs {
     /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558)
     #[arg(long, value_name = "ARG", num_args = 1.., allow_hyphen_values = true)]
     args: Option<Vec<String>>,
-    /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change; an effort form becomes the agent's declared reasoning effort, and the result reports previous_effort and declared_effort. The record is stamped: an agentctl build without #2558 refuses commands for that agent and skips it in every registry scan (coordinator and caller lookups, the control tree), so set refuses the designated coordinator unless --allow-coordinator is given; run set only when every agentctl reading this registry has #2558
+    /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change, beside a plain permission-bypass repair, which can add --approval-mode=never but never escalate to --yolo (see --repair-permission-bypass); an effort form becomes the agent's declared reasoning effort, and the result reports previous_effort and declared_effort. The record is stamped: an agentctl build without #2558 refuses commands for that agent and skips it in every registry scan (coordinator and caller lookups, the control tree), so set refuses the designated coordinator unless --allow-coordinator is given; run set only when every agentctl reading this registry has #2558
     #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
     add_arg: Option<String>,
     /// Remove one flag from the agent's launch arguments, with its value when the flag takes one (#2558)
     #[arg(long, value_name = "FLAG", allow_hyphen_values = true)]
     remove_arg: Option<String>,
-    /// Clear the recorded launch-argument override, back to the launch profile's arguments (#2558). It also puts back the declared reasoning effort the override's sets replaced, unless set-effort chose a level since; the result reports previous_effort and declared_effort. Without an override it changes nothing
+    /// Clear the recorded launch-argument override, back to the launch profile's arguments (#2558). It also puts back the declared reasoning effort the override's sets replaced, unless set-effort chose a level since; the result reports previous_effort and declared_effort. Without an override it changes nothing. It refuses when the arguments it would land on carry no effective permission bypass, so a clear can't undo a repair
     #[arg(long)]
     clear_args: bool,
+    /// Repair a headless agent's record onto an effective permission bypass, which every headless launch now requires. Example: agentctl set coordinator --repair-permission-bypass. It loads no profiles and reaches a managed turn-runner in its own runtime home, while a harness with no known flag is a no-op, so it still works when the profiles file itself won't load or the record names no profile. Approval selectors that aren't a bypass go, a bypass you chose stays as chosen (--yolo still drops the sandbox, --approval-mode=never still leaves it on), and --approval-mode=never for Muse or --permission-mode=bypassPermissions for Claude is added only when nothing bypassing remains. It writes the recorded user arguments and the composed launch arguments, updates an existing override, and logs the change like every other set; a record that already runs on a bypass changes nothing and reports repaired false. Takes effect at the next wrapper launch or relaunch, never forces one, and the result reports previous, arguments, repaired, previous_effort and declared_effort
+    #[arg(long)]
+    repair_permission_bypass: bool,
     /// With --args, --add-arg or --remove-arg: change the designated coordinator's launch arguments too, which set otherwise refuses because an agentctl build without #2558 stops finding a changed coordinator (#2558). A headless coordinator is never refused: its record carries no stamp
     #[arg(long)]
     allow_coordinator: bool,
@@ -1724,6 +1727,9 @@ struct MuseExecRelay {
     /// Provider passed to each `muse exec`
     #[arg(long, value_name = "ID")]
     provider: Option<String>,
+    /// The record's effective approval selector as one argument (such as --approval-selector=--yolo or --approval-selector=--approval-mode=never), put on each `muse exec` so a turn never falls back to Muse's on-request default
+    #[arg(long, value_name = "SELECTOR", allow_hyphen_values = true)]
+    approval_selector: Option<String>,
 }
 
 #[derive(Args)]
@@ -8651,6 +8657,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             | "--add-arg"
                             | "--remove-arg"
                             | "--clear-args"
+                            | "--repair-permission-bypass"
                             | "--standing"
                             | "--no-standing"
                             | "--viewer-tab"
@@ -8673,6 +8680,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     &value.agent.name,
                     &crate::subagents::LaunchArgsChange::Add(arg),
                     allow_coordinator,
+                )?
+            } else if value.repair_permission_bypass {
+                manager.set_launch_args(
+                    &value.agent.name,
+                    &crate::subagents::LaunchArgsChange::RepairPermissionBypass,
                 )?
             } else if value.clear_args {
                 manager.set_launch_args(
@@ -9748,6 +9760,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 &value.muse_bin,
                 value.model.as_deref(),
                 value.provider.as_deref(),
+                value.approval_selector.as_deref(),
             ));
         }
         // Dispatched before any setup at the top of `run`.
@@ -12493,6 +12506,43 @@ mod tests {
             panic!("not set")
         };
         assert_eq!(value.remove_arg.as_deref(), Some("--model"));
+        // #3176 headless-muse-bypass: the repair is its own setting, so it
+        // can't combine with another one, and the exec relay takes the
+        // selector the wrapper forwards, hyphen and all.
+        let cli =
+            Cli::try_parse_from(["agentctl", "set", "x", "--repair-permission-bypass"]).unwrap();
+        let Some(Commands::Set(value)) = cli.command else {
+            panic!("not set")
+        };
+        assert!(value.repair_permission_bypass);
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "set",
+            "x",
+            "--repair-permission-bypass",
+            "--clear-args",
+        ])
+        .is_err());
+        let cli = Cli::try_parse_from([
+            "agentctl",
+            "headless-muse-exec-relay",
+            "--muse-bin",
+            "muse",
+            "--session",
+            "sess-1",
+            "--approval-selector=--approval-mode=never",
+            "--model",
+            "m1",
+        ])
+        .unwrap();
+        let Some(Commands::HeadlessMuseExecRelay(value)) = cli.command else {
+            panic!("not the relay")
+        };
+        assert_eq!(
+            value.approval_selector.as_deref(),
+            Some("--approval-mode=never")
+        );
+        assert_eq!(value.model.as_deref(), Some("m1"));
     }
 
     #[test]

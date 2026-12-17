@@ -12,9 +12,20 @@ use super::lifecycle::*;
 use super::ownership::ForeignOwnershipError;
 use super::registry::*;
 
-const COMMANDS: [&str; 12] = [
-    "up", "send", "read", "status", "down", "inbox", "reset", "migrate", "backend", "turn",
-    "keeper", "mcp",
+const COMMANDS: [&str; 13] = [
+    "up",
+    "send",
+    "read",
+    "status",
+    "down",
+    "inbox",
+    "reset",
+    "migrate",
+    "backend",
+    "turn",
+    "keeper",
+    "mcp",
+    "repair-permission-bypass",
 ];
 
 fn keeper_command(args: &[String]) -> i32 {
@@ -1174,6 +1185,46 @@ fn reset_command(args: &[String]) -> i32 {
     }
 }
 
+fn repair_permission_bypass_command(args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        print!("{REPAIR_PERMISSION_BYPASS_HELP}");
+        return 0;
+    }
+    let parsed = match parse(
+        args,
+        &[],
+        &[],
+        REPAIR_PERMISSION_BYPASS_USAGE,
+        "herdr-subagents repair-permission-bypass",
+    ) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    if parsed.positionals.len() != 1 {
+        return argparse_error(
+            REPAIR_PERMISSION_BYPASS_USAGE,
+            "herdr-subagents repair-permission-bypass",
+            "the following arguments are required: name",
+        );
+    }
+    match super::lifecycle::repair_permission_bypass_at(&foreign_base(), &parsed.positionals[0]) {
+        Ok(result) => {
+            let state = if result.repaired {
+                "repaired"
+            } else {
+                "already on a bypass"
+            };
+            println!(
+                "agent '{}' permission bypass {state}: {}",
+                result.name,
+                result.arguments.join(" ")
+            );
+            0
+        }
+        Err(error) => operation_die(&error),
+    }
+}
+
 /// Run the persistent-worker dispatcher with the supplied command arguments.
 pub fn main(arguments: &[String]) -> i32 {
     if arguments == ["--version"] {
@@ -1224,6 +1275,7 @@ pub fn main(arguments: &[String]) -> i32 {
         "inbox" => inbox_command(rest),
         "keeper" => keeper_command(rest),
         "mcp" => super::mcp::run(),
+        "repair-permission-bypass" => repair_permission_bypass_command(rest),
         _ => unreachable!("command list checked"),
     }
 }

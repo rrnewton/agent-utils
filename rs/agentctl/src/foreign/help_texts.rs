@@ -2,12 +2,12 @@
 
 /// Verbatim `herdr-subagents --help` help.
 pub const TOP_HELP: &str = r##"usage: herdr-subagents [-h]
-                       {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp}
+                       {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp,repair-permission-bypass}
 
 Manage persistent foreign-harness workers.
 
 positional arguments:
-  {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp}
+  {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp,repair-permission-bypass}
 
 options:
   -h, --help            show this help message and exit
@@ -15,7 +15,7 @@ options:
 
 /// Usage line(s) of `herdr-subagents --help`.
 pub const TOP_USAGE: &str = r##"usage: herdr-subagents [-h]
-                       {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp}"##;
+                       {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp,repair-permission-bypass}"##;
 
 /// Verbatim `herdr-subagents backend --help` help.
 pub const BACKEND_HELP: &str = r##"usage: herdr-subagents backend [-h] [--set {tmux,herdr}]
@@ -260,3 +260,19 @@ options:
 /// Usage line(s) of `herdr-subagents keeper --help`.
 pub const KEEPER_USAGE: &str = r##"usage: herdr-subagents keeper [-h] [--interval INTERVAL] [--force]
                               {ensure,retire,status}"##;
+
+/// Verbatim `herdr-subagents repair-permission-bypass --help` help.
+pub const REPAIR_PERMISSION_BYPASS_HELP: &str = r##"usage: herdr-subagents repair-permission-bypass [-h] name
+
+Repair a headless Muse subagent onto an effective permission bypass.
+
+positional arguments:
+  name        live agent name
+
+options:
+  -h, --help  show this help message and exit
+"##;
+
+/// Usage line(s) of `herdr-subagents repair-permission-bypass --help`.
+pub const REPAIR_PERMISSION_BYPASS_USAGE: &str =
+    r##"usage: herdr-subagents repair-permission-bypass [-h] name"##;

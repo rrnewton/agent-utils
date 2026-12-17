@@ -10237,14 +10237,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 None,
             )
         } else if record.is_headless() {
-            let missing = if record.harness == "claude" {
+            // Every wrapper record is judged, not just Claude
+            // (#3176 headless-muse-bypass), so the manifest names a Muse lane
+            // an operator still has to repair. A harness with no wrapper
+            // adapter can't launch here at all, so Codex and agy get no
+            // unrepairable gap, and a harness the rule knows no flag for
+            // reports none either. Recovery rewrites nothing.
+            let missing = crate::headless::adapter::adapter_for(&record.harness).and_then(|_| {
                 crate::profiles::permission_bypass_flag(
                     &record.harness,
                     &super::headless::declared_arguments(record),
                 )
-            } else {
-                None
-            };
+            });
             (
                 if record.profile.is_some() {
                     ManifestProfileState::NotApplicable

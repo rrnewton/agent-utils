@@ -17023,7 +17023,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|profile| profile.argv.clone())
                 .or_else(|| record.user_args.clone())
                 .unwrap_or_else(|| record.arguments.clone());
-            crate::profiles::check_set_allow_list(&record.harness, &base, overridden)
+            crate::profiles::check_stored_override_allow_list(&record.harness, &base, overridden)
                 .map_err(|error| {
                     fail(format!(
                         "{error}; clear the override with `agentctl set {} --clear-args` or restore the launch profile",

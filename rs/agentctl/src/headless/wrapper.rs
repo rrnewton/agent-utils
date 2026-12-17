@@ -2824,15 +2824,25 @@ impl Wrapper {
                         .collect::<Option<Vec<String>>>()
                 });
                 match arguments {
-                    Some(Some(arguments))
-                        if arguments.iter().all(|a| !a.is_empty() && !a.contains('\0')) =>
-                    {
-                        let busy = self.busy;
-                        self.pending_relaunch = Some(arguments);
-                        if !busy {
-                            self.begin_relaunch();
+                    Some(Some(arguments)) => {
+                        // The wrapper validates its own relaunch, so an
+                        // older client or any same-user socket caller can't
+                        // relaunch it onto an asking mode.
+                        match validate_relaunch_arguments(
+                            &self.config.agent,
+                            self.config.adapter.name(),
+                            &arguments,
+                        ) {
+                            Ok(()) => {
+                                let busy = self.busy;
+                                self.pending_relaunch = Some(arguments);
+                                if !busy {
+                                    self.begin_relaunch();
+                                }
+                                json!({"ok": true, "pending": busy, "busy": busy})
+                            }
+                            Err(error) => json!({"ok": false, "error": error}),
                         }
-                        json!({"ok": true, "pending": busy, "busy": busy})
                     }
                     _ => {
                         json!({"ok": false, "error": "relaunch needs an arguments array of nonempty strings"})
@@ -4453,6 +4463,24 @@ fn iso_now() -> String {
         tm.tm_min,
         tm.tm_sec
     )
+}
+
+/// Whether a relaunch may run `arguments` for this wrapper: nonempty
+/// strings, at least one of them, and an effective permission bypass
+/// for the harnesses the wrapper runs (#3176 headless-muse-bypass).
+fn validate_relaunch_arguments(
+    agent: &str,
+    harness: &str,
+    arguments: &[String],
+) -> std::result::Result<(), String> {
+    if arguments.is_empty() || !arguments.iter().all(|a| !a.is_empty() && !a.contains('\0')) {
+        return Err("relaunch needs an arguments array of nonempty strings".to_owned());
+    }
+    if matches!(harness, "claude" | "muse") {
+        crate::profiles::require_headless_permission_bypass(agent, harness, arguments)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -80,6 +80,7 @@ def _ensure_agent(name: str, args: argparse.Namespace, message: str) -> Optional
             harness=args.harness,
             backend=args.backend,
             mode=args.mode,
+            harness_args=lib.plain_muse_harness_args(args.harness),
         )
         # The registry record does NOT carry the transcript path; the UpResult
         # does. Reading it from the wrong object is what broke the first probe.

@@ -271,3 +271,13 @@ def test_mcp_up_schema_exposes_opt_in_tui_mode() -> None:
         "enum": ["headless", "tui", None],
         "description": "Per-agent override; omitted uses SUBAGENTS_MODE then project_defaults.json.",
     }
+
+
+def test_mcp_muse_records_the_plain_bypass(fake_state: Path) -> None:
+    up = call(
+        "subagent_up",
+        {"name": "musealpha", "cwd": str(fake_state), "brief": "Say ready.", "harness": "muse"},
+    )
+    assert up["ok"] is True
+    assert adapter.lib.read_registry()["musealpha"].harness_args == ("--approval-mode=never",)
+    assert "muse" in str(server.tool_schemas())

@@ -139,6 +139,12 @@ pub fn build_muse_argv(record: &AgentRecord, msg: &Message) -> Result<Vec<String
     let Some(session_id) = &record.session_id else {
         return Err("Muse worker has no caller-owned session id".to_owned());
     };
+    // The runner is the last line, for a turn queued by an older build.
+    if let Some(message) =
+        crate::profiles::turn_runner_bypass_refusal(&record.name, &record.harness_args)
+    {
+        return Err(message);
+    }
     for item in &record.harness_args {
         let key = item.split('=').next().unwrap_or(item);
         if MUSE_RUNNER_OWNED_OPTIONS.contains(&key) || item == "exec" || item == "resume" {
@@ -944,7 +950,11 @@ mod tests {
         let mut rec = record();
         rec.harness = "muse".to_owned();
         rec.session_id = Some("sess-9".to_owned());
-        rec.harness_args = vec!["--reasoning-effort".to_owned(), "high".to_owned()];
+        rec.harness_args = vec![
+            "--reasoning-effort".to_owned(),
+            "high".to_owned(),
+            "--approval-mode=never".to_owned(),
+        ];
         let argv = build_muse_argv(&rec, &msg("hello muse")).unwrap();
         assert_eq!(
             argv,
@@ -953,6 +963,7 @@ mod tests {
                 "exec".to_owned(),
                 "--reasoning-effort".to_owned(),
                 "high".to_owned(),
+                "--approval-mode=never".to_owned(),
                 "--model".to_owned(),
                 "record-model".to_owned(),
                 "--json".to_owned(),
@@ -968,10 +979,17 @@ mod tests {
             "Muse worker has no caller-owned session id"
         );
         rec.session_id = Some("sess-9".to_owned());
-        rec.harness_args = vec!["--model=other".to_owned()];
+        rec.harness_args = vec![
+            "--approval-mode=never".to_owned(),
+            "--model=other".to_owned(),
+        ];
         assert!(build_muse_argv(&rec, &msg("x"))
             .unwrap_err()
             .contains("cannot override runner-owned argument '--model'"));
+        // A stale row can't take a turn, and the refusal names the repair.
+        rec.harness_args = vec!["--yolo".to_owned(), "--approval-mode=on-request".to_owned()];
+        let error = build_muse_argv(&rec, &msg("x")).unwrap_err();
+        assert!(error.contains("repair-permission-bypass"), "{error}");
     }
 
     #[test]

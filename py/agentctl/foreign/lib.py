@@ -47,6 +47,9 @@ from agentctl.errors import HerdrRunError as SharedHerdrError  # noqa: E402
 from agentctl.procstat import ProcessStat, parse_process_stat  # noqa: E402
 from agentctl.foreign import ownership  # noqa: E402
 from agentctl.foreign.ownership import AgentOperationError as AgentOperationError  # noqa: E402
+from agentctl.profiles import permission_bypass_flag as _permission_bypass_flag  # noqa: E402
+from agentctl.profiles import repaired_permission_bypass as _repaired_permission_bypass  # noqa: E402
+from agentctl.profiles import turn_runner_bypass_refusal as _turn_runner_bypass_refusal  # noqa: E402
 
 STATE: Path = BASE / "state"
 ARCHIVE: Path = STATE / "_archive"
@@ -530,6 +533,15 @@ class AgentStatus:
     def to_dict(self) -> dict[str, object]:
         """Serialize this record into a JSON-compatible dictionary."""
         return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass
+class RepairBypassResult:
+    """What a turn-runner permission-bypass repair changed."""
+    name: str
+    repaired: bool
+    previous: list[str]
+    arguments: list[str]
 
 
 @dataclasses.dataclass
@@ -1316,6 +1328,10 @@ def enqueue_message(name: str, text: str, model: Optional[str]) -> int:
                 "agent_migrating",
                 f"agent {name!r} is migrating; wait for migration to finish before sending a turn",
             )
+        if rec.harness == "muse" and rec.mode == HEADLESS_MODE:
+            refusal = _turn_runner_bypass_refusal(name, rec.harness_args)
+            if refusal is not None:
+                raise AgentOperationError("permission_bypass_required", refusal)
         seq = rec.next_seq
         rec.next_seq += 1
     ensure_agent_dirs(name)
@@ -2583,6 +2599,45 @@ def runner_wrapper(name: str, *, stage_token: Optional[str] = None) -> str:
     )
 
 
+def plain_muse_harness_args(harness: str) -> tuple[str, ...]:
+    """The plain Muse bypass a surface with no argv of its own records.
+
+    MCP in both editions, and this edition's ``up`` and auto-creating
+    ``turn``, have nowhere for a caller to put harness arguments. They
+    record ``--approval-mode=never`` explicitly in the row rather than
+    refusing Muse or letting the runner invent it; an operator who wants
+    ``--yolo`` uses a surface that takes harness arguments.
+    """
+    return ("--approval-mode=never",) if harness == "muse" else ()
+
+
+def repair_permission_bypass(name: str) -> RepairBypassResult:
+    """Repair one headless Muse turn-runner row onto an effective bypass.
+
+    A bypass the operator chose stays as chosen, and a second repair
+    changes nothing. Codex and agy refuse by name, because their runners
+    own the permission story and their rows carry no harness arguments.
+    """
+    valid_name = require_valid_name(name)
+    with registry_lock() as agents:
+        rec = agents.get(valid_name)
+        if rec is None:
+            raise AgentOperationError("unknown_agent", f"unknown agent {valid_name!r}")
+        if rec.harness != "muse" or rec.mode != HEADLESS_MODE:
+            raise AgentOperationError(
+                "unsupported_harness",
+                f"repair-permission-bypass applies to headless Muse turn-runner workers; "
+                f"{valid_name!r} is {rec.harness} in {rec.mode} mode, and its runner owns the permission story",
+            )
+        previous = list(rec.harness_args)
+        if _permission_bypass_flag("muse", previous) is None:
+            return RepairBypassResult(valid_name, False, previous, previous)
+        arguments = _repaired_permission_bypass("muse", previous)
+        assert arguments is not None
+        rec.harness_args = tuple(arguments)
+        return RepairBypassResult(valid_name, True, previous, arguments)
+
+
 def bring_up_agent(
     name: str,
     *,
@@ -2607,6 +2662,18 @@ def bring_up_agent(
             "unsupported_harness_arguments",
             "headless harness arguments currently apply only to Muse",
         )
+    # No headless Muse lane starts into on-request by omission, whatever
+    # mechanism starts it. Surfaces with no argv of their own record the
+    # plain bypass explicitly before they get here.
+    if harness == "muse":
+        flag = _permission_bypass_flag("muse", harness_args)
+        if flag is not None:
+            raise AgentOperationError(
+                "permission_bypass_required",
+                f'headless Muse worker "{name}" has no effective permission-bypass flag: '
+                f"pass {flag} in its harness arguments (every agent runs on bypass "
+                "permissions; without it Muse asks before tool calls and nobody answers)",
+            )
     bypass_permissions = _configured_codex_bypass_permissions()
     backend = selected_backend(backend)
     mode = selected_mode(harness, mode, backend=backend)

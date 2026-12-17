@@ -67,8 +67,8 @@ Every cell names its code path. Paths are relative to this repository;
 | Composer / draft detection | supported | supported | supported | none | n/a |
 | Busy / idle detection | supported | supported | supported | partial | supported (event log) |
 | Interrupt a running turn | supported | supported | supported | partial | supported (Claude and Muse) |
-| Approvals relay to chat | none | none | none | none | supported (Claude and Muse) |
-| Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | supported (Claude) |
+| Approvals relay to chat | none | none | none | none | supported (Claude; Muse runs on a bypass) |
+| Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | supported (Claude; a Muse prompt that still arrives is denied at once) |
 | Forms / questions (`prompts`, `answer`) | supported | supported | none (detect only) | none | n/a |
 | Trust dialogs | supported | supported | partial | none | n/a |
 | Headless mode itself | supported | none | supported | none | — |
@@ -82,7 +82,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Effort control | supported | supported | supported | none | supported (Claude and Muse) |
 | Model selection | supported | supported | supported | none | supported (Claude and Muse) |
 | Launch-env replay | supported | supported | supported | partial | supported |
-| Permission bypass at launch | supported | supported | supported | n/a | supported |
+| Permission bypass at launch | supported | supported | supported | n/a | partial (Claude and Muse enforced; Codex runner opt-in) |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | supported (event log) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
@@ -605,6 +605,15 @@ later cancel is `too_late`.
   `rs/agentctl/src/headless/approval.rs`,
   `rs/agentctl/src/chat_service.rs`). An unanswered prompt is denied
   when its timeout ends.
+- **Headless (Muse)**: none in practice, because a launched record
+  runs on an effective bypass (Permission bypass at launch). The serve
+  translation can still hold an `approval/request` through the shared
+  approval path, and its tests keep that path honest, but
+  `asks_wrapper` is false for an allow-all session, so a prompt that
+  arrives anyway is denied at once rather than posted. The exec
+  transport has no approval wire at all; each `muse exec` carries the
+  record's own selector. This cell used to claim Muse approvals were
+  relayed, which only described a record the bypass rule now refuses.
 
 ### Permission prompts refused, never approved (#2421)
 
@@ -687,8 +696,14 @@ and, for a hook confirmation, the owner alarm.
   model reads `policy_denial_message` (nothing ran, why it asked, what to
   do instead) (`rs/agentctl/src/headless/wrapper.rs`,
   `rs/agentctl/src/headless/approval.rs`,
-  `rs/agentctl/src/subagents/headless.rs`). Headless Muse never asks: its
-  bypass becomes `allowAll` on the wire (Permission bypass at launch).
+  `rs/agentctl/src/subagents/headless.rs`).
+- **Headless (Muse)**: a launched serve session runs `allowAll`, so it
+  shouldn't ask before tool calls, and a prompt that still arrives is
+  denied at once because the session doesn't ask the wrapper. That's a
+  property of the enforced record, not of the wire default, which
+  stays `onRequest` when nobody chose a mode; a record without an
+  effective bypass now refuses before the wrapper runs, with the
+  repair command in the refusal.
 
 ### Forms / questions (`prompts`, `answer`)
 
@@ -1311,51 +1326,124 @@ private profiles) and re-applied on relaunch
 
 ### Permission bypass at launch
 
-Every agent runs on bypass permissions (owner rule, 2026-11-17; #1822
-agentctl-profile-requires-bypass). An interactive profile whose argv
-carries no bypass flag refuses to load, and an interactive start,
-revive, restart, restore, or turnover relaunch from arguments with no
-flag refuses the same way; the refusal names the profile (or agent),
-the harness, and the exact flag to add (`permission_bypass_flag` /
-`require_permission_bypass` in `rs/agentctl/src/profiles.rs`, mirrored
-in `py/agentctl/profiles.py`; launch checks in `rs/agentctl/src/cli.rs`,
+Every agent agentctl can judge runs on bypass permissions (owner rule,
+2026-11-17; #1822 agentctl-profile-requires-bypass, with the headless
+Muse hole closed by #3176 headless-muse-bypass). An interactive profile
+whose argv carries no bypass refuses to load, and so does every Muse
+profile, because Muse is the one headless harness whose profile may
+carry argv. An interactive start, revive, restart, restore, or
+turnover relaunch from arguments with no flag refuses the same way.
+The refusal names the profile (or agent), the harness, and the exact
+flag to add (`permission_bypass_flag` / `require_permission_bypass` in
+`rs/agentctl/src/profiles.rs`, mirrored in `py/agentctl/profiles.py`;
+launch checks in `rs/agentctl/src/cli.rs`,
 `rs/agentctl/src/subagents/revive.rs`, `rs/agentctl/src/subagents.rs`,
-and `py/agentctl/cli.py`, `py/agentctl/revive.py`).
+`rs/agentctl/src/subagents/headless.rs`, and `py/agentctl/cli.py`,
+`py/agentctl/revive.py`, `py/agentctl/sessions.py`).
 
-- **Claude Code**: supported — `--dangerously-skip-permissions` or
-  `--permission-mode bypassPermissions` (either spelling, split or
-  `=`-joined; both verified against `claude --help`).
-- **Codex**: supported — `--dangerously-bypass-approvals-and-sandbox`
-  or `--yolo` (the first verified against `codex --help` on the filing
-  host; `--yolo` is accepted as the documented alias).
-- **Muse**: supported — `--approval-mode never` or `--yolo`
-  (both verified against `muse --help`: `--yolo` disables approval
-  and sandbox).
-- **Unknown TUI**: n/a — agentctl knows no launch arguments for the
-  program it drives, so there is no flag to require.
-- **Headless**: supported — headless profiles carry no raw argv for
-  codex/agy (empty by rule), but headless Claude has no carve-out
-  (coordb, #1822): a headless Claude start, `run-headless`, revive, or
-  restart whose harness args lack `--permission-mode bypassPermissions`
-  (or `--dangerously-skip-permissions`) refuses with the same message
-  (`start_headless` and the wrapper launch in
-  `rs/agentctl/src/subagents/headless.rs`). `--permission-prompts host`
-  keeps working alongside the bypass, so hook "ask" decisions still
-  route to chat (`effective_arguments` in
-  `rs/claude-stream-session/src/protocol.rs`). `muse serve` refuses
-  approval flags (exit 2), so a headless Muse on the serve transport
-  turns `--yolo` and `--approval-mode never` into the session's
-  `allowAll` approval mode on the wire, and `--yolo` also into serve's
-  `--disable-sandbox` (#2247, `serve_launch` in
-  `rs/agentctl/src/headless/muse.rs`); the Python foreign runner
-  appends the Codex bypass flag itself
-  (`py/agentctl/foreign/agent_runner.py`), and this edition runs no
-  headless Claude at all.
+- **Claude Code**: supported, on the last selector —
+  `--dangerously-skip-permissions` or `--permission-mode
+  bypassPermissions` (either spelling, split or `=`-joined; both
+  verified against `claude --help`). A later `dontAsk` refuses at load
+  and start rather than relying on the renderer to strip it.
+- **Codex**: supported interactively —
+  `--dangerously-bypass-approvals-and-sandbox` or `--yolo` (the first
+  verified against `codex --help` on the filing host; `--yolo` is
+  accepted as the documented alias). The headless runner is different,
+  and the Headless bullet below says so.
+- **Muse**: supported, on the effective selector. Order matters,
+  because the last approval flag wins on the wire, so
+  `--yolo --approval-mode=on-request` refuses while the reverse loads.
+  `--approval-mode never` in either spelling, `--disable-approval`,
+  and `--yolo` all bypass (verified against `muse --help` and
+  `muse exec --help`); `--yolo` drops the sandbox too, and the other
+  two leave it on.
+- **agy**: the Rust rule requires `--dangerously-skip-permissions` of
+  an interactive profile. Python has no interactive agy profile, so
+  the missing arm there isn't a parity bug. Headless agy is a
+  turn-runner whose preflight refuses the start unless Antigravity's
+  own settings say `toolPermission` is `always-proceed` and the
+  workspace is trusted, and it tells the operator not to use the skip
+  flag for those turns (`require_antigravity_preflight` in
+  `rs/agentctl/src/foreign/lifecycle.rs`).
+- **Unknown TUI**: n/a — agentctl knows no approval flag for the
+  program it drives, so `permission_bypass_flag` returns no
+  requirement and invents none. That natural pass is all the code
+  promises for a harness with no approval policy it knows. It doesn't
+  make such a harness headless-supported, because the headless adapter
+  list still refuses anything but Claude and Muse by name.
+- **Headless**: partial. Claude and Muse are enforced wherever they
+  run, the turn-runner included, and the wrapper check names no
+  harness, so a future adapter with no approval flag would pass
+  naturally. A headless start (Muse in either edition, Claude in
+  Rust, since Python runs no headless Claude and has no wrapper at
+  all), Rust's wrapper launch that run-headless, the systemd unit,
+  handback, turnover and restore all funnel into, a relaunch client,
+  and the wrapper's own relaunch op all refuse a record with no
+  effective bypass. The wrapper also refuses an empty argument array,
+  so an older client can't relaunch it onto an asking mode, and its
+  refusals name `agentctl set NAME --repair-permission-bypass`,
+  because a journal line under `Restart=on-failure` is what someone
+  will actually read. Claude's start check is the real one, since the
+  relaunch renderer strips a non-bypass permission mode and re-appends
+  the bypass before the wrapper checks it, and
+  `--permission-prompts host` keeps routing hook "ask" decisions to
+  the wrapper alongside it.
+  The turn-runner (`herdr-subagents`, both editions) refuses a Muse
+  creation with no effective bypass, refuses to queue a turn for a
+  stale row, and refuses in the runner itself for a turn an older
+  build queued. Rust's `up` takes harness arguments after `--`, so its
+  caller chooses. MCP in both editions, and Python's `up` and
+  auto-creating `turn`, have no argv surface, so they record the plain
+  `--approval-mode=never` explicitly in the row; the runner never
+  synthesizes it in argv alone, and an operator who wants `--yolo`
+  uses a surface that takes harness arguments. Rust's `turn` doesn't
+  create agents in this edition, so it has no auto-create default to
+  record.
+  For Muse on the wrapper, `muse serve` refuses approval flags, so
+  `serve_launch` turns the effective selector into `allowAll` on the
+  wire. Only an effective `--yolo` also becomes serve's
+  `--disable-sandbox`, as on exec, while an explicit
+  `--disable-sandbox` stands on its own; a resume gets the mode
+  afterwards as `session/setApprovalMode`. The exec transport no
+  longer drops the flag: the relay takes the effective selector as one
+  internal argument and puts the operator's own selector on each
+  `muse exec`, and it reports the mode it actually runs.
+  Codex is the honest exception. It has no wrapper adapter, its
+  headless form is the turn-runner, and neither edition's runner
+  appends the bypass itself, whatever this row used to claim.
+  `build_codex_argv` adds `--dangerously-bypass-approvals-and-sandbox`
+  only when `codex_bypass_permissions` is set, which defaults to false
+  from `SUBAGENTS_CODEX_BYPASS_PERMISSIONS`, and Python matches.
+  Flipping that default would drop the sandbox as well as approvals
+  and override a documented native-permissions choice, so this change
+  corrects the claim and leaves the decision to its own issue. Codex
+  and agy wrapper records can't launch for want of an adapter, so the
+  manifest and relaunch don't judge them and invent no unrepairable
+  gap.
+  A stale record isn't trapped. `agentctl set NAME
+  --repair-permission-bypass` loads no profiles, keeps a bypass the
+  operator chose, adds the plain one only when nothing bypassing
+  remains, rewrites a launch vector that diverged from its base, and
+  reaches a managed turn-runner in its own runtime home;
+  `herdr-subagents repair-permission-bypass NAME` does the standalone
+  runtime in both editions. A harness with no known flag, agentcloud
+  and unknown included, repairs as a no-op rather than refusing.
+  Ordinary `set` may only introduce the plain bypass, so it can't
+  escalate a stale record to `--yolo`, while the stored-override
+  recheck admits selector-only divergence either way, because fixing
+  the profile to `--yolo` and then repairing an override to `never`
+  is the natural recovery order. A `--clear-args` can't land back on
+  a stale base and a no-override clear on a stale vector refuses too.
+  The team manifest judges every wrapper record so `record_gaps` names
+  the lanes still to repair. Recovery itself rewrites nothing.
 - **agentcloud** (not a column; see [agentcloud](#agentcloud)): no
   bypass flag known — `agentcloudctl create` offers only
   `--dangerously-skip-sandbox`, a sandbox switch, not permissions, so
   agentctl requires nothing and invents no flag; the profile listing
-  carries `permission_bypass_warning` ("no bypass flag known") instead.
+  carries `permission_bypass_warning` ("no bypass flag known") instead,
+  and the unconditional headless check doesn't give cloud records a
+  refusal they never had.
 
 ### Chat-bridge delivery
 
@@ -2095,16 +2183,21 @@ per-agent override of the launch profile's argv, applied at the next
 launch or restart (never forcing one) by every relaunch path through one
 renderer (`render_relaunch_arguments` in `rs/agentctl/src/subagents.rs`),
 which re-checks the stored override. Only an allow-list may change
-(`check_set_allow_list` in `rs/agentctl/src/profiles.rs`): the strict-MCP
-pin and the harness's own effort form, which moves into the record's
-reasoning effort. Supported for profiled interactive records with a launch
+(`check_set_allow_list` in `rs/agentctl/src/profiles.rs`, mirrored in
+Python): the strict-MCP pin, the harness's own effort form, which moves
+into the record's reasoning effort, and the approval selectors of a
+permission-bypass repair: ordinary `set` may only introduce the plain
+bypass, while the stored recheck admits selector-only divergence
+either way. A clear can't land back on a stale base either, and
+`agentctl set NAME --repair-permission-bypass` repairs a headless
+record without loading any profiles (Permission bypass at launch). Supported for profiled interactive records with a launch
 spec, and for headless records; other kinds refuse by name. The Python
 edition reads and status-reports the override and refuses the Rust-only
 renderings by name; only the Rust edition writes one.
 
-- **Claude Code**: supported — `--strict-mcp-config`, `--mcp-config <private file>` and `--effort`.
+- **Claude Code**: supported — `--strict-mcp-config`, `--mcp-config <private file>`, `--effort`, and a plain bypass repair.
 - **Codex**: partial — the effort form only (`-c model_reasoning_effort=…`).
-- **Muse**: partial — the effort form only (`--reasoning-effort`).
+- **Muse**: partial — `--reasoning-effort`, plus a plain bypass repair.
 - **Unknown TUI**: none — nothing is on its allow-list.
 - **Headless**: Claude and Muse, with the headless adapter's own argument check.
 

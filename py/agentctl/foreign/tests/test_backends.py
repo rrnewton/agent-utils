@@ -2201,3 +2201,63 @@ def test_down_refuses_unprovable_evidence_unless_forced(
     finally:
         stranger.kill()
         stranger.wait(timeout=5)
+
+
+def test_headless_muse_creation_turns_and_repair_require_a_bypass(
+    fake_backend_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for args in ((), ("--yolo", "--approval-mode=on-request")):
+        with pytest.raises(lib.AgentOperationError, match="no effective permission-bypass"):
+            lib.bring_up_agent(
+                "lane", cwd="/nonexistent", brief=None, harness="muse", harness_args=args,
+            )
+    assert lib.plain_muse_harness_args("muse") == ("--approval-mode=never",)
+    assert lib.plain_muse_harness_args("codex") == ()
+    rec = _tui_record("lane", fake_backend_state)
+    rec.harness = "muse"
+    rec.mode = lib.HEADLESS_MODE
+    rec.harness_args = ("--yolo", "--approval-mode=on-request")
+    rec.session_id = "sess-1"
+    with lib.registry_lock() as agents:
+        agents["lane"] = rec
+    with pytest.raises(lib.AgentOperationError, match="repair-permission-bypass lane"):
+        lib.enqueue_message("lane", "x", model=None)
+    assert lib.read_registry()["lane"].next_seq == rec.next_seq
+    with pytest.raises(ValueError, match="repair-permission-bypass"):
+        agent_runner._build_muse_argv(rec, lib.Message(0, "x", None, lib.now_iso()))
+    result = lib.repair_permission_bypass("lane")
+    assert result.repaired and result.arguments == ["--yolo"]
+    assert not lib.repair_permission_bypass("lane").repaired
+    lib.enqueue_message("lane", "x", model=None)
+
+
+def test_no_argv_surfaces_record_the_plain_muse_bypass(
+    fake_backend_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # up and the auto-creating turn have nowhere for harness arguments,
+    # so both record never explicitly instead of refusing Muse.
+    import argparse
+
+    from agentctl.foreign import agent_turn, agent_up
+
+    seen: list[tuple[str, ...]] = []
+
+    def fake_up(name: str, **kwargs: object) -> object:
+        value = kwargs["harness_args"]
+        assert isinstance(value, tuple)
+        seen.append(value)
+        raise lib.AgentOperationError("stop", "stop here")
+
+    monkeypatch.setattr(lib, "bring_up_agent", fake_up)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["herdr-subagents up", "lane", "--cwd", str(fake_backend_state), "--harness", "muse"],
+    )
+    with pytest.raises(SystemExit):
+        agent_up.main()
+    args = argparse.Namespace(
+        cwd=str(fake_backend_state), model=None, harness="muse", backend=None, mode=None,
+    )
+    with pytest.raises(lib.AgentOperationError, match="stop here"):
+        agent_turn._ensure_agent("lane", args, "hello")
+    assert seen == [("--approval-mode=never",), ("--approval-mode=never",)]

@@ -21,10 +21,10 @@ use sha1::{Digest as _, Sha1};
 
 use super::lifecycle::{
     bring_down_agent_at, bring_up_agent_at, event_log_path, last_message_preview_at,
-    migrate_agent_at, read_agent_output_at, recreate_window_at, reset_agent_context_at,
-    send_message_to_agent_at, status_snapshot_at, transcript_path_at, AgentStatus, DownResult,
-    MigrationResult, ReadResult, RecreateWindowResult, ResetResult, SendResult, StatusResult,
-    UpResult,
+    migrate_agent_at, plain_muse_harness_args, read_agent_output_at, recreate_window_at,
+    reset_agent_context_at, send_message_to_agent_at, status_snapshot_at, transcript_path_at,
+    AgentStatus, DownResult, MigrationResult, ReadResult, RecreateWindowResult, ResetResult,
+    SendResult, StatusResult, UpResult,
 };
 use super::ownership::ForeignOwnershipError;
 use super::registry::{foreign_base, read_registry_at};
@@ -147,6 +147,11 @@ pub fn call_tool_at(
 ) -> ToolResult<Value> {
     match name {
         "subagent_up" => {
+            let harness = opt_nonempty_string(args, "harness")?;
+            let harness = harness.as_deref().unwrap_or("codex");
+            // MCP has no argv surface, so Muse records the plain bypass
+            // explicitly in its row rather than refusing or defaulting.
+            let harness_args = plain_muse_harness_args(harness);
             let result: UpResult = bring_up_agent_at(
                 base,
                 proc_root,
@@ -154,12 +159,10 @@ pub fn call_tool_at(
                 &req_string(args, "cwd")?,
                 Some(&req_string(args, "brief")?),
                 opt_string(args, "model")?.as_deref(),
-                opt_nonempty_string(args, "harness")?
-                    .as_deref()
-                    .unwrap_or("codex"),
+                harness,
                 opt_string(args, "backend")?.as_deref(),
                 opt_string(args, "mode")?.as_deref(),
-                &[],
+                &harness_args,
             )?;
             Ok(json!({
                 "agent": agent_status_json(&result.agent),
@@ -306,7 +309,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "subagent_up",
-            "description": "Start a named subagent and queue its first brief. TUI mode is interactive Codex in Herdr.",
+            "description": "Start a named subagent and queue its first brief. TUI mode is interactive Codex in Herdr. MCP takes no harness arguments, so a Muse worker records the plain --approval-mode=never bypass explicitly.",
             "inputSchema": {
                 "type": "object",
                 "required": ["name", "cwd", "brief"],
@@ -315,7 +318,7 @@ pub fn tool_schemas() -> Value {
                     "cwd": string,
                     "brief": string,
                     "model": nullable_string,
-                    "harness": {"type": "string", "enum": ["codex", "agy"], "default": "codex"},
+                    "harness": {"type": "string", "enum": ["codex", "agy", "muse"], "default": "codex"},
                     "backend": {"type": ["string", "null"], "enum": ["tmux", "herdr", null]},
                     "mode": {
                         "type": ["string", "null"],

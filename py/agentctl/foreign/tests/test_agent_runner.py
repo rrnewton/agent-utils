@@ -185,8 +185,9 @@ def test_muse_headless_uses_stable_session_and_requires_terminal_receipt(
     name = "muse-worker"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     rec.model = "watermelon-model"
-    rec.harness_args = ("--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"')
+    rec.harness_args = ("--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"', "--approval-mode=never")
     with lib.registry_lock() as agents:
         agents[name] = rec
     session = rec.session_id or ""
@@ -199,7 +200,7 @@ def test_muse_headless_uses_stable_session_and_requires_terminal_receipt(
         }),
     ])
     assert argv == [
-        lib.MUSE_BIN, "exec", "--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"',
+        lib.MUSE_BIN, "exec", "--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"', "--approval-mode=never",
         "--model", "watermelon-model", "--json", "--session-id", session,
         "--", 'literal $(prompt) "quoted"',
     ]
@@ -207,7 +208,7 @@ def test_muse_headless_uses_stable_session_and_requires_terminal_receipt(
         rec, lib.Message(seq=1, text="second turn", model=None, queued_at=lib.now_iso())
     )
     assert later == [
-        lib.MUSE_BIN, "exec", "--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"',
+        lib.MUSE_BIN, "exec", "--reasoning-effort", "ultra", 'literal $(unexpanded) "quotes"', "--approval-mode=never",
         "--model", "watermelon-model", "--json", "--session-id", session, "--", "second turn",
     ]
     assert "resume" not in later
@@ -222,6 +223,7 @@ def test_muse_headless_terminates_options_before_literal_prompt(
 ) -> None:
     rec = _install_agy_agent(fake_runner_state, "muse-literal-prompt")
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
 
     argv = agent_runner._build_muse_argv(
         rec, lib.Message(seq=0, text=prompt, model=None, queued_at=lib.now_iso())
@@ -236,6 +238,7 @@ def test_muse_headless_rejects_cross_session_or_missing_terminal_events(
     name = "muse-invalid"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
     _run_fake_muse_turn(monkeypatch, name, rec, [
@@ -252,6 +255,7 @@ def test_muse_headless_binds_terminal_to_exact_accepted_command(
     name = "muse-command-mismatch"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
     session = rec.session_id or ""
@@ -274,6 +278,7 @@ def test_muse_headless_allows_one_bound_workspace_observation_after_terminal(
     name = "muse-workspace-epilogue"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
     session = rec.session_id or ""
@@ -303,6 +308,7 @@ def test_muse_headless_rejects_semantic_events_after_terminal_and_labels_output_
     name = f"muse-post-terminal-{post_terminal}"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
     session = rec.session_id or ""
@@ -354,7 +360,8 @@ def test_muse_headless_defensively_rejects_runner_owned_arguments(
 ) -> None:
     rec = _install_agy_agent(fake_runner_state, "muse-owned-arguments")
     rec.harness = "muse"
-    rec.harness_args = harness_args
+    rec.harness_args = ("--approval-mode=never",)
+    rec.harness_args = ("--approval-mode=never", *harness_args)
 
     with pytest.raises(ValueError, match="cannot override runner-owned argument"):
         agent_runner._build_muse_argv(
@@ -375,6 +382,7 @@ def test_muse_headless_turn_reports_unicode_decode_failure_as_protocol_error(
     name = "muse-invalid-utf8"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
 
@@ -399,6 +407,7 @@ def test_muse_headless_turn_reports_pathologically_deep_json_as_protocol_error(
     name = "muse-deep-json"
     rec = _install_agy_agent(fake_runner_state, name)
     rec.harness = "muse"
+    rec.harness_args = ("--approval-mode=never",)
     with lib.registry_lock() as agents:
         agents[name] = rec
     deeply_nested_json = "[" * 10_000 + "0" + "]" * 10_000 + "\n"

@@ -65,6 +65,7 @@ def main() -> int:
             harness=args.harness,
             backend=args.backend,
             mode=args.mode,
+            harness_args=lib.plain_muse_harness_args(args.harness),
         )
     except lib.AgentOperationError as exc:
         lib.die(exc.message)

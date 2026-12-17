@@ -24,11 +24,14 @@
 //! without roots the host offers no workspace tools, and a fresh session
 //! that still reports none is refused rather than called ready.
 //!
-//! Approvals: the session runs with approval mode `onRequest` on the wire
-//! (`denyUnmatched` when nobody answers prompts), unless the operator
-//! arguments select one (`--yolo`, `--disable-approval`, `--approval-mode`).
-//! `session/start` carries it; a `session/resume` cannot, so a resumed
-//! session gets it as `session/setApprovalMode` once it opens.
+//! Approvals: this translation still defaults to `onRequest` on the wire
+//! (`denyUnmatched` when nobody answers prompts) when no flag selects a
+//! mode, but agentctl now refuses a headless record whose last approval
+//! selector isn't a bypass before the wrapper runs, so a launched serve
+//! session runs `allowAll` and each `muse exec` carries the operator's
+//! own selector (#3176 headless-muse-bypass). `session/start` carries the mode;
+//! a `session/resume` cannot, so a resumed session gets it as
+//! `session/setApprovalMode` once it opens.
 //! A prompt arrives as an `approval/request` server request; the wrapper
 //! holds it for the owner through the shared approval path, and the answer
 //! travels back as `approval/decide` naming the prompt's
@@ -268,6 +271,16 @@ pub fn serve_launch(arguments: &[String]) -> ServeLaunch {
                 launch.dropped.push(dropped);
             }
         }
+    }
+    // Only an effective --yolo drops the sandbox, as on exec, which
+    // carries just that selector. An explicit --disable-sandbox the
+    // operator passed stands on its own.
+    if crate::profiles::muse_effective_approval_selector(arguments).as_deref() != Some("--yolo")
+        && !arguments
+            .iter()
+            .any(|argument| argument == "--disable-sandbox")
+    {
+        options.retain(|(option, _)| option != "--disable-sandbox");
     }
     launch.argv.push("serve".to_owned());
     for (option, value) in options {
@@ -927,7 +940,16 @@ impl HarnessAdapter for MuseHarness {
             // The wrapper's harness process is the exec relay (this
             // binary's internal `headless-muse-exec-relay`); it takes
             // the recorded session and the model, and the effort per turn.
+            // The effective approval selector travels as one internal
+            // argument (#3176 headless-muse-bypass), because `muse exec` would
+            // otherwise run each turn at its own on-request default
+            // whatever the record carries. The operator's own selector
+            // is kept: --yolo drops the sandbox, --approval-mode=never
+            // leaves it on.
             let mut argv = vec!["--session".to_owned(), session.to_owned()];
+            if let Some(selector) = crate::profiles::muse_effective_approval_selector(arguments) {
+                argv.push(format!("--approval-selector={selector}"));
+            }
             let mut iter = arguments.iter();
             while let Some(argument) = iter.next() {
                 match argument.as_str() {
@@ -1432,12 +1454,45 @@ impl HarnessAdapter for MuseHarness {
                 || argument.starts_with("--permission-mode=")
             {
                 return Err(format!(
-                    "{argument:?} is a Claude Code option; a headless Muse takes its approval mode on the wire (onRequest) and its options via `muse serve` flags passed with --harness-arg"
+                    "{argument:?} is a Claude Code option; a headless Muse takes its own approval selector (--approval-mode=never, --disable-approval, or --yolo) and its options via `muse serve` flags passed with --harness-arg"
                 ));
             }
         }
         Ok(())
     }
+}
+
+/// The arguments of one `muse exec` turn, after the binary. The approval
+/// selector rides every turn, before the prompt, so a turn never falls
+/// back to Muse's own on-request default (#3176 headless-muse-bypass).
+fn exec_arguments(
+    session: &str,
+    effort: Option<&str>,
+    model: Option<&str>,
+    provider: Option<&str>,
+    approval_selector: Option<&str>,
+    text: &str,
+) -> Vec<String> {
+    let mut arguments = vec![
+        "exec".to_owned(),
+        "--json".to_owned(),
+        "--session-id".to_owned(),
+        session.to_owned(),
+    ];
+    if let Some(selector) = approval_selector {
+        arguments.push(selector.to_owned());
+    }
+    if let Some(effort) = effort {
+        arguments.extend(["--reasoning-effort".to_owned(), effort.to_owned()]);
+    }
+    if let Some(model) = model {
+        arguments.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(provider) = provider {
+        arguments.extend(["--provider".to_owned(), provider.to_owned()]);
+    }
+    arguments.push(text.to_owned());
+    arguments
 }
 
 /// The exec transport's persistent relay (`agentctl headless-muse-exec-relay`,
@@ -1453,6 +1508,7 @@ pub fn run_exec_relay(
     muse_bin: &str,
     model: Option<&str>,
     provider: Option<&str>,
+    approval_selector: Option<&str>,
 ) -> i32 {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
@@ -1465,12 +1521,18 @@ pub fn run_exec_relay(
         let _ = writeln!(handle, "{}", value);
         let _ = handle.flush();
     };
+    // The mode the selector actually runs each turn on, through the same
+    // translation serve uses; no selector keeps the old onRequest report.
+    let selector: Vec<String> = approval_selector
+        .map(|selector| vec![selector.to_owned()])
+        .unwrap_or_default();
+    let mode = approval_mode(&selector, true);
     emit(json!({
         "id": HELLO_SESSION_ID,
         "result": {"session": {
             "sessionId": session,
             "modelId": model.unwrap_or_default(),
-            "approvalMode": {"mode": "onRequest"},
+            "approvalMode": {"mode": mode},
         }},
     }));
 
@@ -1542,20 +1604,17 @@ pub fn run_exec_relay(
                 }));
                 let mut command = Command::new(muse_bin);
                 command
-                    .args(["exec", "--json", "--session-id", session])
+                    .args(exec_arguments(
+                        session,
+                        instruction["effort"].as_str(),
+                        model,
+                        provider,
+                        approval_selector,
+                        &text,
+                    ))
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit());
-                if let Some(effort) = instruction["effort"].as_str() {
-                    command.args(["--reasoning-effort", effort]);
-                }
-                if let Some(model) = model {
-                    command.args(["--model", model]);
-                }
-                if let Some(provider) = provider {
-                    command.args(["--provider", provider]);
-                }
-                command.arg(&text);
                 std::os::unix::process::CommandExt::process_group(&mut command, 0);
                 let started = Instant::now();
                 let mut child = match command.spawn() {
@@ -1961,7 +2020,13 @@ mod tests {
         // The last approval flag wins; `never` is the bypass, like --yolo.
         let last = serve_launch(&strings(&["--yolo", "--approval-mode=on-request"]));
         assert_eq!(last.approval_mode, Some("onRequest"));
-        assert!(last.argv.contains(&"--disable-sandbox".to_owned()));
+        // The superseded --yolo doesn't drop the sandbox either.
+        assert!(!last.argv.contains(&"--disable-sandbox".to_owned()));
+        let superseded = serve_launch(&strings(&["--yolo", "--approval-mode=never"]));
+        assert_eq!(superseded.approval_mode, Some("allowAll"));
+        assert!(!superseded.argv.contains(&"--disable-sandbox".to_owned()));
+        let explicit = serve_launch(&strings(&["--disable-sandbox", "--approval-mode=never"]));
+        assert!(explicit.argv.contains(&"--disable-sandbox".to_owned()));
         let never = serve_launch(&strings(&["--approval-mode", "never"]));
         assert_eq!(never.approval_mode, Some("allowAll"));
         assert!(!never.argv.contains(&"--disable-sandbox".to_owned()));
@@ -1975,10 +2040,86 @@ mod tests {
     }
 
     #[test]
-    fn the_exec_transport_launch_is_unchanged() {
+    fn the_exec_transport_carries_the_effective_approval_selector() {
+        // #3176 headless-muse-bypass: exec used to forward only the session,
+        // model and provider, so a record could carry --yolo and still
+        // run each turn at Muse's on-request default.
         let h = MuseHarness::exec();
         let argv = h.launch_arguments(false, "sess-1", &reported_profile(), true);
-        assert_eq!(argv, strings(&["--session", "sess-1", "--model", "m1"]));
+        assert_eq!(
+            argv,
+            strings(&[
+                "--session",
+                "sess-1",
+                "--approval-selector=--yolo",
+                "--model",
+                "m1",
+            ])
+        );
+        // The operator's own selector is kept, last one wins, and a
+        // split form joins into the one internal argument.
+        for (arguments, selector) in [
+            (
+                strings(&["--approval-mode=never", "--model", "m1"]),
+                "--approval-selector=--approval-mode=never",
+            ),
+            (
+                strings(&["--approval-mode", "never"]),
+                "--approval-selector=--approval-mode=never",
+            ),
+            (
+                strings(&["--yolo", "--disable-approval"]),
+                "--approval-selector=--disable-approval",
+            ),
+        ] {
+            let argv = h.launch_arguments(false, "sess-1", &arguments, true);
+            assert!(argv.contains(&selector.to_owned()), "{argv:?}");
+        }
+        let argv = h.launch_arguments(false, "sess-1", &strings(&["--model", "m1"]), true);
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.starts_with("--approval-selector")),
+            "{argv:?}"
+        );
+        // The relay puts that selector on each exec, before the prompt.
+        assert_eq!(
+            exec_arguments(
+                "sess-1",
+                Some("max"),
+                Some("m1"),
+                Some("p1"),
+                Some("--approval-mode=never"),
+                "hi",
+            ),
+            strings(&[
+                "exec",
+                "--json",
+                "--session-id",
+                "sess-1",
+                "--approval-mode=never",
+                "--reasoning-effort",
+                "max",
+                "--model",
+                "m1",
+                "--provider",
+                "p1",
+                "hi",
+            ])
+        );
+        assert_eq!(
+            exec_arguments("sess-1", None, None, None, Some("--yolo"), "hi"),
+            strings(&["exec", "--json", "--session-id", "sess-1", "--yolo", "hi"])
+        );
+        // Serve is unchanged: a resume still gets allowAll afterwards,
+        // since session/resume itself carries no approval mode.
+        let serve = harness();
+        let never = strings(&["--approval-mode=never", "--model", "m1"]);
+        let _ = serve.hello_lines(true, "sess-1", Path::new("/w"), None, &never, true);
+        let opened = serve.session_opened_lines("sess-1", None, &never, true);
+        let set: Value = serde_json::from_str(&opened[0]).unwrap();
+        assert_eq!(set["method"], "session/setApprovalMode");
+        assert_eq!(set["params"]["mode"], "allowAll");
         assert!(h
             .hello_lines(
                 false,

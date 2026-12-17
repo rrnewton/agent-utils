@@ -14,7 +14,7 @@ from typing import cast
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-COMMANDS = ("up", "send", "read", "status", "down", "inbox", "reset", "migrate", "backend", "turn", "keeper", "mcp")
+COMMANDS = ("up", "send", "read", "status", "down", "inbox", "reset", "migrate", "backend", "turn", "keeper", "mcp", "repair-permission-bypass")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     options = parser.parse_args(arguments[:1])
-    module_name = "mcp.server" if options.command == "mcp" else f"agent_{options.command}"
+    module_name = {"mcp": "mcp.server", "repair-permission-bypass": "agent_repair_permission_bypass"}.get(options.command, f"agent_{options.command}")
     module = importlib.import_module(f"agentctl.foreign.{module_name}")
     entrypoint = cast(Callable[[], int], module.main)
     previous = sys.argv

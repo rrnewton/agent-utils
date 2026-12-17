@@ -130,7 +130,7 @@ def tool_schemas() -> list[dict[str, Json]]:
     return [
         {
             "name": "subagent_up",
-            "description": "Start a named subagent and queue its first brief. TUI mode is interactive Codex in Herdr.",
+            "description": "Start a named subagent and queue its first brief. TUI mode is interactive Codex in Herdr. MCP takes no harness arguments, so a Muse worker records the plain --approval-mode=never bypass explicitly.",
             "inputSchema": {
                 "type": "object",
                 "required": ["name", "cwd", "brief"],
@@ -139,7 +139,7 @@ def tool_schemas() -> list[dict[str, Json]]:
                     "cwd": string,
                     "brief": string,
                     "model": nullable_string,
-                    "harness": {"type": "string", "enum": ["codex", "agy"], "default": "codex"},
+                    "harness": {"type": "string", "enum": ["codex", "agy", "muse"], "default": "codex"},
                     "backend": {"type": ["string", "null"], "enum": ["tmux", "herdr", None]},
                     "mode": {
                         "type": ["string", "null"],

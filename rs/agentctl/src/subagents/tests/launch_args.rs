@@ -1490,3 +1490,497 @@ fn a_headless_designated_coordinator_is_neither_refused_nor_warned() {
     assert!(changed.get("warning").is_none(), "{changed}");
     assert_eq!(changed["declared_effort"], "high", "{changed}");
 }
+
+fn bypass_strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+/// A valid headless Muse record the caller then edits into the stale
+/// shape an older build could have written.
+fn headless_muse_record(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                model: Some("m1".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+                arguments: bypass_strings(&["--approval-mode=never"]),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager
+}
+
+#[test]
+fn headless_muse_start_requires_an_effective_bypass() {
+    // #3176 headless-muse-bypass: no flag refuses, a later on-request that
+    // undoes --yolo refuses, and --disable-approval is the real bypass
+    // the old rule didn't accept.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    for arguments in [
+        bypass_strings(&[]),
+        bypass_strings(&["--yolo", "--approval-mode=on-request"]),
+        bypass_strings(&["--approval-mode=untrusted"]),
+    ] {
+        let error = manager
+            .start_headless(
+                "lead",
+                &fixture.root,
+                HeadlessStart {
+                    harness: "muse".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    arguments,
+                    launch: false,
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "has no permission-bypass flag: add --approval-mode never (or --disable-approval, or --yolo)"
+            ),
+            "{error}"
+        );
+        assert!(manager.load("lead").is_err(), "refusal changed state");
+    }
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                arguments: bypass_strings(&["--disable-approval"]),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().user_args,
+        Some(bypass_strings(&["--disable-approval"]))
+    );
+}
+
+#[test]
+fn a_stale_headless_muse_record_refuses_the_wrapper_and_relaunch() {
+    // The funnel every wrapper launch arrives through, and the relaunch
+    // that used to check nothing, both name the repair command.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = Some(Vec::new());
+    record.arguments = bypass_strings(&["--model", "m1", "--effort", "high"]);
+    manager.save(&record).unwrap();
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless_declared("lead", None, None, None, None, None, terminate)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("agentctl set lead --repair-permission-bypass"),
+        "{error}"
+    );
+    let error = manager.relaunch_headless("lead").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("agentctl set lead --repair-permission-bypass"),
+        "{error}"
+    );
+}
+
+#[test]
+fn repair_puts_stale_headless_records_back_on_a_bypass() {
+    // The shapes that exist: nothing at all, and a bypass a later
+    // selector undid. The operator's own bypass stays as chosen, so
+    // --yolo keeps dropping the sandbox and nothing is added beside it.
+    for (user, expected) in [
+        (
+            bypass_strings(&["--image=first.png"]),
+            bypass_strings(&["--image=first.png", "--approval-mode=never"]),
+        ),
+        (
+            bypass_strings(&["--yolo", "--approval-mode=on-request"]),
+            bypass_strings(&["--yolo"]),
+        ),
+        (
+            bypass_strings(&["--disable-approval", "--approval-mode=untrusted"]),
+            bypass_strings(&["--disable-approval"]),
+        ),
+        (
+            bypass_strings(&["--approval-mode=never", "--approval-mode=on-request"]),
+            bypass_strings(&["--approval-mode=never"]),
+        ),
+        (
+            bypass_strings(&["--approval-mode", "on-request"]),
+            bypass_strings(&["--approval-mode=never"]),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let manager = headless_muse_record(&fixture);
+        let mut record = manager.load("lead").unwrap();
+        record.user_args = Some(user.clone());
+        record.arguments = user.clone();
+        manager.save(&record).unwrap();
+        let repaired = manager
+            .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+            .unwrap();
+        assert_eq!(repaired["repaired"], true, "{repaired}");
+        let record = manager.load("lead").unwrap();
+        assert_eq!(record.user_args.as_deref(), Some(expected.as_slice()));
+        assert_eq!(record.args_override, None);
+        let mut composed = bypass_strings(&["--model", "m1", "--effort", "high"]);
+        composed.extend(expected.iter().cloned());
+        assert_eq!(record.arguments, composed);
+        let change = record.args_change.clone().unwrap();
+        assert_eq!(change["change"], "set");
+        assert_eq!(change["previous"], json!(user));
+        assert_eq!(change["arguments"], json!(expected));
+        // Idempotent: a second repair writes and logs nothing.
+        let again = manager
+            .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+            .unwrap();
+        assert_eq!(again["repaired"], false, "{again}");
+        assert_eq!(
+            serde_json::to_value(manager.load("lead").unwrap()).unwrap(),
+            serde_json::to_value(&record).unwrap()
+        );
+    }
+}
+
+#[test]
+fn repair_covers_no_user_args_an_override_and_claude() {
+    // No recorded user arguments: today's vector, with the structured
+    // model and effort removed rather than composed twice.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = None;
+    record.arguments = bypass_strings(&["--model", "m1", "--effort", "high", "--image=first.png"]);
+    manager.save(&record).unwrap();
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.user_args,
+        Some(bypass_strings(&[
+            "--image=first.png",
+            "--approval-mode=never"
+        ]))
+    );
+    assert_eq!(
+        record.arguments,
+        bypass_strings(&[
+            "--model",
+            "m1",
+            "--effort",
+            "high",
+            "--image=first.png",
+            "--approval-mode=never",
+        ])
+    );
+
+    // An existing override is the base, it stays an override, and the
+    // repaired record survives the relaunch recheck.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = Some(bypass_strings(&["--image=first.png"]));
+    record.args_override = Some(bypass_strings(&[
+        "--image=first.png",
+        "--approval-mode=on-request",
+    ]));
+    record.arguments = record.args_override.clone().unwrap();
+    manager.save(&record).unwrap();
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    let expected = bypass_strings(&["--image=first.png", "--approval-mode=never"]);
+    assert_eq!(record.args_override.as_deref(), Some(expected.as_slice()));
+    assert_eq!(record.user_args.as_deref(), Some(expected.as_slice()));
+    let declared = crate::subagents::headless::declared_arguments(&record);
+    let rendered = manager
+        .render_relaunch_arguments(&record, declared, false)
+        .unwrap();
+    assert!(
+        rendered.contains(&"--approval-mode=never".to_owned()),
+        "{rendered:?}"
+    );
+
+    // Claude gets its own plain bypass, with the non-bypass mode gone.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                arguments: bypass_strings(&["--permission-mode=bypassPermissions"]),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = Some(bypass_strings(&["--permission-mode=dontAsk"]));
+    record.arguments = bypass_strings(&["--permission-mode=dontAsk"]);
+    manager.save(&record).unwrap();
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.user_args,
+        Some(bypass_strings(&["--permission-mode=bypassPermissions"]))
+    );
+    assert!(
+        record
+            .arguments
+            .contains(&"--permission-mode=bypassPermissions".to_owned()),
+        "{:?}",
+        record.arguments
+    );
+    assert!(!record.arguments.iter().any(|arg| arg.contains("dontAsk")));
+}
+
+#[test]
+fn repair_loads_no_profiles_and_a_clear_cannot_undo_it() {
+    // One headless Muse profile without the flag makes the whole file
+    // unloadable, which is exactly the file a repair works around.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    write_launch_profiles(
+        &fixture,
+        &json!({"p": {"harness": "muse", "mode": "headless", "argv": []}}),
+    );
+    let mut record = manager.load("lead").unwrap();
+    record.profile = Some("p".to_owned());
+    record.user_args = Some(Vec::new());
+    record.arguments = bypass_strings(&["--model", "m1", "--effort", "high"]);
+    manager.save(&record).unwrap();
+    let repaired = manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    assert_eq!(repaired["repaired"], true, "{repaired}");
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.profile.as_deref(),
+        Some("p"),
+        "no profile is invented or dropped"
+    );
+    assert_eq!(
+        record.user_args,
+        Some(bypass_strings(&["--approval-mode=never"]))
+    );
+
+    // Adding the bypass through ordinary set creates an override the
+    // allow-list exception lets through the relaunch recheck, and a
+    // clear back to the stale base refuses instead of undoing it.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = Some(Vec::new());
+    record.arguments = bypass_strings(&["--model", "m1", "--effort", "high"]);
+    manager.save(&record).unwrap();
+    manager
+        .set_launch_args(
+            "lead",
+            &LaunchArgsChange::Add("--approval-mode=never".to_owned()),
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.args_override,
+        Some(bypass_strings(&["--approval-mode=never"]))
+    );
+    let declared = crate::subagents::headless::declared_arguments(&record);
+    manager
+        .render_relaunch_arguments(&record, declared, false)
+        .unwrap();
+    let error = manager
+        .set_launch_args("lead", &LaunchArgsChange::Clear)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("--clear-args would land"),
+        "{error}"
+    );
+    assert_eq!(
+        manager.load("lead").unwrap().args_override,
+        Some(bypass_strings(&["--approval-mode=never"])),
+        "a refused clear changes nothing"
+    );
+
+    // Interactive records belong to their launch profile.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let error = fixture
+        .manager()
+        .set_launch_args("worker", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("applies to headless agents"),
+        "{error}"
+    );
+}
+
+#[test]
+fn repair_survives_a_fixed_profile_and_a_diverged_launch_vector() {
+    // The natural recovery order: the operator fixes the profile to
+    // --yolo first, repair turns the stale override into never, and the
+    // relaunch recheck admits that selector-only divergence.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    write_launch_profiles(
+        &fixture,
+        &json!({"p": {"harness": "muse", "mode": "headless", "argv": ["--yolo"]}}),
+    );
+    let mut record = manager.load("lead").unwrap();
+    record.profile = Some("p".to_owned());
+    record.user_args = Some(Vec::new());
+    record.args_override = Some(bypass_strings(&["--approval-mode=on-request"]));
+    record.arguments = bypass_strings(&["--approval-mode=on-request"]);
+    manager.save(&record).unwrap();
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.args_override,
+        Some(bypass_strings(&["--approval-mode=never"]))
+    );
+    let declared = crate::subagents::headless::declared_arguments(&record);
+    let rendered = manager
+        .render_relaunch_arguments(&record, declared, false)
+        .unwrap();
+    assert!(
+        rendered.contains(&"--approval-mode=never".to_owned()),
+        "{rendered:?}"
+    );
+
+    // A diverged launch vector doesn't loop: the base already bypasses,
+    // the vector the wrapper launches doesn't, and repair rewrites it.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.arguments = bypass_strings(&[
+        "--model",
+        "m1",
+        "--effort",
+        "high",
+        "--approval-mode=on-request",
+    ]);
+    manager.save(&record).unwrap();
+    let repaired = manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    assert_eq!(repaired["repaired"], true, "{repaired}");
+    let record = manager.load("lead").unwrap();
+    assert!(
+        record
+            .arguments
+            .contains(&"--approval-mode=never".to_owned()),
+        "{:?}",
+        record.arguments
+    );
+    assert!(!record
+        .arguments
+        .iter()
+        .any(|arg| arg.contains("on-request")));
+    let again = manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    assert_eq!(again["repaired"], false, "{again}");
+
+    // A no-override clear on a stale vector refuses by name, and
+    // ordinary set can't escalate the same record to --yolo.
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let mut record = manager.load("lead").unwrap();
+    record.user_args = Some(Vec::new());
+    record.arguments = bypass_strings(&["--model", "m1", "--effort", "high"]);
+    manager.save(&record).unwrap();
+    let error = manager
+        .set_launch_args("lead", &LaunchArgsChange::Clear)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("--repair-permission-bypass"),
+        "{error}"
+    );
+    let error = manager
+        .set_launch_args("lead", &LaunchArgsChange::Add("--yolo".to_owned()))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("is not allowed with set"),
+        "{error}"
+    );
+    // A harness the wrapper doesn't run gets no unrepairable manifest
+    // gap, and one with no known flag repairs as a no-op.
+    let mut record = manager.load("lead").unwrap();
+    record.harness = "codex".to_owned();
+    manager.save(&record).unwrap();
+    assert_eq!(
+        manager
+            .manifest_record_facts("lead")
+            .unwrap()
+            .missing_bypass_flag,
+        None
+    );
+    record.harness = "unknown".to_owned();
+    manager.save(&record).unwrap();
+    let repaired = manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    assert_eq!(repaired["repaired"], false, "{repaired}");
+}
+
+#[test]
+fn repair_reaches_a_managed_turn_runner_in_its_own_home() {
+    let fixture = Fixture::new();
+    let manager = headless_muse_record(&fixture);
+    let home = fixture.root.join("runtime");
+    crate::foreign::registry::with_registry_lock_at(&home, |agents| {
+        agents.insert(
+            "lead".to_owned(),
+            crate::foreign::registry::AgentRecord {
+                name: "lead".to_owned(),
+                harness: "muse".to_owned(),
+                status: "idle".to_owned(),
+                created_at: "2026-11-07T00:00:00Z".to_owned(),
+                harness_args: bypass_strings(&["--effort", "high"]),
+                ..crate::foreign::registry::AgentRecord::default()
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.adapter = "turn-runner".to_owned();
+    record.runtime_home = Some(home.display().to_string());
+    record.user_args = Some(Vec::new());
+    manager.save(&record).unwrap();
+    let repaired = manager
+        .set_launch_args("lead", &LaunchArgsChange::RepairPermissionBypass)
+        .unwrap();
+    assert_eq!(repaired["repaired"], true, "{repaired}");
+    let row = crate::foreign::registry::read_registry_at(&home).unwrap();
+    assert_eq!(
+        row["lead"].harness_args,
+        bypass_strings(&["--effort", "high", "--approval-mode=never"])
+    );
+    assert_eq!(
+        manager.load("lead").unwrap().user_args,
+        Some(bypass_strings(&["--approval-mode=never"]))
+    );
+}

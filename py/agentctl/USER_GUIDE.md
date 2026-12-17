@@ -43,7 +43,7 @@ Environment metadata contains names only; values remain in private profiles.
 | Interactive | A native Codex, Claude, or Muse TUI that remains directly accessible | Herdr, or tmux in the Rust edition |
 | Headless worker extension | Resumable Codex, AGY, or Muse structured turns; a terminal shows the transcript | Herdr or tmux and the chosen harness |
 | Headless Claude agent (Rust edition) | One persistent Claude Code stream-json process per agent, fed only from its durable queue; `agentctl tail` shows its typed event log | Claude Code; systemd to supervise it |
-| Headless Muse agent (Rust edition) | One persistent `muse serve` MSP host per agent, fed only from its durable queue with approvals relayed to the owner; `agentctl tail` shows the same typed event log. Serve takes only its own options and the `muse` launcher's: approval flags (`--yolo`, `--disable-approval`, `--approval-mode`) select the session's approval mode on the wire, the declared effort is set on the session and every turn, and any other argument is left off and named in an `error` event at spawn | Muse; systemd to supervise it |
+| Headless Muse agent (Rust edition) | One persistent `muse serve` MSP host per agent, fed only from its durable queue, on a permission bypass the record must carry, so it doesn't ask before tool calls; `agentctl tail` shows the same typed event log. Serve takes only its own options and the `muse` launcher's: approval flags (`--yolo`, `--disable-approval`, `--approval-mode`) select the session's approval mode on the wire, the declared effort is set on the session and every turn, and any other argument is left off and named in an `error` event at spawn | Muse; systemd to supervise it |
 | Chat service | Provider messages connected to an interactive coordinator | Herdr and either the Python Google Chat transport or a Rust subscription plugin |
 | MCP extension | The same session operations over local MCP stdio | An MCP client |
 
@@ -570,22 +570,78 @@ is reported there, not refused.
 ```
 
 Every interactive profile must carry its harness's permission-bypass flag
-in `argv`, and a profile without one refuses to load; an ad-hoc start
-(`--harness` with `--harness-arg`) without one refuses the same way, as
-does a revive, restart, restore, or turnover relaunch from recorded
-arguments that lack it. The refusal names the profile (or agent), the
-harness, and the exact flag to add: Claude Code takes
+in `argv`, and so must every Muse profile, because Muse is the one
+headless harness whose profile may carry arguments. A profile without
+one refuses to load, and that refusal takes the whole file with it. An
+ad-hoc start (`--harness` with `--harness-arg`) without one refuses the
+same way, as does a revive, restart, restore, or turnover relaunch from
+recorded arguments that lack it. The refusal names the profile (or
+agent), the harness, and the exact flag to add. Claude Code takes
 `--dangerously-skip-permissions` (or `--permission-mode bypassPermissions`),
 Codex takes `--dangerously-bypass-approvals-and-sandbox` (or `--yolo`), and
-Muse takes `--approval-mode never` (or `--yolo`). Headless profiles load without a
-flag (their argv is empty by rule for codex/agy), but a headless Claude
-start or wrapper launch refuses unless its harness args carry
-`--permission-mode bypassPermissions` (or `--dangerously-skip-permissions`);
-`--permission-prompts host` keeps routing hook "ask" decisions to the
-wrapper alongside it. agentcloud profiles
-cannot carry one: agentcloudctl has no permission-bypass option, so the
-profile listing reports `permission_bypass_warning` ("no bypass flag
-known") instead of refusing.
+agy takes `--dangerously-skip-permissions` in the Rust edition. Claude
+and Muse are judged on their last approval selector, since that's the mode you'll
+actually run on: `--approval-mode never` in either spelling,
+`--disable-approval`, and `--yolo` all bypass, while a later
+`--approval-mode=on-request` undoes an earlier `--yolo`. The choice still
+matters, because `--yolo` drops the sandbox and the other two leave it on.
+
+Headless codex and agy profiles keep loading, since their arguments are
+empty by rule and their runners own the permission story. The Codex
+turn-runner doesn't append a bypass itself, whatever older versions of
+this guide implied; `SUBAGENTS_CODEX_BYPASS_PERMISSIONS` defaults to
+native permissions, and agy's preflight requires `always-proceed` in
+Antigravity's own settings instead. A headless Claude or Muse start
+refuses without an effective bypass, in either edition for Muse, and so
+do Rust's wrapper launch behind `run-headless`, restore, turnover and
+handback, a relaunch client, and the wrapper's own relaunch operation.
+Python has no wrapper, so its headless Muse is the turn-runner, and that
+runner is covered in both editions: `herdr-subagents` refuses a Muse
+creation with no effective bypass, refuses to queue a turn for a stale
+row, and refuses in the runner itself for a turn an older build queued.
+Rust's `up` takes harness arguments after `--`, so you choose there. MCP
+in both editions, and Python's `up` and auto-creating `turn`, have
+nowhere for harness arguments, so they record the plain
+`--approval-mode=never` explicitly in the row. The runner never invents
+it in argv alone, and if you want `--yolo`, use a surface that takes
+harness arguments. Claude's `--permission-prompts host`
+keeps routing hook "ask" decisions to the wrapper alongside the bypass,
+so approvals are still a Claude story. A Muse serve session runs
+`allowAll`, a resume gets that mode once it opens, and each `muse exec`
+on the exec transport carries your own selector rather than falling back
+to Muse's on-request default.
+
+An existing headless record doesn't get trapped by any of this:
+
+```bash
+agentctl set coordinator --repair-permission-bypass
+```
+
+It loads no profiles, so it still works when the profiles file itself
+won't load or the record names no profile at all, and it reaches a
+managed turn-runner in its own runtime home too. For a standalone
+`herdr-subagents` worker, `herdr-subagents repair-permission-bypass
+NAME` does the same job in either edition, since `set` itself is
+Rust-only. A harness with no known flag repairs as a no-op. Selectors that aren't a bypass
+go, a bypass you chose stays exactly as chosen, and
+`--approval-mode=never` or `--permission-mode=bypassPermissions` is
+added only when nothing bypassing remains. It writes the recorded user
+arguments and the composed launch arguments, updates an existing
+override, and logs the change like every other `set`. A record that
+already runs on a bypass changes nothing and reports `repaired: false`,
+unless the launch vector diverged from its base, in which case repair
+rewrites the vector. Ordinary `set` can only introduce the plain bypass,
+so it can't escalate a stale record to `--yolo`, while the relaunch
+recheck accepts a repaired override whose profile you fixed to a
+different bypass. `--clear-args` refuses to land back on arguments
+without one, including a no-override clear on a stale vector. The team
+manifest judges every wrapper record too, so its
+`record_gaps` names the lanes you still have to repair. agentcloud
+profiles can't carry a flag, because agentcloudctl has no
+permission-bypass option, so the profile listing reports
+`permission_bypass_warning` ("no bypass flag known") instead of
+refusing. A harness agentctl knows no approval flag for gets no
+requirement either, though that alone doesn't make it headless-supported.
 
 The top-level `workspace` is optional. When present, it is the required Herdr
 workspace label for every interactive session in the project. Starts resolve or
