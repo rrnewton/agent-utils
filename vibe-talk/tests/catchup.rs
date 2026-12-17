@@ -213,6 +213,11 @@ async fn cached_state(
 /// Fill the cache with `request`'s read, as a page's ordinary read would, and wait for the
 /// cache writer to hold it.
 async fn fill(state: &vibe_talk::state::AppState, view: TimelineView, thread_id: Option<&str>) {
+    // `#3235`: background refresh is hourly now, so a second fill ages the
+    // schedule as the hour would, or the copy answers and nothing new lands.
+    state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
     let mut before: Option<String> = None;
     loop {
         let request = TimelineRequest {
@@ -1810,7 +1815,7 @@ async fn a_followup_find_over_a_long_gap_stays_bounded_and_still_reaches_the_ask
     assert_eq!(backend.reads(), reads, "the follow-up read upstream");
     let calls = summarizer.prompt_calls();
     let prompt = &calls.last().expect("a follow-up call").1;
-    let context_lines = prompt.matches("[m:").count();
+    let context_lines = prompt.matches("\n[m:").count();
     assert!(
         context_lines <= 194,
         "the widened context is unbounded: {context_lines} message lines"

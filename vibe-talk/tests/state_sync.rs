@@ -1334,7 +1334,9 @@ async fn a_read_token_recap_answers_from_held_copy_and_schedules_the_fill_walk()
     assert_eq!(body["pending"], Value::Bool(true), "{body}");
     assert_eq!(recap_texts(&body).len(), 50, "{body}");
 
-    d.state.refresh_schedule.age(Duration::from_secs(300));
+    d.state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
     claim_key_free(&d.state, recap_fill_key(since, until)).await;
     assert_eq!(
         calls_since(&d, before),
@@ -1638,7 +1640,9 @@ async fn replies_an_all_read_left_out_as_owed_arrive_without_another_page_read()
 
     // No page read from here: the owed re-read, aged due, publishes the reply live.
     claim_free(&d.state, READ_CHANNEL, TimelineView::Flat, 50).await;
-    d.state.refresh_schedule.age(Duration::from_secs(300));
+    d.state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
     live_arrival(&mut subscription, &late).await;
 }
 

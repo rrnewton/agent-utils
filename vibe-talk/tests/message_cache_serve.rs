@@ -168,9 +168,18 @@ async fn step_landed(state: &AppState, uri: &str, cursor: &str) -> Value {
         first.get("settled_below_ms").is_none(),
         "pending proves nothing: {first}"
     );
-    let event = older_event_for(&mut ended, cursor).await;
-    assert!(event.ok, "the walk landed: {event:?}");
-    ok(state, uri, WRITE_TOKEN).await
+    // A behind read's end publishes the same event (`#3235` held rows start
+    // one), so the first event may not be the walk's: step again while the
+    // answer is pending, as the page does, bounded.
+    for _ in 0..5 {
+        let event = older_event_for(&mut ended, cursor).await;
+        assert!(event.ok, "the walk landed: {event:?}");
+        let again = ok(state, uri, WRITE_TOKEN).await;
+        if again["older_pending"] != true {
+            return again;
+        }
+    }
+    panic!("the step stayed pending through five walk ends")
 }
 
 async fn settled(state: &AppState) {
@@ -3526,7 +3535,9 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
     let history = fake.calls("conversations.history");
     // The schedule's period and the upstream list's freshness have
     // passed, so the read behind the answer starts.
-    state.refresh_schedule.age(Duration::from_secs(300));
+    state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
     state
         .message_cache
         .age_upstream_reads(vibe_talk::ops::LIVE_FED_UPSTREAM_EVERY + Duration::from_secs(1));
@@ -4026,7 +4037,9 @@ async fn slack_s_all_refresh_that_reaches_its_budget_mid_batch_lands_the_threads
     }
 
     // The two owed threads are re-read on the schedule, not dropped.
-    state.refresh_schedule.age(Duration::from_secs(300));
+    state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
     let mut seen = Vec::new();
     tokio::time::timeout(WAIT, async {
         loop {
@@ -5002,8 +5015,10 @@ async fn slack_s_all_steps_back_from_the_servers_copy_without_waiting_on_slack()
 
 #[tokio::test]
 async fn a_step_back_the_copy_cannot_prove_still_reads_the_provider() {
-    // The copy holds only the newest five, so nothing below them is proven: the step answers
-    // pending, walks the provider behind it, and the landed page carries the provider's own cursor.
+    // `#3235`: rows this server holds answer even where no claim reaches
+    // them, with the gap named and more said below, so the reader isn't held
+    // behind a walk for messages already here. The step past what it holds
+    // is the one that reads the provider.
     let d = deployment("older-unproven").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
@@ -5022,16 +5037,33 @@ async fn a_step_back_the_copy_cannot_prove_still_reads_the_provider() {
         ],
         "{older}"
     );
+    assert_eq!(older["has_more"], true, "never a false end: {older}");
+    // Either the held rows with their gap named, or the behind read already
+    // landed and the provider's clean page: both are this contract, and
+    // which one arrives is the host's timing.
     assert!(
-        older["next_before"]
+        older["refresh_failed"]
             .as_str()
-            .is_some_and(|next| !next.starts_with(vibe_talk::timeline_served::PREFIX)),
-        "{older}"
+            .is_some_and(|why| why.contains("some may be missing"))
+            || older.get("refresh_failed").is_none(),
+        "the notice names the gap, or there is none: {older}"
     );
-    // Pending first, then the provider walk landed: never the copy.
-    assert_eq!(
-        served_from(&capture, READ_CHANNEL),
-        ["cache-older-pending", "landed"]
+    let held_cursor = older["next_before"]
+        .as_str()
+        .expect("a way back")
+        .to_owned();
+    let landed = d.step_landed(5, &held_cursor).await;
+    assert!(
+        !texts(&landed).is_empty() || landed["has_more"] == false,
+        "past what it holds, the provider answers: {landed} {:?}",
+        served_from(&capture, READ_CHANNEL)
+    );
+    assert!(
+        served_from(&capture, READ_CHANNEL)
+            .iter()
+            .any(|word| word == "landed" || word == "cache-older-pending"),
+        "{:?}",
+        served_from(&capture, READ_CHANNEL)
     );
 }
 

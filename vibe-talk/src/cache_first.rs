@@ -269,11 +269,15 @@ impl RefreshSchedule {
         slot.last_failure = None;
         slot.failures = slot.failures.saturating_add(1);
         let shift = slot.failures.saturating_sub(1).min(16);
+        // `#3235`: the back-off doesn't scale with the reconciliation
+        // cadence. Hourly refresh with a back-off of twice that meant one
+        // failure silenced a view for two hours, and eight on a deployment
+        // cranked to four; a failed read retries on its own short schedule,
+        // and only a success earns the long quiet.
         let backoff = REFRESH_BACKOFF_BASE
             .saturating_mul(1u32 << shift)
-            .min(REFRESH_BACKOFF_MAX.max(self.every * 4))
-            .max(self.every * 2);
-        slot.next_at = slot.next_at.max(now + backoff);
+            .min(REFRESH_BACKOFF_MAX);
+        slot.next_at = now + backoff;
     }
 
     /// Note that the budget refused the refresh of `view` without sending it: it is due
@@ -1046,12 +1050,13 @@ mod tests {
         let schedule = RefreshSchedule::new();
         assert!(schedule.try_schedule(&view()));
         schedule.note_outcome(&view(), false);
-        schedule.age(REFRESH_EVERY);
         assert!(
             !schedule.try_schedule(&view()),
-            "still backed off one period after a failure"
+            "backed off straight after a failure"
         );
-        schedule.age(REFRESH_EVERY * 4);
+        // `#3235`: the back-off is its own short schedule, never twice the
+        // hourly reconciliation cadence.
+        schedule.age(REFRESH_BACKOFF_BASE);
         assert!(schedule.try_schedule(&view()), "the back-off ends");
         schedule.note_outcome(&view(), true);
         schedule.age(REFRESH_EVERY);

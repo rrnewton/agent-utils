@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.2 — 2026-12-17
+
+A failed background refresh retries on its own short schedule again. The back-off scaled with the new hourly cadence, so one failure silenced a view for two hours here and eight on a deployment cranked to four; only a success earns the long quiet (#3235).
+
 ## 0.11.1 — 2026-12-17
 
 A colon clause is no longer a title, so "That's the gap, honestly: neither place teaches it reliably." stays one sentence in the body instead of spilling the header; short labels and timed titles still promote. The promotion estimate counts the thread slug and labels that share the line, and a promoted heading never wraps inside itself (#3237).
