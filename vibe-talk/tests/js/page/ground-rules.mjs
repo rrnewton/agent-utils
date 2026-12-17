@@ -230,8 +230,11 @@ test("`#624 voice-page-modularity`: each column keeps its own records of its old
     { freshness: "fresh", freshAt: 0, refreshing: false, staleReason: null, generation: 0 });
   // And entering a view.
   assert.equal(same("inColumn(columns.side, () => entryState()) === columns.side.entry && entryState() === columns.main.entry"), true);
+  // Its held-read set is a set, which JSON can't carry, so its size stands
+  // for it as the Done set's does below.
   assert.deepStrictEqual(JSON.parse(JSON.stringify(page.preludeBinding("freshEntryState")())),
-    { threadOwed: null, threadAwaitsRead: false, heldRead: new Set(), readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false });
+    { threadOwed: null, threadAwaitsRead: false, heldRead: {}, readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false });
+  assert.equal(page.preludeBinding("freshEntryState")().heldRead.size, 0);
   // And its Pinned filter.
   same("inColumn(columns.side, () => { pinsView().only = true; })");
   assert.deepStrictEqual(JSON.parse(same("JSON.stringify([columns.side.pins.only, pinsView().only])")), [true, false]);
