@@ -1,14 +1,15 @@
 ---
 title: 'vibe-talk-autoplay-back-to-previous-message: after Autoplay advances, Back returns to the last chunk of the message just read'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-readback
 labels:
 - vibe-talk
 - ui
-created_at: 2026-11-30T19:27:25-05:00
-updated_at: 2026-12-02T15:14:00-05:00
+created_at: 2026-12-01T00:27:25+00:00
+updated_at: 2026-12-17T19:59:17.926547157+00:00
+closed_at: 2026-12-17T19:59:17.926547047+00:00
 ---
 
 # Description

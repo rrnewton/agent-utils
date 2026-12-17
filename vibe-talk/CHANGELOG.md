@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.5 — 2026-12-17
+
+Back and Forward walk one connected stream. Back lands on the previous post's last sentence even when it was archived and skipped, Forward returns where Back left, and the trail keeps what was read whether autoplay was on or not (#3239, closing #2623).
+
 ## 0.11.4 — 2026-12-17
 
 The reader has one intent, and it exists before the audio does. A reply pauses a read that's still loading, jumping or recovering, on the press itself, so arriving audio no longer talks over the reply window; stale timers can't unpause it either. The sentence light resyncs to the speech that has arrived in both directions instead of holding a pace estimate that ran it ahead (#3238).

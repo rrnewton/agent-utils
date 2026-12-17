@@ -60,6 +60,8 @@ export interface AutoplayResume {
   readonly part: number;
   readonly block: number | null;
   readonly chunk: number | null;
+  /** `#3239`: where its last sentence begins, so Back lands on that sentence. */
+  readonly heardMs?: number;
 }
 
 /** `#2623`. One finished read on the trail: the messages it read (`parts`, as the read named them) and where it ended. */
@@ -140,6 +142,9 @@ export interface Autoplay {
    * next one back, so the walk runs newest to oldest.
    */
   takePrevious(): AutoplayTrailEntry | null;
+  /** `#3239`: remember where Back left, so Forward returns there. */
+  rememberForward(parts: readonly string[], at: AutoplayResume): void;
+  takeForward(): AutoplayTrailEntry | null;
 }
 
 /**
@@ -171,6 +176,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
   // read (that is its point), and nothing but Back and the cap shortens it: a
   // read the reader starts goes on from where it is (`#886`), over the same trail.
   const trail: AutoplayTrailEntry[] = [];
+  const forward: AutoplayTrailEntry[] = [];
 
   /** Write `value` on `node` as `name`, where it isn't already there. */
   const state = (node: HTMLElement, name: string, value: string): void => {
@@ -341,16 +347,26 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
       halted = id;
     },
     rememberFinished(parts, at) {
-      if (mode() === "off" || parts.length === 0) return;
+      // `#3239`: the trail is what was read, autoplay or not.
+      if (parts.length === 0) return;
+      forward.length = 0;
       const whole = (value: number | null) => (value === null ? null : Math.max(0, Math.floor(value) || 0));
       trail.push({
         parts: [...parts],
-        at: { part: Math.max(0, Math.floor(at.part) || 0), block: whole(at.block), chunk: whole(at.chunk) },
+        at: { part: Math.max(0, Math.floor(at.part) || 0), block: whole(at.block), chunk: whole(at.chunk), heardMs: Math.max(0, at.heardMs || 0) },
       });
       if (trail.length > AUTOPLAY_HISTORY_LIMIT) trail.splice(0, trail.length - AUTOPLAY_HISTORY_LIMIT);
     },
     takePrevious() {
       return trail.pop() ?? null;
+    },
+    rememberForward(parts, at) {
+      if (parts.length === 0) return;
+      forward.push({ parts: [...parts], at });
+      if (forward.length > AUTOPLAY_HISTORY_LIMIT) forward.splice(0, forward.length - AUTOPLAY_HISTORY_LIMIT);
+    },
+    takeForward() {
+      return forward.pop() ?? null;
     },
   };
 }

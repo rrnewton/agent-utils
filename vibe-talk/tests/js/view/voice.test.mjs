@@ -378,28 +378,32 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail keeps finis
     setStatus: () => {},
   });
   const ended = (block) => ({ part: 0, block, chunk: null });
-  // Off, nothing is kept: only an autoplay advance leaves a trail.
-  autoplay.rememberFinished(["1"], ended(3));
-  assert.equal(autoplay.takePrevious(), null, "with autoplay off a finished read was kept");
+  // `#3239`: what was read is kept, autoplay or not, and Forward returns
+  // where Back left.
+  autoplay.rememberFinished(["0"], ended(3));
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["0"], at: { part: 0, block: 3, chunk: null, heardMs: 0 } });
+  autoplay.rememberForward(["now"], ended(1));
+  assert.deepStrictEqual(autoplay.takeForward(), { parts: ["now"], at: { part: 0, block: 1, chunk: null } });
+  assert.equal(autoplay.takeForward(), null);
   autoplay.setMode("reverse");
   // Newest last, taken newest first, each with the last chunk it ended on.
   const first = ["1"];
   autoplay.rememberFinished(first, ended(3));
   autoplay.rememberFinished(["2", "3"], { part: 1, block: 0, chunk: 4 });
   first.push("mutated");
-  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["2", "3"], at: { part: 1, block: 0, chunk: 4 } });
-  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["1"], at: { part: 0, block: 3, chunk: null } }, "the kept read changed with its caller's array");
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["2", "3"], at: { part: 1, block: 0, chunk: 4, heardMs: 0 } });
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["1"], at: { part: 0, block: 3, chunk: null, heardMs: 0 } }, "the kept read changed with its caller's array");
   assert.equal(autoplay.takePrevious(), null, "an empty trail gave Back somewhere to go");
   // A place is whole chunks, never before the first; an empty read is no step.
   autoplay.rememberFinished([], ended(5));
   autoplay.rememberFinished(["4"], { part: -2, block: -1, chunk: null });
   autoplay.rememberFinished(["5"], { part: 0, block: 2.9, chunk: null });
-  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["5"], at: { part: 0, block: 2, chunk: null } });
-  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["4"], at: { part: 0, block: 0, chunk: null } });
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["5"], at: { part: 0, block: 2, chunk: null, heardMs: 0 } });
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["4"], at: { part: 0, block: 0, chunk: null, heardMs: 0 } });
   // Nothing but Back and the cap shortens the trail: a halt leaves it standing.
   autoplay.rememberFinished(["6"], ended(1));
   autoplay.halt("6");
-  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["6"], at: { part: 0, block: 1, chunk: null } }, "a halt cleared the trail");
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["6"], at: { part: 0, block: 1, chunk: null, heardMs: 0 } }, "a halt cleared the trail");
   // Past the cap the oldest falls off; the walk back is the newest `AUTOPLAY_HISTORY_LIMIT`.
   for (let at = 0; at < AUTOPLAY_HISTORY_LIMIT + 3; at += 1) autoplay.rememberFinished([`m${at}`], ended(at));
   const walked = [];

@@ -1071,6 +1071,8 @@ function readAloudOwner() {
     // `#2623 vibe-talk-autoplay-back-to-previous-message`. The trail Back walks, and its landing.
     rememberFinishedRead: (parts, at) => autoplay.rememberFinished(parts, at),
     takePreviousRead: () => autoplay.takePrevious(),
+    rememberForwardRead: (parts, at) => autoplay.rememberForward(parts, at),
+    takeForwardRead: () => autoplay.takeForward(),
     landOnPreviousRead: (parts) => landOnPreviousRead(parts),
     holdFinishedRead: (parts) => holdFinishedRead(parts),
     get currentView() { return screens.view(); },

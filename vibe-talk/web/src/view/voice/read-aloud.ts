@@ -221,9 +221,11 @@ export interface ReadAloudDependencies<Column = unknown> {
    * `#2623 vibe-talk-autoplay-back-to-previous-message`. A read of `parts` heard to its end, ending at
    * `at` (its final segment's part and block, or its device chunk): kept on the trail Back walks.
    */
-  rememberFinishedRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null }): void;
+  rememberFinishedRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null; heardMs?: number }): void;
   /** `#2623`. Take the newest finished read off the trail for Back, or null where there is none. */
-  takePreviousRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null } } | null;
+  takePreviousRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
+  rememberForwardRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null; heardMs?: number }): void;
+  takeForwardRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
   /**
    * `#2623`. Make the message `parts` stands for reachable and landed on (its folded run opened, the
    * row placed and held through the one target landing): true where a row was landed on. Reading it
@@ -3795,10 +3797,24 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   function rememberFinished(parts: string[], segments: readonly SpeechSegment[] | undefined, chunk: number | undefined) {
     if (!deps.rememberFinishedRead) return;
     const last = segments && segments.length > 0 ? segments[segments.length - 1]! : null;
+    // `#3239`: its last sentence, from the lit rows where they stand.
+    let heardMs = 0;
+    const playing = nowPlaying;
+    if (playing !== null && last && last.block !== null && playing.blocks) {
+      const listed = playing.blocks[last.part]?.[last.block];
+      const chars = Number(listed && listed.chars) || 0;
+      const lit = litRowsFor(playing.id, last);
+      const sentences = lit.length > 0 ? lit[0]!.sentences : [];
+      const total = sentences.reduce((sum, one) => sum + one.length, 0);
+      if (chars > 0 && total > 0 && sentences.length > 1) {
+        const before = sentences.slice(0, -1).reduce((sum, one) => sum + one.length, 0);
+        heardMs = Math.round((before / total) * chars * speakingPerChar() * 1000);
+      }
+    }
     deps.rememberFinishedRead(parts, {
       part: last ? last.part : 0,
       block: last ? last.block : null,
-      chunk: typeof chunk === "number" ? chunk : null,
+      chunk: typeof chunk === "number" ? chunk : null, heardMs,
     });
   }
 
@@ -3926,6 +3942,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         setReadState("ready");
         return true;
       }
+      // `#3239`: Forward first returns where Back left, before finishing.
+      const redo = deps.takeForwardRead ? deps.takeForwardRead() : null;
+      if (redo !== null && redo.parts.length > 0) {
+        if (deps.landOnPreviousRead) deps.landOnPreviousRead(redo.parts);
+        const holdRedo = readingPaused();
+        deps.guardQuietly(() => readAloud([...redo.parts], {
+          part: redo.at.part, block: redo.at.block,
+          ...(redo.at.chunk !== null ? { chunk: redo.at.chunk } : {}), hold: holdRedo,
+        }))();
+        return true;
+      }
       // Next on the last block finishes the message, exactly as hearing it out
       // does (owner reply 205): stop, and archive it as read. Autoplay's next
       // read is consulted the same way, so with Autoplay on the read goes on.
@@ -3957,11 +3984,22 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   function goBackToPrevious(): boolean {
     if (!deps.takePreviousRead || !deps.landOnPreviousRead) return false;
     const entry = deps.takePreviousRead();
-    if (entry === null || entry.parts.length === 0 || !deps.landOnPreviousRead(entry.parts)) return false;
+    if (entry === null || entry.parts.length === 0) return false;
+    // `#3239`: where Back leaves is where Forward returns, and a row the
+    // page no longer draws still reads - landing is best effort.
+    const leaving = effectivePlaying();
+    if (leaving !== null && deps.rememberForwardRead) {
+      const segment = leaving.segments ? leaving.segments[leaving.segment || 0] : null;
+      deps.rememberForwardRead(leaving.parts, {
+        part: segment ? segment.part : 0, block: segment ? segment.block : null,
+        chunk: typeof leaving.chunk === "number" ? leaving.chunk : null,
+      });
+    }
+    deps.landOnPreviousRead(entry.parts);
     const hold = readingPaused();
     deps.guardQuietly(() => readAloud([...entry.parts], {
       part: entry.at.part, block: entry.at.block,
-      ...(entry.at.chunk !== null ? { chunk: entry.at.chunk } : {}), hold,
+      ...(entry.at.chunk !== null ? { chunk: entry.at.chunk } : {}), hold, heardMs: entry.at.heardMs || 0,
     }))();
     return true;
   }
