@@ -75,10 +75,14 @@ row shapes carry what.
 Three rules keep the spool honest:
 
 - **Bounded, with the drops counted.** The spool keeps a stated number of
-  entries and a stated byte total. The sampler deletes an entry only after
-  it has translated, refused, or expired it, and each of those leaves a
-  counter by stratum. An unbounded spool is a disk leak, and a spool that
-  quietly drops busy days is a sampling bias.
+  entries and a stated byte total, and gate writers evict the oldest at the
+  cap under the same lock they wrote with, because a spool only the sampler
+  may delete from isn't bounded on a host where the sampler is down. Each
+  eviction and each spool failure leaves a counter by stratum, kind and
+  verdict together, in a counters file the lock also covers. The sampler
+  deletes an entry only after it has translated, refused, or expired it. A
+  counter write is itself best effort, since the disk that refused an entry
+  may refuse the counter too, and the printed line is what remains then.
 - **Argv stays home.** The entry holds paths and a priority reason, so it
   isn't something to upload as provenance. Only the typed request travels,
   and the receipt records the spool entry's hash rather than its contents.
@@ -97,6 +101,14 @@ spools the effective argv, which is the argv that actually ran. A command
 that already names an evidence directory keeps it, and the spool records
 that path; the translator refuses the entry if the directory isn't readable
 or doesn't match the row.
+
+Gate.py creates that directory itself before appending the flag, so a full
+or unwritable disk costs the plan rather than the gate, and the entry names
+why evidence wasn't appended. A failure while writing evidence mid-run still
+reaches the lane as validate's own exit, and the sampler counts it as
+infrastructure rather than a verdict. Seeded and credited comparisons have
+to use this same effective invocation, evidence directory included, or the
+shadow would be measuring a command nobody ran locally.
 
 A preflight refusal has no plan, because validate never ran, and a dagrun
 rerun has step tags instead. Both are ordinary shapes rather than missing
@@ -121,6 +133,16 @@ argv, so any value the translator doesn't model exactly drops the request.
 An engine override is the realistic case, and it becomes an enumerated field
 if lanes turn out to use one, rather than a string the wrapper splits.
 
+Modelled values carry grammars and bounds, since a switch is 0 or 1 and a
+count is a bounded number; anything else is named invalid without its value,
+so free text can't ride into a typed field through the environment. The
+priority reason doesn't travel as free text either. The typed request
+carries its class and a hash, while the words stay in the local ledger where
+the owner already reads them. Changed paths in the plan are repository
+metadata, so the request treats them as such: they're bounded with the plan,
+they never leave for a venue that doesn't already hold the bundle, and a
+plan over the cap drops rather than truncating them.
+
 Admission machinery stays out entirely. Blackout, deferral, holds, slots,
 and slice names describe the lane host's queue, and a worker has its own.
 What travels is what the job ran under — class, priority and its reason,
@@ -130,14 +152,21 @@ memory need, CPU quota, wait timeout — because those shape the experiment.
 
 The translator accepts two command shapes and refuses the rest:
 
-1. `python3 scripts/validate.py` with enumerated options. `--base` must be
-   present and must resolve to the row's `base_ref_sha`; the typed request
-   carries the SHA, so a free-form ref isn't representable. `--all`,
-   `--list`, `--self-test`, `--allow-slot-root`, and `--groups` refuse, the
-   first four because they aren't landing-shaped evidence and `--groups`
-   because sharded runs belong to seeded entries that name their steps.
-2. An exclusive or shared rerun naming selected step tags, capped at
-   gate.py's own rerun limit, with tags matching the step-tag grammar.
+1. This checkout's validate.py, recognised by resolved script identity
+   rather than spelling: any python interpreter name, a direct path, and
+   relative or absolute spellings all qualify when they resolve to the same
+   file, while a fake `validate.py` elsewhere doesn't. `--base` may be
+   absent, because validate defaults it to origin/main and requiring the
+   literal flag would exclude the common landing shape and bias the spool.
+   Gate.py therefore resolves the effective base, default included, before
+   the spawn, and the typed request carries that SHA. `--all`, `--list`,
+   `--self-test`, `--allow-slot-root`, and `--groups` refuse by name.
+2. A rerun in gate.py's exact dagrun grammar: the checkout's dagrun, `run`,
+   `--dag` naming this checkout's validation graph, optional
+   `--keep-going`, and one or more `--selected` lists (comma-joined or
+   `--selected=`), totalling at most gate.py's rerun limit of four tags
+   matching the step-tag grammar. Any other flag, a different graph, or a
+   profile switch refuses by name.
 
 Everything else — a hand-built dagrun line, a shell wrapper, an unmodelled
 flag, a second command after `&&` — becomes a counted
@@ -250,6 +279,51 @@ delegated root and its controllers, filesystem kind, and per-step caps.
 Per-step caps matter more than they look, because a lane host's learned
 history can raise a cap a worker's reset history leaves at its baseline, and
 a receipt that didn't name it would leave a reader guessing about an OOM.
+
+## Transfer is a counting gate, and declared outputs aren't it
+
+One pool fact belongs in this design because the sampler's records depend on
+it, and because a plausible-looking fix would satisfy a checklist without
+satisfying the contract. A live proof showed a wrapper writing
+`farmd-result.json` correctly for each launcher-quota refusal while the
+reason still didn't arrive in farmd's record: the job ended as a missing
+wrapper result with exit 75, naming none of the three refusals behind it.
+The mechanism isn't settled. The spool may have been overwritten by the next
+start, an eviction transfer may have dropped it, or farmd's poll may have
+missed the window before the next start ran, and those candidates differ in
+what fixes them.
+
+Declared outputs on an exit-75 start therefore never land as the counting
+gate. Neither does a transfer spelling, `ON_EXIT_OR_EVICT` included, and
+neither does the launcher log, which sits on the execute node, truncates what
+it holds, and still misses the eviction and timeout reasons. Scraping stdout
+doesn't count as the result arriving either.
+
+The gate is a contract about ordering, which outlives whichever mechanism
+turns out to be true:
+
+- A written `could_not_run` or aborted result — stable reason class, human
+  reason, worker, start identity, whether and when the payload started, and
+  the elapsed time the class needs — reaches the coordinator and lands in
+  farmd's record before anything decides whether, where, or when the job
+  runs again.
+- No retry or classification decision comes from an exit code alone. Either
+  the pool slice identifies the mechanism with live evidence, or it removes
+  the class through coordinator-owned retry with exit-code retry off.
+- The drill runs live on a disposable pool, adversarially: the refusal
+  condition stays true so every start refuses as soon as it claims, at least
+  one sequence is wrapper-written rather than quota-driven, and ingestion is
+  delayed on purpose for longer than the poll and negotiation cycle. Passing
+  means no replacement start exists during the delay, at the schedd or in
+  farmd's record.
+
+Three mechanisms read those records, which is why the fix belongs to the pool
+slice rather than the sampler. An admission giveback is a `could_not_run`, so
+without the reason the sampler can't tell a ticket wait from a dead wrapper.
+The drop table's strata can't be scored from records that collapse into one
+reason. The retry budget isn't safe either, since waiting conditions can
+exhaust `max_attempts` in under a minute. Burn-in can learn things before any
+of this lands; counting can't start until it does.
 
 ## Build order
 

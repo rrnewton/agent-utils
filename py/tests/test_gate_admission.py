@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 
@@ -72,15 +73,36 @@ def _hermetic_gate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("GATE_CPU_CONTAINMENT", "off")
 
 
+@cache
+def _modelled_env_keys() -> tuple[str, ...]:
+    """The variables gate.py records by value in a spool entry.
+
+    Reading gate.py's own list keeps a key it gains later out of every
+    test environment here, instead of leaving a copy in this file to
+    quietly fall behind."""
+    raw = _gate_module()._SPOOL_MODELLED_ENV
+    assert isinstance(raw, tuple)
+    keys: list[str] = []
+    for key in raw:
+        assert isinstance(key, str)
+        keys.append(key)
+    return tuple(keys)
+
+
 def _env(tmp_path: Path) -> dict[str, str]:
-    base = {key: value for key, value in os.environ.items()
-            if key not in ("GATE_PHASE_PRIORITY", "GATE_PRIORITY", "GATE_PRIORITY_REASON",
-                           "GATE_INTERLEAVE_AFTER", "GATE_INTERLEAVE_CONFIG",
-                           "GATE_DEFER_UNIT_PATTERN", "GATE_DEFER_MODE",
-                           "GATE_DEFER_OBSERVE_LOG", "GATE_DEFER_HOLDS_DIR",
-                           "GATE_DEFER_QUIET_COMMAND", "GATE_DEFER_NOW",
-                           "GATE_DEFER_SHARED_HOLDS_DIR", "GATE_MEASUREMENT_OWNER",
-                           "GATE_DEFER_HOLD_REPORT_STATE")}
+    # Modelled variables go too: the spool records them by value, and
+    # several of them change how the gate itself runs, so a lane's own
+    # setting would land in entries these tests read back. A test that
+    # exercises one sets it after this call. Variables the spool knows
+    # only by presence stay.
+    excluded = ("GATE_PHASE_PRIORITY", "GATE_PRIORITY", "GATE_PRIORITY_REASON",
+                "GATE_INTERLEAVE_AFTER", "GATE_INTERLEAVE_CONFIG",
+                "GATE_DEFER_UNIT_PATTERN", "GATE_DEFER_MODE",
+                "GATE_DEFER_OBSERVE_LOG", "GATE_DEFER_HOLDS_DIR",
+                "GATE_DEFER_QUIET_COMMAND", "GATE_DEFER_NOW",
+                "GATE_DEFER_SHARED_HOLDS_DIR", "GATE_MEASUREMENT_OWNER",
+                "GATE_DEFER_HOLD_REPORT_STATE", *_modelled_env_keys())
+    base = {key: value for key, value in os.environ.items() if key not in excluded}
     return {**base, "GATE_ADMISSION_DIR": str(tmp_path / "admission"),
             "GATE_LEDGER": str(tmp_path / "ledger.jsonl"), "GATE_PRUNE_TARGETS": "off",
             "GATE_SLOTS_CONFIG": str(tmp_path / "gate-slots.toml"),
@@ -1480,7 +1502,8 @@ def test_the_preflight_runs_named_validation_steps() -> None:
     """The default preflight runs real steps of the validation graph, so it can
     never drift from what the gate itself checks."""
     gate = _gate_module()
-    env = {key: value for key, value in os.environ.items() if key != "GATE_PREFLIGHT_COMMAND"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GATE_PREFLIGHT_COMMAND", *_modelled_env_keys())}
     with pytest.MonkeyPatch.context() as patch:
         patch.delenv("GATE_PREFLIGHT_COMMAND", raising=False)
         command = gate.preflight_command()
@@ -1707,8 +1730,10 @@ def _gate_in_process(
     gate = _gate_module()
     for name, value in _env(tmp_path).items():
         monkeypatch.setenv(name, value)
+    # `_env` only names what to set, so the modelled variables it
+    # leaves out need deleting here or the lane's own values stand.
     for name in ("GATE_ADMISSION_RUN_ID", "GATE_PRIORITY", "GATE_PRIORITY_REASON",
-                 "GATE_PHASE_PRIORITY", "GATE_HOLD_NOW"):
+                 "GATE_PHASE_PRIORITY", "GATE_HOLD_NOW", *_modelled_env_keys()):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GATE_PREFLIGHT_COMMAND", preflight)
     monkeypatch.setattr(gate, "_repo_root", lambda: root)
@@ -1792,6 +1817,87 @@ def test_an_abort_before_the_spawn_is_not_a_payload_abort(
     [row] = _ledger_rows(tmp_path)
     assert row["verdict"] == "aborted" and "not started" in str(row["aborted"])
     assert row["payload_started"] is False
+
+
+def test_the_spool_keeps_what_the_ledger_cannot_rebuild(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3147: one entry per run beside the ledger, with the effective argv,
+    modelled environment by value, the rest by presence, and the row
+    inline. Nothing reads it yet, and it can't change a verdict."""
+    # Every modelled variable arrives set to something unusable, so
+    # one `_env` let through couldn't hide: the entry below may name
+    # only the variable this test sets for itself.
+    for key in _modelled_env_keys():
+        monkeypatch.setenv(key, "bogus")
+    env = _env(tmp_path)
+    assert not set(_modelled_env_keys()) & env.keys()
+    env.update({"VALIDATE_MAX_STEPS": "7", "VALIDATE_DAGRUN_FLAGS": "--odd",
+                "GATE_BLACKOUT_NOW": "2026-12-16T00:00:00Z"})
+    config = tmp_path / "config" / "agent-utils"
+    config.mkdir(parents=True)
+    (config / "validate.env").write_text(
+        "npm_config_registry=https://example.invalid/\n", encoding="utf-8")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
+    command = [PY, "-c", "pass", "--base", "HEAD"]
+    assert subprocess.run([PY, str(GATE), "--", *command], env=env,
+                          capture_output=True, text=True, timeout=60).returncode == 0
+    spool = tmp_path / "gate-spool"
+    [entry_path] = [p for p in spool.glob("*.json") if p.name != "counters.json"]
+    entry = json.loads(entry_path.read_text())
+    [row] = _ledger_rows(tmp_path)
+    assert entry["schema"] == "agent-utils-gate-spool/v1"
+    assert entry["argv"] == command and entry["ledger_row"] == row
+    assert entry["run_id"] == row["run_id"] and entry["identity"]["head_sha"]
+    assert entry["environment"]["modelled"] == {"VALIDATE_MAX_STEPS": "7"}
+    assert entry["environment"]["invalid"] == []
+    assert "VALIDATE_DAGRUN_FLAGS" in entry["environment"]["present"]
+    assert "--odd" not in entry_path.read_text()
+    assert entry["environment"]["validate_env"]["keys"] == ["npm_config_registry"]
+    assert "example.invalid" not in entry_path.read_text()
+    assert "GATE_BLACKOUT_NOW" not in entry_path.read_text()
+    assert entry_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_only_this_checkouts_validate_gains_an_evidence_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3147: a fake validate.py never gains a flag it doesn't know, a
+    named directory stays, and the spool bounds count their drops."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "logs"))
+    fake = tmp_path / "validate.py"
+    fake.write_text("", encoding="utf-8")
+    assert gate._evidence_dir_for([PY, str(fake)], "r1") == ([PY, str(fake)], None, {})
+    real = [PY, str(gate._repo_root() / "scripts" / "validate.py"), "--keep-going"]
+    effective, directory, facts = gate._evidence_dir_for(real, "r1")
+    assert facts["effective_base"] == "origin/main" and facts["effective_base_ref_sha"]
+    assert directory == tmp_path / "gate-evidence" / "r1"
+    assert effective[-2:] == ["--evidence-dir", str(directory)]
+    named = [*real, "--evidence-dir", str(tmp_path / "mine")]
+    assert gate._evidence_dir_for(named, "r1")[:2] == (named, tmp_path / "mine")
+    assert gate._evidence_dir_for([*real, "--list"], "r1")[1] is None
+
+    monkeypatch.setattr(gate, "SPOOL_KEEP", 2)
+    root = tmp_path / "spool"
+    root.mkdir()
+    for name in ("1.json", "2.json", "3.json"):
+        (root / name).write_text("{}", encoding="utf-8")
+    gate._prune_spool(root)
+    assert sorted(p.name for p in root.glob("*.json")) == [
+        "2.json", "3.json", "counters.json"]
+    counters = json.loads((root / "counters.json").read_text())
+    assert counters["dropped_bounds"] == 1 and counters["dropped_bounds_by_stratum"]
+
+    # The plan rides inline, so pruning the records can't lose the selection.
+    import argparse
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text('{"schema": "plan"}', encoding="utf-8")
+    monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool2"))
+    gate._spool_run(argparse.Namespace(ledger=None, cls="shared"), real,
+                    {"run_id": "r2", "kind": "gate"}, evidence)
+    entry = json.loads((tmp_path / "spool2" / "r2.json").read_text())
+    assert entry["plan"] == {"schema": "plan"}
 
 
 def _hold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:

@@ -57,6 +57,16 @@ controls). Refusals and a command it couldn't spawn are false; an abort
 after the spawn is true. Rows written before #3142 haven't got the field,
 and its absence isn't false.
 
+Request spool (#3147 gate-request-spool): beside the ledger, gate.py
+writes one bounded entry per run holding the effective argv, the modelled
+environment by value and the rest by presence, the structured plan when
+validate produced one, and the ledger row inline. The ledger has no argv,
+so without the spool nobody can rebuild an invocation after the fact.
+Nothing reads the spool yet, argv never leaves this host, and a spool
+failure never changes a verdict. A recognised validate.py command that
+doesn't name --evidence-dir gets one beside its step logs, which is what
+gives the entry a plan to carry.
+
 Step logs (#2078 gate-step-logs-kept): every admitted gate gets a log
 directory outside the worktree (~/.local/state/agent-utils/gate-logs/
 <run-id>, override $GATE_LOG_ROOT), passed to its command as
@@ -1779,6 +1789,17 @@ def prune_gate_logs(keep: int | None = None) -> int:
                   f"({exc})", flush=True)
             continue
         removed += 1
+    # #3147: validate evidence beside the logs, on the same bound. The
+    # spool entry keeps the plan inline, so pruning records here doesn't
+    # lose what the run selected.
+    try:
+        evidence = sorted(
+            (d for d in (root.parent / "gate-evidence").iterdir() if d.is_dir()),
+            key=lambda d: d.stat().st_mtime, reverse=True)
+    except OSError:
+        evidence = []
+    for stale in evidence[max(keep, 0):]:
+        shutil.rmtree(stale, ignore_errors=True)
     return removed
 
 
@@ -5079,6 +5100,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         time.sleep(1.0)
     waited = time.time() - queued_at
     quota_cpus = host_cpu_quota_cpus()
+    command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id)
     run_command, contained = _contained_command(command, run_id, quota_cpus, args.slice)
     print(f"gate: admitted after {waited:.0f}s (class={args.cls})", flush=True)
     if contained:
@@ -5232,7 +5254,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        # #3142: the process gate.py holds is the proof it
                        # has. An abort before the spawn leaves proc None,
                        # and so does a spawn that raised.
-                       payload_started=proc is not None)
+                       payload_started=proc is not None, evidence_dir=evidence_dir, spool_facts=spool_facts)
         # #2114: say at once when nothing red is news, so the
         # coordinator can waive without a solo rerun; name expired
         # entries that matched, so they get renewed or removed. #2536: a
@@ -5401,6 +5423,224 @@ def _load_summary(log_dir: Path | None) -> dict[str, object]:
     }
 
 
+SPOOL_SCHEMA = "agent-utils-gate-spool/v1"
+SPOOL_KEEP = 500
+SPOOL_MAX_BYTES = 64 * 1024 * 1024
+# Environment buckets from the #3146 design. Modelled variables travel by
+# value in the entry, relevant ones by presence, and admission machinery
+# doesn't appear at all.
+_SPOOL_MODELLED_ENV = (
+    "AGENT_UTILS_INCLUDE_DISABLED", "AGENT_UTILS_CROSS_IN_MAIN_PHASE",
+    "AGENT_UTILS_CROSS_DIFFERENTIALS", "GATE_CPU_QUOTA_CPUS",
+    "VALIDATE_MAX_STEPS", "VALIDATE_MAX_CPUS",
+    "GATE_MEMORY_CLASS", "GATE_MEMORY_NEED_GIB",
+)
+_SPOOL_PRESENT_ENV = (
+    "VALIDATE_DAGRUN_FLAGS", "GATE_PREFLIGHT_COMMAND", "GATE_KNOWN_RED",
+    "GATE_KNOWN_RED_TODAY", "GATE_CPU_CONTAINMENT", "AGENT_UTILS_NPM",
+    "AGENT_UTILS_NODE_DIST_URL", "npm_config_registry",
+)
+_VALIDATE_ENV_KEYS = ("AGENT_UTILS_NPM", "AGENT_UTILS_NODE_DIST_URL", "npm_config_registry")
+
+
+def _validate_env_facts() -> dict[str, object]:
+    """Validate.env keys beside a hash of their values, never the values."""
+    config = os.environ.get("XDG_CONFIG_HOME") or str(
+        Path(os.environ.get("HOME") or "~").expanduser() / ".config")
+    try:
+        text = (Path(config) / "agent-utils" / "validate.env").read_text(encoding="utf-8")
+    except OSError:
+        return {"keys": [], "values_sha256": None}
+    values: dict[str, str] = {}
+    for raw in text.splitlines():
+        key, sep, value = raw.strip().partition("=")
+        if sep and key.strip() in _VALIDATE_ENV_KEYS:
+            values[key.strip()] = value.strip()
+    if not values:
+        return {"keys": [], "values_sha256": None}
+    canonical = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+    return {"keys": sorted(values), "values_sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def _modelled_environment() -> dict[str, object]:
+    """Modelled values only when they match their grammar and bounds.
+
+    A switch is 0 or 1 and a count is a bounded number. Anything else is
+    named as invalid without its value, so a lane can't smuggle free text
+    into a typed field through an environment variable."""
+    modelled: dict[str, str] = {}
+    invalid: list[str] = []
+    for key in _SPOOL_MODELLED_ENV:
+        raw = os.environ.get(key)
+        if raw is None:
+            continue
+        if key.startswith("AGENT_UTILS_") or key == "GATE_MEMORY_CLASS":
+            ok = raw in ("0", "1", "heavy", "light")
+        else:
+            try:
+                ok = 0 < float(raw) <= 100000
+            except ValueError:
+                ok = False
+        (modelled.__setitem__(key, raw) if ok and len(raw) <= 32 else invalid.append(key))
+    return {"modelled": modelled, "invalid": invalid}
+
+
+def _spool_root(args: argparse.Namespace) -> Path:
+    raw = os.environ.get("GATE_SPOOL_ROOT")
+    if raw:
+        return Path(raw).expanduser()
+    return ledger_path(getattr(args, "ledger", None)).parent / "gate-spool"
+
+
+def _evidence_dir_for(
+        command: list[str], run_id: str,
+) -> tuple[list[str], Path | None, dict[str, object]]:
+    """Give a recognised validate.py command an evidence directory (#3147).
+
+    Only this checkout's own validate.py qualifies, so a test's fake script
+    of the same name never gains a flag it doesn't know. A command that
+    already names one keeps it, and --list or --self-test run nothing worth
+    spooling a plan for. The facts beside it name the effective base --
+    validate's own origin/main default included, resolved before the spawn
+    so the common landing shape isn't excluded for omitting --base -- and
+    why evidence wasn't appended when it couldn't be. Gate.py creates the
+    directory itself first, so a full or unwritable disk costs the plan
+    rather than the gate."""
+    script = (_repo_root() / "scripts" / "validate.py").resolve()
+    candidates = command[1:2] if command and Path(command[0]).name.startswith("python") else command[:1]
+    if not candidates or "--list" in command or "--self-test" in command:
+        return command, None, {}
+    try:
+        named = (Path.cwd() / candidates[0]).resolve()
+    except OSError:
+        return command, None, {}
+    if named != script:
+        return command, None, {}
+    base_ref = _command_base(command) or "origin/main"
+    facts: dict[str, object] = {
+        "recognised_validate": True,
+        "effective_base": base_ref,
+        "effective_base_ref_sha": _git_rev_parse(base_ref, Path.cwd()),
+        "evidence_unavailable": None,
+    }
+    if "--evidence-dir" in command[:-1]:
+        return command, Path(command[command.index("--evidence-dir") + 1]).expanduser(), facts
+    directory = gate_log_root().parent / "gate-evidence" / run_id
+    try:
+        inside = directory.resolve().is_relative_to(_repo_root().resolve())
+        if inside:
+            facts["evidence_unavailable"] = "inside-checkout"
+            return command, None, facts
+        directory.mkdir(parents=True, mode=0o700)
+    except OSError as error:
+        facts["evidence_unavailable"] = f"cannot-create: {error.__class__.__name__}"
+        return command, None, facts
+    return [*command, "--evidence-dir", str(directory)], directory, facts
+
+
+def _spool_run(
+    args: argparse.Namespace, command: list[str], row: dict[str, object],
+    evidence_dir: Path | None, facts: dict[str, object] | None = None,
+) -> None:
+    """One bounded spool entry beside the ledger (#3147). Best effort.
+
+    Nothing reads this yet. A week of entries is what tells the translator
+    what lanes actually run, which is the data its refusals and the plan
+    size cap both need, so the spool lands before any reader does."""
+    if os.environ.get("GATE_SPOOL") == "off":
+        return
+    root = _spool_root(args)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    run_id = row.get("run_id")
+    spool_id = run_id if isinstance(run_id, str) and run_id else (
+        f"{time.time_ns()}-{uuid.uuid4().hex[:8]}")
+    plan: object = None
+    if evidence_dir is not None:
+        try:
+            plan = json.loads((evidence_dir / "plan.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            plan = None
+    entry = {
+        "schema": SPOOL_SCHEMA,
+        "spool_id": spool_id,
+        "run_id": run_id,
+        "kind": row.get("kind"),
+        "argv": list(command),
+        "cwd": str(Path.cwd()),
+        "gate_options": {
+            "class": getattr(args, "cls", None),
+            "rerun": bool(getattr(args, "rerun", False)),
+            "priority": row.get("priority"),
+            "priority_reason": row.get("priority_reason"),
+            "wait_timeout": getattr(args, "wait_timeout", None),
+            "skip_preflight": bool(getattr(args, "skip_preflight", False)),
+            "no_local_preflight": getattr(args, "no_local_preflight", None),
+            "memory_class": row.get("memory_class"),
+            "memory_need_gib": row.get("memory_need_gib"),
+        },
+        "environment": {
+            **_modelled_environment(),
+            "present": [k for k in _SPOOL_PRESENT_ENV if k in os.environ],
+            "validate_env": _validate_env_facts(),
+        },
+        "identity": {field: row.get(field) for field in (
+            "head_sha", "tree_at_start", "tree_at_end", "head_sha_at_end",
+            "base", "base_ref_sha", "merge_base_sha")},
+        "evidence_dir": str(evidence_dir) if evidence_dir else None,
+        "log_path": row.get("log_path"),
+        "gate_date": _known_red_today().isoformat(),
+        "plan": plan,
+        "spool_facts": facts or {},
+        "ledger_row": row,
+    }
+    with (root / ".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        temporary = root / f".{spool_id}.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(entry, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, root / f"{spool_id}.json")
+        _prune_spool(root)
+
+
+def _prune_spool(root: Path) -> None:
+    """Bounded retention with the drops counted, never silent."""
+    entries = sorted(root.glob("*.json"), key=lambda p: p.name, reverse=True)
+    entries = [p for p in entries if p.name != "counters.json"]
+    keep: list[Path] = []
+    dropped: list[Path] = []
+    total = 0
+    for path in entries:
+        size = path.stat().st_size
+        if len(keep) < SPOOL_KEEP and total + size <= SPOOL_MAX_BYTES:
+            keep.append(path)
+            total += size
+        else:
+            dropped.append(path)
+    if not dropped:
+        return
+    counters_path = root / "counters.json"
+    try:
+        counters = json.loads(counters_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        counters = {}
+    # Gate writers evict at the cap, under the same lock they wrote with.
+    by_stratum = counters.get("dropped_bounds_by_stratum")
+    by_stratum = dict(by_stratum) if isinstance(by_stratum, dict) else {}
+    for path in dropped:
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            row = old.get("ledger_row") if isinstance(old, dict) else {}
+            stratum = f"{old.get('kind')}:{(row or {}).get('verdict')}"
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+            stratum = "unreadable"
+        by_stratum[stratum] = int(by_stratum.get(stratum, 0)) + 1
+    counters["dropped_bounds_by_stratum"] = by_stratum
+    counters["dropped_bounds"] = int(counters.get("dropped_bounds", 0)) + len(dropped)
+    counters_path.write_text(json.dumps(counters, sort_keys=True) + "\n", encoding="utf-8")
+    for path in dropped:
+        path.unlink(missing_ok=True)
+
+
 def _record_ledger(
     args: argparse.Namespace,
     command: list[str],
@@ -5441,6 +5681,8 @@ def _record_ledger(
     invalid_reason: str | None = None,
     evidence_path: str | None = None,
     payload_started: bool = False,
+    evidence_dir: Path | None = None,
+    spool_facts: dict[str, object] | None = None,
 ) -> None:
     """Append one durable ledger line for the finished run (#827). Best effort:
     a ledger failure must never change the gate's own result. `queued_utc` and
@@ -5555,6 +5797,29 @@ def _record_ledger(
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as fh:
             fh.write(json.dumps(line, sort_keys=True) + "\n")
+        try:
+            _spool_run(args, command, line, evidence_dir, spool_facts or {})
+        except Exception as error:
+            # A busy or full host mustn't vanish from the counters. The
+            # counter itself is best effort, since the disk that refused
+            # the entry may refuse it too.
+            print(f"gate: request spool failed: {error}", flush=True)
+            try:
+                root = _spool_root(args)
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with (root / ".lock").open("a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    path = root / "counters.json"
+                    try:
+                        counters = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        counters = {}
+                    key = f"spool_failures:{line.get('kind')}:{line.get('verdict')}"
+                    counters[key] = int(counters.get(key, 0)) + 1
+                    path.write_text(json.dumps(counters, sort_keys=True) + "\n",
+                                    encoding="utf-8")
+            except Exception:
+                pass
     except Exception:
         pass
 
