@@ -245,7 +245,7 @@
                banner stands red at the top with no way to dismiss it into
                silence. Degraded exists to get push repaired. -->
           <div id="push-delivery-banner" role="alert" hidden>
-            <span id="push-delivery-detail"></span>
+            <button id="push-delivery-detail" type="button"></button>
           </div>
           <div id="summarizer-health-banner" class="panel banner" role="alert" hidden>
             <span id="summarizer-health-detail"></span>
@@ -1849,6 +1849,12 @@
                 <span id="settings-push-state" class="settings-push-state"></span>
                 <span id="settings-push-detail"></span>
               </p>
+              <div id="settings-push-doctor" hidden>
+                <p id="settings-push-doctor-facts"></p>
+                <p>The server restarts a dead or silent tail by itself, from its saved cursor, with bounded backoff. Bridge sinks belong to other processes, so this page can report them but can't restart them.</p>
+                <button id="settings-push-recheck" type="button">Recheck</button>
+                <button id="settings-push-restart-tail" type="button">Restart the tail</button>
+              </div>
               <div class="settings-head-actions">
                 <button id="fold-settings-all" class="secondary" type="button">Expand all</button>
                 <button id="open-welcome" class="secondary" type="button">Welcome</button>

@@ -571,7 +571,7 @@ export interface ElementById {
   "prompts-tray": HTMLDivElement;
   "pull-refresh": HTMLDivElement;
   "push-delivery-banner": HTMLDivElement;
-  "push-delivery-detail": HTMLSpanElement;
+  "push-delivery-detail": HTMLButtonElement;
   "quick-reply": HTMLDivElement;
   "quick-reply-cancel": HTMLButtonElement;
   "quick-reply-discard": HTMLDivElement;
@@ -733,6 +733,10 @@ export interface ElementById {
   "settings-panes": HTMLDivElement;
   "settings-push-delivery": HTMLParagraphElement;
   "settings-push-detail": HTMLSpanElement;
+  "settings-push-doctor": HTMLDivElement;
+  "settings-push-doctor-facts": HTMLParagraphElement;
+  "settings-push-recheck": HTMLButtonElement;
+  "settings-push-restart-tail": HTMLButtonElement;
   "settings-push-state": HTMLSpanElement;
   "settings-screen": HTMLElement;
   "settings-screen-title": HTMLHeadingElement;

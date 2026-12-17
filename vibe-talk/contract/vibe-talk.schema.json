@@ -3814,6 +3814,43 @@
           "description": "Whether a tail command is configured at all.",
           "type": "boolean"
         },
+        "tail_conversations": {
+          "description": "Conversations it tails.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tail_cursor": {
+          "description": "Its saved stream position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tail_last_error": {
+          "description": "Why its last stream ended, in bounded words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tail_pid": {
+          "description": "`#3236`: the tail child's pid while one runs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tail_restarts": {
+          "description": "How many times supervision restarted it, across restarts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tail_running": {
           "description": "Whether the tail child is running now.",
           "type": "boolean"
@@ -3824,7 +3861,12 @@
         "tail_running",
         "last_stream_record_ms",
         "last_bridge_record_ms",
-        "poll_seconds"
+        "poll_seconds",
+        "tail_pid",
+        "tail_cursor",
+        "tail_restarts",
+        "tail_last_error",
+        "tail_conversations"
       ],
       "type": "object"
     },

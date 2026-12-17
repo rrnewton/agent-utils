@@ -83,6 +83,8 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 /// How long a child group gets to exit after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
+/// `#3236`: silence the watchdog allows a live child, heartbeats included.
+const SILENCE_LIMIT: Duration = Duration::from_secs(600);
 
 /// The stream position of the last record this server applied, kept in a private file.
 ///
@@ -553,6 +555,16 @@ async fn run_stream(
         *held = child.id();
     }
     state.live.set_tail_running(true);
+    {
+        let mut doctor = state
+            .live
+            .push_doctor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        doctor.pid = child.id();
+        doctor.cursor = cursor.value();
+        doctor.conversations = channels.len();
+    }
     if restart.load(Ordering::SeqCst) {
         clean_child(&mut child).await;
         return (StreamEnd::Restart, false);
@@ -575,7 +587,9 @@ async fn run_stream(
         if *shutdown.borrow() {
             break StreamEnd::Shutdown;
         }
-        if restart.load(Ordering::SeqCst) {
+        if restart.load(Ordering::SeqCst)
+            || state.live.tail_restart_wanted.swap(false, Ordering::SeqCst)
+        {
             break StreamEnd::Restart;
         }
         let line = tokio::select! {
@@ -586,6 +600,13 @@ async fn run_stream(
                 continue;
             }
             line = read_bounded_line(&mut reader) => line,
+            // `#3236`: a child that lives but says nothing for ten minutes is
+            // restarted from its saved cursor. Heartbeats count as speech,
+            // so a quiet channel never trips this.
+            () = tokio::time::sleep(SILENCE_LIMIT) => {
+                tracing::warn!("the event stream said nothing for ten minutes; restarting its child");
+                break StreamEnd::Failed;
+            }
         };
         let line = match line {
             Ok(Some(line)) => line,
@@ -705,7 +726,7 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
             if sleep_or_shutdown(&mut shutdown, refresh.min(pause)).await {
                 break;
             }
-            pause = (pause * 2).min(MAX_PAUSE);
+            pause = next_pause(pause);
             continue;
         }
         waiting_logged = false;
@@ -725,6 +746,26 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
         if applied {
             pause = FIRST_PAUSE;
         }
+        {
+            let mut doctor = state
+                .live
+                .push_doctor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            doctor.pid = None;
+            doctor.cursor = cursor.value();
+            if !matches!(ended, StreamEnd::Shutdown | StreamEnd::Restart) {
+                doctor.restarts += 1;
+                doctor.last_error = Some(match ended {
+                    StreamEnd::Overflow => {
+                        "the stream couldn't resume from its saved position".to_owned()
+                    }
+                    StreamEnd::Ended => "the stream ended unexpectedly".to_owned(),
+                    _ => "the stream failed or went silent".to_owned(),
+                });
+            }
+        }
+        state.live.save_evidence();
         match ended {
             StreamEnd::Shutdown => break 'supervise,
             StreamEnd::Restart => {
@@ -751,7 +792,7 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
         if sleep_or_shutdown(&mut shutdown, pause).await {
             break;
         }
-        pause = (pause * 2).min(MAX_PAUSE);
+        pause = next_pause(pause);
         // A watcher that fired while no stream ran restarts the next stream at once.
         if restart.load(Ordering::SeqCst) {
             pause = FIRST_PAUSE;
@@ -763,8 +804,45 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
     tracing::info!("the in-server tail stopped");
 }
 
+/// `#3236`: a dying or silent tail backs off, and never past its bound, so
+/// supervision can't become a restart loop however often the child fails.
+fn next_pause(pause: Duration) -> Duration {
+    (pause * 2).min(MAX_PAUSE)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dying_tail_backs_off_to_its_bound_and_stops_there() {
+        let mut pause = FIRST_PAUSE;
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            seen.push(pause);
+            pause = next_pause(pause);
+        }
+        assert!(seen.windows(2).all(|pair| pair[1] >= pair[0]), "{seen:?}");
+        assert_eq!(pause, MAX_PAUSE);
+        assert_eq!(next_pause(pause), MAX_PAUSE, "the backoff grew past its bound");
+        assert!(SILENCE_LIMIT > MAX_PAUSE, "silence must outlast a restart pause");
+    }
+
+    #[test]
+    fn delivery_evidence_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("vt-push-evidence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("push-evidence.json");
+        let hub = crate::live::LiveHub::default();
+        hub.attach_evidence(path.clone());
+        hub.note_bridge_record(1_700_000_000_000);
+        hub.note_stream_record(1_700_000_001_000);
+        hub.save_evidence();
+        let restarted = crate::live::LiveHub::default();
+        restarted.attach_evidence(path);
+        assert_eq!(restarted.last_bridge_record_ms(), Some(1_700_000_000_000));
+        assert_eq!(restarted.last_stream_record_ms(), Some(1_700_000_001_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

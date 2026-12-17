@@ -171,6 +171,7 @@ fn inventory() -> Vec<Route> {
             OwnJson(r#"{"type":"HEARTBEAT"}"#),
         ),
         route("GET", "/api/v1/live/tail", Ingest, Nothing),
+        route("POST", "/api/v1/live/tail/restart", Write, Nothing),
         route("GET", "/api/v1/diagnostics", Read, Nothing),
         route("GET", "/api/v1/signed-url", Write, Nothing),
         // `#552 wit-tts-provider`: public catalogue names for the Settings picker.

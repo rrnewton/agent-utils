@@ -3036,6 +3036,26 @@ export interface PushDelivery {
    */
   tail_configured: boolean;
   /**
+   * Conversations it tails.
+   */
+  tail_conversations: number;
+  /**
+   * Its saved stream position.
+   */
+  tail_cursor: number | null;
+  /**
+   * Why its last stream ended, in bounded words.
+   */
+  tail_last_error: string | null;
+  /**
+   * `#3236`: the tail child's pid while one runs.
+   */
+  tail_pid: number | null;
+  /**
+   * How many times supervision restarted it, across restarts.
+   */
+  tail_restarts: number;
+  /**
    * Whether the tail child is running now.
    */
   tail_running: boolean;

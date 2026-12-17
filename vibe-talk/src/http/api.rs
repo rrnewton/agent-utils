@@ -585,6 +585,28 @@ pub async fn ingest_short_refs(
     Ok(Json(serde_json::json!({ "accepted": true, "changed": changed })).into_response())
 }
 
+/// `POST /api/v1/live/tail/restart` (`#3236`): ask supervision to restart
+/// this server's own tail child from its saved cursor, and nothing else.
+/// Write scope, no process or service name from the caller, and the watchdog
+/// already does this by itself for a dead or silent child.
+pub async fn restart_tail(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+) -> Result<Response, ApiError> {
+    if !state.config.ingest.tail_enabled() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "tail_not_configured",
+            "this server has no tail to restart",
+        ));
+    }
+    state
+        .live
+        .tail_restart_wanted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(Json(serde_json::json!({ "restarting": true })).into_response())
+}
+
 /// A normalized event delivered by an external chat adapter.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1355,17 +1377,30 @@ pub async fn client_config(
         // Only where push is expected: an ingest token says an adapter may
         // publish here. A fake or Discord-only server never promised push,
         // and a red banner there is noise that breaks its own layout.
-        push_delivery: state
-            .config
-            .ingest
-            .enabled()
-            .then_some(crate::contract::PushDelivery {
-                tail_configured: state.config.ingest.tail_enabled(),
-                tail_running: state.live.tail_running(),
-                last_stream_record_ms: state.live.last_stream_record_ms(),
-                last_bridge_record_ms: state.live.last_bridge_record_ms(),
-                poll_seconds: live_poll_seconds,
-            }),
+        push_delivery: {
+            let doctor = state
+                .live
+                .push_doctor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            state
+                .config
+                .ingest
+                .enabled()
+                .then_some(crate::contract::PushDelivery {
+                    tail_configured: state.config.ingest.tail_enabled(),
+                    tail_running: state.live.tail_running(),
+                    last_stream_record_ms: state.live.last_stream_record_ms(),
+                    last_bridge_record_ms: state.live.last_bridge_record_ms(),
+                    poll_seconds: live_poll_seconds,
+                    tail_pid: doctor.pid,
+                    tail_cursor: doctor.cursor,
+                    tail_restarts: doctor.restarts,
+                    tail_last_error: doctor.last_error.clone(),
+                    tail_conversations: doctor.conversations,
+                })
+        },
         channel_registration_supported: state.chat.supports_channel_registration(),
         channel_discovery_supported: state.chat.supports_channel_discovery(),
         upstream_read_mark_supported: state.chat.supports_upstream_read_mark(),

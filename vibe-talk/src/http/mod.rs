@@ -244,6 +244,7 @@ fn routes(state: AppState) -> Router {
         // channel, under the ingest credential. The consumer deploys before
         // any bridge enables the sink kind.
         .route("/api/v1/live/short-refs", post(api::ingest_short_refs))
+        .route("/api/v1/live/tail/restart", post(api::restart_tail))
         // `#452 slack-live-ingest`. The ingest credential, not a browser token: an adapter posts
         // its provider's stream records here, and asks which conversations to tail.
         .route(

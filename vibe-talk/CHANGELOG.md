@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.0 — 2026-12-16
+
+Delivery evidence survives restarts, so a quiet gap after a deploy no longer reads as push being down. The banner uses the owner's words and opens a Settings doctor naming the tail, its cursor and restarts, sink deliveries and the degraded reason, while supervision restarts a dead or silent tail from its cursor with bounded backoff (#3236).
+
 ## 0.10.5 — 2026-12-16
 
 A text no read proved whole is withheld and named in the step's notice, as a newest page already did, instead of refusing every held row below it (#3235).

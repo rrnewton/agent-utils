@@ -46,29 +46,33 @@ def banner_walk(desk: Desk, api: BannerApi) -> None:
     page = desk.page
     api.push = {"tail_configured": False, "tail_running": False,
                 "last_stream_record_ms": None, "last_bridge_record_ms": None,
-                "poll_seconds": 120}
+                "poll_seconds": 120, "tail_pid": None, "tail_cursor": None, "tail_restarts": 0, "tail_last_error": None, "tail_conversations": 0}
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     banner = page.locator("#push-delivery-banner")
     desk.wait_for("() => !document.getElementById('push-delivery-banner').hidden",
                   "no banner where nothing pushes")
     words = banner.inner_text()
-    desk.check("no event stream is configured" in words and "120 seconds" in words,
+    desk.check("push delivery to vibe-talk server is down" in words and "120 seconds" in words
+               and "Fix this installation's push delivery ASAP!" in words,
                f"the banner doesn't name the state or the staleness: {words!r}")
-    desk.check(banner.locator("button").count() == 0, "the banner can be dismissed into silence")
+    desk.check(banner.locator("button").count() == 1, "the banner doesn't link to the doctor")
     colour = page.evaluate("() => getComputedStyle(document.getElementById('push-delivery-banner')).backgroundColor")
     desk.check(colour == "rgb(179, 69, 58)", f"the banner isn't red: {colour}")
     desk.shot("1-push-down")
     # A running tail alone is still degraded: bridge replies aren't in it.
     api.push = {"tail_configured": True, "tail_running": True,
-                "last_stream_record_ms": int(time.time() * 1000) - 12_000, "last_bridge_record_ms": None, "poll_seconds": 120}
+                "last_stream_record_ms": int(time.time() * 1000) - 12_000, "last_bridge_record_ms": None, "poll_seconds": 120, "tail_pid": None, "tail_cursor": None, "tail_restarts": 0, "tail_last_error": None, "tail_conversations": 0}
     page.reload(wait_until="load")
     desk.wait_for("() => !document.getElementById('push-delivery-banner').hidden",
                   "a live tail with no sink read as healthy")
-    desk.check("no chat bridge sink" in banner.inner_text(),
-               f"the banner doesn't name the missing sink: {banner.inner_text()!r}")
+    desk.check("push delivery to vibe-talk" in banner.inner_text(),
+               f"the banner lost the owner's prose: {banner.inner_text()!r}")
     desk.shot("2-sink-missing")
     # Settings names the degraded reason while the banner stands.
-    page.click("#open-settings")
+    banner.locator("button").click()
+    desk.wait_for("() => !document.getElementById('settings-push-doctor').hidden", "the banner didn't open the doctor")
+    doctor = page.locator("#settings-push-doctor").inner_text()
+    desk.check("no chat bridge sink" in doctor and "can't restart them" in doctor, f"the doctor: {doctor!r}")
     desk.wait_for("() => !document.getElementById('settings-push-delivery').hidden",
                   "Settings has no delivery row while degraded")
     row = page.locator("#settings-push-delivery").inner_text()
@@ -78,7 +82,7 @@ def banner_walk(desk: Desk, api: BannerApi) -> None:
     now = int(time.time() * 1000)
     api.push = {"tail_configured": True, "tail_running": True,
                 "last_stream_record_ms": now - 8_000, "last_bridge_record_ms": now - 3_000,
-                "poll_seconds": 120}
+                "poll_seconds": 120, "tail_pid": None, "tail_cursor": None, "tail_restarts": 0, "tail_last_error": None, "tail_conversations": 0}
     page.reload(wait_until="load")
     desk.wait_for("() => document.getElementById('push-delivery-banner').hidden",
                   "the banner outlived the repair")

@@ -33,7 +33,8 @@ export interface ClientConfigLike {
   live_delivery?: unknown;
   push_delivery?: { tail_configured?: boolean; tail_running?: boolean;
     last_stream_record_ms?: number | null; last_bridge_record_ms?: number | null;
-    poll_seconds?: number } | null;
+    poll_seconds?: number; tail_pid?: number | null; tail_cursor?: number | null;
+    tail_restarts?: number; tail_last_error?: string | null; tail_conversations?: number } | null;
   upstream_read_mark_supported?: unknown;
   thread_names_supported?: boolean;
   discuss_available?: boolean;
@@ -209,9 +210,25 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
         + (poll ? ` · messages arrive by polling every ${poll} seconds until push is fixed` : "")
       : `${tail} · ${sink}`
         + (poll ? ` · polling every ${poll} seconds only reconciles, and a rate-limited re-read delays that refresh, not push` : "");
+    const doctor = deps.el("settings-push-doctor");
+    doctor.hidden = false;
+    deps.el("settings-push-doctor-facts").textContent =
+      `Tail: ${push.tail_configured ? push.tail_running ? `running${push.tail_pid ? `, pid ${push.tail_pid}` : ""}` : "not running" : "not configured"}`
+      + ` · ${push.tail_conversations ?? 0} conversations · cursor ${push.tail_cursor ?? "none saved"}`
+      + ` · last record ${ago(push.last_stream_record_ms)} · restarts ${push.tail_restarts ?? 0}`
+      + `${push.tail_last_error ? ` · last error: ${push.tail_last_error}` : ""}. `
+      + `Sink: ${sink}. Ingest credential configured; its value never leaves the server. `
+      + `${missing.length ? `Degraded because ${missing.join(", and ")}.` : "Both halves have delivered, and that evidence survives restarts."} `
+      + `Poller: every ${poll} seconds.`;
     if (!missing.length) { banner.hidden = true; return; }
+    const service = (config.chat_provider_name || "Chat").replace(/^./, (c) => c.toUpperCase());
     const stale = poll ? ` Messages arrive by polling every ${poll} seconds, and later than that under a rate limit.` : "";
-    detail.textContent = `Push delivery is down: ${missing.join(", and ")}.${stale} Fix push delivery; this isn't a state to run in.`;
+    detail.textContent = `${service} push delivery to vibe-talk server is down.${stale} Fix this installation's push delivery ASAP!`;
+    (detail as HTMLButtonElement).onclick = () => {
+      deps.el("open-settings").click();
+      deps.el("settings-push-doctor").scrollIntoView({ block: "center" });
+      deps.el("settings-push-recheck").focus();
+    };
     banner.hidden = false;
   }
 

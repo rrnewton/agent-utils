@@ -11347,6 +11347,14 @@ application.start();
 // `#3226`: delivery state, re-read while the page stands. A banner drawn once
 // at sign-in would outlive the repair, and a tail that dies at noon would
 // never be named at all.
+el("settings-push-recheck").onclick = async () => {
+  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the doctor keeps its facts */ }
+};
+el("settings-push-restart-tail").onclick = async () => {
+  if (!window.confirm("Restart this server's push tail from its saved cursor?")) return;
+  await api("/api/v1/live/tail/restart", { method: "POST" }).catch(() => null);
+  setTimeout(() => el("settings-push-recheck").click(), 1500);
+};
 if (typeof setInterval === "function") setInterval(async () => {
   if (!token() || document.hidden) return;
   try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }

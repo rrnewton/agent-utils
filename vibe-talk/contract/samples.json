@@ -657,6 +657,11 @@
         "last_stream_record_ms": 1700000000000,
         "poll_seconds": 120,
         "tail_configured": true,
+        "tail_conversations": 11,
+        "tail_cursor": 98765,
+        "tail_last_error": "the stream ended unexpectedly",
+        "tail_pid": 1234,
+        "tail_restarts": 2,
         "tail_running": true
       },
       "read_aloud": {

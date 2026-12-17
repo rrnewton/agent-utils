@@ -421,6 +421,21 @@ pub struct AllSubscription {
     pub reset_on_attach: bool,
 }
 
+/// `#3236`: what Settings' push doctor can honestly say about the tail.
+#[derive(Clone, Debug, Default)]
+pub struct PushDoctor {
+    /// The tail child's pid while one runs.
+    pub pid: Option<u32>,
+    /// Its saved stream position.
+    pub cursor: Option<u64>,
+    /// How many times supervision restarted it, across restarts.
+    pub restarts: u64,
+    /// Why its last stream ended, in bounded words.
+    pub last_error: Option<String>,
+    /// Conversations it tails.
+    pub conversations: usize,
+}
+
 struct AllFeed {
     sender: broadcast::Sender<Arrival>,
     tail: VecDeque<Arrival>,
@@ -456,6 +471,12 @@ pub struct LiveHub {
     /// bridge replies arrive only through each bridge's sink — so one live
     /// half must never read as healthy delivery.
     last_bridge_record_ms: Mutex<Option<i64>>,
+    /// `#3236`: the tail child's pid, cursor, restarts and last error, plus
+    /// where delivery evidence persists across restarts.
+    pub push_doctor: Mutex<PushDoctor>,
+    /// `#3236`: a reader asked supervision to restart its own tail.
+    pub tail_restart_wanted: std::sync::atomic::AtomicBool,
+    evidence_file: std::sync::OnceLock<std::path::PathBuf>,
     tail_running: std::sync::atomic::AtomicBool,
     /// Since when each channel may be missing messages nobody has read yet, and why. `#708
     /// vt-live-push`; see [`LiveHub::note_unreconciled`].
@@ -596,6 +617,9 @@ impl LiveHub {
             rewalk_wanted: Mutex::new(BTreeSet::new()),
             last_stream_record_ms: Mutex::new(None),
             last_bridge_record_ms: Mutex::new(None),
+            push_doctor: Mutex::new(PushDoctor::default()),
+            tail_restart_wanted: std::sync::atomic::AtomicBool::new(false),
+            evidence_file: std::sync::OnceLock::new(),
             tail_running: std::sync::atomic::AtomicBool::new(false),
             unreconciled: Mutex::new(BTreeMap::new()),
             reconciled_ms: Mutex::new(BTreeMap::new()),
@@ -1400,9 +1424,50 @@ impl LiveHub {
         *lock(&self.last_stream_record_ms)
     }
 
-    /// Note a chat bridge's sink record (`#3226`).
+    /// Note a chat bridge's sink record (`#3226`), persisting the evidence.
     pub fn note_bridge_record(&self, now_ms: i64) {
         *lock(&self.last_bridge_record_ms) = Some(now_ms);
+        self.save_evidence();
+    }
+
+    /// Load persisted delivery evidence (`#3236`): a restart with nothing
+    /// posted yet isn't an outage, and memory alone called it one.
+    pub fn attach_evidence(&self, path: std::path::PathBuf) {
+        if let Ok(raw) = std::fs::read(&path) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                *lock(&self.last_bridge_record_ms) = value
+                    .get("last_bridge_record_ms")
+                    .and_then(serde_json::Value::as_i64);
+                *lock(&self.last_stream_record_ms) = value
+                    .get("last_stream_record_ms")
+                    .and_then(serde_json::Value::as_i64);
+                lock(&self.push_doctor).restarts = value
+                    .get("tail_restarts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+            }
+        }
+        let _ = self.evidence_file.set(path);
+    }
+
+    /// Save delivery evidence atomically, when a file is attached.
+    pub fn save_evidence(&self) {
+        let Some(path) = self.evidence_file.get() else {
+            return;
+        };
+        let body = serde_json::json!({
+            "last_bridge_record_ms": self.last_bridge_record_ms(),
+            "last_stream_record_ms": self.last_stream_record_ms(),
+            "tail_restarts": lock(&self.push_doctor).restarts,
+        })
+        .to_string();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let beside = dir.join(format!(".push-evidence-{}.tmp", std::process::id()));
+            if std::fs::write(&beside, body).is_ok() {
+                let _ = std::fs::rename(&beside, path);
+            }
+        }
     }
 
     /// When a bridge sink last delivered, if one has since the server started.

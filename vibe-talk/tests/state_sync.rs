@@ -1855,6 +1855,7 @@ fn classification() -> Vec<Entry> {
                 reason: "adapter ingest credential",
             },
         ),
+        e("POST", "/api/v1/live/tail/restart", Class::Local),
         e(
             "GET",
             "/api/v1/diagnostics",

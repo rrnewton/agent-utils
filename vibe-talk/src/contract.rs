@@ -1841,7 +1841,7 @@ pub struct ProviderDescription {
 }
 
 /// `#3226`: whether push delivery is whole, and what each half is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct PushDelivery {
     /// Whether a tail command is configured at all.
     pub tail_configured: bool,
@@ -1853,6 +1853,16 @@ pub struct PushDelivery {
     pub last_bridge_record_ms: Option<i64>,
     /// Seconds between polls, which is how stale a message may be degraded.
     pub poll_seconds: u64,
+    /// `#3236`: the tail child's pid while one runs.
+    pub tail_pid: Option<u32>,
+    /// Its saved stream position.
+    pub tail_cursor: Option<u64>,
+    /// How many times supervision restarted it, across restarts.
+    pub tail_restarts: u64,
+    /// Why its last stream ended, in bounded words.
+    pub tail_last_error: Option<String>,
+    /// Conversations it tails.
+    pub tail_conversations: usize,
 }
 
 /// How channel changes reach the live stream.
