@@ -3715,10 +3715,16 @@ to the processed receipt with that exact id in the live queue or an
 archived generation of the same name. Rows without that identity
 count as unjoinable, an id found in more than one place reads as
 ambiguous, and malformed lines count in `coverage` instead of
-vanishing.
+vanishing. Acknowledged failures join from `failed-archive-*/` as
+they do for `receipt`, every lane's copy faces the same identity
+checks, and an outcome is `uncertain` when the archive census or a
+queue search couldn't see everything. Only absence reads as empty:
+an unlistable telemetry directory fails the report by name.
 
 The delay fields are total queue delay, watcher cadence and a busy
-pane included, so they don't separate the part pacing caused. Burst
+pane included, so they don't separate the part pacing caused. The
+window filters judgements before folding, so first held means first
+held in the window, and percentiles take the nearest rank. Burst
 size rolls over sixty seconds rather than following the clock
 minute. Only watcher-judged messages appear, which means the report
 isn't total recipient traffic, and it claims no coalescing,

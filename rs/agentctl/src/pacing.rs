@@ -123,7 +123,10 @@ struct Coverage {
     out_of_window_rows: u64,
     unjoinable_rows: u64,
     conflicting_messages: u64,
-    unreadable_archive_records: u64,
+    conflicting_rows: u64,
+    queue_problems: BTreeSet<String>,
+    skipped_files: Vec<String>,
+    day_files_outside_window: Vec<String>,
     unreadable_recipient_queues: BTreeSet<String>,
     files_read: Vec<String>,
 }
@@ -189,7 +192,16 @@ fn fold(
         let tier = row.get("tier").and_then(Value::as_str);
         let sender = match row.get("sender") {
             None | Some(Value::Null) => Some(None),
-            Some(Value::String(name)) if !name.trim().is_empty() => Some(Some(name.clone())),
+            // Real writers stamp an agent name, human@host or owner;
+            // anything longer or carrying whitespace or controls is
+            // a malformed row, not a sender to publish unbounded.
+            Some(Value::String(name))
+                if !name.is_empty()
+                    && name.len() <= 128
+                    && !name.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+            {
+                Some(Some(name.clone()))
+            }
             _ => None,
         };
         let queued_at = match row.get("queued_at") {
@@ -268,40 +280,6 @@ fn fold(
     }
 }
 
-/// Every archived generation's queue, by the name its record carries.
-/// An archive whose record can't be read, or names nobody valid,
-/// counts as unreadable instead of quietly shortening the search.
-fn archive_queues(registry: &Path, coverage: &mut Coverage) -> BTreeMap<String, Vec<PathBuf>> {
-    let mut queues: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(registry.join("archive")) else {
-        return queues;
-    };
-    let mut directories: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    directories.sort();
-    for directory in directories {
-        if !directory.is_dir() {
-            continue;
-        }
-        let name = agent_queue::fsio::read_json(&directory.join("agent.json"))
-            .ok()
-            .and_then(|record| {
-                record
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| agent_queue::registry::is_agent_name(name))
-                    .map(str::to_owned)
-            });
-        match name {
-            Some(name) => queues
-                .entry(name)
-                .or_default()
-                .push(directory.join("queue")),
-            None => coverage.unreadable_archive_records += 1,
-        }
-    }
-    queues
-}
-
 fn state_name(state: MessageState) -> &'static str {
     match state {
         MessageState::Pending => "pending",
@@ -312,26 +290,149 @@ fn state_name(state: MessageState) -> &'static str {
     }
 }
 
+/// One directory's entry names, sorted. Only an absent directory is
+/// empty: a link, a file, an unlistable directory or a failed entry
+/// is an error naming the path, never a shorter listing.
+fn list_directory(path: &Path) -> Result<Vec<String>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(format!("{} is not a plain directory", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot list {}: {error}", path.display())),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("cannot list an entry of {}: {error}", path.display()))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Whether `path` stands there. Only `NotFound` is absence; an
+/// unsearchable directory says so instead of reading as empty.
+fn present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+/// Every copy of `message_id` in one queue: the six item lanes, plus
+/// the dated `failed-archive-*/` directories `failed ack` moves
+/// acknowledged failures into, as `agentctl receipt` searches them.
+/// The reader looks in all of them whatever it already found, since
+/// a second copy is exactly what makes an id ambiguous. Any
+/// validation, listing or inspection error comes back as a problem
+/// beside whatever was found, so the caller can refuse a definite
+/// outcome from a partial search.
+fn search_queue(queue: &Path, message_id: &str) -> (Vec<(MessageState, PathBuf)>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut problems = Vec::new();
+    if let Err(error) = agent_queue::queue::validate_existing_queue(queue) {
+        problems.push(error.to_string());
+        return (found, problems);
+    }
+    let filename = format!("{message_id}.json");
+    let mut lanes: Vec<(PathBuf, MessageState)> = QueueDirectories::new(queue)
+        .states()
+        .into_iter()
+        .map(|(directory, state)| (directory.to_path_buf(), state))
+        .collect();
+    match list_directory(queue) {
+        Ok(names) => {
+            for name in names.iter().filter(|n| n.starts_with("failed-archive-")) {
+                let directory = queue.join(name);
+                match fs::symlink_metadata(&directory) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                        lanes.push((directory, MessageState::Failed));
+                    }
+                    Ok(_) => {
+                        problems.push(format!("{} is not a plain directory", directory.display()))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        problems.push(format!("cannot inspect {}: {error}", directory.display()));
+                    }
+                }
+            }
+        }
+        Err(problem) => problems.push(problem),
+    }
+    for (directory, state) in lanes {
+        let path = directory.join(&filename);
+        match present(&path) {
+            Ok(true) => found.push((state, path)),
+            Ok(false) => {}
+            Err(problem) => problems.push(problem),
+        }
+    }
+    (found, problems)
+}
+
+/// The queued time a queue document proves for this message, when
+/// the document is this message at all: it must load, name the id,
+/// name this recipient when it carries `recipient_agent`, and agree
+/// on a stated queued time. Every state faces the same bar, so a
+/// corrupt pending copy isn't a clean pending.
+fn proved_queued(
+    message: &Message,
+    message_id: &str,
+    path: &Path,
+) -> Option<(serde_json::Map<String, Value>, Option<f64>)> {
+    let document = load_message(path).ok()?;
+    if document.get("id").and_then(Value::as_str) != Some(message_id) {
+        return None;
+    }
+    match document.get("recipient_agent") {
+        None | Some(Value::Null) => {}
+        Some(value) if value.as_str() == Some(message.recipient.as_str()) => {}
+        _ => return None,
+    }
+    let queued = match document.get("queued_at") {
+        None | Some(Value::Null) => None,
+        value => Some(finite(value)?),
+    };
+    if matches!((message.queued_at, queued), (Some(a), Some(b)) if a != b) {
+        return None;
+    }
+    Some((document, queued))
+}
+
 /// Join one held message to its receipt. The live queue and every
 /// archived generation of the same name are candidates, and a
 /// message id found in more than one place — a caller-chosen id
 /// reused after a stop, say — reads as ambiguous rather than
-/// picking the copy that flatters the delay. A processed copy must
-/// name this id, agree on a stated queued time, and confirm no
-/// earlier than the first held judgement; anything else is an
-/// invalid receipt, and only those fields are ever read out of a
-/// queue document, never its text.
+/// picking the copy that flatters the delay. A search that couldn't
+/// see everything, whether the archive census had problems, the
+/// live queue couldn't be located, or a queue couldn't be searched
+/// whole, reads as uncertain unless two copies already prove
+/// ambiguity: a sole archived copy mustn't read as delivered while
+/// a live duplicate might exist. A processed copy also confirms no
+/// earlier than the first held judgement in the window, and only
+/// identity and time fields are ever read out of a queue document,
+/// never its text.
 fn join(
     registry: &Path,
     archives: &BTreeMap<String, Vec<PathBuf>>,
+    archive_problems: &[String],
     message_id: &str,
     message: &mut Message,
     coverage: &mut Coverage,
 ) {
     let mut queues = Vec::new();
+    let mut incomplete = !archive_problems.is_empty();
     match agent_queue::registry::directory(registry, &message.recipient) {
         Ok(directory) => queues.push(directory.join("queue")),
         Err(_) => {
+            incomplete = true;
             coverage
                 .unreadable_recipient_queues
                 .insert(message.recipient.clone());
@@ -342,53 +443,48 @@ fn join(
     }
     let mut found: Vec<(MessageState, PathBuf)> = Vec::new();
     for queue in &queues {
-        for (directory, state) in QueueDirectories::new(queue).states() {
-            let path = directory.join(format!("{message_id}.json"));
-            if fs::symlink_metadata(&path).is_ok() {
-                found.push((state, path));
-            }
+        let (copies, problems) = search_queue(queue, message_id);
+        found.extend(copies);
+        if !problems.is_empty() {
+            incomplete = true;
+            coverage.queue_problems.extend(problems);
         }
     }
-    let outcome = match found.as_slice() {
-        [] => "missing",
-        [(state, path)] if *state != MessageState::Processed => {
-            if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                state_name(*state)
-            } else {
-                "invalid_receipt"
-            }
-        }
-        [(_, path)] => {
-            let receipt = load_message(path).ok().and_then(|document| {
-                if document.get("id").and_then(Value::as_str) != Some(message_id) {
-                    return None;
-                }
-                let confirmed = finite(document.get("confirmed_at"))?;
-                let queued = match document.get("queued_at") {
-                    None | Some(Value::Null) => None,
-                    value => Some(finite(value)?),
-                };
-                if matches!((message.queued_at, queued), (Some(a), Some(b)) if a != b)
-                    || message.first_held.is_some_and(|held| confirmed < held)
-                    || message
-                        .queued_at
-                        .or(queued)
-                        .is_some_and(|queued| confirmed < queued)
-                {
-                    return None;
-                }
-                Some((confirmed, queued))
-            });
-            match receipt {
-                Some((confirmed, queued)) => {
-                    message.confirmed_at = Some(confirmed);
-                    message.queued_at = message.queued_at.or(queued);
-                    "delivered"
-                }
+    let outcome = if found.len() > 1 {
+        "ambiguous"
+    } else if incomplete {
+        "uncertain"
+    } else {
+        match found.as_slice() {
+            [] => "missing",
+            [(state, path)] => match proved_queued(message, message_id, path) {
                 None => "invalid_receipt",
-            }
+                Some((_, queued)) if *state != MessageState::Processed => {
+                    message.queued_at = message.queued_at.or(queued);
+                    state_name(*state)
+                }
+                Some((document, queued)) => {
+                    let confirmed = {
+                        finite(document.get("confirmed_at")).filter(|confirmed| {
+                            !message.first_held.is_some_and(|held| *confirmed < held)
+                                && !message
+                                    .queued_at
+                                    .or(queued)
+                                    .is_some_and(|queued| *confirmed < queued)
+                        })
+                    };
+                    match confirmed {
+                        Some(confirmed) => {
+                            message.confirmed_at = Some(confirmed);
+                            message.queued_at = message.queued_at.or(queued);
+                            "delivered"
+                        }
+                        None => "invalid_receipt",
+                    }
+                }
+            },
+            _ => unreachable!("two copies are ambiguous above"),
         }
-        _ => "ambiguous",
     };
     message.outcome = Some(outcome);
 }
@@ -442,6 +538,7 @@ fn aggregate(messages: &[&Message]) -> Value {
         "missing",
         "ambiguous",
         "invalid_receipt",
+        "uncertain",
     ] {
         outcomes.insert(name, 0_u64);
     }
@@ -467,7 +564,7 @@ fn aggregate(messages: &[&Message]) -> Value {
         "queue_delay_seconds": stats(delivered.iter().filter_map(|m| {
             Some(m.confirmed_at? - m.queued_at?)
         }).collect()),
-        "first_held_to_confirmed_seconds": stats(delivered.iter().filter_map(|m| {
+        "first_held_in_window_to_confirmed_seconds": stats(delivered.iter().filter_map(|m| {
             Some(m.confirmed_at? - m.first_held?)
         }).collect()),
         "judged_queued_burst_60s_max": burst_60s(
@@ -496,8 +593,9 @@ fn with_identity(mut row: Value, fields: Value) -> Value {
 ///
 /// # Errors
 ///
-/// `registry` isn't a directory, or a telemetry file in the window
-/// can't be read safely and whole.
+/// `registry` isn't a directory, the telemetry directory can't be
+/// listed whole, or a telemetry file in the window can't be read
+/// safely and whole. Only absence is empty.
 pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<Value, String> {
     if !registry.is_dir() {
         return Err(format!(
@@ -513,25 +611,28 @@ pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<
     // single file, whose rows the window filter judges one by one.
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let directory = state_dir.join(TELEMETRY_DIR);
-    if let Ok(entries) = fs::read_dir(&directory) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for name in names {
-            let day = name
-                .strip_suffix(".jsonl")
-                .and_then(crate::chat_latency::day_number);
-            if day.is_some_and(|day| {
-                day >= from.div_euclid(86_400.0) as i64 && day <= now.div_euclid(86_400.0) as i64
-            }) {
-                files.push((format!("{TELEMETRY_DIR}/{name}"), directory.join(&name)));
+    // Only an absent directory is empty. An unlistable one fails the
+    // report naming it, because a partial report would read as a
+    // quiet team, and a name that isn't a real day file is listed as
+    // skipped rather than vanishing.
+    for name in list_directory(&directory)? {
+        let shown = format!("{TELEMETRY_DIR}/{name}");
+        match name
+            .strip_suffix(".jsonl")
+            .and_then(crate::chat_latency::day_number)
+        {
+            Some(day)
+                if day >= from.div_euclid(86_400.0) as i64
+                    && day <= now.div_euclid(86_400.0) as i64 =>
+            {
+                files.push((shown, directory.join(&name)));
             }
+            Some(_) => coverage.day_files_outside_window.push(shown),
+            None => coverage.skipped_files.push(shown),
         }
     }
     let legacy = state_dir.join(LEGACY_FILE);
-    if fs::symlink_metadata(&legacy).is_ok() {
+    if present(&legacy)? {
         files.push((LEGACY_FILE.to_owned(), legacy));
     }
     for (shown, path) in files {
@@ -547,12 +648,21 @@ pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<
     }
     coverage.conflicting_messages = conflicting.len() as u64;
     for key in &conflicting {
-        messages.remove(key);
+        if let Some(message) = messages.remove(key) {
+            coverage.conflicting_rows += message.judgements;
+        }
     }
-    let archives = archive_queues(registry, &mut coverage);
+    let (archives, archive_problems) = crate::lineage::archived_queues(registry);
     for ((_, message_id), message) in &mut messages {
         if message.first_held.is_some() {
-            join(registry, &archives, message_id, message, &mut coverage);
+            join(
+                registry,
+                &archives,
+                &archive_problems,
+                message_id,
+                message,
+                &mut coverage,
+            );
         }
     }
     let all: Vec<&Message> = messages.values().collect();
@@ -584,7 +694,12 @@ pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<
             "out_of_window_rows": coverage.out_of_window_rows,
             "unjoinable_rows": coverage.unjoinable_rows,
             "conflicting_messages": coverage.conflicting_messages,
-            "unreadable_archive_records": coverage.unreadable_archive_records,
+            "conflicting_rows": coverage.conflicting_rows,
+            "skipped_files": coverage.skipped_files,
+            "day_files_outside_window": coverage.day_files_outside_window,
+            "archive_problems": archive_problems,
+            "queue_problems": coverage.queue_problems,
+            "delivered_held_without_queued_time": all.iter().filter(|m| m.confirmed_at.is_some() && m.queued_at.is_none()).count(),
             "unreadable_recipient_queues": coverage.unreadable_recipient_queues,
             "judged_messages": all.len(),
             "held_messages": all.iter().filter(|m| m.first_held.is_some()).count(),
@@ -600,9 +715,12 @@ pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<
         }).collect::<Vec<_>>(),
         "notes": [
             "only watcher-judged messages appear, so this isn't total recipient traffic: synchronous sends, manual drains, stranded recovery and the failed-message digest write no row",
-            "queue_delay_seconds is total queue delay, watcher cadence and a busy pane included; these rows can't separate the part pacing caused, and first_held_to_confirmed_seconds has the same limit after a prompt comes due",
+            "queue_delay_seconds is total queue delay, watcher cadence and a busy pane included; these rows can't separate the part pacing caused, and first_held_in_window_to_confirmed_seconds has the same limit after a prompt comes due",
             "a delayed row doesn't say whether recipient spacing or sender cooldown held it, and the rows carry no coalescing or refusal, so the report claims none of them",
             "rows without a valid recipient and message id count as unjoinable; a row from an early stack build that named a harness joins only a lane actually registered under that name, and otherwise reads as missing",
+            "the window filters judgements before folding, so a message held before the window and judged due inside it doesn't count as held, and first_held_in_window_to_confirmed_seconds starts at the first held judgement the window saw; out_of_window_rows covers only the files read, while day files outside the window are listed unread in coverage",
+            "a held outcome is uncertain when the archive census or a queue search couldn't see everything, and ambiguous only when two copies prove it; the reader takes no lock, so a message moving between lanes during the scan can still read as transiently ambiguous or missing, as agentctl receipt can",
+            "rename aliases aren't resolved, so rows judged under a lane's old name read as missing after a rename; percentiles take the nearest rank, so the median of 1 through 20 is 10",
         ],
     }))
 }
@@ -667,6 +785,13 @@ mod tests {
 
     fn write_private(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Queue validation wants private directories, as production
+        // makes them.
+        let mut parent = path.parent();
+        while let Some(directory) = parent.filter(|d| *d != std::env::temp_dir()) {
+            let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+            parent = directory.parent();
+        }
         fs::write(path, text).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -893,7 +1018,7 @@ mod tests {
         for (archive, name) in [("worker-old", "worker"), ("old-lane-1", "old-lane")] {
             write_private(
                 &registry.join("archive").join(archive).join("agent.json"),
-                &json!({"name": name}).to_string(),
+                &json!({"name": name, "token": "t1"}).to_string(),
             );
         }
         queue_doc(
@@ -917,6 +1042,7 @@ mod tests {
         assert_eq!(coverage["malformed_rows"], 1, "{report}");
         assert_eq!(coverage["unjoinable_rows"], 2, "{report}");
         assert_eq!(coverage["conflicting_messages"], 1, "{report}");
+        assert_eq!(coverage["conflicting_rows"], 2, "{report}");
         assert_eq!(coverage["out_of_window_rows"], 1, "{report}");
         assert_eq!(coverage["files_read"].as_array().unwrap().len(), 2);
         let worker_row = find(&report["recipients"], "recipient", "worker");
@@ -929,7 +1055,7 @@ mod tests {
         assert_eq!(worker_row["held_outcomes"]["invalid_receipt"], 1);
         assert_eq!(worker_row["queue_delay_seconds"]["median"], 240.0);
         assert_eq!(
-            worker_row["first_held_to_confirmed_seconds"]["median"],
+            worker_row["first_held_in_window_to_confirmed_seconds"]["median"],
             180.0
         );
         // Three judged messages queued inside one rolling minute
@@ -989,5 +1115,182 @@ mod tests {
         assert_eq!(stats["median"], 10.0);
         assert_eq!(stats["p95"], 19.0);
         assert_eq!(stats["max"], 20.0);
+    }
+
+    #[test]
+    fn archives_acknowledged_failures_and_corrupt_copies_read_honestly() {
+        let fixture = Fixture::new();
+        let registry = fixture.registry();
+        let state = fixture.state();
+        let now: f64 = 1_797_500_000.0;
+        let rows = [
+            row(
+                "m1",
+                "lane",
+                "worker",
+                "update",
+                now - 300.0,
+                now - 240.0,
+                true,
+            ),
+            row(
+                "f1",
+                "lane",
+                "worker",
+                "update",
+                now - 2000.0,
+                now - 1900.0,
+                true,
+            ),
+            row(
+                "bad1",
+                "lane",
+                "worker",
+                "update",
+                now - 3000.0,
+                now - 2900.0,
+                true,
+            ),
+            row(
+                "v2",
+                "lane",
+                "worker",
+                "update",
+                now - 4000.0,
+                now - 3900.0,
+                true,
+            ),
+            row(
+                "s1",
+                "lane",
+                "worker",
+                "update",
+                now - 5000.0,
+                now - 4900.0,
+                true,
+            ),
+        ];
+        let day = crate::chat_latency::day_string(now.div_euclid(86_400.0) as i64);
+        write_private(
+            &state.join(TELEMETRY_DIR).join(format!("{day}.jsonl")),
+            &rows.join("\n"),
+        );
+        write_private(&state.join(TELEMETRY_DIR).join("2026-02-31.jsonl"), "{}\n");
+        let worker = registry.join("agents/worker/queue");
+        queue_doc(
+            &worker,
+            "processed",
+            "m1",
+            json!({"id": "m1", "text": "x",
+            "queued_at": now - 300.0, "confirmed_at": now - 60.0}),
+        );
+        // failed ack moved this one into a dated archive, as routine.
+        queue_doc(
+            &worker,
+            "failed-archive-2026-12-16",
+            "f1",
+            json!({"id": "f1", "text": "x", "queued_at": now - 2000.0}),
+        );
+        write_private(&worker.join("inbox/bad1.json"), "{\"id\":");
+        queue_doc(&worker, "inbox.v2", "v2", json!({"id": "v2", "text": "x"}));
+        // A stray copy stamped for another recipient proves nothing.
+        queue_doc(
+            &worker,
+            "inbox",
+            "s1",
+            json!({"id": "s1", "text": "x", "recipient_agent": "other"}),
+        );
+        // None of these is a generation: no record, a diagnostic
+        // suffix, and a diagnostic lifecycle. Their copies of m1
+        // must not manufacture ambiguity or coverage problems.
+        fs::create_dir_all(registry.join("archive/recordless/queue")).unwrap();
+        for (archive, record) in [
+            (
+                "worker-x-adopt-failed",
+                json!({"name": "worker", "token": "t"}),
+            ),
+            (
+                "worker-y",
+                json!({"name": "worker", "token": "t", "lifecycle": "adopt_failed"}),
+            ),
+        ] {
+            write_private(
+                &registry.join("archive").join(archive).join("agent.json"),
+                &record.to_string(),
+            );
+            queue_doc(
+                &registry.join("archive").join(archive).join("queue"),
+                "processed",
+                "m1",
+                json!({"id": "m1", "text": "x", "confirmed_at": now - 60.0}),
+            );
+        }
+
+        let report = report(&registry, &state, 7, now).unwrap();
+
+        assert_eq!(
+            report["coverage"]["archive_problems"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "{report}"
+        );
+        assert_eq!(
+            report["coverage"]["skipped_files"],
+            json!(["pacing-telemetry/2026-02-31.jsonl"])
+        );
+        let worker_row = find(&report["recipients"], "recipient", "worker");
+        assert_eq!(worker_row["held_outcomes"]["delivered"], 1, "{worker_row}");
+        assert_eq!(worker_row["held_outcomes"]["failed"], 1, "{worker_row}");
+        assert_eq!(worker_row["held_outcomes"]["pending"], 1, "{worker_row}");
+        assert_eq!(
+            worker_row["held_outcomes"]["invalid_receipt"], 2,
+            "{worker_row}"
+        );
+    }
+
+    #[test]
+    fn incomplete_evidence_is_neither_empty_nor_definite() {
+        let fixture = Fixture::new();
+        let registry = fixture.registry();
+        let state = fixture.state();
+        let now: f64 = 1_797_500_000.0;
+        let day = crate::chat_latency::day_string(now.div_euclid(86_400.0) as i64);
+        write_private(
+            &state.join(TELEMETRY_DIR).join(format!("{day}.jsonl")),
+            &row(
+                "m1",
+                "lane",
+                "worker",
+                "update",
+                now - 300.0,
+                now - 240.0,
+                true,
+            ),
+        );
+        queue_doc(
+            &registry.join("agents/worker/queue"),
+            "processed",
+            "m1",
+            json!({"id": "m1", "text": "x", "confirmed_at": now - 60.0}),
+        );
+        // A corrupt archive record makes the census partial, so the
+        // sole live copy can't read as delivered.
+        write_private(&registry.join("archive/worker-z/agent.json"), "{\"name\":");
+        let report = report(&registry, &state, 7, now).unwrap();
+        assert!(!report["coverage"]["archive_problems"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let worker_row = find(&report["recipients"], "recipient", "worker");
+        assert_eq!(worker_row["held_outcomes"]["uncertain"], 1, "{worker_row}");
+        assert_eq!(worker_row["held_outcomes"]["delivered"], 0, "{worker_row}");
+
+        // An unlistable telemetry directory fails by name, not empty.
+        fs::set_permissions(state.join(TELEMETRY_DIR), fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = super::report(&registry, &state, 7, now);
+        fs::set_permissions(state.join(TELEMETRY_DIR), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.unwrap_err().contains("pacing-telemetry"));
     }
 }
