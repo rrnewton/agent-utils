@@ -64,8 +64,15 @@ rather than followed.
   leaves the bridge untouched, holds `current`, and doesn't touch the
   outside document.
 - No live unit is hand-edited and no apply is rerun as part of this change.
-  The team that hit it reruns its own apply once the fix is in a snapshot
-  its pin names, and that rerun is the live proof.
+  The fix lives in the deployer, so pinning it isn't enough by itself:
+  an old `current` running `--apply` would discover the state the old
+  way and fail in the same place. The team that hit it bumps its pin to
+  a landed commit carrying the fix, runs its usual command with
+  `--build` to prove that snapshot without touching a unit, then runs
+  `--apply` once with `ROOT/snapshots/COMMIT12/bin/agentctl`, keeping
+  every other flag exactly as its timer has them. `current` carries the
+  fixed deployer from that flip on, and a fresh census plus bridge
+  health are the live proof.
 
 # Notes
 
