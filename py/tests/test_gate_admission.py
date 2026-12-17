@@ -1794,6 +1794,79 @@ def test_an_abort_before_the_spawn_is_not_a_payload_abort(
     assert row["payload_started"] is False
 
 
+def test_the_spool_keeps_what_the_ledger_cannot_rebuild(tmp_path: Path) -> None:
+    """#3147: one entry per run beside the ledger, with the effective argv,
+    modelled environment by value, the rest by presence, and the row
+    inline. Nothing reads it yet, and it can't change a verdict."""
+    env = _env(tmp_path)
+    env.update({"VALIDATE_MAX_STEPS": "7", "VALIDATE_DAGRUN_FLAGS": "--odd",
+                "GATE_BLACKOUT_NOW": "2026-12-16T00:00:00Z"})
+    config = tmp_path / "config" / "agent-utils"
+    config.mkdir(parents=True)
+    (config / "validate.env").write_text(
+        "npm_config_registry=https://example.invalid/\n", encoding="utf-8")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
+    command = [PY, "-c", "pass", "--base", "HEAD"]
+    assert subprocess.run([PY, str(GATE), "--", *command], env=env,
+                          capture_output=True, text=True, timeout=60).returncode == 0
+    spool = tmp_path / "gate-spool"
+    [entry_path] = [p for p in spool.glob("*.json") if p.name != "counters.json"]
+    entry = json.loads(entry_path.read_text())
+    [row] = _ledger_rows(tmp_path)
+    assert entry["schema"] == "agent-utils-gate-spool/v1"
+    assert entry["argv"] == command and entry["ledger_row"] == row
+    assert entry["run_id"] == row["run_id"] and entry["identity"]["head_sha"]
+    assert entry["environment"]["modelled"] == {"VALIDATE_MAX_STEPS": "7"}
+    assert "VALIDATE_DAGRUN_FLAGS" in entry["environment"]["present"]
+    assert "--odd" not in entry_path.read_text()
+    assert entry["environment"]["validate_env"]["keys"] == ["npm_config_registry"]
+    assert "example.invalid" not in entry_path.read_text()
+    assert "GATE_BLACKOUT_NOW" not in entry_path.read_text()
+    assert entry_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_only_this_checkouts_validate_gains_an_evidence_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3147: a fake validate.py never gains a flag it doesn't know, a
+    named directory stays, and the spool bounds count their drops."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "logs"))
+    fake = tmp_path / "validate.py"
+    fake.write_text("", encoding="utf-8")
+    assert gate._evidence_dir_for([PY, str(fake)], "r1") == ([PY, str(fake)], None, {})
+    real = [PY, str(gate._repo_root() / "scripts" / "validate.py"), "--keep-going"]
+    effective, directory, facts = gate._evidence_dir_for(real, "r1")
+    assert facts["effective_base"] == "origin/main" and facts["effective_base_ref_sha"]
+    assert directory == tmp_path / "gate-evidence" / "r1"
+    assert effective[-2:] == ["--evidence-dir", str(directory)]
+    named = [*real, "--evidence-dir", str(tmp_path / "mine")]
+    assert gate._evidence_dir_for(named, "r1")[:2] == (named, tmp_path / "mine")
+    assert gate._evidence_dir_for([*real, "--list"], "r1")[1] is None
+
+    monkeypatch.setattr(gate, "SPOOL_KEEP", 2)
+    root = tmp_path / "spool"
+    root.mkdir()
+    for name in ("1.json", "2.json", "3.json"):
+        (root / name).write_text("{}", encoding="utf-8")
+    gate._prune_spool(root)
+    assert sorted(p.name for p in root.glob("*.json")) == [
+        "2.json", "3.json", "counters.json"]
+    counters = json.loads((root / "counters.json").read_text())
+    assert counters["dropped_bounds"] == 1 and counters["dropped_bounds_by_stratum"]
+
+    # The plan rides inline, so pruning the records can't lose the selection.
+    import argparse
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text('{"schema": "plan"}', encoding="utf-8")
+    monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool2"))
+    gate._spool_run(argparse.Namespace(ledger=None, cls="shared"), real,
+                    {"run_id": "r2", "kind": "gate"}, evidence)
+    entry = json.loads((tmp_path / "spool2" / "r2.json").read_text())
+    assert entry["plan"] == {"schema": "plan"}
+
+
 def _hold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = _env(tmp_path)
     env.pop("GATE_HOLD_NOW", None)
