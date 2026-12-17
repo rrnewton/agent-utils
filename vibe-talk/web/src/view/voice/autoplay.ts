@@ -349,6 +349,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     rememberFinished(parts, at) {
       // `#3239`: the trail is what was read, autoplay or not.
       if (parts.length === 0) return;
+      if (trail.length > 0 && trail[trail.length - 1]!.parts.join(" ") === parts.join(" ")) return;
       forward.length = 0;
       const whole = (value: number | null) => (value === null ? null : Math.max(0, Math.floor(value) || 0));
       trail.push({

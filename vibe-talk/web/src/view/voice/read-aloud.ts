@@ -1417,6 +1417,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#1872`: an ordinary stop (not a retry's own restart, which jumps) frees every
     // segment's one retry for the next read the reader starts.
     if (!readJumping) segmentRetries.clear();
+    // `#3239`: a read left for another was still read, so the trail keeps it
+    // where it stood; only a jump's own teardown isn't a leaving.
+    if (!readJumping && !leavingForTrail && nowPlaying !== null && nowPlaying.kind !== "document") {
+      rememberFinished(nowPlaying.parts, nowPlaying.segments, nowPlaying.chunk);
+    }
     // `#821 voice-page-read-aloud-react`. Nothing is held once the read is gone.
     heldSentence = null;
     heldAnchor = null;
@@ -2482,6 +2487,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   let composerHeldRead = false;
   /** `#3238`: the one intent, held before audio exists and across jumps and recovery. */
   const readerIntent = createReaderIntent();
+  let leavingForTrail = false;
   /**
    * `#2864 vibe-talk-react-keeps-reading`. The owner, 2026-11-22: "React button is dying for me without any
    * explicit error message. It just does nothing and exits reading". At a read's natural end the strip went at
@@ -3995,12 +4001,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         chunk: typeof leaving.chunk === "number" ? leaving.chunk : null,
       });
     }
+    leavingForTrail = true;
     deps.landOnPreviousRead(entry.parts);
     const hold = readingPaused();
     deps.guardQuietly(() => readAloud([...entry.parts], {
       part: entry.at.part, block: entry.at.block,
       ...(entry.at.chunk !== null ? { chunk: entry.at.chunk } : {}), hold, heardMs: entry.at.heardMs || 0,
     }))();
+    leavingForTrail = false;
     return true;
   }
 
