@@ -7,6 +7,31 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-17
+
+### Fixed
+
+- A headless input the harness refuses keeps its reason and stops
+  (#3154 headless-muse-workspace-roots). A `turn/start` error used to
+  become a bare cancellation, so the wrapper offered a non-retryable
+  refusal again every two seconds — 93 times on the lane that found
+  this — with the serve-side reason discarded each time.
+  `input.refused` now records the code, kind, reason and bounded
+  message in the event log and on the queue item. The wire's own
+  `retryable` flag decides first, then the exported MSP error table;
+  a refusal that can succeed later rests delivery for 2 s and then
+  8 s, and the third refusal or one that can't succeed files the
+  item in `failed/` as `harness_refused`, never
+  `possibly_submitted`. Refusals count per item, the receipt carries
+  the refusal, and doctor, the failed digest and the watcher surface
+  what filed. `lifecycle.harness` also records the workspace the
+  harness itself reported, explicitly null when there was none. The
+  disposable drill gained workspace legs that require a fresh lane
+  and a wrapper restart onto the same session to each complete a
+  shell call in the directory; neither has run yet, and neither
+  proves that a turn's roots repair a session opened before they
+  travelled.
+
 ## [0.38.0] - 2026-12-17
 
 ### Added
@@ -30,8 +55,10 @@ the change that earns it, with every version copy (manifests, runtime constants,
   process's own directory doesn't stand in for it, so a fresh lane ran
   with no workspace tools while status and doctor called it healthy.
   Canonical `workspaceRoots` now travel on `session/start` and on every
-  turn, since `session/resume` can't carry them and the turn repairs an
-  older session in place. A fresh serve session that still reports no
+  turn, since `session/resume` can't carry them. This entry first
+  claimed the turn repairs an older session in place; nothing proved
+  that, and the one lane that tried it drew refusals the wrapper threw
+  away, which 0.39.0 fixes. A fresh serve session that still reports no
   workspace is refused rather than called ready.
 
 ## [0.37.0] - 2026-12-16

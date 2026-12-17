@@ -90,7 +90,9 @@
 //! know, so a field cannot make an older reader refuse an item.
 //!
 //! **Quarantine sidecar** `failed/<id>.json.error`: `{artifact, outcome, error, failed_at}`, where
-//! `outcome` is `possibly_submitted` or `invalid_message`. An `error` that opens with
+//! `outcome` is `possibly_submitted`, `invalid_message`, or `harness_refused` (the harness
+//! answered the input with a protocol error, so it provably never reached the model and a
+//! fresh send cannot duplicate it). An `error` that opens with
 //! `undeliverable:` ([`text::UNDELIVERABLE_KIND`], outcome `invalid_message`) names an item that
 //! can never be typed (blank, or too large once shown) and was filed without typing anything; one
 //! that opens with `out_of_attempts:` ([`text::OUT_OF_ATTEMPTS_KIND`]) names an item whose

@@ -52,7 +52,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use super::adapter::{effective_env_os, HarnessAdapter, TranscriptVerdict};
-use super::claude::{self, InputState, PermissionRequest, Signal, TurnFailure};
+use super::claude::{self, InputRefusal, InputState, PermissionRequest, Signal, TurnFailure};
 use super::events;
 
 /// Muse build this translation was snapshot-tested against.
@@ -510,6 +510,93 @@ fn turn_failure(terminal: &str, params: &Value) -> Option<TurnFailure> {
     })
 }
 
+/// The MSP error table's `retryable` default for one code, from the
+/// schema the installed binary exports (`errors` in
+/// `msp.schema.json`). `None` covers both the rows the table doesn't
+/// judge (`interrupted`, `cancelled`) and a code this adapter has
+/// never seen, because an open error domain grows: neither proves
+/// a retry can succeed, and neither proves it can't, so the wrapper
+/// bounds the attempts instead of guessing either way.
+fn table_retryable(code: i64) -> Option<bool> {
+    match code {
+        // overloaded, backpressured, approvalBrokerUnavailable.
+        -32001 | -32031 | -32058 => Some(true),
+        -32700 | -32600 | -32601 | -32602 | -32603 | -32002 | -32010 | -32011 | -32020 | -32021
+        | -32022 | -32023 | -32024 | -32025 | -32030 | -32032 | -32033 | -32034 | -32035
+        | -32036 | -32037 | -32038 | -32040 | -32041 | -32042 | -32050 | -32051 | -32052
+        | -32053 | -32054 | -32055 | -32056 | -32057 | -32059 => Some(false),
+        _ => None,
+    }
+}
+
+/// The refusal a JSON-RPC error answering an input carries (#3154),
+/// from the exported schema's `ErrorObject` and `ErrorData`. The
+/// wrapper used to read none of it: a resumed lane drew the same
+/// `-32030 commandRejected` 93 times in about three minutes, the
+/// log said `input.cancelled` each time, and the serve-side reason
+/// no longer exists anywhere. `data.retryable` overrides the error
+/// table when the host sends it, as the schema says it does, and
+/// only known detail fields travel, each bounded at ingestion for
+/// the reason an open wire kind is (#3091 review). The free-form
+/// `details` object travels as one bounded masked line rather than
+/// whole, since nothing bounds what a host may put in it.
+fn input_refusal(error: &Value) -> InputRefusal {
+    let bounded = |text: &str, limit: usize| events::excerpt(&claude::mask_secrets(text), limit);
+    let data = error.get("data").filter(|data| data.is_object());
+    let field = |key: &str| {
+        data.and_then(|data| data.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let code = error.get("code").and_then(Value::as_i64);
+    let (retryable, basis) = match data
+        .and_then(|data| data.get("retryable"))
+        .and_then(Value::as_bool)
+    {
+        Some(retryable) => (retryable, "wire"),
+        None => match code.and_then(table_retryable) {
+            Some(retryable) => (retryable, "error_table"),
+            None => (true, "no_default"),
+        },
+    };
+    let mut detail = json!({});
+    for key in [
+        "commandId",
+        "descriptor",
+        "sessionId",
+        "capability",
+        "seedPath",
+        "seedFallbackReason",
+        "stopRefusal",
+        "availability",
+    ] {
+        if let Some(value) = field(key) {
+            detail[key] = json!(bounded(value, 200));
+        }
+    }
+    if let Some(capacity) = data
+        .and_then(|data| data.get("capacity"))
+        .and_then(Value::as_i64)
+    {
+        detail["capacity"] = json!(capacity);
+    }
+    if let Some(details) = data
+        .and_then(|data| data.get("details"))
+        .filter(|details| details.is_object())
+    {
+        detail["details"] = json!(bounded(&details.to_string(), 1000));
+    }
+    InputRefusal {
+        code,
+        kind: field("kind").map(|kind| bounded(kind, 64)),
+        reason: field("reason").map(|reason| bounded(reason, 128)),
+        message: bounded(&text_of(error, "message"), 1000),
+        retryable,
+        retryable_basis: basis.to_owned(),
+        detail: (!detail.as_object().is_some_and(serde_json::Map::is_empty)).then_some(detail),
+    }
+}
+
 impl MuseHarness {
     fn session_open_line(&self, resume_hint: bool, session: &str, mode: &str) -> String {
         // A session this instance already opened (or collided with) is
@@ -604,8 +691,12 @@ impl MuseHarness {
                 .unwrap_or(Value::Null);
             // A fresh serve session that still reports no workspace would
             // run without workspace tools, so it must not look ready. A
-            // resumed one may predate the roots; its first turn carries
-            // them and repairs it in place.
+            // resumed one may predate the roots, and its first turn
+            // carries them because the schema declares a turn's roots a
+            // sticky replacement of the session's set. That path has not
+            // carried a real turn yet (#3154): the one lane that tried
+            // it drew a refusal the wrapper then threw away, so nothing
+            // here claims the turn repairs an older session.
             if self.transport == Transport::Serve
                 && !self.resumed.lock().map(|resumed| *resumed).unwrap_or(false)
                 && self.workspace().is_some()
@@ -641,6 +732,12 @@ impl MuseHarness {
                     .unwrap_or_default(),
                 session: session_id,
                 tools: 0,
+                // What the host says the session's workspace is, kept
+                // rather than read for the fresh-session check above and
+                // discarded (#3154). Null on a resume is evidence, not
+                // an absence of it.
+                workspace_root: Some(text_of(&session, "workspaceRoot"))
+                    .filter(|root| !root.is_empty()),
             }];
         }
         if let Some(disposition) = value
@@ -666,11 +763,16 @@ impl MuseHarness {
                     error: Some(error.clone()),
                 }];
             }
-            // The host refused the input outright (an unloaded session, a
-            // malformed turn): it was never seen, so it returns to its lane.
-            return vec![Signal::Input {
+            // The host refused the input outright: command intake never
+            // saw it, and the error says why and whether a retry can
+            // succeed. This used to become a bare cancellation, which
+            // the wrapper read as an interrupt race and offered again
+            // two seconds later, forever (#3154). A refused
+            // `session/compact` lands here too, and rightly: its queue
+            // item is the one the host wouldn't take.
+            return vec![Signal::InputRefused {
                 uuid: id.to_owned(),
-                state: InputState::Cancelled,
+                refusal: input_refusal(error),
             }];
         }
         if value.get("result").is_some() {
@@ -1732,7 +1834,9 @@ mod tests {
     #[test]
     fn every_turn_carries_the_workspace_roots() {
         // A resumed session may have been opened before roots travelled,
-        // and `session/resume` can't carry them: the turn repairs it.
+        // and `session/resume` can't carry them, so the turn is the
+        // only place they can go. Whether the host takes that turn is
+        // the live drill's question, not this test's (#3154).
         let h = harness();
         let _ = h.hello_lines(true, "sess-1", Path::new("/w"), None, &[], true);
         let turn: Value = serde_json::from_str(&h.input_line("u1", "hi", "sess-1", None)).unwrap();
@@ -1755,11 +1859,115 @@ mod tests {
             h.parse(&opened).as_slice(),
             [Signal::SessionOpenFailed { .. }]
         ));
-        // The same answer on a resume is the old session the next turn
-        // repairs, so it still opens.
+        // The same answer on a resume still opens: refusing it would
+        // restart the harness into the same resume forever. The log
+        // records the missing workspace, and the first turn either
+        // runs or leaves its refusal where someone can read it.
         let h = harness();
         let _ = h.hello_lines(true, "sess-1", Path::new("/w"), None, &[], true);
-        assert!(matches!(h.parse(&opened).as_slice(), [Signal::Init { .. }]));
+        assert!(matches!(
+            h.parse(&opened).as_slice(),
+            [Signal::Init {
+                workspace_root: None,
+                ..
+            }]
+        ));
+        // And a session that has one says which, so the event log can
+        // show the workspace the host itself reports (#3154).
+        let mut opened = opened;
+        opened["result"]["session"]["workspaceRoot"] = json!("/w");
+        let signals = h.parse(&opened);
+        let [Signal::Init { workspace_root, .. }] = signals.as_slice() else {
+            panic!("a resumed session with a workspace opens");
+        };
+        assert_eq!(workspace_root.as_deref(), Some("/w"));
+    }
+
+    #[test]
+    fn a_refused_input_keeps_the_hosts_error_and_its_retry_verdict() {
+        // #3154: this answer used to become a bare cancellation, so
+        // the reason died with the line and the wrapper retried a
+        // refusal the contract calls non-retryable.
+        let h = harness();
+        let refused = json!({"id": "u1", "error": {
+            "code": -32030, "message": "the session has no workspace",
+            "data": {"kind": "commandRejected", "reason": "workspace_missing",
+                     "commandId": "u1", "sessionId": "sess-1",
+                     "details": {"roots": ["/w"]}}}});
+        let signals = h.parse(&refused);
+        let [Signal::InputRefused { uuid, refusal }] = signals.as_slice() else {
+            panic!("an error answering an input is a refusal: {signals:?}");
+        };
+        assert_eq!(uuid, "u1");
+        assert_eq!(refusal.code, Some(-32030));
+        assert_eq!(refusal.kind.as_deref(), Some("commandRejected"));
+        assert_eq!(refusal.reason.as_deref(), Some("workspace_missing"));
+        assert_eq!(refusal.message, "the session has no workspace");
+        assert!(!refusal.retryable, "the table judges -32030");
+        assert_eq!(refusal.retryable_basis, "error_table");
+        let detail = refusal.detail.as_ref().unwrap();
+        assert_eq!(detail["commandId"], "u1");
+        assert_eq!(detail["details"], r#"{"roots":["/w"]}"#);
+        assert!(
+            refusal.summary().contains("-32030") && refusal.summary().contains("workspace_missing"),
+            "{}",
+            refusal.summary()
+        );
+        // Backpressure can succeed later, and its bound rides along.
+        let busy = json!({"id": "u2", "error": {"code": -32031, "message": "full",
+            "data": {"kind": "backpressured", "capacity": 8}}});
+        let signals = h.parse(&busy);
+        let [Signal::InputRefused { refusal, .. }] = signals.as_slice() else {
+            panic!("backpressure is a refusal");
+        };
+        assert!(refusal.retryable);
+        assert_eq!(refusal.detail.as_ref().unwrap()["capacity"], 8);
+    }
+
+    #[test]
+    fn the_wires_retryable_flag_overrides_the_table_and_no_default_bounds() {
+        // The schema says `data.retryable` overrides the row, which
+        // is how an internal error can still be worth a second try.
+        let wire = input_refusal(&json!({"code": -32603, "message": "declined",
+            "data": {"kind": "internal", "retryable": true}}));
+        assert!(wire.retryable);
+        assert_eq!(wire.retryable_basis, "wire");
+        let wire = input_refusal(&json!({"code": -32031, "message": "full for good",
+            "data": {"kind": "backpressured", "retryable": false}}));
+        assert!(!wire.retryable);
+        // A row the table doesn't judge, a code it has never seen,
+        // and an error with no code at all: none proves either side,
+        // so each retries within the wrapper's bound.
+        for error in [
+            json!({"code": -32014, "message": "cancelled", "data": {"kind": "cancelled"}}),
+            json!({"code": -31999, "message": "newer than this adapter"}),
+            json!({"message": "no code either"}),
+        ] {
+            let refusal = input_refusal(&error);
+            assert!(refusal.retryable, "{error}");
+            assert_eq!(refusal.retryable_basis, "no_default", "{error}");
+        }
+        // Provider text isn't ours (#3091 review): an open kind and a
+        // long message are bounded, and a credential-shaped word in
+        // the message doesn't reach the log.
+        let refusal = input_refusal(&json!({"code": -32030,
+            "message": format!("refused --token=abc123 {}", "m".repeat(4000)),
+            "data": {"kind": "k".repeat(500), "reason": "r".repeat(500),
+                     "unknownField": "never carried"}}));
+        assert!(refusal.kind.as_ref().unwrap().len() <= 67);
+        assert!(refusal.reason.as_ref().unwrap().len() <= 131);
+        assert!(refusal.message.len() <= 1003, "{}", refusal.message.len());
+        assert!(!refusal.message.contains("abc123"));
+        assert!(refusal.detail.is_none(), "only known fields travel");
+        // A control refusal still reaches its caller whole (#3091);
+        // only an input's own error takes this path.
+        let h = harness();
+        let control = json!({"id": "agentctl-interrupt-1", "error": {
+            "code": -32030, "message": "no", "data": {"kind": "commandRejected"}}});
+        assert!(matches!(
+            h.parse(&control).as_slice(),
+            [Signal::ControlResponse { error: Some(_), .. }]
+        ));
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

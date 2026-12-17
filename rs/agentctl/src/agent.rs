@@ -6577,6 +6577,17 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
         "recipient_agent": text_field("recipient_agent"),
         "recipient_token": text_field("recipient_token"),
     });
+    // #3154: an archived headless lane answers through here, and its
+    // receipt shouldn't lose the refusal the wrapper recorded.
+    for key in [
+        "delivery_attempts",
+        "harness_refusal",
+        "harness_refusal_attempts",
+    ] {
+        if let Some(value) = document.get(key) {
+            receipt[key] = value.clone();
+        }
+    }
     // When a pending prompt ends: its own not_after, else the registry's pending bound
     // from its queued_at. The registry is the queue's grandparent's parent
     // (`<registry>/agents/<name>/queue`); a bare queue root keeps the default bound.
@@ -6637,7 +6648,13 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["reached_target"] = json!(verdict.map(|v| v.as_str()));
             receipt["reached_other"] = json!(text_field("reached_other"));
             receipt["reached_pane_evidence"] = json!(text_field("reached_pane_evidence"));
-            receipt["resend"] = json!(match verdict {
+            receipt["resend"] =
+                json!(if document.contains_key("harness_refusal") {
+                    "only after the refusal is fixed, under a new message id: \
+                 the harness never admitted it, so a fresh send won't \
+                 duplicate it"
+                } else {
+                    match verdict {
                 Some(agent_queue::queue::ReachedTarget::Proven) =>
                     "no: it reached the target pane, so sending it again would duplicate it",
                 Some(agent_queue::queue::ReachedTarget::ProvenNot) =>
@@ -6649,7 +6666,8 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
                 None =>
                     "not yet: this filing records no reach verdict; send it again under this \
                      same id, which rechecks arrival before requeueing, never under a new id",
-            });
+                }
+                });
             RECEIPT_FAILED
         }
         QueueMessageState::Cancelled => {

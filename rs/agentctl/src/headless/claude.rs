@@ -114,6 +114,93 @@ impl TurnFailure {
     }
 }
 
+/// Why the harness refused to admit one input at all (#3154
+/// headless-muse-workspace-roots): the protocol error, kept whole
+/// enough to diagnose from. A refusal is not a cancellation. The
+/// harness never took the input, so nothing about it is ambiguous,
+/// and the wire says whether offering it again can succeed; the
+/// wrapper used to drop all of this and retry a non-retryable
+/// refusal every two seconds, forever, with the reason lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputRefusal {
+    /// The protocol error code, when the wire gave one.
+    pub code: Option<i64>,
+    /// The harness's open error kind, bounded at ingestion.
+    pub kind: Option<String>,
+    /// The failure detail vocabulary (`session_id_conflict`, ...),
+    /// bounded at ingestion.
+    pub reason: Option<String>,
+    /// Bounded, masked refusal text. Display only: clients branch on
+    /// the code and kind, never on this.
+    pub message: String,
+    /// Whether offering the same input again can succeed, resolved
+    /// by the adapter from the wire's own flag or its error table.
+    pub retryable: bool,
+    /// Where `retryable` came from: `wire`, `error_table`, or
+    /// `no_default` (bounded retries, because a code the table
+    /// doesn't judge, or one this adapter has never seen, proves
+    /// neither side).
+    pub retryable_basis: String,
+    /// The remaining scalar detail the error carried, bounded and
+    /// masked, absent when it carried none.
+    pub detail: Option<Value>,
+}
+
+impl InputRefusal {
+    /// The event-log and queue-item form: absent detail stays absent.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "message": self.message,
+            "retryable": self.retryable,
+            "retryable_basis": self.retryable_basis,
+        });
+        if let Some(code) = self.code {
+            value["code"] = json!(code);
+        }
+        if let Some(kind) = &self.kind {
+            value["kind"] = json!(kind);
+        }
+        if let Some(reason) = &self.reason {
+            value["reason"] = json!(reason);
+        }
+        if let Some(detail) = &self.detail {
+            value["detail"] = detail.clone();
+        }
+        value
+    }
+
+    /// One line naming the whole refusal, for `delivery_error` and
+    /// the quarantine sidecar: a reader who never opens the event
+    /// log still learns what the harness said.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = vec!["the harness refused the input".to_owned()];
+        if let Some(code) = self.code {
+            parts.push(format!("code {code}"));
+        }
+        if let Some(kind) = &self.kind {
+            parts.push(kind.clone());
+        }
+        if let Some(reason) = &self.reason {
+            parts.push(format!("reason {reason}"));
+        }
+        parts.push(
+            if self.retryable {
+                "retryable"
+            } else {
+                "not retryable"
+            }
+            .to_owned(),
+        );
+        if self.message.is_empty() {
+            parts.join(" · ")
+        } else {
+            format!("{}: {}", parts.join(" · "), self.message)
+        }
+    }
+}
+
 /// What one stream-json line means to the wrapper.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Signal {
@@ -123,6 +210,16 @@ pub enum Signal {
         uuid: String,
         /// Its new state.
         state: InputState,
+    },
+    /// The harness refused to admit an input (#3154): a protocol
+    /// error answering the input itself, so it never queued, never
+    /// started, and was never seen. Distinct from a cancellation,
+    /// which is the harness dropping an input it had taken.
+    InputRefused {
+        /// The caller's input UUID.
+        uuid: String,
+        /// Why, typed, with whether a retry can succeed.
+        refusal: InputRefusal,
     },
     /// A turn's opening `system/init`.
     Init {
@@ -136,6 +233,12 @@ pub enum Signal {
         session: String,
         /// Number of tools offered to the model.
         tools: usize,
+        /// The workspace the harness itself reported for the session
+        /// (#3154), `None` when it reported none. Recorded rather
+        /// than discarded: an idle lane with no workspace looked
+        /// healthy in every other field, and this is the one that
+        /// says why it could do no work.
+        workspace_root: Option<String>,
     },
     /// Final prose of one assistant message block.
     Text(String),
@@ -622,6 +725,7 @@ pub fn parse(line: &Value) -> Vec<Signal> {
                 .get("tools")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len),
+            workspace_root: Some(text("cwd")).filter(|cwd| !cwd.is_empty()),
         }],
         ("system", "status")
             if line.get("status").and_then(Value::as_str) == Some("compacting") =>

@@ -806,10 +806,10 @@ pub fn failed_metadata(failed_path: &Path, outcome: &str, error: &str) -> Result
         &failed_path.with_file_name(format!("{filename}.error")),
         &serde_json::to_value(crate::schema::QuarantineSidecar {
             artifact: filename.to_owned(),
-            outcome: if outcome == "invalid_message" {
-                crate::schema::QuarantineOutcome::InvalidMessage
-            } else {
-                crate::schema::QuarantineOutcome::PossiblySubmitted
+            outcome: match outcome {
+                "invalid_message" => crate::schema::QuarantineOutcome::InvalidMessage,
+                "harness_refused" => crate::schema::QuarantineOutcome::HarnessRefused,
+                _ => crate::schema::QuarantineOutcome::PossiblySubmitted,
             },
             error: error.to_owned(),
             failed_at: unix_seconds(),

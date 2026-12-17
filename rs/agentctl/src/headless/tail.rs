@@ -296,20 +296,33 @@ pub fn render_lines(event: &Event, cx: &Context<'_>) -> Vec<Line> {
                 ),
             )],
         ),
-        "lifecycle.harness" => cx.line(
-            ts,
-            &[],
-            &[s(
-                palette::LIFECYCLE,
-                &format!(
-                    "   harness ready: {} {}, model {}, permission mode {}",
-                    text_of(data, "harness"),
-                    text_of(data, "version"),
-                    text_of(data, "model"),
-                    text_of(data, "permission_mode"),
-                ),
-            )],
-        ),
+        "lifecycle.harness" => {
+            // The workspace the harness itself reported (#3154). An
+            // older log has no field and says nothing; a current one
+            // that reported none says so, because that lane has no
+            // workspace tools however idle and healthy it looks.
+            let workspace = match data.get("workspace_root") {
+                Some(Value::String(root)) => {
+                    format!(", workspace {}", render::sanitize(root))
+                }
+                Some(_) => ", no workspace".to_owned(),
+                None => String::new(),
+            };
+            cx.line(
+                ts,
+                &[],
+                &[s(
+                    palette::LIFECYCLE,
+                    &format!(
+                        "   harness ready: {} {}, model {}, permission mode {}{workspace}",
+                        text_of(data, "harness"),
+                        text_of(data, "version"),
+                        text_of(data, "model"),
+                        text_of(data, "permission_mode"),
+                    ),
+                )],
+            )
+        }
         "lifecycle.harness_exited" => {
             let mut lines = cx.line(
                 ts,
@@ -462,6 +475,50 @@ pub fn render_lines(event: &Event, cx: &Context<'_>) -> Vec<Line> {
                 ),
             )],
         ),
+        "input.refused" => {
+            // #3154: why, where a person reads it. The harness's own
+            // kind, reason and message are bounded and made inert,
+            // as a failed turn's are; the log keeps the typed whole.
+            let error = &data["error"];
+            let code = error["code"]
+                .as_i64()
+                .map_or_else(String::new, |code| format!(" {code}"));
+            let kind = events::excerpt(&render::sanitize(text_of(error, "kind")), 64);
+            let reason = text_of(error, "reason");
+            let reason = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", events::excerpt(&render::sanitize(reason), 128))
+            };
+            let attempts = data["refusal_attempts"].as_u64().unwrap_or(0);
+            let fate = match text_of(data, "disposition") {
+                "pending" => format!(
+                    "returned to the queue, attempt {attempts} of {}; offered again in {} s",
+                    data["max_refusals"].as_u64().unwrap_or(0),
+                    data["retry_in_seconds"].as_u64().unwrap_or(0)
+                ),
+                "cancelled" => "set aside, because it was already retired".to_owned(),
+                _ if error["retryable"] == false => {
+                    "filed in failed/ as harness_refused; the harness says retrying can't succeed"
+                        .to_owned()
+                }
+                _ => format!(
+                    "filed in failed/ as harness_refused after {attempts} refusals"
+                ),
+            };
+            cx.line(
+                ts,
+                &[],
+                &[s(
+                    palette::ERROR,
+                    &format!(
+                        "!! refused [{}]{code} {kind}{reason}: {} · {fate}",
+                        text_of(data, "queue_id"),
+                        reason_text(text_of(error, "message"))
+                    ),
+                )],
+            )
+        }
         "turn.started" => {
             let cause = text_of(data, "cause");
             let from = event
@@ -1632,6 +1689,52 @@ mod tests {
             "{lines:?}"
         );
         assert!(printed.len() < 1200, "unbounded: {} bytes", printed.len());
+    }
+
+    #[test]
+    fn a_refused_input_prints_the_harness_error_and_what_became_of_it() {
+        // #3154: this line used to say the input was cancelled and
+        // returned to the queue, 93 times over, with no reason.
+        let refused = event(
+            3,
+            "input.refused",
+            json!({"queue_id": "m1", "disposition": "failed",
+                   "refusal_attempts": 1, "max_refusals": 3,
+                   "error": {"code": -32030, "kind": "commandRejected",
+                             "reason": "workspace_missing", "retryable": false,
+                             "message": "the session \u{1b}[31mhas no workspace"}}),
+        );
+        let printed = render(&refused, 200).join("\n");
+        assert!(
+            printed.contains("refused [m1] -32030 commandRejected"),
+            "{printed}"
+        );
+        assert!(printed.contains("workspace_missing"), "{printed}");
+        assert!(
+            printed.contains("filed in failed/ as harness_refused"),
+            "{printed}"
+        );
+        assert!(printed.contains("retrying can't succeed"), "{printed}");
+        assert!(!printed.contains('\u{1b}'), "{printed:?}");
+        let mut pending = refused.clone();
+        pending.data["disposition"] = json!("pending");
+        pending.data["retry_in_seconds"] = json!(2);
+        pending.data["error"]["retryable"] = json!(true);
+        let printed = render(&pending, 200).join("\n");
+        assert!(printed.contains("attempt 1 of 3"), "{printed}");
+        assert!(printed.contains("offered again in 2 s"), "{printed}");
+        // A lane the harness opened without a workspace says so where
+        // it claims to be ready; an older log, with no field, doesn't.
+        let ready = event(
+            2,
+            "lifecycle.harness",
+            json!({"harness": "muse", "version": "1", "model": "m",
+                   "permission_mode": "onRequest", "workspace_root": null}),
+        );
+        assert!(render(&ready, 200).join("\n").contains("no workspace"));
+        let mut older = ready.clone();
+        older.data.as_object_mut().unwrap().remove("workspace_root");
+        assert!(!render(&older, 200).join("\n").contains("workspace"));
     }
 
     #[test]

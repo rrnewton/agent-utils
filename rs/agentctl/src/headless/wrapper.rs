@@ -14,7 +14,12 @@
 //! 3. `started` means the model has it in context: the item moves to `processed/` with
 //!    `started_at`, and only then is `input.started` logged. The queue stamp is authoritative.
 //! 4. `cancelled` before `started` returns the item to its lane, unseen. No `queued` within the
-//!    acknowledgement deadline moves it to `failed/` as `possibly_submitted`.
+//!    acknowledgement deadline moves it to `failed/` as `possibly_submitted`. A harness that
+//!    refuses to admit the input at all says why (#3154): the wrapper records the whole
+//!    refusal on the item and in the log, retries a refusal that can succeed at most
+//!    [`MAX_INPUT_REFUSALS`] times with backoff, and files the rest in `failed/` as
+//!    `harness_refused`, where doctor, the failed digest and the sender's receipt can see
+//!    it. Nothing is offered forever.
 //!
 //! The next item is written only after the previous one started. Items marked `deliver: now`
 //! (owner chat, `send --urgent`) are written mid-turn and start between tool calls;
@@ -65,7 +70,7 @@ use sha2::{Digest, Sha256};
 
 use super::adapter::{HarnessAdapter, TranscriptVerdict};
 use super::approval::{self, Decision};
-use super::claude::{self, InputState, Signal};
+use super::claude::{self, InputRefusal, InputState, Signal};
 use super::control;
 use super::events::{self, EventWriter};
 use super::reply::{self, ReplyCall};
@@ -81,6 +86,26 @@ pub const LOCK_FILE: &str = "headless.lock";
 pub const EXIT_LOCKED: i32 = 75;
 /// File in the agent directory naming the running harness process.
 pub const HARNESS_FILE: &str = "harness.json";
+/// Refusals one queue item may draw before the wrapper files it
+/// (#3154), the same bound an ordinary drain puts on delivery
+/// attempts. Refusals count on their own, apart from
+/// `delivery_attempts`: an item an interrupt returned twice has
+/// spent none of its refusal budget, and one the harness keeps
+/// refusing can't hide behind a low delivery count either.
+const MAX_INPUT_REFUSALS: u64 = 3;
+
+/// How long delivery rests after a refusal that may succeed later.
+/// The pause is the wrapper's, not the item's alone, because the
+/// retryable refusals the table names — overloaded, backpressured —
+/// are states of the harness, and offering it the next item at once
+/// would spend that item's budget on the same answer.
+fn refusal_pause(attempts: u64) -> Duration {
+    if attempts <= 1 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(8)
+    }
+}
 
 /// How the wrapper runs one agent.
 #[derive(Clone, Debug)]
@@ -2118,6 +2143,151 @@ impl Wrapper {
         Ok(())
     }
 
+    /// The harness refused to admit the written input (#3154). It
+    /// never queued and command intake never saw it, so unlike an
+    /// acknowledgement deadline nothing here is ambiguous, and
+    /// unlike a cancellation there is no race to wait out: the error
+    /// itself says whether offering it again can succeed.
+    ///
+    /// Every member of a combined input is judged on its own refusal
+    /// count, because the group was a scheduling accident and the
+    /// next scan may group them differently. A member a tombstone or
+    /// a deadline retired while it was in flight is set aside, since
+    /// nobody wants it delivered or alarmed about. The rest either
+    /// return to their lanes with the refusal stamped on them, or
+    /// land in `failed/` as `harness_refused` — never
+    /// `possibly_submitted`, which would tell the sender not to
+    /// resend a prompt the model provably never saw. Filing is also
+    /// the alarm: doctor reports a quarantined input on a running
+    /// lane, the failed digest names it, and the watcher tells its
+    /// sender, none of which a pending item retried forever could do.
+    fn input_refused(&mut self, uuid: &str, refusal: &InputRefusal) -> Result<()> {
+        if uuid.is_empty() {
+            return Ok(());
+        }
+        if !self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.uuid == uuid)
+        {
+            // An input this generation isn't holding: nothing settles,
+            // but the error is still the harness's own words about a
+            // turn somebody sent, so the log keeps it.
+            return self.emit(
+                "error",
+                None,
+                json!({"class": "stale_input_refusal", "harness_input_id": uuid,
+                       "error": refusal.to_json(),
+                       "message": "the harness refused an input the wrapper is not holding; nothing settled"}),
+            )
+            .map(|_| ());
+        }
+        let current = self.current.take().expect("current input");
+        let mut members = vec![BatchMember {
+            queue_id: current.queue_id,
+            inflight: current.inflight,
+            lane: current.lane,
+            document: current.document,
+        }];
+        members.extend(current.batch);
+        let batched = members.len() > 1;
+        let mut settled: Vec<(String, u64, &'static str)> = Vec::new();
+        let mut pause: Option<Duration> = None;
+        {
+            let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+            for member in &mut members {
+                strip_stamps(&mut member.document);
+                member.document.remove("possibly_submitted");
+                member.document.remove("inflight_at");
+                member.document.remove("harness_queued_at");
+                let attempts = member
+                    .document
+                    .get("harness_refusal_attempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                member
+                    .document
+                    .insert("harness_refusal_attempts".to_owned(), json!(attempts));
+                member
+                    .document
+                    .insert("harness_refusal".to_owned(), refusal.to_json());
+                member
+                    .document
+                    .insert("delivery_error".to_owned(), json!(refusal.summary()));
+                let filename = member
+                    .inflight
+                    .file_name()
+                    .expect("inflight path has a file name")
+                    .to_owned();
+                if let Some((reason, detail)) = set_aside_reason(
+                    &self.directories,
+                    &member.queue_id,
+                    &member.document,
+                    queue::now_millis(),
+                ) {
+                    set_aside(
+                        &self.queue_root,
+                        &self.directories,
+                        &member.inflight,
+                        member.document.clone(),
+                        reason,
+                        &detail,
+                    )?;
+                    queue::remove_claim_lock(&self.directories, &filename);
+                    settled.push((member.queue_id.clone(), attempts, "cancelled"));
+                    continue;
+                }
+                if refusal.retryable && attempts < MAX_INPUT_REFUSALS {
+                    member
+                        .document
+                        .insert("delivery_state".to_owned(), json!("pending"));
+                    atomic_json(&member.inflight, &Value::Object(member.document.clone()))?;
+                    transition(&member.inflight, &member.lane)?;
+                    queue::remove_claim_lock(&self.directories, &filename);
+                    pause = Some(pause.map_or(refusal_pause(attempts), |held: Duration| {
+                        held.max(refusal_pause(attempts))
+                    }));
+                    settled.push((member.queue_id.clone(), attempts, "pending"));
+                } else {
+                    member.document.remove("delivery_state");
+                    member
+                        .document
+                        .insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+                    atomic_json(&member.inflight, &Value::Object(member.document.clone()))?;
+                    let failed = self.directories.failed.join(&filename);
+                    transition(&member.inflight, &failed)?;
+                    queue::failed_metadata(&failed, "harness_refused", &refusal.summary())?;
+                    queue::remove_claim_lock(&self.directories, &filename);
+                    settled.push((member.queue_id.clone(), attempts, "failed"));
+                }
+            }
+        }
+        for (queue_id, attempts, disposition) in &settled {
+            let mut data = json!({
+                "queue_id": queue_id,
+                "harness_input_id": uuid,
+                "before_start": true,
+                "refusal_attempts": attempts,
+                "max_refusals": MAX_INPUT_REFUSALS,
+                "disposition": disposition,
+                "batched": batched,
+                "error": refusal.to_json(),
+            });
+            if *disposition == "pending" {
+                data["retry_in_seconds"] = json!(refusal_pause(*attempts).as_secs());
+            }
+            self.emit("input.refused", Some(queue_id), data)?;
+        }
+        if let Some(pause) = pause {
+            let until = Instant::now() + pause;
+            self.pause_until = Some(self.pause_until.map_or(until, |held| held.max(until)));
+        }
+        // A filed head must not trap the items behind it.
+        self.rescan = true;
+        Ok(())
+    }
+
     fn begin_turn(&mut self, cause: &str, causation: Option<String>) -> Result<()> {
         self.busy = true;
         self.turn_started = Some(Instant::now());
@@ -2180,12 +2350,14 @@ impl Wrapper {
             let causation = causation.as_deref();
             match signal {
                 Signal::Input { uuid, state } => self.input_signal(&uuid, state)?,
+                Signal::InputRefused { uuid, refusal } => self.input_refused(&uuid, &refusal)?,
                 Signal::Init {
                     version,
                     model,
                     permission_mode,
                     session,
                     tools,
+                    workspace_root,
                 } => {
                     let first = self
                         .harness
@@ -2207,7 +2379,12 @@ impl Wrapper {
                             "lifecycle.harness",
                             None,
                             json!({"harness": self.config.adapter.name(), "version": version, "model": model,
-                                   "permission_mode": permission_mode, "session": session, "tools": tools}),
+                                   "permission_mode": permission_mode, "session": session, "tools": tools,
+                                   // Explicitly null when the harness reported none
+                                   // (#3154): a missing field would read like an
+                                   // older wrapper, and this is the field that
+                                   // tells a working lane from a tool-less one.
+                                   "workspace_root": workspace_root}),
                         )?;
                         // By init the launcher exec is done: re-pin post-exec (#1221).
                         if let Some(pid) = self.harness.as_ref().map(|h| h.child.id()) {

@@ -213,3 +213,44 @@ fn a_chat_wake_settles_inflight_and_duplicate_inputs() {
     assert_eq!(result.unknown, ["held-1"], "{result:?}");
     assert_eq!(result.outcome, agent::QueueOutcome::Unknown);
 }
+
+#[test]
+fn a_headless_receipt_carries_the_harness_refusal() {
+    // #3154: the receipt answered `failed` and sent the sender to a
+    // transcript that holds nothing about an input command intake
+    // never saw.
+    let fixture = Fixture::new();
+    let manager = headless_lead(&fixture);
+    let queue = manager.queue("lead").unwrap();
+    let failed = queue.join("failed");
+    std::fs::create_dir_all(&failed).unwrap();
+    std::fs::set_permissions(&failed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        failed.join("m1.json"),
+        json!({"id": "m1", "text": "hi", "queued_at": 1.0,
+               "delivery_attempts": 1, "harness_refusal_attempts": 1,
+               "harness_refusal": {"code": -32030, "kind": "commandRejected",
+                   "reason": "workspace_missing", "retryable": false,
+                   "retryable_basis": "error_table",
+                   "message": "the session has no workspace"},
+               "delivery_error": "the harness refused the input · code -32030"})
+        .to_string(),
+    )
+    .unwrap();
+    let (receipt, code) = manager.receipt("lead", "m1").unwrap();
+    assert_eq!(code, agent::RECEIPT_FAILED, "{receipt}");
+    assert_eq!(receipt["state"], "failed");
+    assert_eq!(receipt["harness_refusal"]["code"], -32030, "{receipt}");
+    assert_eq!(receipt["harness_refusal_attempts"], 1);
+    assert!(
+        receipt["reason"].as_str().unwrap().contains("-32030"),
+        "{receipt}"
+    );
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap()
+            .contains("won't duplicate it"),
+        "{receipt}"
+    );
+}

@@ -5743,7 +5743,25 @@ Claude Code reports the input `started`. `queued` is required within 30 s (count
 after a 120 s startup grace for a harness that just started), and an input queued
 but left unstarted for 30 s by an idle harness is not waited on forever: both go
 to `failed/` as `possibly_submitted`. An input cancelled before it started goes
-back to its lane.
+back to its lane. An input the harness refuses to admit at all is neither
+of those (#3154 headless-muse-workspace-roots): the protocol error answering
+it says why and whether offering it again can succeed, so `input.refused`
+keeps the code, kind, reason and bounded message in the event log and on
+the queue item. A refusal that can succeed later — the wire's own
+`retryable` flag decides first, then the protocol's error table, and a code
+neither judges still gets bounded tries — returns the item to its lane
+while delivery rests 2 s and then 8 s; the third refusal, and any refusal
+that can't succeed, files it in `failed/` as `harness_refused`. That
+outcome is deliberately not `possibly_submitted`, because command intake
+never saw the prompt, so a fresh send under a new message id can't
+duplicate it once the cause is fixed. Refusals count per item in
+`harness_refusal_attempts`, apart from `delivery_attempts`, so one member
+of a combined input can file while another returns, and an item retired
+while it was in flight is set aside instead. `agentctl receipt` carries the
+refusal and the reason, doctor reports the quarantined input on a running
+lane, and the failed digest and watcher tell its sender — the lane that drew
+93 identical refusals in about three minutes, each logged as a cancellation
+with the reason discarded, is what this replaces.
 The next item is written only after the previous one started. Effective
 `deliver: now` items are written mid-turn and start between tool calls; the
 default, `turn-boundary`, waits for the running turn to end unless an urgent
@@ -6092,6 +6110,21 @@ model saw it` and is not delivered again. One the harness dropped before
 the model started it is `cancelled [ID] before the model saw it; returned
 to the queue`. The harness support matrix row "Headless delivery,
 interrupt and cancelled inputs" has the details.
+
+A headless Muse lane's workspace travels with it (#3154). The agent's
+directory goes as `workspaceRoots` when the session opens and on every
+turn, because `session/resume` can't carry roots, and the wrapper refuses
+a fresh session that still reports no workspace instead of calling it
+ready. `lifecycle.harness` records the workspace the harness itself
+reported, explicitly null when it reported none, and `agentctl tail` says
+"no workspace" where it claims the lane is ready; an idle lane with no
+workspace tools looks healthy in every other field. Whether a turn's roots
+repair a session opened before they travelled is not proved, and
+`scripts/headless-muse-drill.py` doesn't claim it: its workspace legs
+require a fresh lane and a wrapper restart onto the same session to each
+complete a shell call in the directory, under a watchdog that ends the
+drill on a filed refusal, three refusals, or 30 seconds without
+`input.started`.
 
 **Coordinator-lean launches and the hands lane (#2322).** A coordinator
 should answer the owner within seconds, and a 400 s build in its own

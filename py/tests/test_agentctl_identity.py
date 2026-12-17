@@ -3450,6 +3450,22 @@ def test_reader_skew_new_fields_read_through_the_receipt(
     raw = json.loads((queue / "failed" / "skew-new.json").read_text(encoding="utf-8"))
     assert raw["reached_pane"] == "yes"
     assert delivery.reached_target_of(raw) == "unproven"
+    # #3154: a headless wrapper's refusal reads through this edition
+    # too, and its receipt never invites a same-id recheck of a
+    # prompt command intake provably never saw.
+    _write_item(queue / "failed" / "refused-1.json", {
+        "text": "refused at intake", "id": "refused-1", "queued_at": 1.0,
+        "delivery_attempts": 1, "harness_refusal_attempts": 1,
+        "harness_refusal": {"code": -32030, "kind": "commandRejected",
+                            "reason": "workspace_missing", "retryable": False},
+        "delivery_error": "the harness refused the input",
+    })
+    document, code = manager.receipt("worker", "refused-1")
+    assert code == 76
+    refusal = document["harness_refusal"]
+    assert isinstance(refusal, dict) and refusal["code"] == -32030
+    assert document["harness_refusal_attempts"] == 1
+    assert "won't duplicate it" in str(document["resend"])
 
 
 def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_arrival(

@@ -557,6 +557,29 @@ or `/interrupt` in `agentctl console`.
 | `↳ cancelled [ID] after the model saw it` | the input had started (it is in the model's context) and its turn was then interrupted | stays processed and is **not** delivered again. The model has the text in its history, but no turn answers it unless a later input asks |
 | `↳ cancelled [] after the model saw it` | the same, for an input this wrapper generation did not write (for example one recovered after a wrapper restart), so it has no queue ID | as above |
 
+**A refused input is Muse-only (#3154
+headless-muse-workspace-roots).** Only MSP answers a `turn/start` with an
+error object; Claude Code takes the line and fails the turn instead, so
+`input.refused` is a Muse event and the wrapper's filing is
+adapter-neutral code that Claude never reaches. The adapter keeps the
+code, kind, reason and bounded message, resolves retryability from
+`data.retryable` before the MSP error table (a code neither judges still
+gets bounded tries), and the wrapper counts refusals per item:
+backpressure that clears delivers after a 2 s and then an 8 s rest, while
+the third refusal and any non-retryable one file the item in `failed/` as
+`harness_refused`, never `possibly_submitted`, because command intake
+never saw it. `tail` prints `!! refused [ID] -32030 commandRejected
+(workspace_missing): ...`, the receipt carries the same refusal, and
+doctor, the failed digest and the watcher surface the filed item. Both
+adapters do report their workspace on `Signal::Init` (Claude's `cwd`,
+Muse's `session.workspaceRoot`), and `lifecycle.harness` records it
+explicitly null when the harness reported none. Muse roots travel on
+`session/start` and every `turn/start`; a fresh session with no workspace
+is refused, and whether a turn's roots repair a session opened before
+they travelled is unproved — the disposable drill now requires a fresh
+lane and a wrapper restart onto the same session to each complete a shell
+call in the directory, and it hasn't run on this code yet.
+
 A queue item set aside before delivery (its `--ttl` expired, a newer
 item with the same `--supersede-key` replaced it, or a tombstone
 cancelled it) produces no `tail` line. It sits in the queue's

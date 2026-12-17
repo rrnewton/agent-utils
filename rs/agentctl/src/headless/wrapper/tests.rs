@@ -5047,7 +5047,10 @@ fn the_harness_is_spawned_with_the_configured_launch_environment() {
 /// `FAILCONTEXT` end on the typed `TurnError` the stable schema
 /// declares (#3091); `COMPACT` also completes a compaction item and
 /// another turn mid-`SLOW`, `DIE` exits on the interrupt, and
-/// `TWO` answers two interrupts only once both arrived. It records
+/// `TWO` answers two interrupts only once both arrived.
+/// `REFUSEHARD`, `REFUSEBUSY` and `REFUSEONCE` refuse the
+/// `turn/start` itself (#3154): a non-retryable `-32030`, standing
+/// backpressure, and backpressure that clears after one answer. It records
 /// every decision in `FAKE_MUSE_LOG`
 /// and turns and interrupts on the wire.
 const FAKE_MUSE: &str = r#"
@@ -5076,6 +5079,7 @@ def log(value):
     with open(os.environ["FAKE_MUSE_LOG"], "a") as handle:
         handle.write(json.dumps(value) + "\n")
 deferred = []
+refusals = {}
 while True:
     message = deferred.pop(0) if deferred else inputs.get()
     if message is None:
@@ -5119,6 +5123,21 @@ while True:
     turn = params["commandId"]
     text = params["input"][0]["text"]
     wire({"method": method, "params": params})
+    refusal = None
+    if "REFUSEHARD" in text:
+        refusal = {"code": -32030, "message": "the session has no workspace",
+                   "data": {"kind": "commandRejected", "reason": "workspace_missing",
+                            "commandId": turn, "sessionId": session}}
+    elif "REFUSEBUSY" in text or "REFUSEONCE" in text:
+        marker = "REFUSEBUSY" if "REFUSEBUSY" in text else "REFUSEONCE"
+        refusals[marker] = refusals.get(marker, 0) + 1
+        if marker == "REFUSEBUSY" or refusals[marker] == 1:
+            refusal = {"code": -32031, "message": "command admission is full",
+                       "data": {"kind": "backpressured", "capacity": 8,
+                                "commandId": turn}}
+    if refusal is not None:
+        out({"id": message["id"], "error": refusal})
+        continue
     out({"id": message["id"], "result": {"commandId": turn, "disposition": "started",
          "startedNewTurn": True, "status": "accepted", "turnId": turn}})
     if "NOSPAWN" in text:
@@ -5798,6 +5817,193 @@ fn a_failed_muse_turn_records_why_typed() {
     assert_eq!(view.last_outcome.as_deref(), Some("error"));
     assert_eq!(view.last_error.unwrap()["class"], "context");
     fixture.stop(handle);
+}
+
+#[test]
+fn a_non_retryable_refusal_files_its_input_once_with_the_whole_error() {
+    // #3154: a resumed lane drew this answer 93 times, because the
+    // wrapper read it as a cancellation and offered the input again
+    // every two seconds. One refusal now files it, with the host's
+    // words on the item, in the sidecar and in the log, and the item
+    // behind it runs.
+    let fixture = Fixture::muse("muse-refused-hard");
+    let handle = fixture.start();
+    // The workspace the host reported rides the harness event.
+    fixture.wait("harness ready", || {
+        fixture.has_event("lifecycle.harness", |_| true)
+    });
+    let harness = fixture.event_data("lifecycle.harness");
+    assert_eq!(
+        harness["workspace_root"].as_str(),
+        Some(
+            fs::canonicalize(fixture.root.join("work"))
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "{harness}"
+    );
+    fixture.enqueue("m1", "REFUSEHARD please", json!({}));
+    fixture.wait("m1 filed", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue("m2", "hello muse", json!({}));
+    fixture.wait("m2 processed, so nothing was trapped behind it", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    let starts = fixture
+        .muse_wire()
+        .iter()
+        .filter(|row| {
+            row["method"] == "turn/start"
+                && row["params"]["input"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("REFUSEHARD"))
+        })
+        .count();
+    assert_eq!(starts, 1, "the refused turn was offered once");
+    assert!(!fixture.has_event("input.cancelled", |data| data["queue_id"] == "m1"));
+    let refused = fixture.event_data("input.refused");
+    assert_eq!(refused["queue_id"], "m1", "{refused}");
+    assert_eq!(refused["disposition"], "failed");
+    assert_eq!(refused["refusal_attempts"], 1);
+    assert_eq!(refused["error"]["code"], -32030);
+    assert_eq!(refused["error"]["kind"], "commandRejected");
+    assert_eq!(refused["error"]["reason"], "workspace_missing");
+    assert_eq!(refused["error"]["retryable"], false);
+    let filed = queue::load_message(&fixture.queue().join("failed/m1.json")).unwrap();
+    assert_eq!(filed["harness_refusal"]["code"], -32030, "{filed:?}");
+    assert_eq!(filed["harness_refusal_attempts"], 1);
+    assert_eq!(filed["delivery_attempts"], 1);
+    assert!(
+        filed.get("possibly_submitted").is_none(),
+        "command intake never saw it: {filed:?}"
+    );
+    assert!(
+        filed["delivery_error"]
+            .as_str()
+            .unwrap()
+            .contains("workspace_missing"),
+        "{filed:?}"
+    );
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(fixture.queue().join("failed/m1.json.error")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["outcome"], "harness_refused", "{sidecar}");
+    assert!(fixture.request("status")["current"].is_null());
+    fixture.stop(handle);
+}
+
+#[test]
+fn backpressure_that_clears_delivers_on_the_next_attempt() {
+    // #3154: a retryable refusal isn't filed and isn't spun on
+    // either. The item returns with the refusal stamped on it, and
+    // the wrapper rests before it asks again.
+    let fixture = Fixture::muse("muse-refused-once");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "REFUSEONCE please", json!({}));
+    fixture.wait("m1 processed after the backoff", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    let refused = fixture.event_data("input.refused");
+    assert_eq!(refused["disposition"], "pending", "{refused}");
+    assert_eq!(refused["error"]["kind"], "backpressured");
+    assert_eq!(refused["error"]["detail"]["capacity"], 8);
+    assert_eq!(refused["retry_in_seconds"], 2);
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "input.refused")
+            .count(),
+        1
+    );
+    let processed = queue::load_message(&fixture.queue().join("processed/m1.json")).unwrap();
+    assert_eq!(processed["harness_refusal_attempts"], 1, "{processed:?}");
+    assert_eq!(processed["delivery_attempts"], 2);
+    fixture.stop(handle);
+}
+
+#[test]
+fn refusal_budgets_are_per_item_and_a_tombstone_still_wins() {
+    // #3154, direct, with no timing as proof: a combined input is a
+    // scheduling accident, so the member that has spent its budget
+    // files while the fresh one returns, and an item retired while
+    // it was in flight is set aside rather than alarmed about.
+    assert_eq!(refusal_pause(1), Duration::from_secs(2));
+    assert_eq!(refusal_pause(2), Duration::from_secs(8));
+    let busy = |retryable: bool| InputRefusal {
+        code: Some(-32031),
+        kind: Some("backpressured".to_owned()),
+        reason: None,
+        message: "command admission is full".to_owned(),
+        retryable,
+        retryable_basis: "error_table".to_owned(),
+        detail: None,
+    };
+    let fixture = Fixture::new("refused-batch", "normal");
+    fixture.enqueue(
+        "old",
+        "refused twice already",
+        json!({"queued_at": 1, "harness_refusal_attempts": 2,
+               "delivery_attempts": 9}),
+    );
+    fixture.enqueue("new", "fresh work", json!({"queued_at": 2}));
+    let mut wrapper = bare_wrapper(&fixture);
+    let group = wrapper.pending().unwrap();
+    assert!(wrapper.deliver_batch(group, false).unwrap());
+    let uuid = wrapper.current.as_ref().unwrap().uuid.clone();
+    wrapper.input_refused(&uuid, &busy(true)).unwrap();
+    assert!(wrapper.current.is_none());
+    assert_eq!(fixture.state("old"), Some(queue::MessageState::Failed));
+    assert_eq!(fixture.state("new"), Some(queue::MessageState::Pending));
+    let filed = queue::load_message(&fixture.queue().join("failed/old.json")).unwrap();
+    assert_eq!(filed["harness_refusal_attempts"], MAX_INPUT_REFUSALS);
+    let pending = queue::load_message(&fixture.queue().join("inbox.v2/new.json")).unwrap();
+    assert_eq!(pending["harness_refusal_attempts"], 1, "{pending:?}");
+    assert_eq!(pending["delivery_state"], "pending");
+    assert!(pending.get("possibly_submitted").is_none());
+    assert!(wrapper.pause_until.is_some(), "the harness rests");
+    let dispositions: Vec<(String, String)> = fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "input.refused")
+        .map(|event| {
+            (
+                event.data["queue_id"].as_str().unwrap().to_owned(),
+                event.data["disposition"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        dispositions,
+        vec![
+            ("old".to_owned(), "failed".to_owned()),
+            ("new".to_owned(), "pending".to_owned())
+        ]
+    );
+    // An input this generation isn't holding settles nothing, and
+    // the log still keeps the host's words.
+    wrapper
+        .input_refused("someone-elses-turn", &busy(false))
+        .unwrap();
+    assert!(fixture.has_event("error", |data| {
+        data["class"] == "stale_input_refusal" && data["error"]["code"] == -32031
+    }));
+    assert_eq!(fixture.state("new"), Some(queue::MessageState::Pending));
+
+    let fixture = Fixture::new("refused-tombstone", "normal");
+    fixture.enqueue("m1", "retired in flight", json!({}));
+    let mut wrapper = bare_wrapper(&fixture);
+    let (path, document) = wrapper.pending().unwrap().pop().unwrap();
+    assert!(wrapper.deliver(&path, document).unwrap());
+    let uuid = wrapper.current.as_ref().unwrap().uuid.clone();
+    plant_tombstone(&fixture, "m1");
+    wrapper.input_refused(&uuid, &busy(false)).unwrap();
+    assert_eq!(fixture.state("m1"), Some(queue::MessageState::Cancelled));
+    assert!(fixture.has_event("input.refused", |data| {
+        data["queue_id"] == "m1" && data["disposition"] == "cancelled"
+    }));
 }
 
 #[test]

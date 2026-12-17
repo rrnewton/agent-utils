@@ -21437,10 +21437,45 @@ its drain would also type, so it was not queued",
                     "unknown: this agent holds no prompt with this id",
                 ),
             };
-            (
-                json!({"message_id": message_id, "state": name, "resend": resend}),
-                code,
-            )
+            let mut document = json!({"message_id": message_id, "state": name, "resend": resend});
+            // A headless receipt says why (#3154). It used to answer
+            // `failed` and point at the transcript, which for an
+            // input the harness refused to admit holds nothing at
+            // all: the queue item is where the wrapper recorded the
+            // refusal, so the receipt reads it from there.
+            if record.is_headless() {
+                if let Ok(queue) = self.queue(&record.name) {
+                    let directories = agent_queue::queue::QueueDirectories::new(&queue);
+                    let filename = format!("{message_id}.json");
+                    if let Some(item) = directories.states().iter().find_map(|(directory, _)| {
+                        agent_queue::queue::load_message(&directory.join(&filename)).ok()
+                    }) {
+                        for key in [
+                            "delivery_attempts",
+                            "harness_refusal",
+                            "harness_refusal_attempts",
+                        ] {
+                            if let Some(value) = item.get(key) {
+                                document[key] = value.clone();
+                            }
+                        }
+                        if matches!(name, "pending" | "inflight" | "failed") {
+                            if let Some(reason) = item.get("delivery_error").and_then(Value::as_str)
+                            {
+                                document["reason"] = json!(reason);
+                            }
+                        }
+                        if name == "failed" && item.contains_key("harness_refusal") {
+                            document["resend"] = json!(
+                                "only after the refusal is fixed, under a new message id: \
+                                 the harness never admitted it, so a fresh send won't \
+                                 duplicate it"
+                            );
+                        }
+                    }
+                }
+            }
+            (document, code)
         } else {
             agent::receipt(&self.queue(&effective)?, message_id)?
         };

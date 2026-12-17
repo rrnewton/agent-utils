@@ -267,6 +267,9 @@ pub enum QuarantineOutcome {
     PossiblySubmitted,
     /// The item is not a valid queue item.
     InvalidMessage,
+    /// The harness refused to admit it, so it provably never
+    /// reached the model; sending it again cannot duplicate it.
+    HarnessRefused,
 }
 
 /// The quarantine sidecar `failed/<id>.json.error`.

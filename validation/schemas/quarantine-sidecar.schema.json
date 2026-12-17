@@ -12,6 +12,11 @@
           "const": "invalid_message",
           "description": "The item is not a valid queue item.",
           "type": "string"
+        },
+        {
+          "const": "harness_refused",
+          "description": "The harness refused to admit it, so it provably never\nreached the model; sending it again cannot duplicate it.",
+          "type": "string"
         }
       ]
     }

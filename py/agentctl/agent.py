@@ -3446,6 +3446,12 @@ def receipt_document(
         "recipient_agent": document.get("recipient_agent"),
         "recipient_token": document.get("recipient_token"),
     }
+    # #3154: this edition runs no wrapper, but a registry it answers
+    # for may hold one, and its receipt shouldn't lose the refusal
+    # the wrapper recorded.
+    for key in ("delivery_attempts", "harness_refusal", "harness_refusal_attempts"):
+        if key in document:
+            receipt[key] = document[key]
     not_after = document.get("not_after")
     queued_at = document.get("queued_at")
     deadline: float | None = None
@@ -3502,6 +3508,12 @@ def receipt_document(
                 "same id, which rechecks arrival before requeueing, never under a new id"
             )),
         })
+        if "harness_refusal" in document:
+            receipt["resend"] = (
+                "only after the refusal is fixed, under a new message id: "
+                "the harness never admitted it, so a fresh send won't "
+                "duplicate it"
+            )
         return receipt, RECEIPT_FAILED
     receipt.update({
         "state": "cancelled", "reason": document.get("cancel_reason"),
