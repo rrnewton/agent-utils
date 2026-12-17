@@ -6537,6 +6537,12 @@ pub fn message_state(root: &Path, message_id: &str) -> AgentResult<Option<QueueM
 /// verified path drew the paste in the checked composer, and a filing that
 /// reached `processed/` carrying one was verified or transcript-proved, a
 /// stranded or unsubmitted paste staying pending or filed failed instead.
+/// A headless wrapper's stamps count too (#3321). It writes `started_at`
+/// only when the harness started or admitted the input, batch members
+/// included, and `recovered: "transcript"` only when the session's own
+/// transcript proved a replayed input. A bound headless agent under a TUI
+/// target reaches this check rather than the target's receipt-when-started
+/// path, so leaving those stamps out cost it every delivery emoji.
 /// A prompt in any other phase, an unreadable record, and a record naming
 /// another message prove nothing.
 pub(crate) fn verified_submission(root: &Path, message_id: &str) -> bool {
@@ -6559,6 +6565,11 @@ pub(crate) fn verified_submission(root: &Path, message_id: &str) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|proof| !proof.is_empty())
         })
+        || document
+            .get("started_at")
+            .and_then(Value::as_f64)
+            .is_some_and(|at| at.is_finite() && at > 0.0)
+        || document.get("recovered").and_then(Value::as_str) == Some("transcript")
 }
 
 /// Whether typing may ever have reached the pending item `document`:
@@ -12828,6 +12839,16 @@ exit 2
             "label",
             json!({"paste_label": "[Pastedtext#3+4lines]"}),
         );
+        file(
+            "processed",
+            "headless-started",
+            json!({"started_at": 1.0, "confirmed_at": 1.0, "harness_input_id": "input-1"}),
+        );
+        file(
+            "processed",
+            "headless-recovered",
+            json!({"confirmed_at": 1.0, "recovered": "transcript"}),
+        );
         file("processed", "bare", json!({"confirmed_at": 1.0}));
         file(
             "processed",
@@ -12854,6 +12875,8 @@ exit 2
             ("stamped", true),
             ("transcript", true),
             ("label", true),
+            ("headless-started", true),
+            ("headless-recovered", true),
             ("bare", false),
             ("empty", false),
             ("stranded", false),

@@ -25563,14 +25563,20 @@ fn merge_transcript_blocks(
     merged
 }
 
-/// Since when the coordinator can have answered `record`, in Unix milliseconds: when its prompt's
-/// delivery was confirmed, or, for a prompt typed but never confirmed, when typing started.
-/// `None` while its prompt has not reached the coordinator.
+/// Since when the coordinator can have answered `record`, in Unix milliseconds: when delivery
+/// of its prompt started, for a delivered prompt as much as an uncertain one (#3321).
+/// Confirmation won't do as that moment. A headless wrapper can finish a whole short turn
+/// before the submit call returns, so the answer already exists seconds before the bridge
+/// records `delivered_at`, and judging the transcript against confirmation discards a real
+/// reply without counting a capture miss. `None` while its prompt has not reached the
+/// coordinator, so a block written before delivery began still can't answer it.
 fn answerable_since(record: &RequestRecord) -> Option<u64> {
-    record.delivered_at_millis.or(match record.phase {
-        RequestPhase::DeliveryUncertain => record.delivery_started_at_millis,
+    match record.phase {
+        RequestPhase::Delivered | RequestPhase::DeliveryUncertain => record
+            .delivery_started_at_millis
+            .or(record.delivered_at_millis),
         _ => None,
-    })
+    }
 }
 
 /// What the coordinator's transcript gives one request's capture.
@@ -48879,6 +48885,44 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
         let _ = key;
         fs::remove_dir_all(root).expect("cleanup");
         fs::remove_dir_all(pending_root).expect("cleanup");
+    }
+
+    #[test]
+    fn an_answer_written_before_delivery_was_confirmed_is_still_captured() {
+        // #3321: a headless wrapper can finish a whole short turn before
+        // the submit call returns, so the answer exists seconds before
+        // the bridge records delivered_at. Delivery start is when the
+        // agent could first have seen the prompt.
+        let (state, key, nonce, root) = open_request("transcript-before-confirmation");
+        state
+            .set_delivery_phase(&key, RequestPhase::Submitting, None)
+            .expect("submitting");
+        let started = state
+            .read_request(&key)
+            .expect("request")
+            .delivery_started_at_millis
+            .expect("started");
+        let id = format!("{nonce}_1");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let reader = with_transcript(
+            &state,
+            vec![
+                transcript_block(&id, "guessed", Some(started - 1)),
+                transcript_block(&id, "ACK", Some(started + 1)),
+            ],
+        );
+        assert!(
+            state
+                .read_request(&key)
+                .expect("request")
+                .delivered_at_millis
+                .expect("delivered")
+                > started + 1
+        );
+        let capture = reader.capture_snapshot("").expect("capture");
+        assert_eq!(capture.replies, [(key.clone(), vec![1])], "{capture:?}");
+        assert_eq!(state.read_reply(&key, 1).expect("reply").body, "ACK");
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]

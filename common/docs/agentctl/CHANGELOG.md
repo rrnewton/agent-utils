@@ -7,6 +7,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-17
+
+### Fixed
+
+- A bound headless agent's fast answer reaches the thread, and its
+  delivery emoji follows (#3321 headless-reply-capture). Capture judged
+  transcript blocks against the moment delivery was confirmed, but a
+  headless wrapper can finish a whole short turn before the submit call
+  returns, so an answer written seconds earlier was discarded without
+  even counting as a capture miss. Attribution now runs from delivery
+  start, which still excludes anything written before the prompt could
+  have been seen. The submission check also counts the wrapper's own
+  `started_at` and transcript-recovery stamps, because a bound headless
+  agent under a TUI target reaches that check rather than the target's
+  receipt-when-started path.
+
 ## [0.39.0] - 2026-12-17
 
 ### Added

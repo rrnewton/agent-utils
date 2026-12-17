@@ -28029,6 +28029,191 @@ request. No open chat request has been sent to you."]
         let _ = root;
     }
 
+    #[test]
+    fn a_fast_bound_headless_turn_is_captured_once_with_its_receipt() {
+        // #3321: the target is a pane, the bound agent is headless, and its
+        // wrapper finishes the turn inside the submit call. The answer
+        // therefore predates delivered_at, and the only submission proof is
+        // the wrapper's started_at stamp.
+        struct FastHeadless {
+            queue: std::path::PathBuf,
+            events: std::path::PathBuf,
+        }
+        impl chat_runtime::CoordinatorDelivery for FastHeadless {
+            fn message_state(
+                &self,
+                _agent: &str,
+                message_id: &str,
+            ) -> std::result::Result<Option<QueueMessageState>, String> {
+                crate::agent::message_state(&self.queue, message_id)
+                    .map_err(|error| error.to_string())
+            }
+            fn submit(
+                &self,
+                _agent: &str,
+                prompt: &str,
+                message_id: &str,
+                _options: DrainOptions,
+            ) -> std::result::Result<(), String> {
+                crate::agent::enqueue(&self.queue, prompt, Some(message_id))
+                    .map_err(|error| error.to_string())?;
+                let queued = self.queue.join(format!("inbox/{message_id}.json"));
+                let mut document =
+                    agent_queue::queue::load_message(&queued).map_err(|error| error.to_string())?;
+                let now = crate::chat_runtime::unix_millis() as f64 / 1000.0;
+                document.insert("delivery_state".to_owned(), json!("processed"));
+                document.insert("started_at".to_owned(), json!(now));
+                document.insert("confirmed_at".to_owned(), json!(now));
+                document.insert("harness_input_id".to_owned(), json!("input-1"));
+                fs::create_dir_all(self.queue.join("processed"))
+                    .map_err(|error| error.to_string())?;
+                crate::agent::atomic_json(&queued, &Value::Object(document))
+                    .map_err(|error| error.to_string())?;
+                fs::rename(
+                    &queued,
+                    self.queue.join(format!("processed/{message_id}.json")),
+                )
+                .map_err(|error| error.to_string())?;
+                let mut writer = crate::headless::events::EventWriter::open(&self.events, "quiet")
+                    .map_err(|error| error.to_string())?;
+                writer
+                    .append(
+                        "assistant.text",
+                        None,
+                        json!({"text": "<CHAT_REPLY_001>\nACK\n</CHAT_REPLY_001>"}),
+                    )
+                    .map_err(|error| error.to_string())?;
+                // Confirmation lags the finished turn, as it did live.
+                thread::sleep(Duration::from_millis(30));
+                Ok(())
+            }
+            fn drain(
+                &self,
+                _agent: &str,
+                _options: DrainOptions,
+            ) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn screen(&self, _agent: &str) -> std::result::Result<String, String> {
+                Ok(String::new())
+            }
+            fn verified_submission(&self, _agent: &str, message_id: &str) -> bool {
+                crate::agent::verified_submission(&self.queue, message_id)
+            }
+        }
+
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        fixture
+            .manager()
+            .start_headless(
+                "quiet",
+                &fixture.root,
+                crate::subagents::HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    ..crate::subagents::HeadlessStart::default()
+                },
+            )
+            .expect("bound headless");
+        let root = fixture.root.join("chat-fast");
+        fs::create_dir(&root).expect("state root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private");
+        let mut configuration = crate::chat_runtime::tests::config();
+        configuration.agent_name = "worker".to_owned();
+        configuration.agent_label = "worker".to_owned();
+        let state = BridgeState::initialize(&root, configuration)
+            .expect("state")
+            .with_latency_profile(Some(fixture.manager().registry().to_path_buf()), false);
+        let message = InboundMessage::new(
+            ChannelId::new("spaces/example").expect("channel"),
+            MessageId::new("spaces/example/messages/fast").expect("message"),
+            ThreadId::new("spaces/example/threads/fast").expect("thread"),
+            SenderId::new("users/owner").expect("sender"),
+            "!@quiet please ACK",
+            "2026-09-21T12:00:00Z",
+            false,
+        )
+        .expect("message");
+        let batch = DeliveryBatch::new(
+            EventSequence::new(1).expect("sequence"),
+            ProviderCursor::new("cursor-fast").expect("cursor"),
+            DeliveryId::new("delivery-fast").expect("delivery"),
+            vec![CommittableEvent::message_created(message)],
+        )
+        .expect("batch");
+        let key = state.admit_batch(&batch).expect("bind").new_request_keys[0].clone();
+        let manager = fixture.manager();
+        let mut bound = bound_readers::BoundReplyReaders::new(&state);
+        bound.prepare_prompts(&state, manager.registry());
+        let directory = manager.agent_directory("quiet");
+        let delivery = FastHeadless {
+            queue: directory.join("queue"),
+            events: crate::headless::events::directory(&directory),
+        };
+        let notes = TypingNotes::default();
+        let watch = TypingWatch {
+            delivery: &delivery,
+            notes: &notes,
+            state: &state,
+            receipts: None,
+        };
+        chat_runtime::deliver_request_with(&state, &watch, &key, DrainOptions::default())
+            .expect("deliver");
+        let record: Value = serde_json::from_slice(
+            &fs::read(root.join(format!("requests/{key}.json"))).expect("request"),
+        )
+        .expect("request json");
+        assert!(
+            record["delivered_at_millis"].as_u64() > record["delivery_started_at_millis"].as_u64(),
+            "{record}"
+        );
+        // The second emoji is saved from the wrapper's stamp alone.
+        assert!(
+            root.join(format!("receipt-reactions/{key}.json")).is_file(),
+            "no receipt reaction saved"
+        );
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        let report = bound.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            true,
+            true,
+        );
+        assert_eq!(report.captured.len(), 1, "{report:?}");
+        let reply: Value = serde_json::from_slice(
+            &fs::read(root.join(format!("replies/{key}-000001.json"))).expect("reply"),
+        )
+        .expect("reply json");
+        assert_eq!(reply["body"], "ACK");
+        // A bridge restart replays the same log and stores nothing again.
+        let mut restarted = bound_readers::BoundReplyReaders::new(&state);
+        restarted.prepare_prompts(&state, manager.registry());
+        let again = restarted.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            true,
+            true,
+        );
+        assert!(again.captured.is_empty(), "{again:?}");
+        let record: Value = serde_json::from_slice(
+            &fs::read(root.join(format!("requests/{key}.json"))).expect("request"),
+        )
+        .expect("request json");
+        assert_eq!(record["reply_count"], 1);
+    }
+
     /// What the driver of `a_service_that_offers_chat_reply_sends_each_reply_it_stores_at_once`
     /// found at each step, kept to be checked after the owner loop stops, since a panic in the
     /// driver would leave the loop running.
