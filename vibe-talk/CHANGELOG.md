@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.4 — 2026-12-17
+
+The reader has one intent, and it exists before the audio does. A reply pauses a read that's still loading, jumping or recovering, on the press itself, so arriving audio no longer talks over the reply window; stale timers can't unpause it either. The sentence light resyncs to the speech that has arrived in both directions instead of holding a pace estimate that ran it ahead (#3238).
+
 ## 0.11.3 — 2026-12-17
 
 An older step asks the cache in its own order. The cursor carries a timestamp while the cache orders by the id's instant, and where they disagree an unproven step handed back the same page for ever, so citations and reply views never landed. The freshness pill also keeps its dismiss control inside itself, and fake servers refresh at once because they have no quota to protect (#3235).

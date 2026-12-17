@@ -27,3 +27,5 @@ export { outputRateFrom } from "./format.ts";
 export { recoveryMayRetry } from "./restored-turns.ts";
 export { createBlockAskLedger, heardPosition, isGestureReason } from "./resume.ts";
 export type { ReadReason } from "./resume.ts";
+export { createReaderIntent, resyncThrough } from "./intent.ts";
+export type { ReadIntent, ReaderIntent } from "./intent.ts";

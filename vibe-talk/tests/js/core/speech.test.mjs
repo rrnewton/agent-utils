@@ -280,3 +280,37 @@ test("`reader-highlight-sync`: only the loud stretch is text, and a resume count
   assert.deepEqual(speechPosition({ startsAt: null, endsAt: 0, finished: false, gaps: [] }, 7, 8),
     { said: 0, length: 0, through: 0 });
 });
+
+test("`#3238`: one intent, held before audio, and stale callbacks do nothing", () => {
+  const { createReaderIntent, resyncThrough, speechPosition } = SPEECH_PIECES;
+  const intent = createReaderIntent();
+  assert.equal(intent.pause(), false, "idle has nothing to hold");
+  assert.equal(intent.resume(), false);
+  // Loading: a reply holds it before any player exists, twice is still held.
+  const loading = intent.begin();
+  assert.equal(intent.pause(), true);
+  assert.equal(intent.pause(), false);
+  assert.equal(intent.held(), true);
+  assert.equal(intent.current(loading), false, "a timer armed while loading outlived the pause");
+  // The player arrives held; resume plays, and its stale suspend can't act.
+  assert.equal(intent.resume(), true);
+  const playing = intent.generation();
+  assert.equal(intent.current(playing), true);
+  intent.pause();
+  assert.equal(intent.current(playing), false, "a late announce talked over the pause");
+  // Jump and recovery keep the hold; stop and a fresh read clear it.
+  assert.equal(intent.held(), true);
+  intent.stop();
+  assert.equal(intent.state(), "idle");
+  intent.begin(true);
+  assert.equal(intent.held(), true, "a jump made while held cues up held");
+  // The light resyncs both ways: a short estimate ran it ahead, then the
+  // arrived audio says less, and it comes back instead of standing still.
+  const short = { startsAt: 0, endsAt: 4, finished: false, gaps: [], speechStartsAt: 0, speechEndsAt: 4 };
+  const ahead = resyncThrough(speechPosition(short, 3, 4).through);
+  const whole = { ...short, endsAt: 12, speechEndsAt: 12, finished: true };
+  const corrected = resyncThrough(speechPosition(whole, 3, 4).through);
+  assert.ok(corrected < ahead, `the light kept a short estimate: ${ahead} then ${corrected}`);
+  assert.equal(resyncThrough(2), 1);
+  assert.equal(resyncThrough(-1), 0);
+});

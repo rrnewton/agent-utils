@@ -138,6 +138,15 @@ export function mountReadControls(deps: ReadControlsDependencies): ReadControls 
   // microphone (the page's dictation, which guards itself too, or the keyboard's) can hear it.
   const doc = deps.doc();
   if (doc !== null) {
+    // `#3238`: reply initiation itself pauses, synchronously on the press,
+    // before any window opens or microphone starts; focus stays the net.
+    listen<Event>(doc, "pointerdown", (event) => {
+      const target = event && event.target as { closest?: (s: string) => unknown; id?: unknown } | null;
+      if (target && typeof target.closest === "function"
+        && target.closest(".reply-button, .quote-reply, #read-react, #quick-reply, .quick-reply-button, [data-shortcut='reply']")) {
+        deps.pauseForComposer();
+      }
+    });
     listen<FocusEvent>(doc, "focusin", (event) => {
       const target = event && event.target as { readonly id?: unknown } | null;
       if (target && (target.id === "reply-text" || target.id === "quick-reply-text")) deps.pauseForComposer();

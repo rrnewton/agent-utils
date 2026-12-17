@@ -2929,14 +2929,14 @@ test("THE SENTENCE BEING SAID is lit inside the block being read, by its share o
   page.expireTimers(150);
   await page.settle();
   assert.equal(litSentence(highlights), "Seven eight?");
-  // `reader-highlight-sync`: the light never goes back inside one read's segment. A real
-  // clock never rewinds as this fixture's does, but a burst chunk past a short estimate
-  // dropped the share the same way (measured in Chromium: sentence 3 back to 1), so the
-  // share holds where it reached until the voice catches it.
+  // `#3238`: the light resyncs to the audio in both directions. Holding the
+  // furthest share kept a short estimate's mistake for the rest of the
+  // segment - sentences ahead, then standing still while the voice caught
+  // up - so a corrected position moves it, bounded inside its segment.
   page.audio.currentTime = 0.5 + 0.2;
   page.expireTimers(150);
   await page.settle();
-  assert.equal(litSentence(highlights), "Seven eight?", "the light moved backward inside the block");
+  assert.equal(litSentence(highlights), "One two three.", "the light kept a stale estimate");
   // The block itself is still lit, and the sentence goes with the read. Stopped by a tap on the
   // row being read, as ever: the Read button pauses a playing read now (`#434`).
   assert.equal(litBlock(page.el("discord-log").children[0]), "p:One two three. Four five six! Seven eight?");

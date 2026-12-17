@@ -1,5 +1,5 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, resyncThrough, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { spokenSentenceLength } from "../../foundation/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
@@ -1019,7 +1019,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // An engine a stopped held read left paused must not swallow this one (see `audio.pause`).
     if (engine.paused === true && typeof engine.resume === "function") engine.resume();
     if ((docPayload !== null && doc!.from !== null && doc!.from.hold === true) ||
-        (docPayload === null && from !== null && from.hold === true)) {
+        (docPayload === null && from !== null && from.hold === true) || readerIntent.held()) {
       // `#1039 documents-read-parity`, as a cloud jump's hold (`#434`): cued at its block, saying
       // nothing, until Resume speaks that segment's first chunk (`resumeTransport` above). A
       // message resumed held across a view switch (`#1838`) cues at its chunk the same way.
@@ -1419,6 +1419,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     heldSentence = null;
     heldAnchor = null;
     composerHeldRead = false;
+    if (!readJumping) readerIntent.stop();
     // `#2864`: any stop but a natural end's own, or Autoplay's next read starting, ends React's moment after it.
     if (!readEnding && !readJumping) endReadEndReact(nowPlaying === null);
     const wasPending = pendingRead !== null;
@@ -1954,7 +1955,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // A held read's clock stays stopped: only `resumeReading` starts it again, and this
       // player is scheduled by the `play()` that follows. An idle (not held) suspension is
       // the cold start the pre-roll exists for, and is resumed here.
-      const held = nowPlaying !== null && nowPlaying.paused === true;
+      const held = readerIntent.held() || (nowPlaying !== null && nowPlaying.paused === true);
       if (!held && context.state === "suspended" && typeof context.resume === "function") {
         if (resuming === null) {
           resuming = Promise.resolve(context.resume()).catch(() => {}).then(() => {
@@ -2067,7 +2068,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const announceAt = (due: number, inMs: number) => {
       let held = false;
       const check = () => {
-        if (over) return;
+        if (over || readerIntent.held()) { if (!over) setTimeout(check, 250); return; }
         if (context.state === "suspended") {
           held = true;
           setTimeout(check, 250);
@@ -2455,8 +2456,6 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   const speakingPerChar = () => learnedRate !== null && learnedRate.key === speakingRateKey()
     ? learnedRate.secondsPerChar
     : READ_SECONDS_PER_CHAR / (readSpeed === null ? 1 : readSpeed / 100);
-  /** `reader-highlight-sync`: the furthest share lit in one read's segment; the light never goes back inside it. */
-  let litThrough: { key: string; through: number } | null = null;
   let sentenceTimer: ReturnType<typeof setTimeout> | null = null;
   /** The sentence lit now, as "row part block index", so an unchanged one is not set again. */
   let litSentence = "";
@@ -2479,6 +2478,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * (`resumeComposerHeldRead`), where a hand-paused read stays held for its Resume tap (`#554`).
    */
   let composerHeldRead = false;
+  /** `#3238`: the one intent, held before audio exists and across jumps and recovery. */
+  const readerIntent = createReaderIntent();
   /**
    * `#2864 vibe-talk-react-keeps-reading`. The owner, 2026-11-22: "React button is dying for me without any
    * explicit error message. It just does nothing and exits reading". At a read's natural end the strip went at
@@ -2939,10 +2940,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // (measured: 3 -> 1); the share now holds where it reached until the voice catches it.
     // A jump, step or fresh read is another ticket or segment, and starts where it lands.
     const measured = speechPosition(timeline, readAloudContext.currentTime, chars * speakingPerChar()).through;
-    const throughKey = `${readingTicket} ${playing.id} ${segment.part} ${segment.block}`;
-    const through = litThrough !== null && litThrough.key === throughKey
-      ? Math.max(litThrough.through, measured) : measured;
-    litThrough = { key: throughKey, through };
+    const through = resyncThrough(measured);
     const total = sentences.reduce((sum, one) => sum + one.length, 0);
     let reached = 0;
     let index = sentences.length - 1;
@@ -3995,7 +3993,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * `renderReadTransport` is its one rendering: every control that says the act reads it.
    */
   function readingPaused() {
-    return nowPlaying !== null && nowPlaying!.paused === true;
+    return readerIntent.held() || (nowPlaying !== null && nowPlaying!.paused === true);
   }
 
   /** What every transport control says now, from the one state: strip, Read button, data hooks. */
@@ -4041,7 +4039,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // (`pendingRead`) cannot be paused — there is no clock to hold — so there Read is the Stop that
       // cancels it, as it already was in the mode with nothing playing; out of the mode it used to
       // say Read and enter the mode over the fetch.
-      label.textContent = readInProgress() ? (paused ? "Resume" : "Pause")
+      label.textContent = readInProgress() || (pendingRead !== null && paused) ? (paused ? "Resume" : "Pause")
         : readingMode || pendingRead !== null ? "Stop"
         : "Read";
     }
@@ -4154,8 +4152,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   function pauseReading() {
+    // `#3238`: intent first, synchronously, whatever phase the read is in.
+    if (pendingRead !== null || readJumpPending || readRecovering) {
+      if (readerIntent.state() === "idle") readerIntent.begin();
+      readerIntent.pause();
+      renderReadTransport();
+    }
     const playing = nowPlaying;
     if (playing === null || playing.paused) return;
+    if (readerIntent.state() === "idle") readerIntent.begin();
+    readerIntent.pause();
     // `#821 voice-page-read-aloud-react`. What is being heard, read before the transport holds: the device
     // voice's pause empties its engine, and with it what the sentence is timed by.
     const heard = sentenceHeardNow(playing);
@@ -4189,7 +4195,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * Whether this call held the read.
    */
   function pauseForComposer(): boolean {
-    if (nowPlaying === null || readingPaused()) return false;
+    if (readingPaused()) return false;
+    if (nowPlaying === null && pendingRead === null && !readJumpPending && !readRecovering) return false;
     pauseReading();
     if (!readingPaused()) return false;
     composerHeldRead = true;
@@ -4357,7 +4364,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   function resumeReading() {
     const playing = nowPlaying;
-    if (playing === null || !playing.paused) return;
+    if (playing === null) { readerIntent.resume(); renderReadTransport(); return; }
+    if (!playing.paused) return;
+    readerIntent.resume();
     composerHeldRead = false;
     // `#821 voice-page-read-aloud-react`. Carried on: nothing is held, and the light goes on with the read.
     heldSentence = null;
@@ -4921,7 +4930,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // A jump made while held cues this block up held (`#434 read-aloud-pause`): the hold lands in
     // the same tick the player starts, before a streamed part's cushion or an element's first
     // sound can be heard.
-    if (hold) pauseReading();
+    if (hold || readerIntent.held()) pauseReading();
     await begun;
   }
 
