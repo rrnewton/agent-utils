@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""The sampler's counting core, with submission deliberately absent (#3163).
+
+This module ingests gate spool entries through the translator, selects by
+the frozen cohort's rules, and keeps one durable record per distinct head.
+It can't submit anything: there's no client, no farmd call, and no credit,
+because the counting rules deserved fixture tests before a process existed
+that could spend somebody else's CPU.
+
+Three distinctions carry the honesty of the denominators. A local unknown
+is an exclusion that doesn't consume its head, while a shadow unknown is a
+drop in the stratum that sampled it. An eligible green nobody selected is
+neither a pair nor a drop. Backlog expiry drops greens first and reds last,
+since dropping by age samples quiet periods and expires exactly the
+incident clusters worth measuring.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+
+SCHEMA = "agent-utils-validate-sampler/v1"
+REDS = ("named-failure", "failure-naming-no-step", "unmeasured", "preflight-refusal")
+
+
+def _sibling(name: str) -> ModuleType:
+    key = f"agent_utils_{name}"
+    if key not in sys.modules:
+        path = Path(__file__).with_name(f"{name}.py")
+        spec = importlib.util.spec_from_file_location(key, path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def _dict(value: object) -> dict[str, object]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _strings(value: object) -> list[str]:
+    return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+
+@dataclass(frozen=True)
+class Cohort:
+    """The frozen rules one batch of pairs is judged under."""
+
+    cohort_id: str
+    allowlist_id: str
+    normalisation_id: str
+    narrow_green_fraction: float = 0.25
+    broad_step_threshold: int = 100
+    backlog_limit: int = 200
+
+    def selects_narrow_green(self, head_sha: str) -> bool:
+        digest = hashlib.sha256(
+            f"{self.cohort_id}\0{head_sha}".encode()).digest()
+        return int.from_bytes(digest[:8], "big") / 2**64 < self.narrow_green_fraction
+
+
+def stratum(entry: Mapping[str, object], request: Mapping[str, object],
+            cohort: Cohort) -> str:
+    row = _dict(entry.get("ledger_row"))
+    if entry.get("kind") == "preflight-refused":
+        return "preflight-refusal"
+    if _strings(row.get("incomplete_steps")) or row.get("exit_code") == 3:
+        return "unmeasured"
+    if row.get("verdict") == "fail":
+        return "named-failure" if _strings(row.get("failed_steps")) else "failure-naming-no-step"
+    plan = _dict(request.get("plan"))
+    phases = _dict(plan.get("phases"))
+    steps = len(_strings(phases.get("main"))) + len(_strings(phases.get("gate_exclusive")))
+    broad = plan.get("all_contract") is True or steps >= cohort.broad_step_threshold
+    return "broad-green" if broad else "narrow-green"
+
+
+class SamplerState:
+    """Durable selection state under one lock, replaced atomically."""
+
+    def __init__(self, root: Path, cohort: Cohort) -> None:
+        self.root = root
+        self.cohort = cohort
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        root.chmod(0o700)
+
+    def _load(self) -> dict[str, object]:
+        try:
+            state: object = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            state = {}
+        if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+            return {"schema": SCHEMA, "cohort_id": self.cohort.cohort_id,
+                    "heads": {}, "exclusions": {}, "seen_runs": []}
+        if state.get("cohort_id") != self.cohort.cohort_id:
+            raise ValueError("sampler state belongs to another cohort")
+        return state
+
+    def _save(self, state: Mapping[str, object]) -> None:
+        temporary = self.root / f".state.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, self.root / "state.json")
+
+    def _update(self, change: object) -> object:
+        with (self.root / ".lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self._load()
+            result = change(state)  # type: ignore[operator]
+            self._save(state)
+            return result
+
+    def ingest(self, entry: Mapping[str, object]) -> str:
+        """One spool entry: excluded, selected, unsampled, or a repeat."""
+        translator = _sibling("validate_request")
+        receipt = _sibling("validate_receipt")
+
+        def apply(state: dict[str, object]) -> str:
+            run_id = entry.get("run_id")
+            seen = _strings(state.get("seen_runs"))
+            if isinstance(run_id, str) and run_id in seen:
+                return "repeat"
+            if isinstance(run_id, str):
+                state["seen_runs"] = [*seen, run_id]
+            heads = _dict(state.get("heads"))
+            exclusions = Counter(_dict(state.get("exclusions")))
+            row = _dict(entry.get("ledger_row"))
+            local = entry.get("receipt")
+            reason: str | None = None
+            request: dict[str, object] | None = None
+            if row.get("verdict") in ("aborted", "invalid"):
+                reason = f"local-{row.get('verdict')}"
+            elif not isinstance(local, Mapping):
+                reason = "unpairable-receipt"
+            elif receipt._nameless(local) == "unknown":
+                reason = "local-unknown"
+            else:
+                try:
+                    request = translator.translate(entry)
+                except translator.Refusal as refusal:
+                    reason = refusal.reason
+            head = str(_dict(entry.get("identity")).get("head_sha") or "")
+            if reason is not None or request is None:
+                # A local exclusion doesn't consume its head. The first
+                # eligible request still wins, even when this came first.
+                exclusions[reason or "unknown"] += 1
+                state["exclusions"] = dict(exclusions)
+                return "excluded"
+            if head in heads:
+                _dict(heads[head]).setdefault("repeats", [])
+                repeats = _dict(heads[head]).get("repeats")
+                if isinstance(repeats, list):
+                    repeats.append(run_id)
+                state["heads"] = heads
+                return "repeat"
+            kind = stratum(entry, request, self.cohort)
+            selected = kind != "narrow-green" or self.cohort.selects_narrow_green(head)
+            heads[head] = {
+                "head_sha": head,
+                "run_id": run_id,
+                "stratum": kind,
+                "state": "sampled" if selected else "unsampled-green",
+                "request": request if selected else None,
+                "local_receipt": dict(local) if isinstance(local, Mapping) else None,
+                "repeats": [],
+                "sequence": len(heads),
+            }
+            state["heads"] = heads
+            self._expire(state)
+            return str(_dict(_dict(state.get("heads")).get(head)).get("state"))
+
+        return str(self._update(apply))
+
+    def _expire(self, state: dict[str, object]) -> None:
+        heads = _dict(state.get("heads"))
+        queued = [r for r in heads.values()
+                  if isinstance(r, Mapping) and r.get("state") == "sampled"]
+        excess = len(queued) - self.cohort.backlog_limit
+        if excess <= 0:
+            return
+        # Greens first, reds last, oldest inside each class.
+        queued.sort(key=lambda r: (str(r.get("stratum")) in REDS,
+                                   int(str(r.get("sequence", 0)))))
+        for record in queued[:excess]:
+            record["state"] = "dropped"  # type: ignore[index]
+            record["drop_cause"] = "backlog-expiry"  # type: ignore[index]
+
+    def record_shadow(self, head_sha: str, *, outcome: str,
+                      receipt: Mapping[str, object] | None = None,
+                      cause: str | None = None) -> str:
+        """Close a sampled head as paired or dropped, never as an exclusion."""
+        def apply(state: dict[str, object]) -> str:
+            heads = _dict(state.get("heads"))
+            record = _dict(heads.get(head_sha))
+            if not record or record.get("state") != "sampled":
+                raise ValueError(f"head {head_sha} isn't sampled")
+            if outcome == "unknown":
+                record["state"] = "dropped"
+                record["drop_cause"] = cause or "shadow-unknown"
+            elif outcome == "dropped":
+                record["state"] = "dropped"
+                record["drop_cause"] = cause or "infrastructure"
+            elif outcome == "paired":
+                comparator = _sibling("validate_receipt")
+                record["state"] = "paired"
+                record["comparison"] = comparator.compare_receipts(
+                    _dict(record.get("local_receipt")), dict(receipt or {}),
+                    cohort=self.cohort.cohort_id, allowlist_id=self.cohort.allowlist_id,
+                    normalisation_id=self.cohort.normalisation_id)
+            else:
+                raise ValueError(f"unknown shadow outcome {outcome!r}")
+            heads[head_sha] = record
+            state["heads"] = heads
+            return str(record["state"])
+
+        return str(self._update(apply))
+
+    def report(self) -> dict[str, object]:
+        state = self._load()
+        heads = [_dict(r) for r in _dict(state.get("heads")).values()]
+        by_stratum: dict[str, Counter[str]] = {}
+        for record in heads:
+            by_stratum.setdefault(str(record.get("stratum")), Counter())[
+                str(record.get("state"))] += 1
+        return {
+            "cohort_id": self.cohort.cohort_id,
+            "heads": len(heads),
+            "by_stratum": {k: dict(v) for k, v in sorted(by_stratum.items())},
+            "exclusions": _dict(state.get("exclusions")),
+            "drops": dict(Counter(str(r.get("drop_cause")) for r in heads
+                                  if r.get("state") == "dropped")),
+        }

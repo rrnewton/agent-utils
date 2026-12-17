@@ -288,6 +288,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("scripts/gate.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/validate_receipt.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/validate_request.py", frozenset({PYTHON_COMPONENT_TESTS})),
+    ("scripts/validate_sampler.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/run_component_tests.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/run_pytest_shard.py", frozenset({PYTEST_SHARDS})),
     ("scripts/pid_namespace_init.py", frozenset({PYTHON_NAMESPACE_TESTS})),
