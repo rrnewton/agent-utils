@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.0] - 2026-12-16
+
+### Added
+
+- `agentctl transfer-registration --dry-run` plans moving a live
+  owned agent to another registry without changing its token, queue,
+  profile, or slot (#3144 agentctl-transfer-registration, first
+  slice). Admission proves the live pane and refuses what adoption
+  refuses in the destination, with placement explicit
+  (`--managed-by` or `--clear-manager`, `--as-coordinator` on its
+  own), and the dry run prints the exact journal the flip would
+  publish in both registries while writing nothing. A real run and
+  `--rollback` refuse by name until staging, publishing under the
+  pane lock, and archiving the source as proof land. Rust only; the
+  Python edition refuses the command, and the harness matrix says
+  so in this same commit. Assembly owns the final version order if
+  the in-flight bumps land differently.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

@@ -260,6 +260,11 @@ enum Commands {
         after_help = "First inspect agent.json and compute sha256sum. Use --dry-run before applying. A matching live registration is refused. An incomplete revive additionally requires its journal SHA-256; a live candidate must be pinned by pane and observed session. Archives preserve the original record, queue and revive artifacts. Rerun the same pins after an interruption; never replay the archived prompts automatically."
     )]
     RetireStaleRegistration(RetireStaleRegistration),
+    /// Plan transferring a live owned agent to another registry without changing its token, queue, profile, or slot (#3144). First slice: admission and --dry-run only, and a real run refuses by name until the flip lands
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --managed-by lieutenant --dry-run\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --as-coordinator --dry-run\n\nPlacement is explicit: exactly one of --managed-by NAME or --clear-manager, and --as-coordinator requires --clear-manager. The dry run proves the live pane, refuses what adoption refuses in the destination (duplicate pane, terminal, or session, an existing name or live alias, pending journals, unreadable neighbors, a workspace policy that doesn't match the pane's live label, a missing or different profile, an active landing hold), and prints the exact journal the flip would publish in both registries, with children left behind, cap warnings, and services still referencing the agent. It writes nothing in either registry. Without --dry-run the command refuses by name: staging, publishing under the pane lock, archiving the source as proof, and rollback aren't implemented yet."
+    )]
+    TransferRegistration(TransferRegistration),
     /// Stop an owned runtime, or safely unregister an adopted one, and archive state
     #[command(
         after_help = "Examples:\n  agentctl stop reviewer\n  agentctl stop sub-cloud-worker\n  agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256\n\nFor an agentcloud agent, stop runs `agentcloudctl halt` (the open run is interrupted and no new\nrun starts), closes the recorded agentterm pane, runs `agentcloudctl archive`, and archives the\nregistry record. A halt failure changes nothing locally. stop does not release the node\nreservation; the orchestrator releases it on its own schedule after the halted session goes\nidle (check `agentcloudctl inspect -s SESSION_ID`).\n\nA headless turn-runner worker is retired only when every process its runtime recorded has\nprovably exited: stop --expected-token then archives the record with its runtime home and leaves\nthe tmux window or Herdr tab in place. A live or unprovable runner exits 69 and changes nothing.\n\nA headless (run-headless) agent's stop signals nothing itself: it asks the wrapper over its control\nsocket to stop, waits for it to exit, and archives the record; the wrapper ends its harness's process\ngroup and leftover writers of the session in its own Linux session only. stop refuses, changing\nnothing, when that would end the process running it (the agent's own harness or its session, or a\ncaller that runs the session while an older wrapper still ends every writer on the host). It does not\nstop or disable a systemd unit; the result notes the unit to disable.\n\nKeep-slot teardown (#3000), per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     agentctl stop NAME --keep-slot\n   Only the recorded pane closes; the slot stays awaiting a coordinator decision.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nA stopping record -- a stop that died before archival -- takes cases 2 and 3 on the\nsame proof (#3050)."
@@ -2276,6 +2281,34 @@ struct RetireStaleRegistration {
     #[arg(long, requires = "replacement_pane")]
     replacement_session: Option<String>,
     /// Show a checked plan without archiving metadata
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("placement").required(true).args(["managed_by", "clear_manager"])))]
+struct TransferRegistration {
+    #[command(flatten)]
+    agent: Named,
+    /// Registry the agent would move to; it must already exist (required)
+    #[arg(long, value_name = "DIR")]
+    to_registry: PathBuf,
+    /// Place the agent under this live destination agent
+    #[arg(long, value_name = "NAME")]
+    managed_by: Option<String>,
+    /// Place the agent with no manager edge
+    #[arg(long)]
+    clear_manager: bool,
+    /// Designate the agent as the destination coordinator; requires --clear-manager
+    #[arg(long)]
+    as_coordinator: bool,
+    /// Require this exact generation: raw token or its sha256:<12 hex> marker as printed by default
+    #[arg(long, value_name = "TOKEN")]
+    expected_token: Option<String>,
+    /// Roll an earlier transfer back by its transfer id; not implemented yet, and refused by name
+    #[arg(long, value_name = "TRANSFER_ID")]
+    rollback: Option<String>,
+    /// Print the checked plan and journal; write nothing in either registry. The only form this slice implements
     #[arg(long)]
     dry_run: bool,
 }
@@ -8608,6 +8641,18 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 expected_revive_sha256: value.expected_revive_sha256,
                 replacement_pane: value.replacement_pane,
                 replacement_session: value.replacement_session,
+                dry_run: value.dry_run,
+            },
+        )?,
+        Commands::TransferRegistration(value) => manager.transfer_registration(
+            &value.agent.name,
+            &crate::subagents::TransferOptions {
+                to_registry: value.to_registry,
+                managed_by: value.managed_by,
+                clear_manager: value.clear_manager,
+                as_coordinator: value.as_coordinator,
+                expected_token: value.expected_token,
+                rollback: value.rollback,
                 dry_run: value.dry_run,
             },
         )?,

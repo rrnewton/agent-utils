@@ -1,0 +1,823 @@
+//! #3144 first slice: transfer admission, the journal shape, and a
+//! dry run that writes nothing in either registry.
+use super::*;
+
+fn destination(fixture: &Fixture) -> PathBuf {
+    let registry = fixture.root.join("other-registry");
+    if !registry.exists() {
+        DirBuilder::new().mode(0o700).create(&registry).unwrap();
+        agent_queue::registry::prepare(&registry).unwrap();
+    }
+    registry
+}
+
+fn options(fixture: &Fixture) -> TransferOptions {
+    TransferOptions {
+        to_registry: destination(fixture),
+        managed_by: None,
+        clear_manager: true,
+        as_coordinator: false,
+        expected_token: None,
+        rollback: None,
+        dry_run: true,
+    }
+}
+
+/// One synthetic destination record, copied from the started worker
+/// with its own name, token, and pane.
+fn put_destination(fixture: &Fixture, name: &str) -> Value {
+    let mut value =
+        agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+    value["name"] = json!(name);
+    value["token"] = json!(format!("{name}-generation"));
+    value["pane_id"] = json!(format!("{name}-pane"));
+    value["tab_id"] = json!(format!("{name}-tab"));
+    value["terminal_id"] = Value::Null;
+    null_session_fields(&mut value);
+    for key in ["created_by", "managed_by", "purpose", "former_tokens"] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    value["slot"] = Value::Null;
+    let directory = agent_queue::registry::directory(&destination(fixture), name).unwrap();
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+    value
+}
+
+fn edit_destination(fixture: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
+    let path = agent_queue::registry::directory(&destination(fixture), name)
+        .unwrap()
+        .join("agent.json");
+    let mut value = agent::read_private_json(&path).unwrap();
+    change(&mut value);
+    agent::atomic_json(&path, &value).unwrap();
+}
+
+/// Every path and byte below `root`, so a dry run can prove it
+/// changed nothing at all, lock files included.
+fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(at) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let shown = path.strip_prefix(root).unwrap().display().to_string();
+            if path.is_dir() {
+                found.insert(format!("{shown}/"), Vec::new());
+                walk(root, &path, found);
+            } else {
+                found.insert(shown, fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(root, root, &mut found);
+    found
+}
+
+#[test]
+fn transfer_dry_run_plans_the_whole_identity_and_writes_nothing() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "lieutenant");
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    agent::enqueue(&queue, "still pending", Some("pending-one")).unwrap();
+    let processed = queue.join("processed");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&processed)
+        .unwrap();
+    agent::atomic_json(
+        &processed.join("done-one.json"),
+        &json!({"id": "done-one", "text": "done", "delivery_state": "processed"}),
+    )
+    .unwrap();
+    let progress = fixture.root.join("registry/.progress");
+    DirBuilder::new().mode(0o700).create(&progress).unwrap();
+    agent::atomic_json(
+        &progress.join("worker.json"),
+        &json!({
+            "schema": "agentctl-progress/v1",
+            "file": fixture.root.join("status.md"),
+            "hours": 4.0,
+            "declared_at": 1.0,
+        }),
+    )
+    .unwrap();
+    fs::write(
+        destination(&fixture).join("restore.json"),
+        r#"{"schema":"agentctl-restore/v1","units":["watch.service"]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(
+        destination(&fixture).join("restore.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    let before_source = tree(&fixture.root.join("registry"));
+    let before_destination = tree(&destination(&fixture));
+
+    let mut plan_options = options(&fixture);
+    plan_options.clear_manager = false;
+    plan_options.managed_by = Some("lieutenant".to_owned());
+    plan_options.expected_token = Some(token_marker(&record.token));
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap();
+
+    assert_eq!(plan["dry_run"], true, "{plan}");
+    assert_eq!(plan["token"], record.token);
+    assert_eq!(plan["placement"]["managed_by"], "lieutenant");
+    assert_eq!(plan["counts"]["manager"], "lieutenant");
+    assert_eq!(plan["counts"]["after"], 1);
+    let journal = &plan["journal"];
+    assert_eq!(journal["schema"], "agentctl-transfer/v1");
+    assert_eq!(journal["agent"], "worker");
+    assert_eq!(journal["token"], record.token);
+    assert_eq!(journal["managed_by"]["agent"], "lieutenant");
+    assert_eq!(journal["managed_by"]["proof"], "assigned");
+    let paths: Vec<&str> = journal["manifest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"agent.json"), "{paths:?}");
+    assert!(
+        paths.iter().any(|path| path.contains("pending-one")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"queue/processed/done-one.json"),
+        "{paths:?}"
+    );
+    assert_eq!(journal["carried"][0]["path"], ".progress/worker.json");
+    assert!(
+        plan["services"]["destination"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("registry-derived")),
+        "{plan}"
+    );
+    assert!(
+        plan["services"]["destination"]["unchecked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("systemd")),
+        "{plan}"
+    );
+    assert_eq!(tree(&fixture.root.join("registry")), before_source);
+    assert_eq!(tree(&destination(&fixture)), before_destination);
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn transfer_flip_and_rollback_refuse_by_name() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut real = options(&fixture);
+    real.dry_run = false;
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &real)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("flip isn't implemented"), "{error}");
+    let mut rollback = options(&fixture);
+    rollback.rollback = Some("0123456789abcdef0123456789abcdef".to_owned());
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &rollback)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--rollback isn't implemented"), "{error}");
+    assert!(!destination(&fixture).join("agents/worker").exists());
+}
+
+#[test]
+fn transfer_coordinator_placement_needs_a_clear_manager() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "lieutenant");
+    let mut bad = options(&fixture);
+    bad.clear_manager = false;
+    bad.managed_by = Some("lieutenant".to_owned());
+    bad.as_coordinator = true;
+    assert!(fixture
+        .manager()
+        .transfer_registration("worker", &bad)
+        .is_err());
+    let mut plan_options = options(&fixture);
+    plan_options.as_coordinator = true;
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap();
+    assert_eq!(plan["journal"]["as_coordinator"], true);
+    assert!(plan["journal"].get("managed_by").is_none(), "{plan}");
+    assert_eq!(plan["placement"]["effective_manager"], Value::Null);
+}
+
+#[test]
+fn transfer_destination_refuses_name_pane_alias_and_unreadable_neighbors() {
+    // An existing name.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "worker");
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already exists"), "{error}");
+
+    // Another record claiming the pane.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let pane = fixture.manager().load("worker").unwrap().pane_id.unwrap();
+    put_destination(&fixture, "squatter");
+    edit_destination(&fixture, "squatter", |value| value["pane_id"] = json!(pane));
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already claimed"), "{error}");
+
+    // A live alias owning the name.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let aliases = destination(&fixture).join("aliases");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&aliases)
+        .unwrap();
+    agent::atomic_json(
+        &aliases.join("worker.json"),
+        &json!({
+            "schema": ALIAS_SCHEMA,
+            "old": "worker", "new": "lieutenant", "token": "lieutenant-generation",
+            "created": 1.0, "expires": unix_seconds() + 3600.0,
+        }),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("live alias"), "{error}");
+
+    // An unreadable neighbor might claim anything.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "broken");
+    fs::write(
+        destination(&fixture).join("agents/broken/agent.json"),
+        b"not json",
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unreadable records"), "{error}");
+}
+
+#[test]
+fn transfer_refuses_pending_journals_holds_and_unknown_state() {
+    // A transfer journal already standing in the destination.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let journals = destination(&fixture).join(".transfers");
+    DirBuilder::new().mode(0o700).create(&journals).unwrap();
+    agent::atomic_json(
+        &journals.join(format!(
+            "{}.json",
+            plan["journal"]["transfer_id"].as_str().unwrap()
+        )),
+        &plan["journal"],
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already stands"), "{error}");
+
+    // An active landing hold, which is a name-keyed chain.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    crate::landing_queue::hold(
+        &crate::landing_queue::path(&fixture.root.join("registry")),
+        "worker",
+        "other",
+        "",
+        0.0,
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("landing hold"), "{error}");
+
+    // State this build doesn't know how to carry.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fs::write(
+        fixture.root.join("registry/agents/worker/mystery.json"),
+        b"{}",
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mystery.json"), "{error}");
+}
+
+#[test]
+fn transfer_cap_warns_and_children_are_named() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "lieutenant");
+    // Two counted reports of the lieutenant, under a cap of two.
+    for name in ["lane-a", "lane-b"] {
+        put_destination(&fixture, name);
+        let registry = fs::canonicalize(destination(&fixture))
+            .unwrap()
+            .display()
+            .to_string();
+        edit_destination(&fixture, name, |value| {
+            value["managed_by"] = json!({
+                "agent": "lieutenant",
+                "registry": registry,
+                "token": "lieutenant-generation",
+                "proof": "assigned",
+            });
+        });
+    }
+    fs::write(
+        destination(&fixture).join("settings.json"),
+        r#"{"direct_report_cap":2}"#,
+    )
+    .unwrap();
+    // One child left behind in the source.
+    let mut child =
+        agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+    let worker_token = child["token"].as_str().unwrap().to_owned();
+    child["name"] = json!("child");
+    child["token"] = json!("child-generation");
+    child["pane_id"] = json!("child-pane");
+    child["tab_id"] = json!("child-tab");
+    child["terminal_id"] = Value::Null;
+    null_session_fields(&mut child);
+    child["managed_by"] = json!({
+        "agent": "worker",
+        "registry": fs::canonicalize(fixture.root.join("registry")).unwrap().display().to_string(),
+        "token": worker_token,
+        "proof": "assigned",
+    });
+    let directory = fixture.root.join("registry/agents/child");
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    agent::atomic_json(&directory.join("agent.json"), &child).unwrap();
+
+    let mut plan_options = options(&fixture);
+    plan_options.clear_manager = false;
+    plan_options.managed_by = Some("lieutenant".to_owned());
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap();
+    assert_eq!(plan["counts"]["after"], 3, "{plan}");
+    assert!(
+        plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("over direct_report_cap 2")),
+        "{plan}"
+    );
+    assert_eq!(plan["children_left_behind"], json!(["child"]));
+}
+
+#[test]
+fn transfer_refuses_foreign_and_dead_records() {
+    let fixture = Fixture::new();
+    fixture.adopt();
+    let error = fixture
+        .manager()
+        .transfer_registration("foreign", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("live owned interactive"), "{error}");
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture.client.panes.lock().unwrap().clear();
+    assert!(fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .is_err());
+}
+
+#[test]
+fn transfer_journal_validation_refuses_tampering() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let mut journal: super::super::transfer::TransferJournal =
+        serde_json::from_value(plan["journal"].clone()).unwrap();
+    journal.validate().unwrap();
+    journal.record_sha256 = "0".repeat(64);
+    assert!(journal.validate().is_err());
+    let mut journal: super::super::transfer::TransferJournal =
+        serde_json::from_value(plan["journal"].clone()).unwrap();
+    journal.manifest[0].path = "../escape.json".to_owned();
+    assert!(journal.validate().is_err());
+    let mut journal: super::super::transfer::TransferJournal =
+        serde_json::from_value(plan["journal"].clone()).unwrap();
+    journal.destination = journal.source.clone();
+    assert!(journal.validate().is_err());
+}
+
+#[test]
+fn transfer_dry_run_covers_muse_and_claude_lanes() {
+    for harness in ["muse", "claude"] {
+        let fixture = Fixture::new();
+        fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    harness: harness.to_owned(),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let plan = fixture
+            .manager()
+            .transfer_registration("worker", &options(&fixture))
+            .unwrap_or_else(|error| panic!("{harness}: {error}"));
+        assert_eq!(plan["identity"]["harness"], harness, "{plan}");
+        assert!(fixture.client.closed.lock().unwrap().is_empty());
+        assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn transfer_refuses_a_workspace_policy_the_pane_doesnt_match() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let project = fixture.root.join("other-project");
+    let registry = project.join(".agentctl");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&registry)
+        .unwrap();
+    agent_queue::registry::prepare(&registry).unwrap();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(project.join(".gitignore"), ".agentctl/\n").unwrap();
+    agent::atomic_json(
+        &registry.join("profiles.json"),
+        &json!({
+            "schema": "agentctl-profiles/v1",
+            "workspace": "elsewhere",
+            "profiles": {},
+        }),
+    )
+    .unwrap();
+    let mut plan_options = options(&fixture);
+    plan_options.to_registry = registry;
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("workspace policy"), "{error}");
+    assert!(error.contains("elsewhere"), "{error}");
+}
+
+#[test]
+fn transfer_profile_must_resolve_the_same_way_in_the_destination() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.profile = Some("fast".to_owned());
+    let cwd = fixture.root.join("empty-cwd");
+    fs::create_dir(&cwd).unwrap();
+    record.cwd = cwd.display().to_string();
+    let write = |project: &Path, argv: &str| {
+        let registry = project.join(".agentctl");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&registry)
+            .unwrap();
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .arg(project)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(project.join(".gitignore"), ".agentctl/\n").unwrap();
+        agent::atomic_json(
+            &registry.join("profiles.json"),
+            &json!({
+                "schema": "agentctl-profiles/v1",
+                "profiles": {"fast": {
+                    "harness": "codex", "mode": "interactive", "argv": [argv],
+                }},
+            }),
+        )
+        .unwrap();
+        registry
+    };
+    let source = write(&fixture.root.join("source-project"), "--yolo");
+    let other = write(&fixture.root.join("other-project"), "--yolo");
+    let checked = super::super::transfer::profile_check(&record, &source, &other).unwrap();
+    assert_eq!(checked["definition_matches"], true);
+    let different = write(
+        &fixture.root.join("third-project"),
+        "--dangerously-bypass-approvals-and-sandbox",
+    );
+    let error = super::super::transfer::profile_check(&record, &source, &different)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("defined differently"), "{error}");
+}
+
+#[test]
+fn transfer_manifest_accepts_a_queue_real_prompts_made() {
+    // No synthetic queue: a real send binds the queue target and lands
+    // in processed, a second real prompt queues behind a working turn,
+    // and a cancelled third leaves its tombstone and set-aside item.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    let quick = DrainOptions {
+        ready_timeout: Duration::ZERO,
+        max_attempts: 1,
+        ..DrainOptions::default()
+    };
+    manager
+        .send_identified(
+            "worker",
+            "the first real prompt",
+            quick,
+            Some("real-one"),
+            None,
+        )
+        .unwrap();
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    // Pending is the send's own answer while the turn runs.
+    assert!(manager
+        .send_identified(
+            "worker",
+            "queued behind the turn",
+            DrainOptions {
+                idle_only: true,
+                ..quick
+            },
+            Some("real-two"),
+            None,
+        )
+        .is_err());
+    agent_queue::queue::cancel(
+        &fixture.root.join("registry/agents/worker/queue"),
+        "real-two",
+        "test",
+    )
+    .unwrap();
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    assert!(manager
+        .send_identified(
+            "worker",
+            "still waiting",
+            DrainOptions {
+                idle_only: true,
+                ..quick
+            },
+            Some("real-three"),
+            None,
+        )
+        .is_err());
+
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let paths: Vec<&str> = plan["journal"]["manifest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"queue/target.json"), "{paths:?}");
+    assert!(
+        paths.contains(&"queue/processed/real-one.json"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|path| path.contains("real-three")),
+        "{paths:?}"
+    );
+    assert_eq!(
+        plan["journal"]["destination_state_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    // The digest really is of that destination: another record there
+    // changes it, so a journal can't pass for a different destination.
+    put_destination(&fixture, "someone-else");
+    let again = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    assert_ne!(
+        plan["journal"]["destination_state_sha256"],
+        again["journal"]["destination_state_sha256"]
+    );
+}
+
+#[test]
+fn transfer_coordinator_counts_the_roots_that_would_answer_to_it() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    // An outgoing coordinator with one managed report and one root.
+    put_destination(&fixture, "old-coordinator");
+    put_destination(&fixture, "root-lane");
+    let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+    other
+        .coordinator_set_in("old-coordinator", &fixture.root.join("teams-state"))
+        .unwrap();
+
+    let mut plan_options = options(&fixture);
+    plan_options.as_coordinator = true;
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap();
+    assert_eq!(plan["previous_coordinator"], "old-coordinator", "{plan}");
+    assert_eq!(plan["journal"]["previous_coordinator"], "old-coordinator");
+    let reports = plan["counts"]["roots_after"].as_array().unwrap();
+    assert!(
+        reports.iter().any(|item| item == "old-coordinator"),
+        "the old coordinator answers to the incoming one: {plan}"
+    );
+}
+
+#[test]
+fn transfer_carries_whole_aliases_and_lineage_and_refuses_collisions() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let record = fixture.manager().load("worker").unwrap();
+    let aliases = fixture.root.join("registry/aliases");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&aliases)
+        .unwrap();
+    agent::atomic_json(
+        &aliases.join("old-worker.json"),
+        &json!({
+            "schema": ALIAS_SCHEMA, "old": "old-worker", "new": "worker",
+            "token": record.token, "created": 1.0,
+            "expires": unix_seconds() + 3600.0,
+            "a_newer_build_wrote_this": true,
+        }),
+    )
+    .unwrap();
+    for name in ["worker", "old-worker"] {
+        let lineage = fixture.root.join(format!("registry/.lineage/{name}"));
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(lineage.join("handoffs"))
+            .unwrap();
+        fs::write(lineage.join("entries.jsonl"), b"{}\n").unwrap();
+        fs::set_permissions(
+            lineage.join("entries.jsonl"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(lineage.join("handoffs/1.md"), b"handoff\n").unwrap();
+        fs::set_permissions(
+            lineage.join("handoffs/1.md"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let carried: Vec<&str> = plan["journal"]["carried"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(carried.contains(&"aliases/old-worker.json"), "{carried:?}");
+    assert!(
+        carried.contains(&".lineage/worker/entries.jsonl"),
+        "{carried:?}"
+    );
+    assert!(
+        carried.contains(&".lineage/worker/handoffs/1.md"),
+        "{carried:?}"
+    );
+    assert!(
+        carried.contains(&".lineage/old-worker/entries.jsonl"),
+        "{carried:?}"
+    );
+    assert_eq!(
+        plan["journal"]["lineage_names"],
+        json!(["worker", "old-worker"])
+    );
+
+    // A destination history under the same name refuses the merge.
+    let collision = destination(&fixture).join(".lineage/worker");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&collision)
+        .unwrap();
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already holds lineage"), "{error}");
+}
+
+#[test]
+fn transfer_journal_refuses_incoherent_plans() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    put_destination(&fixture, "lieutenant");
+    let mut plan_options = options(&fixture);
+    plan_options.clear_manager = false;
+    plan_options.managed_by = Some("lieutenant".to_owned());
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &plan_options)
+        .unwrap();
+    let journal = |plan: &Value| {
+        serde_json::from_value::<super::super::transfer::TransferJournal>(plan["journal"].clone())
+            .unwrap()
+    };
+    let mut bad = journal(&plan);
+    bad.managed_by.as_mut().unwrap().registry = bad.source.path.clone();
+    assert!(
+        bad.validate().is_err(),
+        "a source manager edge isn't a destination placement"
+    );
+    let mut bad = journal(&plan);
+    bad.destination_state_sha256.clear();
+    assert!(bad.validate().is_err(), "no destination digest, no proof");
+    let mut bad = journal(&plan);
+    bad.former_tokens.push(bad.token.clone());
+    assert!(bad.validate().is_err());
+    let mut bad = journal(&plan);
+    bad.manifest.push(super::super::transfer::ManifestEntry {
+        path: "queue/mystery.json".to_owned(),
+        bytes: 2,
+        sha256: "0".repeat(64),
+    });
+    assert!(bad.validate().is_err());
+    let mut bad = journal(&plan);
+    bad.lineage_names.clear();
+    assert!(bad.validate().is_err());
+}

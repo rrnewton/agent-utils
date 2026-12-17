@@ -3778,6 +3778,36 @@ rerun retirement with the same pins to finish archiving; it never retires a
 new generation that has since occupied the name. Inspect archived queued work
 and decide deliberately what to send to the new registration.
 
+### Plan transferring a live agent to another registry (Rust edition)
+
+`transfer-registration` will move a live owned agent between registries
+without changing its token, queue, profile, or slot (#3144). What exists
+today is the first slice — admission and `--dry-run` — so the command
+plans the move and refuses the flip itself by name:
+
+```sh
+agentctl --registry ~/project/.agentctl transfer-registration worker \
+  --to-registry ~/other/.agentctl --managed-by lieutenant --dry-run
+agentctl --registry ~/project/.agentctl transfer-registration worker \
+  --to-registry ~/other/.agentctl --clear-manager --as-coordinator --dry-run
+```
+
+Placement is explicit: exactly one of `--managed-by NAME` or
+`--clear-manager` is required, and `--as-coordinator` requires
+`--clear-manager`. The dry run proves the live pane, refuses what adoption
+refuses in the destination — a duplicate pane, terminal, or session, an
+existing name or live alias, pending journals, unreadable neighbors, a
+workspace policy that doesn't match the pane's live label, a missing or
+different profile, an active landing hold — and prints the exact journal
+the flip would publish in both registries. Children left behind,
+direct-report cap warnings (the cap warns rather than refusing, because
+the lane already exists), and services still referencing the agent all
+appear in the report, with anything unchecked named as such. It writes
+nothing in either registry and takes no registry, lifecycle, queue, or
+pane lock. Foreign, relay, tmux, headless, and cloud records refuse by
+name, as do a real run and `--rollback` until their slices land. The
+Python edition refuses the command with exit 2.
+
 ### Adopt an existing Herdr agent
 
 An agent that is already running in Herdr can join the same named registry

@@ -77,30 +77,30 @@ pub(super) struct TakesChecked {
 
 /// One registry snapshot for cap decisions: readable records in name
 /// order, unreadable registered names, and the designated root.
-struct Snapshot {
-    records: Vec<AgentRecord>,
-    unreadable: Vec<String>,
-    designated: Option<String>,
-    designation_unresolved: bool,
-    registry: String,
+pub(super) struct Snapshot {
+    pub(super) records: Vec<AgentRecord>,
+    pub(super) unreadable: Vec<String>,
+    pub(super) designated: Option<String>,
+    pub(super) designation_unresolved: bool,
+    pub(super) registry: String,
 }
 
 impl Snapshot {
-    fn nodes(&self) -> Vec<ControlNode> {
+    pub(super) fn nodes(&self) -> Vec<ControlNode> {
         control_nodes(&self.records)
     }
 
-    fn tree(&self, nodes: &[ControlNode]) -> EffectiveTree {
+    pub(super) fn tree(&self, nodes: &[ControlNode]) -> EffectiveTree {
         effective_tree(nodes, Path::new(&self.registry), self.designated.as_deref())
     }
 
-    fn record(&self, name: &str) -> Option<&AgentRecord> {
+    pub(super) fn record(&self, name: &str) -> Option<&AgentRecord> {
         self.records.iter().find(|record| record.name == name)
     }
 
     /// The whole graph with `changes` applied to `managed_by` edges
     /// and `added` joined, nodes restored to name order.
-    fn simulate(
+    pub(super) fn simulate(
         &self,
         changes: &BTreeMap<String, Option<Edge>>,
         added: Option<ControlNode>,
@@ -118,11 +118,39 @@ impl Snapshot {
         let tree = self.tree(&nodes);
         (nodes, tree)
     }
+
+    /// [`Self::simulate`] with `designated` as the coordinator the
+    /// effective tree is judged under (#3144): transferring an agent
+    /// in as coordinator changes who the roots answer to, so judging
+    /// it under the outgoing designation counts the wrong reports.
+    pub(super) fn simulate_designated(
+        &self,
+        changes: &BTreeMap<String, Option<Edge>>,
+        added: Option<ControlNode>,
+        designated: Option<&str>,
+    ) -> (Vec<ControlNode>, EffectiveTree) {
+        let mut nodes = self.nodes();
+        for node in &mut nodes {
+            if let Some(edge) = changes.get(&node.name) {
+                node.managed_by = edge.clone();
+            }
+        }
+        if let Some(added) = added {
+            nodes.push(added);
+        }
+        nodes.sort_by(|left, right| left.name.cmp(&right.name));
+        let tree = effective_tree(&nodes, Path::new(&self.registry), designated);
+        (nodes, tree)
+    }
 }
 
 /// Live owned direct reports of `manager`, in name order (#3103):
 /// unmanaged and manager-not-here records count for nobody.
-fn live_reports(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> Vec<String> {
+pub(super) fn live_reports(
+    nodes: &[ControlNode],
+    tree: &EffectiveTree,
+    manager: &str,
+) -> Vec<String> {
     let mut reports: Vec<String> = nodes
         .iter()
         .filter(|node| node.reachable && node.name != manager)
@@ -142,7 +170,7 @@ fn live_reports(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> V
 /// `reports` plus the agent a start or adopt itself adds (#3103): the
 /// subject counts once against its effective manager, edge or no edge,
 /// so no-edges is not a bypass while existing unowned lanes are free.
-fn with_subject(mut reports: Vec<String>, subject: &str) -> Vec<String> {
+pub(super) fn with_subject(mut reports: Vec<String>, subject: &str) -> Vec<String> {
     if !reports.iter().any(|name| name == subject) {
         reports.push(subject.to_owned());
         reports.sort();
@@ -153,7 +181,7 @@ fn with_subject(mut reports: Vec<String>, subject: &str) -> Vec<String> {
 /// Whether walking raw parents from `agent` repeats a name: the
 /// strict cycle rule `manage` already applied, a pre-existing cycle
 /// above the proposed manager included.
-fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
+pub(super) fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut current = Some(agent.to_owned());
     while let Some(name) = current {
@@ -165,7 +193,7 @@ fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
     false
 }
 
-fn span_warning(manager: &str, after: usize, cap: Option<usize>) -> Option<String> {
+pub(super) fn span_warning(manager: &str, after: usize, cap: Option<usize>) -> Option<String> {
     let cap = cap?;
     (after >= crate::profiles::DIRECT_REPORT_WARNING_AT).then(|| {
         format!(
@@ -175,7 +203,7 @@ fn span_warning(manager: &str, after: usize, cap: Option<usize>) -> Option<Strin
     })
 }
 
-fn assigned_edge(registry: &str, agent: &str, token: &str) -> Edge {
+pub(super) fn assigned_edge(registry: &str, agent: &str, token: &str) -> Edge {
     Edge {
         unknown: Default::default(),
         agent: agent.to_owned(),
@@ -232,7 +260,7 @@ fn error_with_text(error: AgentError, text: String) -> AgentError {
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
-    fn direct_snapshot(&self) -> Result<Snapshot> {
+    pub(super) fn direct_snapshot(&self) -> Result<Snapshot> {
         let names = registered_names_at(&self.registry)?;
         let mut records = Vec::new();
         let mut unreadable = Vec::new();
@@ -270,7 +298,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The cap and the warnings every verdict carries: an unusable
     /// setting, unreadable records, and an unresolved designation.
-    fn cap_and_warnings(
+    pub(super) fn cap_and_warnings(
         &self,
         snapshot: &Snapshot,
         snapshot_when_off: bool,

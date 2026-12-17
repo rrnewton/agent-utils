@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-transfer-registration: move a live owned agent between registries without changing who it is'
-status: open
+status: in_progress
 priority: 1
 issue_type: feature
 labels:
@@ -155,7 +155,9 @@ named unchecked rather than empty. This matters most for restore: a
 paused record still has a running lifecycle, so a registry-derived
 desired set would revive it at boot on whichever side still lists
 it. The dry run prints the same report the real run would, while
-taking no locks and writing nothing.
+taking no registry lock and writing nothing. An existing bridge
+state lock may be taken shared for the binding scan, exactly as the
+rename scan takes it, because no lock file is made there.
 
 # Acceptance Criteria
 
@@ -188,3 +190,12 @@ the status path doesn't probe a record that isn't running. That
 reads as a clean probe to anything checking only the error field,
 so transfer must judge liveness from the record and the live pane
 proof itself, never from an absent probe error.
+
+First slice landed on its branch: journal shape, admission, and
+`--dry-run` in the Rust edition, with the flip and rollback refusing
+by name. Still owed for the flip itself are staging outside the
+active namespace, publishing under the pane lock with the source
+archived only after destination proof, the pending-journal quiesce
+of drains, sends, and lifecycle verbs, rollback as a reverse
+transfer, the systemd unit census, and the crash-at-each-step tests
+above.

@@ -609,6 +609,13 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
+        ("transfer-registration", "Plan transferring a live owned agent to another registry "
+                     "without changing its token, queue, profile, or slot (Rust edition only; this "
+                     "edition refuses): `agentctl transfer-registration NAME --to-registry DIR "
+                     "(--managed-by NAME | --clear-manager) [--as-coordinator] "
+                     "[--expected-token TOKEN] --dry-run`. The first slice is admission and "
+                     "--dry-run only, and a real run refuses by name there too.",
+         "agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --dry-run"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
          "with whether it reached the pane, or set aside. This edition answers with `agentctl status "
          "NAME --message ID` (the same document and exit statuses); the receipt spelling itself is "
@@ -742,7 +749,8 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt")
+              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt",
+              "transfer-registration")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.

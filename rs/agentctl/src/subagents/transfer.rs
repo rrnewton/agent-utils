@@ -1,0 +1,1484 @@
+//! Transferring a live owned agent between registries (#3144
+//! agentctl-transfer-registration), first slice: the journal shape,
+//! admission, and `--dry-run`.
+//!
+//! This slice proves a plan and writes nothing. The flip itself —
+//! staging, publishing under the pane lock, archiving the source as
+//! proof, and rollback — isn't here yet, so a real run refuses by
+//! name instead of half-working. What the dry run prints is the exact
+//! immutable journal a later slice publishes in both registries, plus
+//! the report that slice would print before it changes anything.
+
+use super::control::{ControlNode, CREATED_BY};
+use super::direct_reports::{assigned_edge, live_reports, raw_cycle, span_warning, with_subject};
+use super::*;
+
+/// Schema of one transfer journal.
+pub(super) const TRANSFER_SCHEMA: &str = "agentctl-transfer/v1";
+/// Directory below each registry holding transfer journals.
+pub(super) const TRANSFERS_DIRECTORY: &str = ".transfers";
+/// Queue lanes that move whole, processed history included.
+const QUEUE_LANES: [&str; 7] = [
+    "inbox",
+    "inbox.v2",
+    "inflight",
+    "processed",
+    "failed",
+    "cancel",
+    "cancelled",
+];
+/// Per-agent files an interactive record may carry beside its queue.
+/// Anything else refuses by name: a transfer that can't carry a file
+/// whole doesn't drop it quietly.
+const AGENT_FILES: [&str; 4] = [
+    "agent.json",
+    "output.json",
+    "misroutes.jsonl",
+    "readback.jsonl",
+];
+
+/// Options for `transfer-registration`.
+#[derive(Clone, Debug)]
+pub struct TransferOptions {
+    /// Registry the agent moves to; it must already exist.
+    pub to_registry: PathBuf,
+    /// Destination manager, by current name.
+    pub managed_by: Option<String>,
+    /// Place the agent with no manager edge.
+    pub clear_manager: bool,
+    /// Designate the agent as the destination coordinator.
+    pub as_coordinator: bool,
+    /// Require this exact generation, raw token or printed marker.
+    pub expected_token: Option<String>,
+    /// Move the agent back under an earlier transfer's proof.
+    pub rollback: Option<String>,
+    /// Print the checked plan and journal; write nothing.
+    pub dry_run: bool,
+}
+
+/// One registry as a journal names it: canonical path plus the
+/// directory generation, so a replaced registry can't pass as the
+/// one the plan checked.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct RegistryIdentity {
+    pub path: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// One file in a transfer manifest, by path below the agent directory
+/// (or below the registry, for the progress declaration and lineage).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct ManifestEntry {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// One live rename alias the transfer carries.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct CarriedAlias {
+    pub old: String,
+    pub created: f64,
+    pub expires: f64,
+}
+
+/// One active chat binding the admission scan found. The row itself
+/// isn't rewritten — the same token is what keeps it resolving — so
+/// the journal records only which bridge, channel, and thread it is.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct BindingRow {
+    pub bridge: String,
+    pub channel_id: String,
+    pub thread_id: String,
+}
+
+/// The immutable plan one transfer publishes in both registries.
+///
+/// The phase isn't a field: a rerun derives it from this journal and
+/// the hashed state it finds, because a phase counter updated in two
+/// registries can disagree with both. Unknown keys are kept, as
+/// everywhere else a newer build may have written first.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct TransferJournal {
+    pub schema: String,
+    pub transfer_id: String,
+    pub created_at: f64,
+    pub agent: String,
+    pub token: String,
+    #[serde(default)]
+    pub former_tokens: Vec<String>,
+    pub source: RegistryIdentity,
+    pub destination: RegistryIdentity,
+    /// Destination `managed_by` edge; absent means no manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<super::control::Edge>,
+    pub as_coordinator: bool,
+    /// Transfer this one rolls back, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_of: Option<String>,
+    pub record_sha256: String,
+    /// Digest of the source state admission judged: every readable
+    /// record, the designation, aliases, landing holds, settings, and
+    /// standing journals. A flip that finds another digest re-runs
+    /// admission instead of trusting this plan.
+    pub source_state_sha256: String,
+    /// The same for the destination, which is what proves which
+    /// destination this journal planned — not merely its path.
+    pub destination_state_sha256: String,
+    /// The coordinator the destination had before, when this transfer
+    /// designates the incoming agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_coordinator: Option<String>,
+    /// Agent-directory files, `agent.json` included, in path order.
+    pub manifest: Vec<ManifestEntry>,
+    /// Registry-level files that move with the agent: its progress
+    /// declaration and lineage, when they exist.
+    #[serde(default)]
+    pub carried: Vec<ManifestEntry>,
+    #[serde(default)]
+    pub aliases: Vec<CarriedAlias>,
+    /// Names whose lineage travels: the agent, its former names, and
+    /// its live aliases, in that order without repeats.
+    #[serde(default)]
+    pub lineage_names: Vec<String>,
+    /// Bridges the binding scan checked, and the ones it couldn't.
+    #[serde(default)]
+    pub bridges_checked: Vec<String>,
+    #[serde(default)]
+    pub bridges_unchecked: Vec<String>,
+    #[serde(default)]
+    pub bindings: Vec<BindingRow>,
+    #[serde(flatten)]
+    pub unknown: crate::forward_compat::KeptKeys,
+}
+
+impl TransferJournal {
+    /// Whether this journal is one this build could act on: its own
+    /// schema, a real agent name, a journal id of the shape
+    /// [`new_journal_id`] draws, two different registries, and a
+    /// manifest that names the record it pins.
+    pub(super) fn validate(&self) -> Result<()> {
+        let bad = |why: &str| fail(format!("invalid transfer journal: {why}"));
+        if self.schema != TRANSFER_SCHEMA {
+            return Err(bad(&format!(
+                "schema {:?}, expected {TRANSFER_SCHEMA}",
+                self.schema
+            )));
+        }
+        if self.transfer_id.len() != 32
+            || !self
+                .transfer_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(bad("transfer_id is not 32 lowercase hexadecimal digits"));
+        }
+        name(&self.agent).map_err(|_| bad("agent is not an agent name"))?;
+        if self.token.is_empty() || !self.created_at.is_finite() {
+            return Err(bad("token or created_at is missing"));
+        }
+        if self.source == self.destination {
+            return Err(bad("source and destination are one registry"));
+        }
+        if self.as_coordinator && self.managed_by.is_some() {
+            return Err(bad("a coordinator placement carries no manager edge"));
+        }
+        let record = self
+            .manifest
+            .iter()
+            .find(|entry| entry.path == "agent.json")
+            .ok_or_else(|| bad("the manifest doesn't name agent.json"))?;
+        if record.sha256 != self.record_sha256 {
+            return Err(bad("record_sha256 disagrees with the manifest"));
+        }
+        let mut paths = BTreeSet::new();
+        for entry in self.manifest.iter().chain(&self.carried) {
+            if entry.path.is_empty()
+                || entry.path.starts_with('/')
+                || entry
+                    .path
+                    .split('/')
+                    .any(|part| part == ".." || part.is_empty())
+                || entry.sha256.len() != 64
+                || !entry
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(bad(&format!(
+                    "manifest entry {:?} is malformed",
+                    entry.path
+                )));
+            }
+            if !paths.insert(entry.path.as_str()) {
+                return Err(bad(&format!("manifest names {:?} twice", entry.path)));
+            }
+        }
+        // Coherence, not just shape: a journal whose parts disagree
+        // with each other must never reach the flip.
+        for digest in [&self.source_state_sha256, &self.destination_state_sha256] {
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(bad("a registry state digest is missing or malformed"));
+            }
+        }
+        let mut tokens = BTreeSet::new();
+        if !tokens.insert(self.token.as_str())
+            || self
+                .former_tokens
+                .iter()
+                .any(|token| token.is_empty() || !tokens.insert(token.as_str()))
+        {
+            return Err(bad("the token repeats among the former tokens"));
+        }
+        if let Some(edge) = &self.managed_by {
+            if edge.agent == self.agent
+                || edge.proof != "assigned"
+                || edge.registry != self.destination.path
+                || edge.token.is_empty()
+                || tokens.contains(edge.token.as_str())
+            {
+                return Err(bad(
+                    "the manager edge doesn't name an assigned destination manager",
+                ));
+            }
+        }
+        if self.previous_coordinator.is_some() && !self.as_coordinator {
+            return Err(bad(
+                "a previous coordinator without a coordinator placement",
+            ));
+        }
+        if self.previous_coordinator.as_deref() == Some(self.agent.as_str()) {
+            return Err(bad("the agent is its own previous coordinator"));
+        }
+        // The manifest is the real agent directory and nothing else.
+        for entry in &self.manifest {
+            if !known_agent_path(&entry.path) {
+                return Err(bad(&format!(
+                    "manifest path {:?} isn't state a transfer carries",
+                    entry.path
+                )));
+            }
+        }
+        for entry in &self.carried {
+            if !known_carried_path(&entry.path, &self.agent, &self.aliases, &self.lineage_names) {
+                return Err(bad(&format!(
+                    "carried path {:?} doesn't belong to this agent",
+                    entry.path
+                )));
+            }
+        }
+        // Every live alias travels as its whole record file.
+        let mut alias_names = BTreeSet::new();
+        for alias in &self.aliases {
+            if alias.old == self.agent
+                || name(&alias.old).is_err()
+                || !alias_names.insert(alias.old.as_str())
+                || !alias.created.is_finite()
+                || !alias.expires.is_finite()
+                || alias.expires <= alias.created
+            {
+                return Err(bad(&format!("alias {:?} is incoherent", alias.old)));
+            }
+            if !self
+                .carried
+                .iter()
+                .any(|entry| entry.path == format!("aliases/{}.json", alias.old))
+            {
+                return Err(bad(&format!(
+                    "alias {:?} has no record file in the carried manifest",
+                    alias.old
+                )));
+            }
+        }
+        if self.lineage_names.first().map(String::as_str) != Some(self.agent.as_str())
+            || self
+                .lineage_names
+                .iter()
+                .any(|carried| name(carried).is_err())
+            || self.lineage_names.iter().collect::<BTreeSet<_>>().len() != self.lineage_names.len()
+            || self
+                .aliases
+                .iter()
+                .any(|alias| !self.lineage_names.contains(&alias.old))
+        {
+            return Err(bad(
+                "lineage_names doesn't start with the agent and cover its aliases",
+            ));
+        }
+        let checked: BTreeSet<&str> = self.bridges_checked.iter().map(String::as_str).collect();
+        if checked.len() != self.bridges_checked.len()
+            || self
+                .bridges_unchecked
+                .iter()
+                .any(|bridge| checked.contains(bridge.as_str()))
+            || self
+                .bindings
+                .iter()
+                .any(|binding| !checked.contains(binding.bridge.as_str()))
+        {
+            return Err(bad(
+                "the binding scope disagrees with itself: a bridge is checked and \
+                 unchecked, or a binding names a bridge nobody checked",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether one agent-directory path is state a transfer carries:
+/// the record and its artifacts, the queue target binding, queue
+/// items, and failed sidecars. Locks and atomic residue aren't state.
+fn known_agent_path(path: &str) -> bool {
+    if AGENT_FILES.contains(&path) || path == "queue/target.json" {
+        return true;
+    }
+    let Some((lane, item)) = path
+        .strip_prefix("queue/")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    QUEUE_LANES.contains(&lane)
+        && !item.contains('/')
+        && (item.ends_with(".json") || (lane == "failed" && item.ends_with(".json.error")))
+        && !item.starts_with('.')
+}
+
+/// Whether one carried path belongs to this agent: its progress
+/// declaration, its whole alias records, and the lineage of its own
+/// and its aliases' names.
+fn known_carried_path(
+    path: &str,
+    agent: &str,
+    aliases: &[CarriedAlias],
+    lineage_names: &[String],
+) -> bool {
+    if path == format!(".progress/{agent}.json") {
+        return true;
+    }
+    if aliases
+        .iter()
+        .any(|alias| path == format!("aliases/{}.json", alias.old))
+    {
+        return true;
+    }
+    let Some((name, rest)) = path
+        .strip_prefix(".lineage/")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    lineage_names.iter().any(|carried| carried == name)
+        && (rest == "entries.jsonl"
+            || rest
+                .strip_prefix("handoffs/")
+                .is_some_and(|file| !file.contains('/') && file.ends_with(".md")))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// One private regular file's manifest entry. A link, a pipe, or a
+/// loose file where agent state belongs refuses by name.
+fn manifest_entry(path: &Path, shown: &str) -> Result<ManifestEntry> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| fail(format!("transfer refused: cannot read {shown}: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| fail(format!("transfer refused: cannot inspect {shown}: {error}")))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(fail(format!(
+            "transfer refused: {shown} is not a private owner-only regular file with one link"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| fail(format!("transfer refused: cannot read {shown}: {error}")))?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(fail(format!(
+            "transfer refused: {shown} changed while it was read; rerun the dry run"
+        )));
+    }
+    Ok(ManifestEntry {
+        path: shown.to_owned(),
+        bytes: metadata.len(),
+        sha256: digest(&bytes),
+    })
+}
+
+fn directory_entries(directory: &Path, what: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)
+        .map_err(|error| fail(format!("transfer refused: cannot list {what}: {error}")))?
+    {
+        let entry = entry.map_err(|error| fail(format!("transfer refused: {what}: {error}")))?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            fail(format!(
+                "transfer refused: {what} holds a name that isn't UTF-8"
+            ))
+        })?;
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Every file below the agent directory the transfer carries, hashed,
+/// plus the queue residue it deliberately doesn't: lock files (the
+/// destination recreates its own), live claim locks, and recognised
+/// atomic-write temporaries a crash left behind. The queue is the real
+/// shape the queue crate writes — `target.json`, items, and failed
+/// sidecars, each item decoded — and anything else refuses by name.
+fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)> {
+    agent::validate_private_directory(directory, "agent directory", false)?;
+    let mut manifest = Vec::new();
+    let mut residue = Vec::new();
+    for entry in directory_entries(directory, "the agent directory")? {
+        let path = directory.join(&entry);
+        if entry == "queue" {
+            agent::validate_private_directory(&path, "queue directory", false)?;
+            for lane in directory_entries(&path, "the queue")? {
+                if lane == agent_queue::queue::DELIVERY_LOCK
+                    || lane == agent_queue::queue::BINDING_LOCK
+                {
+                    residue.push(format!("queue/{lane}"));
+                    continue;
+                }
+                if lane == agent_queue::queue::TARGET_BINDING {
+                    // The binding a real send wrote: without it the
+                    // destination queue isn't the same queue.
+                    agent::read_private_json(&path.join(&lane))?;
+                    manifest.push(manifest_entry(&path.join(&lane), "queue/target.json")?);
+                    continue;
+                }
+                if agent::is_atomic_json_temporary(&path.join(&lane)).unwrap_or(false) {
+                    residue.push(format!("queue/{lane}"));
+                    continue;
+                }
+                if !QUEUE_LANES.contains(&lane.as_str()) {
+                    return Err(fail(format!(
+                        "transfer refused: queue/{lane} isn't a queue lane this build knows, \
+                         so the transfer can't carry it whole"
+                    )));
+                }
+                let lane_path = path.join(&lane);
+                agent::validate_private_directory(&lane_path, "queue lane", false)?;
+                let items = directory_entries(&lane_path, &format!("queue/{lane}"))?;
+                for item in &items {
+                    let item_path = lane_path.join(item);
+                    if item.ends_with(".claim")
+                        || agent::is_atomic_json_temporary(&item_path).unwrap_or(false)
+                    {
+                        residue.push(format!("queue/{lane}/{item}"));
+                        continue;
+                    }
+                    if item.ends_with(".json.error") {
+                        if lane != "failed"
+                            || !items
+                                .iter()
+                                .any(|held| Some(held.as_str()) == item.strip_suffix(".error"))
+                        {
+                            return Err(fail(format!(
+                                "transfer refused: queue/{lane}/{item} is an error sidecar \
+                                 with no failed item beside it"
+                            )));
+                        }
+                        agent::read_private_json(&item_path)?;
+                    } else if item.ends_with(".json") {
+                        // Decoded by the queue crate's own reader, so a
+                        // malformed item refuses here by name instead of
+                        // arriving unreadable in the destination. Failed
+                        // items stay raw: quarantine kept them as they were.
+                        if lane != "failed" {
+                            agent_queue::queue::load_message(&item_path).map_err(|error| {
+                                fail(format!(
+                                    "transfer refused: queue/{lane}/{item} doesn't decode: {error}"
+                                ))
+                            })?;
+                        }
+                    } else {
+                        return Err(fail(format!(
+                            "transfer refused: queue/{lane}/{item} isn't queue state this \
+                             build knows, so the transfer can't carry it whole"
+                        )));
+                    }
+                    manifest.push(manifest_entry(&item_path, &format!("queue/{lane}/{item}"))?);
+                }
+            }
+        } else if AGENT_FILES.contains(&entry.as_str()) {
+            manifest.push(manifest_entry(&path, &entry)?);
+        } else if entry == "move.json" {
+            return Err(fail(
+                "transfer refused: a move intent stands in the agent directory; \
+                 finish the move first",
+            ));
+        } else {
+            return Err(fail(format!(
+                "transfer refused: {entry} in the agent directory isn't state this build \
+                 knows how to carry, so nothing moves in part"
+            )));
+        }
+    }
+    manifest.sort_by(|left, right| left.path.cmp(&right.path));
+    residue.sort();
+    Ok((manifest, residue))
+}
+
+/// Names whose lineage travels with the agent.
+fn lineage_names(record: &AgentRecord, aliases: &[CarriedAlias]) -> Vec<String> {
+    let mut names = vec![record.name.clone()];
+    for former in record
+        .former_names
+        .iter()
+        .cloned()
+        .chain(aliases.iter().map(|alias| alias.old.clone()))
+    {
+        if name(&former).is_ok() && !names.contains(&former) {
+            names.push(former);
+        }
+    }
+    names
+}
+
+/// Registry-level files that belong to this one agent, whole: its
+/// progress declaration, every live alias record (unknown keys and
+/// all), and the lineage of its own, former, and alias names —
+/// entries and handoffs. A turnover journal standing anywhere in that
+/// lineage refuses, because a turnover in progress owns the session.
+/// A destination that already holds any of these names refuses too:
+/// merging two histories under one name is nobody's dry run to guess.
+fn carried_manifest(
+    source: &Path,
+    destination: &Path,
+    agent_name: &str,
+    aliases: &[CarriedAlias],
+    lineage: &[String],
+) -> Result<Vec<ManifestEntry>> {
+    let mut carried = Vec::new();
+    let progress = crate::progress_metric::path(source, agent_name);
+    if fs::symlink_metadata(&progress).is_ok() {
+        if fs::symlink_metadata(crate::progress_metric::path(destination, agent_name)).is_ok() {
+            return Err(fail(format!(
+                "transfer refused: the destination already holds a progress \
+                 declaration for {agent_name:?}"
+            )));
+        }
+        crate::progress_metric::load(source, agent_name)?;
+        carried.push(manifest_entry(
+            &progress,
+            &format!(".progress/{agent_name}.json"),
+        )?);
+    }
+    for alias in aliases {
+        carried.push(manifest_entry(
+            &agent_queue::registry::aliases_directory(source).join(format!("{}.json", alias.old)),
+            &format!("aliases/{}.json", alias.old),
+        )?);
+    }
+    for name in lineage {
+        let directory = source.join(crate::lineage::DIRECTORY).join(name);
+        if fs::symlink_metadata(&directory).is_err() {
+            continue;
+        }
+        if fs::symlink_metadata(destination.join(crate::lineage::DIRECTORY).join(name)).is_ok() {
+            return Err(fail(format!(
+                "transfer refused: the destination already holds lineage for \
+                 {name:?}, and two histories don't merge under one name"
+            )));
+        }
+        agent::validate_private_directory(&directory, "lineage directory", false)?;
+        for entry in directory_entries(&directory, "the lineage")? {
+            let path = directory.join(&entry);
+            if entry == "turnover.json" {
+                return Err(fail(format!(
+                    "transfer refused: a turnover journal stands in the lineage of \
+                     {name:?}; finish or abort that turnover first"
+                )));
+            } else if entry == "entries.jsonl" {
+                carried.push(manifest_entry(
+                    &path,
+                    &format!(".lineage/{name}/entries.jsonl"),
+                )?);
+            } else if entry == "handoffs" {
+                agent::validate_private_directory(&path, "handoff directory", false)?;
+                for handoff in directory_entries(&path, "the handoffs")? {
+                    if !handoff.ends_with(".md") {
+                        return Err(fail(format!(
+                            "transfer refused: .lineage/{name}/handoffs/{handoff} isn't \
+                             a handoff this build knows"
+                        )));
+                    }
+                    carried.push(manifest_entry(
+                        &path.join(&handoff),
+                        &format!(".lineage/{name}/handoffs/{handoff}"),
+                    )?);
+                }
+            } else {
+                return Err(fail(format!(
+                    "transfer refused: .lineage/{name}/{entry} isn't lineage state \
+                     this build knows how to carry"
+                )));
+            }
+        }
+    }
+    carried.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(carried)
+}
+
+/// One registry's judged state as a digest: every readable record by
+/// name, token, and bytes, the designation, alias records, landing
+/// holds, settings, restore config, and standing journal names. This
+/// is what a journal proves about which destination it planned, and a
+/// flip that finds another digest re-runs admission.
+fn registry_state_digest<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    snapshot: &super::direct_reports::Snapshot,
+) -> Result<String> {
+    let registry = &manager.registry;
+    let file_digest = |path: &Path| -> Value {
+        fs::read(path).map_or(Value::Null, |bytes| json!(digest(&bytes)))
+    };
+    let mut records = Vec::new();
+    for record in &snapshot.records {
+        records.push(json!({
+            "name": record.name,
+            "token": record.token,
+            "record_sha256": file_digest(&manager.directory(&record.name)?.join("agent.json")),
+        }));
+    }
+    let aliases_directory = agent_queue::registry::aliases_directory(registry);
+    let mut aliases = Vec::new();
+    if fs::symlink_metadata(&aliases_directory).is_ok() {
+        for entry in directory_entries(&aliases_directory, "the aliases")? {
+            aliases.push(
+                json!({"file": entry, "sha256": file_digest(&aliases_directory.join(&entry))}),
+            );
+        }
+    }
+    let mut journals = Vec::new();
+    for collection in [TRANSFERS_DIRECTORY, ".restarts", ".revives", ".renames"] {
+        let directory = registry.join(collection);
+        if fs::symlink_metadata(&directory).is_ok() {
+            journals.push(json!({
+                "collection": collection,
+                "files": directory_entries(&directory, collection)?,
+            }));
+        }
+    }
+    let state = json!({
+        "records": records,
+        "unreadable": snapshot.unreadable,
+        "designated": snapshot.designated,
+        "designation_sha256": file_digest(&registry.join(super::control::DESIGNATION_FILE)),
+        "aliases": aliases,
+        "landing_queue_sha256": file_digest(&crate::landing_queue::path(registry)),
+        "settings_sha256": file_digest(&registry.join("settings.json")),
+        "restore_sha256": file_digest(&registry.join("restore.json")),
+        "journals": journals,
+    });
+    Ok(digest(state.to_string().as_bytes()))
+}
+
+fn registry_identity(registry: &Path, what: &str) -> Result<RegistryIdentity> {
+    let canonical = fs::canonicalize(registry).map_err(|error| {
+        fail(format!(
+            "transfer refused: the {what} registry {} doesn't exist or can't be resolved: \
+             {error}; the destination has to be a registry already",
+            registry.display()
+        ))
+    })?;
+    agent::validate_private_directory(&canonical, "agent registry", false)?;
+    let metadata = fs::metadata(&canonical).map_err(|error| {
+        fail(format!(
+            "transfer refused: cannot inspect the {what} registry: {error}"
+        ))
+    })?;
+    Ok(RegistryIdentity {
+        path: canonical.display().to_string(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+/// Journals standing in one registry's transfer directory. An
+/// unreadable or invalid one refuses: a transfer this build can't
+/// judge might be exactly the one holding this agent.
+fn transfer_journals(registry: &Path) -> Result<Vec<TransferJournal>> {
+    let directory = registry.join(TRANSFERS_DIRECTORY);
+    if fs::symlink_metadata(&directory).is_err() {
+        return Ok(Vec::new());
+    }
+    agent::validate_private_directory(&directory, "transfer journal directory", false)?;
+    let mut journals = Vec::new();
+    for entry in directory_entries(&directory, "the transfer journals")? {
+        if !entry.ends_with(".json") {
+            continue;
+        }
+        let path = directory.join(&entry);
+        let document = agent::read_private_json(&path).map_err(|error| {
+            fail(format!(
+                "transfer refused: a transfer journal can't be read ({}): {error}",
+                path.display()
+            ))
+        })?;
+        let journal: TransferJournal = serde_json::from_value(document).map_err(|error| {
+            fail(format!(
+                "transfer refused: a transfer journal doesn't decode ({}): {error}",
+                path.display()
+            ))
+        })?;
+        journal.validate()?;
+        journals.push(journal);
+    }
+    Ok(journals)
+}
+
+/// Restart journals naming this agent, current token or not: the flip
+/// can't tell a standing restart from a stale one without the
+/// restart command's own judgement, so admission sends the operator
+/// there first.
+fn pending_restarts(registry: &Path, agent_name: &str) -> Result<Vec<String>> {
+    let directory = registry.join(".restarts");
+    if fs::symlink_metadata(&directory).is_err() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in directory_entries(&directory, "the restart journals")? {
+        if !entry.ends_with(".json") {
+            continue;
+        }
+        let document = agent::read_private_json(&directory.join(&entry)).map_err(|error| {
+            fail(format!(
+                "transfer refused: a restart journal can't be read ({entry}): {error}"
+            ))
+        })?;
+        if document["name"] == agent_name {
+            found.push(entry);
+        }
+    }
+    Ok(found)
+}
+
+/// Live aliases for one generation, read without pruning anything:
+/// an expired alias is the dry run's to report, not to delete.
+fn live_aliases<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    record: &AgentRecord,
+) -> Result<(Vec<CarriedAlias>, Vec<String>)> {
+    let directory = agent_queue::registry::aliases_directory(&manager.registry);
+    if fs::symlink_metadata(&directory).is_err() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let now = unix_seconds();
+    let (mut live, mut expired) = (Vec::new(), Vec::new());
+    for entry in directory_entries(&directory, "the aliases")? {
+        let Some(old) = entry.strip_suffix(".json") else {
+            continue;
+        };
+        let Some(alias) = manager.read_alias(old)? else {
+            continue;
+        };
+        if alias.token != record.token || alias.new != record.name {
+            continue;
+        }
+        if alias.expired(now) {
+            expired.push(alias.old);
+        } else {
+            live.push(CarriedAlias {
+                old: alias.old,
+                created: alias.created,
+                expires: alias.expires,
+            });
+        }
+    }
+    Ok((live, expired))
+}
+
+/// Restore and bridge references to this agent in one registry, plus
+/// what this slice didn't check. Services stay out of the command;
+/// naming them is the operator's cue, and a paused record matters
+/// here because its lifecycle still says running.
+fn service_references(registry: &Path, agent_name: &str, paused: bool) -> Value {
+    let mut references = Vec::new();
+    let mut unchecked = vec![
+        "systemd user units (watchers, bridges, timers): this slice doesn't query the \
+         user manager"
+            .to_owned(),
+    ];
+    let restore = registry.join("restore.json");
+    match fs::symlink_metadata(&restore) {
+        Err(_) => {}
+        Ok(_) => match agent::read_private_json(&restore) {
+            Ok(config) => {
+                let named = |key: &str| {
+                    config[key]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|item| item == agent_name))
+                };
+                if config["coordinator"] == agent_name {
+                    references.push("restore.json coordinator".to_owned());
+                }
+                if named("agents") {
+                    references.push("restore.json agents (pinned desired set)".to_owned());
+                } else if config.get("agents").is_none() && !named("exclude") {
+                    references.push(if paused {
+                        "restore.json registry-derived desired set (the record is paused, \
+                         and its running lifecycle would still revive it at boot)"
+                            .to_owned()
+                    } else {
+                        "restore.json registry-derived desired set".to_owned()
+                    });
+                }
+                if named("exclude") {
+                    references.push("restore.json exclude".to_owned());
+                }
+                if config["also_registered"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|entry| entry["name"] == agent_name))
+                {
+                    references.push("restore.json also_registered".to_owned());
+                }
+                for key in ["early_units", "units"] {
+                    if let Some(units) = config[key].as_array() {
+                        for unit in units.iter().filter_map(Value::as_str) {
+                            references.push(format!("restore.json {key}: {unit}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => unchecked.push(format!("restore.json can't be read: {error}")),
+        },
+    }
+    let discovery = crate::chat_lookup::discovery_for_registry(registry);
+    for candidate in &discovery.candidates {
+        references.push(format!(
+            "bridge registered for discovery: {}",
+            candidate.state.display()
+        ));
+    }
+    for path in &discovery.unchecked {
+        unchecked.push(format!("bridge discovery unchecked: {}", path.display()));
+    }
+    for collection in [".inbox", "tab-hygiene.json", "settings.json"] {
+        if fs::symlink_metadata(registry.join(collection)).is_ok() {
+            references.push(format!(
+                "{collection} stands in this registry and doesn't move"
+            ));
+        }
+    }
+    json!({"references": references, "unchecked": unchecked})
+}
+
+/// The profile a later restart would apply, resolved the way revive
+/// resolves it, compared in memory: environment values never reach a
+/// journal or a report.
+pub(super) fn profile_check(
+    record: &AgentRecord,
+    source: &Path,
+    destination: &Path,
+) -> Result<Value> {
+    let Some(profile) = record.profile.as_deref() else {
+        return Ok(json!(null));
+    };
+    let resolve = |registry: &Path, what: &str| -> Result<(PathBuf, String)> {
+        let root = crate::profiles::configuration_root(Path::new(&record.cwd), registry, false)
+            .map_err(|error| {
+                fail(format!(
+                    "transfer refused: profile {profile:?} can't be resolved in the \
+                         {what} registry: {error}"
+                ))
+            })?;
+        let (path, profiles) = crate::profiles::load_profiles(&root, false)?;
+        let found = profiles.get(profile).ok_or_else(|| {
+            fail(format!(
+                "transfer refused: profile {profile:?} doesn't exist in the {what} \
+                 registry's configuration ({}), so a later restart there couldn't \
+                 apply it; add the profile first",
+                path.display()
+            ))
+        })?;
+        Ok((path, format!("{found:?}")))
+    };
+    let (source_path, source_definition) = resolve(source, "source")?;
+    let (destination_path, destination_definition) = resolve(destination, "destination")?;
+    if source_definition != destination_definition {
+        return Err(fail(format!(
+            "transfer refused: profile {profile:?} is defined differently in the \
+             destination configuration ({}) than in the source ({}), and a restart \
+             applies the current definition; make them agree first",
+            destination_path.display(),
+            source_path.display()
+        )));
+    }
+    Ok(json!({
+        "name": profile,
+        "source_config": source_path,
+        "destination_config": destination_path,
+        "definition_matches": true,
+    }))
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Plan transferring one live owned agent to another registry
+    /// (#3144), first slice: admission and the journal, with the flip
+    /// refused by name until its own slice lands.
+    ///
+    /// The dry run writes nothing in either registry and takes no
+    /// registry, lifecycle, queue, or pane lock. An existing bridge
+    /// state lock may be taken shared for the binding scan, exactly as
+    /// the rename scan takes it, because no lock file is made and a
+    /// writer holding it past a short retry refuses instead.
+    pub fn transfer_registration(
+        &self,
+        agent_name: &str,
+        options: &TransferOptions,
+    ) -> Result<Value> {
+        if options.rollback.is_some() {
+            return Err(refused(
+                "transfer refused: --rollback isn't implemented yet (#3144 first slice \
+                 is journal, admission, and --dry-run); nothing changed",
+            ));
+        }
+        if !options.dry_run {
+            return Err(refused(
+                "transfer refused: the flip isn't implemented yet (#3144 first slice is \
+                 journal, admission, and --dry-run); run with --dry-run to see the \
+                 checked plan, and nothing has changed",
+            ));
+        }
+        if options.managed_by.is_some() == options.clear_manager {
+            return Err(refused(
+                "transfer refused: placement is explicit, so give exactly one of \
+                 --managed-by NAME or --clear-manager",
+            ));
+        }
+        if options.as_coordinator && !options.clear_manager {
+            return Err(refused(
+                "transfer refused: --as-coordinator requires --clear-manager, because \
+                 a root with a manager edge is a cycle the tree would hide",
+            ));
+        }
+        name(agent_name)?;
+        if let Some(manager) = options.managed_by.as_deref() {
+            name(manager)?;
+            if manager == agent_name {
+                return Err(refused("transfer refused: an agent can't manage itself"));
+            }
+        }
+        let source = registry_identity(&self.registry, "source")?;
+        let destination = registry_identity(&options.to_registry, "destination")?;
+        if source == destination {
+            return Err(refused(
+                "transfer refused: source and destination are one registry; \
+                 `agentctl manage` and `agentctl delegate` move edges inside it",
+            ));
+        }
+        let other = ManagedAgents::new(self.client, Path::new(&destination.path))?;
+
+        // The exact current name only: an alias is reported, never
+        // resolved or pruned by a dry run.
+        let record = self.read_record(agent_name).map_err(|error| {
+            if self.read_alias(agent_name).ok().flatten().is_some() {
+                fail(format!(
+                    "transfer refused: {agent_name:?} is an alias, not a registered \
+                     name; name the agent itself"
+                ))
+            } else {
+                error
+            }
+        })?;
+        self.require_record_backend(&record)?;
+        if options
+            .expected_token
+            .as_deref()
+            .is_some_and(|expected| !token_matches(expected, &record.token))
+        {
+            return Err(refused(format!(
+                "transfer refused: agent {agent_name:?} was replaced since it was read"
+            )));
+        }
+        if record.lifecycle != "running"
+            || record.mode != "interactive"
+            || record.backend != "herdr"
+            || !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
+            || record.agentcloud.is_some()
+        {
+            return Err(refused(format!(
+                "transfer refused: this slice carries a live owned interactive Herdr \
+                 agent, and {agent_name:?} is lifecycle {:?}, mode {:?}, adapter {:?}, \
+                 backend {:?}; foreign, relay, tmux, headless, and cloud records wait \
+                 for their own slices",
+                record.lifecycle, record.mode, record.adapter, record.backend
+            )));
+        }
+        let pane = record.pane_id.clone().ok_or_else(|| {
+            fail(format!(
+                "transfer refused: agent {agent_name:?} records no pane to prove live"
+            ))
+        })?;
+        // Liveness from the record and the live pane itself, never
+        // from an absent probe error.
+        let info = self.checked(&record)?;
+        if record.harness_anchor().is_some_and(|anchor| {
+            !self
+                .client
+                .verify_harness_identity(&pane, anchor)
+                .unwrap_or(false)
+        }) {
+            return Err(fail(format!(
+                "transfer refused: the pinned harness process of {agent_name:?} isn't \
+                 the pane's foreground program any more"
+            )));
+        }
+
+        let source_snapshot = self.direct_snapshot()?;
+        let destination_snapshot = other.direct_snapshot()?;
+        for (what, snapshot) in [
+            ("source", &source_snapshot),
+            ("destination", &destination_snapshot),
+        ] {
+            if !snapshot.unreadable.is_empty() {
+                return Err(refused(format!(
+                    "transfer refused: unreadable records in the {what} registry count \
+                     for nobody and might claim this pane: {}; run `agentctl doctor` there",
+                    snapshot.unreadable.join(", ")
+                )));
+            }
+            if snapshot.designation_unresolved {
+                return Err(refused(format!(
+                    "transfer refused: the {what} registry's designated coordinator \
+                     doesn't resolve to a readable record, so the tree can't be judged"
+                )));
+            }
+        }
+        if source_snapshot.designated.as_deref() == Some(agent_name) {
+            return Err(refused(format!(
+                "transfer refused: {agent_name:?} is the source registry's designated \
+                 coordinator; designate a successor there first"
+            )));
+        }
+        // Pending work on either side, journals first: a transfer
+        // standing anywhere near this agent is judged by its own
+        // command, never stepped over.
+        for (what, manager, registry) in [
+            ("source", self, Path::new(&source.path)),
+            ("destination", &other, Path::new(&destination.path)),
+        ] {
+            if let Some(journal) = transfer_journals(registry)?
+                .into_iter()
+                .find(|journal| journal.agent == agent_name || journal.token == record.token)
+            {
+                return Err(refused(format!(
+                    "transfer refused: transfer {} for {:?} already stands in the \
+                     {what} registry; finish or roll that one back first",
+                    journal.transfer_id, journal.agent
+                )));
+            }
+            manager.refuse_pending_rename(&[agent_name])?;
+            let restarts = pending_restarts(registry, agent_name)?;
+            if !restarts.is_empty() {
+                return Err(refused(format!(
+                    "transfer refused: a restart journal for {agent_name:?} stands in \
+                     the {what} registry ({}); finish that restart first",
+                    restarts.join(", ")
+                )));
+            }
+        }
+        if self.read_move_intent(&record)?.is_some() {
+            return Err(refused(format!(
+                "transfer refused: a move of {agent_name:?} is incomplete; rerun \
+                 `agentctl move {agent_name}` first"
+            )));
+        }
+        self.transfer_plan(
+            &record,
+            &info,
+            &other,
+            &source,
+            &destination,
+            &source_snapshot,
+            &destination_snapshot,
+            options,
+        )
+    }
+
+    /// Destination admission, placement, and the journal itself.
+    /// Split from the entry only so each half stays readable; the
+    /// checks run in the order a refusal should name them.
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_plan(
+        &self,
+        record: &AgentRecord,
+        info: &AgentPaneInfo,
+        other: &ManagedAgents<'_, A>,
+        source: &RegistryIdentity,
+        destination: &RegistryIdentity,
+        source_snapshot: &super::direct_reports::Snapshot,
+        destination_snapshot: &super::direct_reports::Snapshot,
+        options: &TransferOptions,
+    ) -> Result<Value> {
+        let agent_name = record.name.as_str();
+        let pane = record.pane_id.as_deref().expect("checked by the caller");
+        // What adoption refuses in the destination, key by key.
+        if fs::symlink_metadata(other.directory(agent_name)?).is_ok() {
+            return Err(refused(format!(
+                "transfer refused: name {agent_name:?} already exists in the \
+                 destination registry"
+            )));
+        }
+        if let Some(alias) = other.read_alias(agent_name)? {
+            if !alias.expired(unix_seconds()) {
+                return Err(refused(format!(
+                    "transfer refused: {agent_name:?} is a live alias of {:?} in the \
+                     destination registry",
+                    alias.new
+                )));
+            }
+        }
+        if let Some(owner) = other.claim_owner(pane, record.terminal_id.as_deref(), None)? {
+            let key = if destination_snapshot
+                .record(&owner)
+                .is_some_and(|held| held.pane_id.as_deref() == Some(pane))
+            {
+                format!("pane {pane:?}")
+            } else {
+                format!(
+                    "terminal {:?}",
+                    record.terminal_id.as_deref().unwrap_or_default()
+                )
+            };
+            return Err(refused(format!(
+                "transfer refused: {key} is already claimed by {owner:?} in the \
+                 destination registry"
+            )));
+        }
+        if let (Some(session_agent), Some(session)) = (
+            record.session_agent.as_deref(),
+            record.observed_session_value(),
+        ) {
+            if let Some(owner) = other.identity_owner(session_agent, session, None)? {
+                // An archived generation of this same seat is its own
+                // history, not a duplicate.
+                if !owner.answers_to(&record.token) && !record.answers_to(&owner.token) {
+                    return Err(refused(format!(
+                        "transfer refused: native session of {session_agent:?} is \
+                         already bound to {:?} in the destination registry",
+                        owner.name
+                    )));
+                }
+            }
+        }
+        if destination_snapshot.records.iter().any(|held| {
+            held.answers_to(&record.token)
+                || record
+                    .former_tokens()
+                    .iter()
+                    .any(|former| held.answers_to(former))
+        }) {
+            return Err(refused(
+                "transfer refused: a destination record already answers to this \
+                 agent's token or a former token",
+            ));
+        }
+        if let Some(policy) = other.project_workspace()? {
+            let label = self.client.workspace_label(&info.workspace_id)?;
+            if label != policy {
+                return Err(refused(format!(
+                    "transfer refused: workspace policy {policy:?} in the destination \
+                     configuration doesn't match the pane's live label {label:?}; no \
+                     tab movement is promised, so move the pane first or fix the policy"
+                )));
+            }
+        }
+        // Landing holds are name-keyed chains, not token proof.
+        for (what, registry) in [
+            ("source", Path::new(&source.path)),
+            ("destination", Path::new(&destination.path)),
+        ] {
+            let queue = crate::landing_queue::load(&crate::landing_queue::path(registry))?;
+            if let Some(hold) = queue.holds.iter().find(|hold| {
+                hold.released_at.is_none() && (hold.name == agent_name || hold.after == agent_name)
+            }) {
+                return Err(refused(format!(
+                    "transfer refused: an active landing hold in the {what} registry \
+                     names {agent_name:?} ({:?} after {:?}); holds are name-keyed chains \
+                     that don't travel, so settle it first",
+                    hold.name, hold.after
+                )));
+            }
+        }
+        let (aliases, expired_aliases) = live_aliases(self, record)?;
+        for alias in &aliases {
+            if fs::symlink_metadata(other.directory(&alias.old)?).is_ok()
+                || other.read_alias(&alias.old)?.is_some()
+            {
+                return Err(refused(format!(
+                    "transfer refused: live alias {:?} collides with a name or alias \
+                     in the destination registry",
+                    alias.old
+                )));
+            }
+        }
+        let profile = profile_check(
+            record,
+            Path::new(&source.path),
+            Path::new(&destination.path),
+        )?;
+
+        // Placement on the simulated destination tree. The cap warns,
+        // as adoption does: this lane already exists.
+        let manager_record = match options.managed_by.as_deref() {
+            Some(manager) => Some(
+                destination_snapshot
+                    .record(manager)
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "transfer refused: manager {manager:?} has no readable \
+                             record in the destination registry"
+                        ))
+                    })?
+                    .clone(),
+            ),
+            None => None,
+        };
+        if let Some(manager) = &manager_record {
+            if !matches!(manager.lifecycle.as_str(), "running" | "starting") {
+                return Err(refused(format!(
+                    "transfer refused: manager {:?} isn't live in the destination \
+                     registry (lifecycle {:?})",
+                    manager.name, manager.lifecycle
+                )));
+            }
+        }
+        let edge = manager_record.as_ref().map(|manager| {
+            assigned_edge(
+                &destination_snapshot.registry,
+                &manager.name,
+                &manager.token,
+            )
+        });
+        let node = ControlNode {
+            name: record.name.clone(),
+            token: record.token.clone(),
+            former_tokens: record.former_tokens(),
+            managed_by: edge.clone(),
+            reachable: true,
+        };
+        // Judged under the designation the transfer would leave: as
+        // coordinator the incoming agent is the root, so the old
+        // coordinator and every root answer to it.
+        let (after_nodes, after_tree) = if options.as_coordinator {
+            destination_snapshot.simulate_designated(&BTreeMap::new(), Some(node), Some(agent_name))
+        } else {
+            destination_snapshot.simulate(&BTreeMap::new(), Some(node))
+        };
+        if raw_cycle(&after_tree, agent_name) {
+            return Err(refused(format!(
+                "transfer refused: placing {agent_name:?} there would make a cycle \
+                 in the destination tree"
+            )));
+        }
+        let (cap, mut warnings) = other.cap_and_warnings(destination_snapshot, true);
+        let effective_manager = after_tree.parents.get(agent_name).cloned().flatten();
+        let previous_coordinator = options
+            .as_coordinator
+            .then(|| destination_snapshot.designated.clone())
+            .flatten();
+        let mut counts = json!(null);
+        if options.as_coordinator {
+            let reports = live_reports(&after_nodes, &after_tree, agent_name);
+            if let Some(cap) = cap {
+                if reports.len() > cap {
+                    warnings.push(format!(
+                        "direct reports: transfer leaves coordinator {agent_name:?} with {} \
+                         effective direct reports, over direct_report_cap {cap}; the \
+                         lane already exists, so this warns rather than refusing",
+                        reports.len()
+                    ));
+                }
+            }
+            warnings.extend(span_warning(agent_name, reports.len(), cap));
+            counts = json!({
+                "coordinator": agent_name,
+                "previous_coordinator": previous_coordinator,
+                "reports_after": reports,
+                // Unmanaged roots count for nobody against the cap, and
+                // they still answer to the new coordinator in the tree.
+                "roots_after": after_tree
+                    .parents
+                    .iter()
+                    .filter(|(_, parent)| parent.as_deref() == Some(agent_name))
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>(),
+                "direct_report_cap": cap,
+            });
+        } else if let Some(manager) = effective_manager.as_deref() {
+            let current = destination_snapshot.tree(&destination_snapshot.nodes());
+            let before = live_reports(&destination_snapshot.nodes(), &current, manager);
+            let after = with_subject(live_reports(&after_nodes, &after_tree, manager), agent_name);
+            if let Some(cap) = cap {
+                if after.len() > cap {
+                    warnings.push(format!(
+                        "direct reports: transfer leaves manager {manager:?} with {} \
+                         effective direct reports, over direct_report_cap {cap}; the \
+                         lane already exists, so this warns rather than refusing",
+                        after.len()
+                    ));
+                }
+            }
+            warnings.extend(span_warning(manager, after.len(), cap));
+            counts = json!({
+                "manager": manager,
+                "before": before.len(),
+                "after": after.len(),
+                "direct_report_cap": cap,
+            });
+        }
+        // Children stay where they are and get named.
+        let source_nodes = source_snapshot.nodes();
+        let source_tree = source_snapshot.tree(&source_nodes);
+        let children_left = live_reports(&source_nodes, &source_tree, agent_name);
+
+        // A queue bound to another target than the record's refuses
+        // every send today; a transfer doesn't launder that.
+        if let Some(problem) = self.queue_binding_problem(record) {
+            return Err(refused(format!(
+                "transfer refused: the queue of {agent_name:?} is bound to another \
+                 target than the record's ({}); rebind it first",
+                problem["fix"].as_str().unwrap_or("agentctl anchor")
+            )));
+        }
+        let (manifest, queue_residue) = agent_manifest(&self.directory(agent_name)?)?;
+        let lineage = lineage_names(record, &aliases);
+        let carried = carried_manifest(
+            Path::new(&source.path),
+            Path::new(&destination.path),
+            agent_name,
+            &aliases,
+            &lineage,
+        )?;
+        let record_sha256 = manifest
+            .iter()
+            .find(|entry| entry.path == "agent.json")
+            .map(|entry| entry.sha256.clone())
+            .ok_or_else(|| fail("transfer refused: the agent directory holds no agent.json"))?;
+        let scan = self.scan_chat_bindings(agent_name, &Self::binding_tokens(record), &[])?;
+        let journal = TransferJournal {
+            schema: TRANSFER_SCHEMA.to_owned(),
+            transfer_id: new_journal_id()?,
+            created_at: unix_seconds(),
+            agent: record.name.clone(),
+            token: record.token.clone(),
+            former_tokens: record.former_tokens(),
+            source: source.clone(),
+            destination: destination.clone(),
+            managed_by: edge,
+            as_coordinator: options.as_coordinator,
+            rollback_of: None,
+            record_sha256,
+            source_state_sha256: registry_state_digest(self, source_snapshot)?,
+            destination_state_sha256: registry_state_digest(other, destination_snapshot)?,
+            previous_coordinator: previous_coordinator.clone(),
+            manifest,
+            carried,
+            aliases,
+            lineage_names: lineage,
+            bridges_checked: scan
+                .bridges
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            bridges_unchecked: scan
+                .unchecked
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            bindings: scan
+                .matched
+                .iter()
+                .map(|(bridge, binding)| BindingRow {
+                    bridge: bridge.display().to_string(),
+                    channel_id: binding.channel_id.clone(),
+                    thread_id: binding.thread_id.clone(),
+                })
+                .collect(),
+            unknown: Default::default(),
+        };
+        journal.validate()?;
+        // The journal round-trips through its own schema before the
+        // plan claims it: a shape the flip couldn't read back is a
+        // dry-run failure here, not a surprise mid-transfer.
+        let document = serde_json::to_value(&journal)
+            .map_err(|error| fail(format!("transfer journal doesn't encode: {error}")))?;
+        let read_back: TransferJournal = serde_json::from_value(document.clone())
+            .map_err(|error| fail(format!("transfer journal doesn't decode: {error}")))?;
+        if read_back != journal {
+            return Err(fail(
+                "transfer journal doesn't round-trip through its schema",
+            ));
+        }
+        Ok(json!({
+            "dry_run": true,
+            "agent": agent_name,
+            "token": record.token,
+            "source": source.path,
+            "destination": destination.path,
+            "placement": {
+                "managed_by": options.managed_by,
+                "clear_manager": options.clear_manager,
+                "as_coordinator": options.as_coordinator,
+                "effective_manager": effective_manager,
+            },
+            "counts": counts,
+            "warnings": warnings,
+            "children_left_behind": children_left,
+            "expired_aliases_left_behind": expired_aliases,
+            "profile": profile,
+            "identity": {
+                "adapter": record.adapter,
+                "harness": record.harness,
+                "pane_id": record.pane_id,
+                "tab_id": record.tab_id,
+                "workspace_id": record.workspace_id,
+                "terminal_id": record.terminal_id,
+                "slot": record.slot,
+                "slot_project": record.slot_project,
+                "purpose": record.purpose(),
+                "pinned": record.pinned_explicit(),
+                "standing": record.standing(),
+                "paused": record.paused,
+                "created_by": record.edge(CREATED_BY).map(|edge| edge.agent),
+                "environment_names": record.environment_names,
+                "has_launch_spec": record.launch_spec.is_some(),
+                "has_goal": record.goal.is_some(),
+            },
+            "services": {
+                "source": service_references(Path::new(&source.path), agent_name, record.paused),
+                "destination": service_references(Path::new(&destination.path), agent_name, record.paused),
+            },
+            "queue_residue_left_behind": queue_residue,
+            "previous_coordinator": previous_coordinator,
+            "journal": document,
+            "not_implemented": [
+                "the flip: staging, publishing under the pane lock, and archiving the source as proof",
+                "rollback as a reverse transfer",
+                "pending-journal quiesce of drains, sends, and lifecycle verbs",
+                "systemd unit census for watchers, bridges, and timers",
+            ],
+        }))
+    }
+}

@@ -105,6 +105,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 | Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
+| Transfer between registries (`transfer-registration`, #3144) | partial (dry run only) | partial (dry run only) | partial (dry run only) | none (refuses by name) | none (refuses by name) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -2083,6 +2084,28 @@ env file, and the rest relaunch.
   short.
 - **Python edition**: none, as with every `services` command; it
   refuses the command by name.
+
+### Transfer between registries (`transfer-registration`, #3144)
+
+The first slice is admission and `--dry-run` only
+(`rs/agentctl/src/subagents/transfer.rs`): it proves the live pane,
+refuses what adoption refuses in the destination, and prints the
+exact journal the flip would publish, while a real run and
+`--rollback` refuse by name. No cell is supported yet, because no
+record moves.
+
+- **Claude Code, Codex, Muse**: partial — a live owned interactive
+  Herdr lane plans whole, token and former proof, queue, profile,
+  slot, and bindings included, and the fixture tests cover Muse and
+  Claude lanes beside the default Codex one. The pane proof is the
+  ordinary recipient check, so nothing here reads a harness screen.
+- **Unknown TUI**: none — an unrecognised TUI is adopted foreign in
+  practice, and foreign records refuse by name in this slice.
+- **Headless**: none, refused by name with the other modes. A stopped
+  headless agent reports no probe error, so admission judges the
+  record and the live pane itself rather than an absent error.
+- **Python edition**: none. It refuses `transfer-registration` with
+  exit 2, as it refuses the other Rust-only control commands.
 
 ## Where the owner would be surprised
 

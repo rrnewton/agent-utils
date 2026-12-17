@@ -54,6 +54,8 @@ mod revive;
 mod session_follow;
 pub use retire_registration::RetireStaleOptions;
 mod stop_advice;
+mod transfer;
+pub use transfer::TransferOptions;
 mod turn_runner;
 
 pub(crate) use cloud::local_hostname;
@@ -36562,6 +36564,8 @@ fi
     mod stale_draft;
     /// Trusted stop refusals and generation-bound recovery advice.
     mod stop_advice;
+    /// #3144 first slice: transfer admission, journal, and dry run.
+    mod transfer;
     /// Retirement of headless turn-runner records whose runner is provably dead.
     mod turn_runner;
     /// A Muse delivery stopped after its paste is recorded typed; its own paste is never
