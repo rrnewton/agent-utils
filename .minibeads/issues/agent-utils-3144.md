@@ -211,3 +211,59 @@ the pane lock, source proof after read-back, journal quiesce in both
 editions, and a crash at each step rerunning to one end state.
 Rollback, restart and revive in the destination, and the systemd
 census remain, and no live registry has run it.
+
+A live promotion of a lane into its own new team (2026-12-17) hit
+the gaps this issue exists for, in order, and each one belongs in
+the transfer and team-formation work rather than a rival issue:
+
+- No transfer command ran, because none is live. The operator
+  waited for the lane's own safe point, stopped the source record,
+  and resumed the same harness session in the destination registry
+  as its designated coordinator. The conversation survived; the
+  token, queue history, and identity proofs above didn't, and the
+  move needed a planned announce-before-and-after dance to keep
+  the chat channel answering.
+- The bridge followed by hand. Pointing an existing bridge unit at
+  the destination registry meant editing its `--registry` argument
+  and restarting it, with health and a real published message
+  proved again afterward. A transfer report that only names
+  services leaves this step manual, so the follow-up should either
+  repoint the named bridge unit under its own journal or print the
+  exact edit and restart sequence it won't do itself.
+- Two lanes bound the same chat channel minutes apart, and the
+  second had to disable its duplicate bridge before it admitted
+  anything. Nothing claimed the channel atomically. One bridge per
+  channel needs to be a check the bind itself makes, refusing by
+  name when a live unit already serves it.
+- `install-units` writes generic names, so a third team on a host
+  can't take the default restore and watch units: those names
+  already pointed at another registry, and the command rightly
+  won't override a unit naming someone else. The operator wrote
+  registry-qualified units by hand. Per-registry unit names should
+  be a supported multi-team shape, not hand work.
+- The destination profiles carried no workspace key, so nothing
+  placed the coordinator in its own workspace until an operator
+  added the label with a backup and readback. Team formation
+  should name that decision up front, since profile contents stay
+  owner policy and a setup lane shouldn't discover it mid-move.
+- `agent-teams join` declared the new team and added its teams.json
+  entry, but it didn't touch either routing list on the teams that
+  were already there. The new coordinator's first proof send was
+  refused because the receiving team didn't accept it, and the
+  receiver's `may_send_to` didn't list the new team either, so a
+  reply would have failed next. The documented same-host trust
+  didn't rescue the send, and `agent-teams coordinators` still
+  showed the new registry as "(no team declared)" while `check`
+  passed, so the coordinator index and the declaration disagreed.
+  Join should offer the peer edits explicitly — each receiving
+  team's own declaration stays its owner's to change — and refresh
+  or re-read the index entry its declaration just made true.
+- The refused send said nothing useful. It exited 65 with
+  "local refused: refused", while the receiving ledger held the
+  real detail all along: "sender X may not send kind info to team
+  Y". A refusal the ledger can explain should reach the sender
+  with that explanation and the declaration to fix, because the
+  sender otherwise can't tell an accept-list gap from a route or
+  proof failure. The refused id also isn't reopened, which the
+  output doesn't mention; the rerun needs `--again` or a fresh
+  key, and saying so belongs in the same message.
