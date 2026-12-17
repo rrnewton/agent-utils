@@ -45,6 +45,16 @@ Usage:
     python3 scripts/validate.py --list          # print the plan, run nothing
     python3 scripts/validate.py --self-test     # check the mapping itself, offline
 
+EVIDENCE. ``--evidence-dir DIR`` (#3143 validate-evidence-handover) hands one run's
+evidence to a caller-owned directory outside the checkout, because the cross-coverage
+and per-case timing records otherwise live in temporary directories this process
+deletes, and the plan exists only as printed lines. ``plan.json`` carries the selection
+before anything runs, the runners write their raw records into ``cross-coverage/`` and
+``case-timings/``, and ``records.json`` closes the handover with the verdict, what was
+expected and missing, and a hash of every file. A run that dies before that last file
+has a plan and partial records, which is exactly what it should leave. With ``--list``
+only the plan is written.
+
 HOST SETTINGS. A host may need to tell the graph which npm binary to run, a package registry
 mirror, or a Node release mirror -- facts about the machine that the repository must not name.
 They go in ${XDG_CONFIG_HOME:-~/.config}/agent-utils/validate.env, one KEY=VALUE per line ('#'
@@ -60,6 +70,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import hashlib
 import json
 import os
 import shlex
@@ -1654,6 +1665,7 @@ def selected_cross_nodes(
     *,
     all_contract: bool,
     chosen_tags: set[str] | None = None,
+    steps: dict[str, dict[str, object]] | None = None,
 ) -> list[str]:
     """Tags of the selected nodes that run ``cross/differential.py``, in graph order.
 
@@ -1664,7 +1676,10 @@ def selected_cross_nodes(
     that will run.
     """
 
-    steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    if steps is None:
+        steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    else:
+        chosen = set(steps)
     if chosen_tags is not None:
         chosen = set(chosen_tags)
     return [
@@ -1682,6 +1697,7 @@ def selected_timing_gates(
     *,
     all_contract: bool,
     chosen_tags: set[str] | None = None,
+    steps: dict[str, dict[str, object]] | None = None,
 ) -> list[str]:
     """Tags of the selected timing-capable nodes, in graph order.
 
@@ -1691,7 +1707,10 @@ def selected_timing_gates(
     applied the gate-exclusive phase split.
     """
 
-    steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    if steps is None:
+        steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    else:
+        chosen = set(steps)
     if chosen_tags is not None:
         chosen = set(chosen_tags)
     return [
@@ -1709,6 +1728,7 @@ def report_selected_graph(
     *,
     all_contract: bool,
     chosen_tags: set[str] | None = None,
+    steps: dict[str, dict[str, object]] | None = None,
 ) -> None:
     """Print the exact flattened nodes and resources selected by the public graph loader.
 
@@ -1720,7 +1740,10 @@ def report_selected_graph(
     nodes that will run.
     """
 
-    steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    if steps is None:
+        steps, chosen = selected_graph(selected, components, all_contract=all_contract)
+    else:
+        chosen = set(steps)
     if chosen_tags is not None:
         chosen = set(chosen_tags)
     resources = sorted(
@@ -1753,6 +1776,210 @@ def _step_resources(step: dict[str, object]) -> dict[str, int]:
             raise SystemExit("validate: canonical DAG step has an invalid resource demand")
         resources[key] = value
     return resources
+
+
+EVIDENCE_PLAN_SCHEMA = "agent-utils-validate-plan/v1"
+EVIDENCE_RECORDS_SCHEMA = "agent-utils-validate-records/v1"
+EVIDENCE_CROSS_DIR = "cross-coverage"
+EVIDENCE_TIMING_DIR = "case-timings"
+
+
+def _evidence_dir(raw: str) -> Path:
+    """The caller-owned evidence directory, refused when it can't be one (#3143).
+
+    It lives outside the checkout, because records written inside it would
+    move the working tree the run is measuring. It is new or empty, because
+    a second run's records beside a first run's plan is evidence about
+    neither. Nothing is created here; a run refused earlier leaves no
+    directory behind."""
+    root = Path(raw).expanduser().resolve()
+    if root == REPO_ROOT.resolve() or root.is_relative_to(REPO_ROOT.resolve()):
+        raise ValueError(
+            f"--evidence-dir {root} is inside the checkout; records there would "
+            "move the tree the run measures"
+        )
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise ValueError(f"--evidence-dir {root} exists and is not an empty directory")
+    return root
+
+
+def _write_json_atomic(path: Path, value: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _dropped_steps(
+    steps: dict[str, dict[str, object]],
+    *,
+    before_disabled: set[str],
+    disabled_labelled: Sequence[str],
+    after_disabled: set[str],
+    before_partition: set[str],
+    final: set[str],
+    differentials_enabled: bool,
+) -> list[dict[str, object]]:
+    """Every chosen step the plan won't run, in graph order, with the reason.
+
+    The human plan names the labelled steps and leaves the dependents they
+    took with them implicit. A reader comparing two plans can't afford
+    that implication, so the cascade gets its own reason."""
+    reasons: dict[str, str] = {}
+    for tag in disabled_labelled:
+        reasons[tag] = "disabled-optin"
+    for tag in before_disabled - after_disabled - set(disabled_labelled):
+        reasons[tag] = "dependent-of-disabled-step"
+    for tag in before_partition - final:
+        raw = steps[tag].get("labels")
+        labels = {x for x in raw if isinstance(x, str)} if isinstance(raw, list) else set()
+        if GATE_EXCLUSIVE_LABEL not in labels:
+            reasons[tag] = "dependent-of-dropped-cross-step"
+        elif not differentials_enabled:
+            reasons[tag] = "cross-differentials-disabled"
+        else:
+            reasons[tag] = "cross-filtered"
+    return [{"step": tag, "reason": reasons[tag]} for tag in steps if tag in reasons]
+
+
+def _structured_plan(
+    *,
+    mode: str,
+    base: str,
+    changed: list[str] | None,
+    options: dict[str, object],
+    selected: frozenset[str],
+    because: dict[str, str],
+    components: frozenset[str],
+    component_because: dict[str, str],
+    all_contract: bool,
+    steps: dict[str, dict[str, object]],
+    phases: tuple[list[str], list[str]],
+    dropped: list[dict[str, object]],
+    cross: dict[str, object],
+    expected_cross: list[str],
+    expected_timing: list[str],
+) -> dict[str, object]:
+    """The plan `--list` prints, as JSON validate.py itself owns (#3143).
+
+    One graph snapshot feeds the phases, the dropped steps and the record
+    expectations, so the plan can't describe a selection the run then
+    reloads differently. `changed_paths` is null when the selection didn't
+    read the paths, which isn't the same as reading none. Runtime skips
+    aren't here: nobody knows them until the graph runs, and a plan that
+    guessed would be worse than one that says what it selected."""
+    groups: list[dict[str, object]] = []
+    for group in GROUPS:
+        if group in selected:
+            state, reason = "run", WHY[group]
+        elif components:
+            state = "narrow"
+            reason = "no all-component sweep; matching component nodes may still run"
+        else:
+            state, reason = "skip", "nothing changed that it can observe"
+        groups.append({
+            "name": group,
+            "state": state,
+            "reason": reason,
+            "because": because.get(group),
+        })
+    chosen = set(phases[0]) | set(phases[1])
+    return {
+        "schema": EVIDENCE_PLAN_SCHEMA,
+        "mode": mode,
+        "base": base,
+        "changed_paths": changed,
+        "all_contract": all_contract,
+        "options": options,
+        "groups": groups,
+        "components": [
+            {"name": name, "because": component_because.get(name)}
+            for name in sorted(components)
+        ],
+        "cross": cross,
+        "phases": {"main": list(phases[0]), "gate_exclusive": list(phases[1])},
+        "dropped_steps": dropped,
+        "expected_cross_nodes": expected_cross,
+        "expected_timing_gates": expected_timing,
+        "resources": sorted({
+            resource
+            for tag in chosen
+            for resource, amount in _step_resources(steps[tag]).items()
+            if amount > 0
+        }),
+    }
+
+
+def _evidence_inventory(root: Path) -> list[dict[str, object]]:
+    """The raw record files, hashed where they're regular files.
+
+    A symlink is named and never followed: a step could point one at
+    anything the run could read, and the inventory mustn't bless it."""
+    files: list[dict[str, object]] = []
+    for sub in (EVIDENCE_CROSS_DIR, EVIDENCE_TIMING_DIR):
+        directory = root / sub
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                files.append({"path": relative, "symlink": True})
+            elif path.is_file():
+                digest = hashlib.sha256()
+                size = 0
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        digest.update(chunk)
+                        size += len(chunk)
+                files.append({
+                    "path": relative,
+                    "bytes": size,
+                    "sha256": digest.hexdigest(),
+                })
+    return files
+
+
+def _write_evidence_records(
+    root: Path,
+    *,
+    verdict: str,
+    exit_code: int,
+    dag_exit_code: int,
+    expected_cross: list[str],
+    coverage: CrossCoverage,
+    expected_timing: list[str],
+    timing_lines: list[str],
+    timing_problems: list[str],
+    timing_missing: list[str],
+) -> None:
+    """Close the handover: what the records show, and exactly which files.
+
+    The raw records stay beside this file unchanged. The summary is what
+    validate.py printed, kept structured so a later reader doesn't have
+    to scrape the transcript to learn what was missing."""
+    _write_json_atomic(root / "records.json", {
+        "schema": EVIDENCE_RECORDS_SCHEMA,
+        "verdict": verdict,
+        "exit_code": exit_code,
+        "dag_exit_code": dag_exit_code,
+        "cross_coverage": {
+            "expected_nodes": expected_cross,
+            "missing_nodes": coverage.missing,
+            "skipped_checks": coverage.skipped,
+            "skipped_by_kind": dict(coverage.by_kind),
+            "unreadable_records": coverage.unreadable,
+            "lines": coverage.lines,
+            "measured_lines": list(coverage.measured),
+        },
+        "case_timings": {
+            "expected_gates": expected_timing,
+            "missing_gates": timing_missing,
+            "problems": timing_problems,
+            "lines": timing_lines,
+        },
+        "files": _evidence_inventory(root),
+    })
 
 
 def self_test() -> int:
@@ -2695,11 +2922,30 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         help="run from a checkout hosting nested worktrees (#2044); without it that "
         "slot root is refused, because its own branch may be stale",
     )
+    parser.add_argument(
+        "--evidence-dir", metavar="DIR",
+        help="hand the run's evidence to a caller-owned directory outside the "
+        "checkout (#3143): plan.json holds the structured plan before anything "
+        "runs, cross-coverage/ and case-timings/ keep the raw records the "
+        "runners write, and records.json closes the handover with the verdict "
+        "and a hash of every file. The directory must be new or empty, and "
+        "with --list only the plan is written. Example: python3 "
+        "scripts/validate.py --list --evidence-dir ~/evidence/run-1",
+    )
     args = parser.parse_args(argv)
     os.environ["VALIDATE_BASE"] = args.base
     # The gate's allowance is for this process only; steps must not inherit it.
     allowed_by_gate = os.environ.pop("AGENT_UTILS_ALLOW_SLOT_ROOT", None) == "1"
 
+    evidence: Path | None = None
+    if args.evidence_dir:
+        if args.self_test:
+            parser.error("--evidence-dir and --self-test cannot be combined")
+        try:
+            evidence = _evidence_dir(args.evidence_dir)
+        except (OSError, ValueError) as error:
+            print(f"validate: {error}", file=sys.stderr)
+            return 2
     if args.self_test:
         return self_test()
     if not args.list:
@@ -2717,6 +2963,10 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     components: frozenset[str]
     component_because: dict[str, str]
     paths: list[str]
+    # What the selection read, for the structured plan: null when it read
+    # no paths at all, which isn't the same as reading an empty change.
+    plan_paths: list[str] | None = None
+    mode = "groups" if args.groups else "all" if args.all else "path"
     if args.groups and args.all:
         parser.error("--groups and --all cannot be combined")
     if args.groups:
@@ -2736,6 +2986,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         print("validate: --all, running the entire portable, current-toolchain contract")
     else:
         paths = changed_paths(args.base)
+        plan_paths = paths
         selected, because, components, component_because = selection_for(paths)
         report(selected, because, components, component_because, paths)
 
@@ -2750,11 +3001,14 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     # their dependents) before the gate-exclusive partition, and name
     # them in the plan so the skip is never silent. Only the explicit
     # opt-in runs them.
+    before_disabled = set(graph_chosen)
+    include_disabled = bool(args.include_disabled or include_disabled_steps())
     graph_chosen, disabled_skipped = drop_disabled_optin(
         graph_steps,
         graph_chosen,
-        include_disabled=args.include_disabled or include_disabled_steps(),
+        include_disabled=include_disabled,
     )
+    after_disabled = set(graph_chosen)
     if disabled_skipped:
         print(
             f"validate: {DISABLED_OPTIN_NOTE}; skipped "
@@ -2785,6 +3039,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         except SystemExit as exc:  # undeterminable paths: fail closed
             cross_note = f"changed paths unavailable ({exc.code}) — keeping all"
         else:
+            plan_paths = all_paths
             filtered_components, cross_note = cross_filter_for_all(all_paths)
             if filtered_components is not None:
                 cross_components = filtered_components
@@ -2802,6 +3057,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             }:
                 labelled.add(tag)
         graph_chosen = graph_chosen | labelled
+    before_partition = set(graph_chosen)
     phases = partition_gate_exclusive(
         graph_steps,
         graph_chosen,
@@ -2869,12 +3125,69 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             "run in the main phase (#1067 cross-differential-load-aware)",
             flush=True,
         )
+    # Every selected cross node must leave a record; one that does not cannot be confirmed.
+    # The expectations come from the graph snapshot above, so the plan, the
+    # printed steps and the record check all describe one selection.
+    expected = selected_cross_nodes(
+        selected, components, all_contract=all_contract, chosen_tags=final_chosen,
+        steps=graph_steps,
+    )
+    expected_timing = selected_timing_gates(
+        selected, components, all_contract=all_contract, chosen_tags=final_chosen,
+        steps=graph_steps,
+    )
+    if evidence is not None:
+        try:
+            _write_json_atomic(evidence / "plan.json", _structured_plan(
+                mode=mode,
+                base=args.base,
+                changed=plan_paths,
+                options={
+                    "all": bool(args.all),
+                    "groups": sorted(selected) if args.groups else None,
+                    "keep_going": bool(args.keep_going),
+                    "cross_all": bool(args.cross_all),
+                    "cross_differentials": bool(args.cross_differentials),
+                    "include_disabled": include_disabled,
+                    "cross_in_main_phase": cross_in_main_phase(),
+                },
+                selected=selected,
+                because=because,
+                components=components,
+                component_because=component_because,
+                all_contract=all_contract,
+                steps=graph_steps,
+                phases=phases,
+                dropped=_dropped_steps(
+                    graph_steps,
+                    before_disabled=before_disabled,
+                    disabled_labelled=disabled_skipped,
+                    after_disabled=after_disabled,
+                    before_partition=before_partition,
+                    final=final_chosen,
+                    differentials_enabled=bool(args.cross_differentials),
+                ),
+                cross={
+                    "filtered": cross_filtered,
+                    "note": cross_note,
+                    "components": sorted(cross_components),
+                    "shared_trigger": cross_shared_trigger,
+                },
+                expected_cross=expected,
+                expected_timing=expected_timing,
+            ))
+        except OSError as error:
+            # Evidence was asked for, so running without it isn't an option.
+            print(f"validate: cannot write the evidence plan: {error}", file=sys.stderr)
+            return 2
+        print(f"validate: evidence plan {evidence / 'plan.json'}", flush=True)
     if args.list:
         report_selected_graph(
             selected,
             components,
             all_contract=all_contract,
             chosen_tags=final_chosen,
+            steps=graph_steps,
         )
         return 0
     try:
@@ -2882,40 +3195,72 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     except HostEnvError as error:
         print(f"validate: {error}", file=sys.stderr)
         return 2
-    # Every selected cross node must leave a record; one that does not cannot be confirmed.
-    expected = selected_cross_nodes(
-        selected, components, all_contract=all_contract, chosen_tags=final_chosen
-    )
-    expected_timing = selected_timing_gates(
-        selected, components, all_contract=all_contract, chosen_tags=final_chosen
-    )
-    with (
-        tempfile.TemporaryDirectory(prefix="validate-cross-coverage-") as coverage,
-        tempfile.TemporaryDirectory(prefix="validate-case-timings-") as timings,
+    with contextlib.ExitStack() as stack:
+        if evidence is not None:
+            # The runners write straight into the caller's directory, so
+            # the raw records are the ones they made, not a copy this
+            # process remembered to take before deleting them.
+            coverage_dir = evidence / EVIDENCE_CROSS_DIR
+            timing_dir = evidence / EVIDENCE_TIMING_DIR
+            try:
+                coverage_dir.mkdir(mode=0o700)
+                timing_dir.mkdir(mode=0o700)
+            except OSError as error:
+                print(f"validate: cannot make the evidence record directories: {error}",
+                      file=sys.stderr)
+                return 2
+        else:
+            coverage_dir = Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="validate-cross-coverage-")))
+            timing_dir = Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="validate-case-timings-")))
         # #2383: inside a private root, pytest numbers its basetemps there directly (no extra
         # nesting, so socket paths stay as short as before); otherwise the #941 private root.
-        pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root) as pytest_root,
-    ):
+        pytest_root = stack.enter_context(
+            pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
         code = run(
             selected,
             components,
             all_contract=all_contract,
-            coverage_dir=Path(coverage),
-            timing_dir=Path(timings),
+            coverage_dir=coverage_dir,
+            timing_dir=timing_dir,
             host=host,
             keep_going=args.keep_going,
             gate_exclusive_phases=phases,
             pytest_root=pytest_root,
         )
-        coverage_state = cross_coverage_report(Path(coverage), expected)
+        coverage_state = cross_coverage_report(coverage_dir, expected)
         timing_lines, timing_problems, timing_missing = case_timing_report(
-            Path(timings), expected_timing
+            timing_dir, expected_timing
         )
+
+        def finish(final_code: int, verdict: str) -> int:
+            if evidence is None:
+                return final_code
+            try:
+                _write_evidence_records(
+                    evidence,
+                    verdict=verdict,
+                    exit_code=final_code,
+                    dag_exit_code=code,
+                    expected_cross=expected,
+                    coverage=coverage_state,
+                    expected_timing=expected_timing,
+                    timing_lines=timing_lines,
+                    timing_problems=timing_problems,
+                    timing_missing=timing_missing,
+                )
+            except OSError as error:
+                print(f"validate: cannot close the evidence handover: {error}",
+                      file=sys.stderr)
+                return final_code or 2
+            return final_code
+
         if code != 0:
             _print_failed_run_coverage(
                 coverage_state, timing_lines, timing_problems, timing_missing
             )
-            return code
+            return finish(code, "partial" if code == 3 else "failed")
     print()
     for line in timing_lines:
         print(line)
@@ -2932,7 +3277,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             "collected inventories",
             file=sys.stderr,
         )
-        return 1
+        return finish(1, "failed")
     if timing_missing:
         for gate in timing_missing:
             print(
@@ -2981,11 +3326,11 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         print(f"\n{verdict}")
         if not args.groups:
             record_local_validate_pass()
-        return 0
+        return finish(0, "partial")
     print("\nvalidate: OK")
     if not args.groups:
         record_local_validate_pass()
-    return 0
+    return finish(0, "pass")
 
 
 if __name__ == "__main__":

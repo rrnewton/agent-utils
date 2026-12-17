@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
+import json
 import os
 import shlex
 import subprocess
@@ -1734,3 +1736,149 @@ def test_quote_dismiss_serves_its_own_page_build() -> None:
     step = next(s for s in config.steps if s.tag == "vibe-talk.check.quote-dismiss-browser")
     assert "target/web-quote-dismiss" in step.cmd
     assert "VIBE_TALK_WEB_ROOT=$PWD/target/web " not in step.cmd
+
+
+def test_the_evidence_plan_matches_the_printed_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3143: --list --evidence-dir writes the selection as JSON, and its
+    phases are exactly the STEP lines the human plan prints."""
+    validate = _validate_module()
+    paths = ["py/dagrun/scheduler.py", "vibe-talk/web/index.html"]
+    monkeypatch.setattr(validate, "changed_paths", lambda _base: paths)
+    monkeypatch.delenv(validate.INCLUDE_DISABLED_ENV, raising=False)
+    monkeypatch.delenv(validate.CROSS_MAIN_PHASE_ENV, raising=False)
+    evidence = tmp_path / "evidence"
+    assert validate.main(
+        ["--base", "pinned", "--keep-going", "--list", "--evidence-dir", str(evidence)]
+    ) == 0
+    listed = capsys.readouterr().out
+    plan = json.loads((evidence / "plan.json").read_text(encoding="utf-8"))
+    assert not (evidence / "records.json").exists()
+    assert plan["schema"] == validate.EVIDENCE_PLAN_SCHEMA
+    assert plan["mode"] == "path" and plan["base"] == "pinned"
+    assert plan["changed_paths"] == paths and plan["all_contract"] is False
+    assert plan["options"]["keep_going"] is True
+    assert plan["options"]["groups"] is None
+    groups = {group["name"]: group for group in plan["groups"]}
+    assert [group["name"] for group in plan["groups"]] == list(validate.GROUPS)
+    assert groups["python"]["state"] == "run"
+    assert groups["python"]["because"] == "py/dagrun/scheduler.py"
+    assert groups["rust"]["state"] == "narrow" and groups["rust"]["because"] is None
+    assert {c["name"]: c["because"] for c in plan["components"]} == {
+        "dagrun": "py/dagrun/scheduler.py",
+        "experiment-runner": "reverse dependency of dagrun",
+    }
+    stepped = [line.split()[1] for line in listed.splitlines()
+               if line.strip().startswith("STEP ")]
+    assert sorted(plan["phases"]["main"] + plan["phases"]["gate_exclusive"]) == sorted(stepped)
+    assert set(plan["expected_cross_nodes"]) <= set(stepped)
+    assert set(plan["expected_timing_gates"]) <= set(stepped)
+    dropped = {entry["step"]: entry["reason"] for entry in plan["dropped_steps"]}
+    assert dropped["vibe-talk.check.scroll-soak-browser"] == "disabled-optin"
+    assert not set(dropped) & set(stepped)
+
+
+def test_dropped_steps_name_every_reason_in_graph_order() -> None:
+    """#3143: the cascade gets its own reason, and a labelled cross step
+    says whether the disable or the component filter dropped it."""
+    validate = _validate_module()
+    steps: dict[str, dict[str, object]] = {
+        "a.disabled": {"labels": [validate.DISABLED_OPTIN_LABEL], "deps": []},
+        "b.dependent": {"labels": [], "deps": ["a.disabled"]},
+        "c.solo": {"labels": [validate.GATE_EXCLUSIVE_LABEL], "deps": []},
+        "d.dependent": {"labels": [], "deps": ["c.solo"]},
+        "e.plain": {"labels": [], "deps": []},
+    }
+    chosen = set(steps)
+    for enabled, solo_reason in ((False, "cross-differentials-disabled"),
+                                 (True, "cross-filtered")):
+        assert validate._dropped_steps(
+            steps,
+            before_disabled=chosen,
+            disabled_labelled=["a.disabled"],
+            after_disabled={"c.solo", "d.dependent", "e.plain"},
+            before_partition={"c.solo", "d.dependent", "e.plain"},
+            final={"e.plain"},
+            differentials_enabled=enabled,
+        ) == [
+            {"step": "a.disabled", "reason": "disabled-optin"},
+            {"step": "b.dependent", "reason": "dependent-of-disabled-step"},
+            {"step": "c.solo", "reason": solo_reason},
+            {"step": "d.dependent", "reason": "dependent-of-dropped-cross-step"},
+        ]
+
+
+def test_an_evidence_directory_must_be_new_and_outside_the_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3143: records inside the checkout would move the tree, and a reused
+    directory would mix two runs."""
+    validate = _validate_module()
+    monkeypatch.setattr(validate, "changed_paths", lambda _base: [])
+    assert validate.main(
+        ["--list", "--evidence-dir", str(REPO_ROOT / "evidence")]) == 2
+    assert not (REPO_ROOT / "evidence").exists()
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "plan.json").write_text("{}", encoding="utf-8")
+    assert validate.main(["--list", "--evidence-dir", str(used)]) == 2
+
+
+def test_the_handover_keeps_raw_records_on_partial_and_failed_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3143: the runners' own files survive the run, and records.json
+    says what was expected, what went missing, and what each file hashes
+    to. A failed graph gets the same handover as a partial one."""
+    validate = _validate_module()
+    monkeypatch.setattr(validate, "host_env", lambda _environ: {})
+    monkeypatch.setattr(
+        validate, "selected_cross_nodes",
+        lambda *_a, **_k: ["cross.x", "cross.missing"])
+    monkeypatch.setattr(
+        validate, "selected_timing_gates", lambda *_a, **_k: ["gate.x"])
+    codes = iter([0, 7])
+
+    def fake_run(*_args: object, **kw: object) -> int:
+        coverage, timings = kw["coverage_dir"], kw["timing_dir"]
+        assert isinstance(coverage, Path) and isinstance(timings, Path)
+        (coverage / "x.json").write_text(json.dumps({
+            "tool": "x", "node": "cross.x", "verdict": "PARTIAL", "checks": 1,
+            "skipped": [{"label": "profile", "kind": "boxing"}],
+        }), encoding="utf-8")
+        (coverage / "link.txt").symlink_to(coverage / "x.json")
+        timings_module = validate.case_timings
+        timings_module.write_records(
+            timings, runner="pytest", gate="gate.x", inventory=["t::one"],
+            cases=[timings_module.CaseRecord("pytest", "gate.x", "t::one", "pass", 0.25)],
+        )
+        return next(codes)
+
+    monkeypatch.setattr(validate, "run", fake_run)
+    results = []
+    for name in ("partial", "failed"):
+        evidence = tmp_path / name
+        results.append((evidence, validate.main(
+            ["--groups", "hygiene", "--evidence-dir", str(evidence)])))
+    assert [code for _evidence, code in results] == [0, 7]
+    for (evidence, _code), verdict, dag_code in zip(
+            results, ("partial", "failed"), (0, 7), strict=True):
+        plan = json.loads((evidence / "plan.json").read_text(encoding="utf-8"))
+        records = json.loads((evidence / "records.json").read_text(encoding="utf-8"))
+        assert plan["mode"] == "groups" and plan["changed_paths"] is None
+        assert plan["expected_cross_nodes"] == ["cross.x", "cross.missing"]
+        assert records["schema"] == validate.EVIDENCE_RECORDS_SCHEMA
+        assert records["verdict"] == verdict and records["dag_exit_code"] == dag_code
+        assert records["cross_coverage"]["missing_nodes"] == ["cross.missing"]
+        assert records["cross_coverage"]["skipped_by_kind"] == {"boxing": 1}
+        assert records["case_timings"]["missing_gates"] == []
+        files = {entry["path"]: entry for entry in records["files"]}
+        raw = (evidence / "cross-coverage" / "x.json").read_bytes()
+        assert files["cross-coverage/x.json"] == {
+            "path": "cross-coverage/x.json", "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        assert files["cross-coverage/link.txt"] == {
+            "path": "cross-coverage/link.txt", "symlink": True}
+        assert any(path.startswith("case-timings/") for path in files)
