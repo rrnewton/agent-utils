@@ -228,9 +228,17 @@ steps:
     timeout: 480
     cpu_timeout: 60
     hint:
-      est_duration_s: 1
+      est_duration_s: 6
       classification: light
-      rss_baseline_bytes: 134217728
+      # Measured 2026-12-17 with the gate interpreter at CPUQuota=100%: six solo
+      # uncapped cgroup runs peaked at 267,735,040-666,345,472 bytes, and their
+      # contended gate run reached 788,979,712 bytes (752 MiB). This self-test
+      # builds real Git repositories for the shared landing-range controls, so
+      # its peak is Git children and page cache rather than the checker alone.
+      # Only local profile history had raised it above the old 128 MiB baseline
+      # (a 160 MiB cap on a fresh host). Peak + max(25%, 512 MiB) (#818's rule)
+      # is 1,325,850,624 bytes; 1.5 GiB x 1.25 caps it at 1.875 GiB.
+      rss_baseline_bytes: 1610612736
 
   - group: hygiene
     job: client-names
@@ -254,9 +262,19 @@ steps:
     timeout: 480
     cpu_timeout: 60
     hint:
-      est_duration_s: 1
+      est_duration_s: 3
       classification: light
-      rss_baseline_bytes: 134217728
+      # Measured 2026-12-17 with the gate interpreter at CPUQuota=100%: ten solo
+      # uncapped cgroup runs peaked at 263,266,304-504,369,152 bytes (251-481
+      # MiB), while the old 128 MiB baseline x 1.25 capped the gate at 160 MiB
+      # and it OOM-killed into NO_RESULT (#1763). Nothing had shrunk a learned
+      # cap. All six earlier rows on that host peaked near 8 MiB, before this
+      # self-test gained a real Git repository for the shared landing-range
+      # controls, so ordinary feedback correctly kept the authored floor, and
+      # it excludes the OOM row rather than learning from it (#2339). Peak +
+      # max(25%, 512 MiB) (#818's rule) is 1,041,240,064 bytes; 1 GiB x 1.25
+      # caps it at 1.25 GiB.
+      rss_baseline_bytes: 1073741824
 
   - group: hygiene
     job: confidential-names
