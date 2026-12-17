@@ -528,6 +528,29 @@ def _load_tap_file(path: Path, problems: list[str]) -> _RunFile | None:
     )
 
 
+def primary_cases(directory: Path, problems: list[str]) -> list[CaseRecord]:
+    """Primary cases from every record shape, through the one loader.
+
+    Playwright and node TAP records normalize here beside the native
+    schema, so a receipt doesn't need a second parser that could drift
+    from the verifier. Nested records stay out, on the verifier's terms.
+    Symlinks aren't followed."""
+    if not directory.is_dir():
+        return []
+    cases: list[CaseRecord] = []
+    paths = [p for p in sorted(directory.glob("*.json")) if not p.is_symlink()]
+    taps = [p for p in sorted(directory.glob("node-*.tap")) if not p.is_symlink()]
+    for path in paths[:MAX_FILES]:
+        run = _load_run_file(path, problems)
+        if run is not None and not run.nested:
+            cases.extend(run.cases)
+    for path in taps:
+        run = _load_tap_file(path, problems)
+        if run is not None:
+            cases.extend(run.cases)
+    return cases
+
+
 def verify_directory(
     directory: Path, *, expected_gates: Sequence[str] = ()
 ) -> TimingReport:

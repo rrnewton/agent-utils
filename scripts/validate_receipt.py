@@ -23,7 +23,7 @@ verdict shouldn't get one by implication:
   differs isn't one experiment.
 
 These receipts are evidence only. ``credit_class`` is always ``none``,
-there's no spool or gate wiring here, and nothing in this module can
+nothing in this module can
 make a run count toward landing. A credited form, if one ever exists,
 gets issued by the coordinator into its own namespace rather than
 relabelled from a shadow receipt.
@@ -129,39 +129,29 @@ def _verify_evidence_files(
 
 
 def _timing_cases(root: Path, reasons: list[str]) -> list[dict[str, object]]:
-    """Primary per-case outcomes from the raw timing records.
+    """Primary per-case outcomes, through case_timings' own loader.
 
-    Nested records stay in the evidence files. They are an
-    alternate-environment rerun of cases the primary record already
-    counts, so letting them into the inventory would count work twice."""
-    cases: list[dict[str, object]] = []
-    directory = root / "case-timings"
-    if not directory.is_dir():
-        return cases
-    for path in sorted(directory.glob("*.json")):
-        if path.is_symlink():
-            continue
-        record = _read_json(path, reasons)
-        if record is None:
-            continue
-        if record.get("schema") != CASE_TIMING_SCHEMA:
-            # Playwright drops its own reporter shape here and the loader
-            # in case_timings normalizes it. That inventory belongs to
-            # the timing verifier, so this core names the gap instead
-            # of inventing a second normalizer.
-            continue
-        if record.get("nested") is True:
-            continue
-        raw = record.get("cases")
-        for case in raw if isinstance(raw, list) else []:
-            if isinstance(case, Mapping):
-                cases.append({
-                    "gate": record.get("gate"),
-                    "case_id": case.get("case_id"),
-                    "outcome": case.get("outcome"),
-                })
-    return cases
+    Playwright and node TAP records normalize there beside the native
+    schema, so this module doesn't carry a second parser. Nested records
+    stay in the evidence files: they're an alternate-environment rerun of
+    cases the primary record already counts."""
+    import importlib.util
+    import sys
 
+    name = "agent_utils_case_timings"
+    module = sys.modules.get(name)
+    if module is None:
+        path = Path(__file__).with_name("case_timings.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    problems: list[str] = []
+    cases = module.primary_cases(root / "case-timings", problems)
+    reasons.extend(problems)
+    return [{"gate": case.gate, "case_id": case.case_id, "outcome": case.outcome}
+            for case in cases]
 
 def _int_or_none(value: object) -> int | None:
     if isinstance(value, bool):

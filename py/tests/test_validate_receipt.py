@@ -286,3 +286,26 @@ def test_a_real_rerun_receipt_needs_no_evidence_directory(tmp_path: Path) -> Non
     answer = vr.compare_receipts(
         local, shadow, cohort="c", allowlist_id="a", normalisation_id="n")
     assert answer["pair_kind"] == "rerun" and answer["outcome"] == "loose_candidate"
+
+
+def test_playwright_cases_reach_the_receipt_through_the_one_loader(tmp_path: Path) -> None:
+    """#3145: the reporter's own shape normalizes in case_timings, so the
+    receipt inventory doesn't silently lose browser cases."""
+    evidence = _evidence(tmp_path / "evidence")
+    (evidence / "case-timings" / "playwright-a.step.json").write_text(json.dumps({
+        "suites": [{"specs": [{
+            "title": "opens", "file": "x.spec.js", "line": 3,
+            "tests": [{"results": [{"status": "skipped", "duration": 5}]}],
+        }]}],
+    }), encoding="utf-8")
+    # Re-close the handover so the inventory hashes the new file too.
+    records = json.loads((evidence / "records.json").read_text())
+    raw = (evidence / "case-timings" / "playwright-a.step.json").read_bytes()
+    records["files"].append({
+        "path": "case-timings/playwright-a.step.json", "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest()})
+    (evidence / "records.json").write_text(json.dumps(records), encoding="utf-8")
+    receipt = vr.build_receipt(_row(), evidence_dir=evidence,
+                               journal_dir=_journal(tmp_path / "logs"))
+    assert {"gate": "a.step", "case_id": "x.spec.js:3 opens",
+            "outcome": "skip"} in receipt["cases"]  # type: ignore[operator]
