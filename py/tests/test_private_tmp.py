@@ -41,6 +41,18 @@ def _load(name: str, path: Path) -> ModuleType:
     return module
 
 
+def _allow_any_checkout_shape(monkeypatch: pytest.MonkeyPatch, validate: ModuleType) -> None:
+    """Judge validation, not where the gate happened to run (#3140 validate-tests-checkout-shape).
+
+    A gate allowed into a slot root that hosts a nested worktree pops its allowance before the
+    steps run, so ``validate.main()`` in a test would otherwise get the #2044
+    gate-refuses-slot-root-cwd refusal (rc 2) instead of the fake graph these tests set up.
+    The production refusal itself stays pinned against a real nested worktree in
+    ``test_gate_admission.py``.
+    """
+    monkeypatch.setattr(validate.slot_root, "slot_root_problem", lambda *_a, **_k: None)
+
+
 @pytest.fixture
 def pt() -> ModuleType:
     return _load("_private_tmp_under_test", SCRIPTS / "private_tmp.py")
@@ -228,6 +240,7 @@ def test_validate_runs_its_graph_inside_one_root_used_for_pytest_too(
     base: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     validate = _load("_validate_private_tmp_under_test", SCRIPTS / "validate.py")
+    _allow_any_checkout_shape(monkeypatch, validate)
     seen: dict[str, str] = {}
 
     def fake_run(*_args: object, **kwargs: object) -> int:
@@ -253,6 +266,7 @@ def test_validate_reuses_a_root_its_gate_made(
     base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     validate = _load("_validate_private_tmp_reuse_under_test", SCRIPTS / "validate.py")
+    _allow_any_checkout_shape(monkeypatch, validate)
     outer = tmp_path / "gate-root"
     outer.mkdir()
     monkeypatch.setenv("AGENT_UTILS_RUN_TMP", str(outer))

@@ -8,7 +8,7 @@ manifests, build.rs and schemas count, because they can change the shipped tool.
 `No-Version-Bump: <tool> <reason>` in range commits exempts, counted/printed.
 """
 from __future__ import annotations
-import argparse, json, os, re, subprocess, sys
+import argparse, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # tool: (manifests, changelog)
@@ -36,6 +36,42 @@ TOOLS: dict[str, tuple[list[str], str]] = {
 def git(*a: str) -> str:
     r = subprocess.run(["git",*a],cwd=ROOT,capture_output=True,text=True)
     return r.stdout if r.returncode==0 else ""
+def blobs(requests: list[tuple[str,str]], root: Path = ROOT) -> dict[tuple[str,str],str]:
+    """Every ``(revision, path)`` text through one ``git cat-file --batch`` (#3140 validate-tests-checkout-shape).
+
+    One ``git show`` per path per tree forked about 5,700 git processes over a 47-commit
+    range, and that alone spent the step's 60 CPU seconds before the check could answer;
+    the batch process reads the same blobs in well under a second. A path a revision does
+    not have is ``""``, as a failed ``git show`` left it. Anything else the batch cannot
+    answer cleanly fails the check, because an empty tree would judge changed tools
+    against versions nobody read.
+    """
+    if not requests:
+        return {}
+    proc = subprocess.Popen(["git","cat-file","--batch"],cwd=root,
+                            stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None
+    out: dict[tuple[str,str],str] = {}
+    try:
+        for rev,path in requests:
+            proc.stdin.write(f"{rev}:{path}\n".encode()); proc.stdin.flush()
+            header = proc.stdout.readline().decode("utf-8","replace").split()
+            if header and header[-1]=="missing":
+                out[(rev,path)] = ""; continue
+            if len(header)!=3 or header[1]!="blob":
+                raise SystemExit(f"FAIL cannot read {rev}:{path} through git cat-file --batch: "
+                                 f"{' '.join(header) or 'no answer'}")
+            size = int(header[2]); data = proc.stdout.read(size); proc.stdout.read(1)
+            if len(data)!=size:
+                raise SystemExit(f"FAIL short read for {rev}:{path} through git cat-file --batch")
+            out[(rev,path)] = data.decode("utf-8","replace")
+    except BaseException:
+        proc.kill(); proc.wait(); raise
+    finally:
+        proc.stdin.close(); proc.stdout.close()
+    if proc.wait()!=0:
+        raise SystemExit("FAIL git cat-file --batch failed")
+    return out
 def version_of(text: str) -> tuple[int,int,int] | None:
     section=re.search(r'(?ms)^\[(?:package|project)\]\s*$(.*?)(?=^\[|\Z)',text)
     m=re.search(r'(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"',section.group(1) if section else text)
@@ -88,6 +124,26 @@ def main() -> int:
         assert not evaluate(["rs/dirsize/src/tests.rs","rs/dirsize/src/x_tests.rs"],prefs,old,old,set())[0]
         assert evaluate(["rs/dirsize/Cargo.toml"],prefs,old,old,set())[0]
         assert evaluate(["rs/dirsize/src/lib.rs"],prefs,old,old,{"bogus"})[0]
+        # The batch reader (#3140 validate-tests-checkout-shape): a real blob comes back
+        # byte for byte, unicode and a missing trailing newline included, a path the
+        # revision does not have is "", and the batch keeps answering after that missing
+        # path instead of losing its place in the stream.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            def run(*words: str) -> str:
+                return subprocess.run(["git",*words],cwd=root,check=True,
+                                      capture_output=True,text=True).stdout
+            run("init","-q","-b","main")
+            run("config","user.email","check@example.invalid"); run("config","user.name","check")
+            text = 'version = "0.1.0"  # em — dash, no trailing newline'
+            (root/"a.toml").write_text(text,encoding="utf-8")
+            (root/"b.md").write_text("## [0.1.0] - 2026-12-13\n",encoding="utf-8")
+            run("add","."); run("commit","-q","-m","base")
+            head = run("rev-parse","HEAD").strip()
+            got = blobs([(head,"a.toml"),(head,"missing.toml"),(head,"b.md")],root)
+            assert got == {(head,"a.toml"):text,(head,"missing.toml"):"",
+                           (head,"b.md"):"## [0.1.0] - 2026-12-13\n"}, got
+            assert blobs([],root) == {}
         print("check-tool-versions --self-test: PASSED"); return 0
     base=a.base or os.environ.get("VALIDATE_BASE") or git("merge-base","origin/main","HEAD").strip()
     if not base or not git("rev-parse","--verify",base+"^{commit}").strip():
@@ -96,17 +152,24 @@ def main() -> int:
     comps=json.loads((ROOT/"validation/components.json").read_text())["components"]
     prefs={k:v.get("source_prefixes",[]) for k,v in comps.items()}
     paths={p for ms,c in TOOLS.values() for p in [*ms,c]} | {str(p.relative_to(ROOT)) for p in ROOT.glob("py/*/__init__.py")} | {"rs/wrkslotsd/src/config_validate.rs"}
-    commits=git("rev-list","--reverse",f"{base}..HEAD").splitlines()
-    units=[]
-    for c in commits:
-        parent=git("rev-parse",c+"^").strip() or base
-        units.append((git("diff","--name-only",parent,c).splitlines(),
-            {p:git("show",f"{parent}:{p}") for p in paths},
-            {p:git("show",f"{c}:{p}") for p in paths},
-            set(re.findall(r"(?m)^No-Version-Bump:\s*([a-z0-9-]+)\s+\S",git("log","-1","--format=%B",c))),c[:12]))
+    # --parents names each commit's first parent in the same call; a root commit has
+    # none, and it keeps the base as its old tree, as the rev-parse fallback did.
+    history=[(row[0],row[1] if len(row)>1 else base)
+             for row in (line.split() for line in
+                         git("rev-list","--reverse","--parents",f"{base}..HEAD").splitlines()) if row]
     work=git("diff","--name-only","HEAD").splitlines()+git("ls-files","--others","--exclude-standard").splitlines()
+    # One batch for every tree the range touches, deduplicated: each commit usually
+    # repeats the previous commit as its parent, and HEAD may already be in the range.
+    revs=sorted({rev for pair in history for rev in pair} | ({"HEAD"} if work else set()))
+    texts=blobs([(rev,p) for rev in revs for p in sorted(paths)])
+    units=[]
+    for c,parent in history:
+        units.append((git("diff","--name-only",parent,c).splitlines(),
+            {p:texts[(parent,p)] for p in paths},
+            {p:texts[(c,p)] for p in paths},
+            set(re.findall(r"(?m)^No-Version-Bump:\s*([a-z0-9-]+)\s+\S",git("log","-1","--format=%B",c))),c[:12]))
     if work:
-        units.append((work,{p:git("show",f"HEAD:{p}") for p in paths},
+        units.append((work,{p:texts[("HEAD",p)] for p in paths},
             {p:(ROOT/p).read_text(errors="ignore") if (ROOT/p).exists() else "" for p in paths},set(),"worktree"))
     errors=[]; exempt=[]
     for changed,old,new,trailers,label in units:

@@ -1591,6 +1591,18 @@ def _validate() -> ModuleType:
     return module
 
 
+def _allow_any_checkout_shape(monkeypatch: pytest.MonkeyPatch, validate: ModuleType) -> None:
+    """Judge validation, not where the gate happened to run (#3140 validate-tests-checkout-shape).
+
+    A gate allowed into a slot root that hosts a nested worktree pops its allowance before the
+    steps run, so ``validate.main()`` in a test would otherwise get the #2044
+    gate-refuses-slot-root-cwd refusal (rc 2) instead of the fake graph these tests set up.
+    The production refusal itself stays pinned against a real nested worktree in
+    ``test_gate_admission.py``.
+    """
+    monkeypatch.setattr(validate.slot_root, "slot_root_problem", lambda *_a, **_k: None)
+
+
 def test_each_verdict_leaves_a_record_naming_the_node_that_ran_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1770,6 +1782,7 @@ def _validate_with_one_cross_node(
 
     differential = _differential()
     validate = _validate()
+    _allow_any_checkout_shape(monkeypatch, validate)
     seen: list[Path] = []
 
     def fake_run(
@@ -1941,6 +1954,7 @@ def test_validate_prints_no_summary_after_a_failed_graph(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     validate = _validate()
+    _allow_any_checkout_shape(monkeypatch, validate)
     monkeypatch.setattr(validate, "run", lambda *_args, **_kw: 3)
     monkeypatch.setattr(
         validate, "selected_cross_nodes", lambda *_args, **_kw: ["cross.dagrun.differential"]
@@ -2507,6 +2521,7 @@ def test_validate_says_ok_when_the_live_scope_node_measured_every_delegated_skip
 
     differential = _differential()
     validate = _validate()
+    _allow_any_checkout_shape(monkeypatch, validate)
     nodes = ["cross.dagrun.cpuset-differential", "cross.dagrun.live-scope"]
 
     def fake_run(

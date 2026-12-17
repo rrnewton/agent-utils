@@ -973,6 +973,19 @@ def _validate_module() -> ModuleType:
     return validate
 
 
+def _allow_any_checkout_shape(monkeypatch: pytest.MonkeyPatch, validate: ModuleType) -> None:
+    """Judge validation, not where the gate happened to run (#3140 validate-tests-checkout-shape).
+
+    A gate allowed into a slot root that hosts a nested worktree pops its allowance before the
+    steps run, so ``validate.main()`` in a test would otherwise get the #2044
+    gate-refuses-slot-root-cwd refusal (rc 2) instead of the fake graph these tests set up;
+    ``--list`` already bypasses that check in production, so only the running tests need this.
+    The production refusal itself stays pinned against a real nested worktree in
+    ``test_gate_admission.py``.
+    """
+    monkeypatch.setattr(validate.slot_root, "slot_root_problem", lambda *_a, **_k: None)
+
+
 def test_keep_going_reaches_dagrun_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     validate = _validate_module()
     commands: list[list[str]] = []
@@ -1250,6 +1263,7 @@ def test_the_keep_going_flag_reaches_the_graph_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     validate = _validate_module()
+    _allow_any_checkout_shape(monkeypatch, validate)
     seen: list[bool] = []
 
     def fake_run(*_args: object, keep_going: bool = False, **_kw: object) -> int:
@@ -1312,6 +1326,7 @@ def test_each_run_owns_a_pytest_temp_root_and_removes_it_read_only_parts_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     validate = _validate_module()
+    _allow_any_checkout_shape(monkeypatch, validate)
     temp = tmp_path / "temp"
     temp.mkdir()
     monkeypatch.setattr(validate.tempfile, "tempdir", str(temp))

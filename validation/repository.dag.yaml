@@ -292,12 +292,16 @@ steps:
       # Measured 2026-12-14, the exact gate command (VALIDATE_BASE set, two commits in
       # range) alone in its own cgroup: memory.peak 418,181,120 and 505,159,680 bytes
       # (399-482 MiB) across repeats, although the largest child RSS was only 15,308 KiB.
-      # The checker forks 236 `git show` children (59 manifests/changelogs x 2 trees x
-      # 2 commits) plus diffs and logs, so the cgroup peak is mostly reclaimable packfile
-      # and interpreter page cache charged here, and it grows with the range and the packs.
-      # The old 128 MiB baseline x 1.25 capped it at 160 MiB, so a contended gate OOMed
-      # into NO_RESULT (#1763). Peak + max(25%, 512 MiB) (#818's rule) = 1,042,030,592
-      # bytes; 1 GiB, the rustfmt baseline, x 1.25 caps it at 1.25 GiB.
+      # The cgroup peak is mostly reclaimable packfile and interpreter page cache charged
+      # here, and it grows with the range and the packs. The old 128 MiB baseline x 1.25
+      # capped it at 160 MiB, so a contended gate OOMed into NO_RESULT (#1763). Peak +
+      # max(25%, 512 MiB) (#818's rule) = 1,042,030,592 bytes; 1 GiB, the rustfmt
+      # baseline, x 1.25 caps it at 1.25 GiB.
+      # Since #3140 validate-tests-checkout-shape the checker reads every tree through
+      # one `git cat-file --batch` instead of one `git show` per path per tree, which
+      # forked about 5,700 git processes over a 47-commit range and spent the 60s CPU
+      # budget on three gates in one day. The baseline stays as measured above: the batch
+      # removes the fork storm, not the packfile cache the peak counts.
       rss_baseline_bytes: 1073741824
 
   - group: hygiene
