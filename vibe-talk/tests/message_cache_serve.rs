@@ -1192,7 +1192,9 @@ async fn a_walk_that_spends_its_pages_resumes_and_never_hands_back_a_newer_messa
     let _ = &next;
     let mut last = d.step_landed(5, &next).await;
     for _ in 0..3 {
-        if !texts(&last).is_empty() { break; }
+        if !texts(&last).is_empty() {
+            break;
+        }
         last = d.step_landed(5, &served_cursor(&last)).await;
     }
     assert_eq!(texts(&last), ["message 0", "message 1"]);

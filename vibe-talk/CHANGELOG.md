@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.6 — 2026-12-17
+
+Two Backs and two Forwards now return the whole way, a read left part-way comes back where it stood, and the device voice has Forward too (#3239).
+
 ## 0.11.5 — 2026-12-17
 
 Back and Forward walk one connected stream. Back lands on the previous post's last sentence even when it was archived and skipped, Forward returns where Back left, and the trail keeps what was read whether autoplay was on or not (#3239, closing #2623).

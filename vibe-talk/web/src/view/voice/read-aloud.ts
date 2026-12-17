@@ -1420,7 +1420,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#3239`: a read left for another was still read, so the trail keeps it
     // where it stood; only a jump's own teardown isn't a leaving.
     if (!readJumping && !leavingForTrail && nowPlaying !== null && nowPlaying.kind !== "document") {
-      rememberFinished(nowPlaying.parts, nowPlaying.segments, nowPlaying.chunk);
+      rememberFinished(nowPlaying.parts, nowPlaying.segments, nowPlaying.chunk, true);
     }
     // `#821 voice-page-read-aloud-react`. Nothing is held once the read is gone.
     heldSentence = null;
@@ -3800,13 +3800,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * trail Back walks, at the place it ended: a cloud read's final segment, a device read's final
    * chunk. Only the three heard-to-its-end paths call this; a document never reaches one.
    */
-  function rememberFinished(parts: string[], segments: readonly SpeechSegment[] | undefined, chunk: number | undefined) {
+  function rememberFinished(parts: string[], segments: readonly SpeechSegment[] | undefined, chunk: number | undefined, whereItStood = false) {
     if (!deps.rememberFinishedRead) return;
-    const last = segments && segments.length > 0 ? segments[segments.length - 1]! : null;
+    // `#3239`: a read left part-way returns where it stood, not to its end.
+    const standing = whereItStood && nowPlaying !== null && segments
+      ? segments[nowPlaying.segment || 0] : null;
+    const last = standing ?? (segments && segments.length > 0 ? segments[segments.length - 1]! : null);
     // `#3239`: its last sentence, from the lit rows where they stand.
     let heardMs = 0;
     const playing = nowPlaying;
-    if (playing !== null && last && last.block !== null && playing.blocks) {
+    if (!whereItStood && playing !== null && last && last.block !== null && playing.blocks) {
       const listed = playing.blocks[last.part]?.[last.block];
       const chars = Number(listed && listed.chars) || 0;
       const lit = litRowsFor(playing.id, last);
@@ -3922,7 +3925,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const playing = effectivePlaying();
     // `#2623`: a device read has no segments to step, but its first chunk still goes back.
     if (playing !== null && !playing.segments) {
-      return delta < 0 && playing.chunk === 0 ? goBackToPrevious() : false;
+      if (delta < 0 && playing.chunk === 0) return goBackToPrevious();
+      return delta > 0 ? goForwardOnTrail() : false;
     }
     if (playing === null || !playing.segments) return false;
     // `#2266`: on a document the thin arrows step visible chunks — one
@@ -3949,16 +3953,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         return true;
       }
       // `#3239`: Forward first returns where Back left, before finishing.
-      const redo = deps.takeForwardRead ? deps.takeForwardRead() : null;
-      if (redo !== null && redo.parts.length > 0) {
-        if (deps.landOnPreviousRead) deps.landOnPreviousRead(redo.parts);
-        const holdRedo = readingPaused();
-        deps.guardQuietly(() => readAloud([...redo.parts], {
-          part: redo.at.part, block: redo.at.block,
-          ...(redo.at.chunk !== null ? { chunk: redo.at.chunk } : {}), hold: holdRedo,
-        }))();
-        return true;
-      }
+      if (goForwardOnTrail()) return true;
       // Next on the last block finishes the message, exactly as hearing it out
       // does (owner reply 205): stop, and archive it as read. Autoplay's next
       // read is consulted the same way, so with Autoplay on the read goes on.
@@ -3987,6 +3982,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * for it, and the caller keeps Previous's old meaning. A device read has no segments to step, so
    * its caller reaches here on its chunk alone.
    */
+  function goForwardOnTrail(): boolean {
+    const redo = deps.takeForwardRead ? deps.takeForwardRead() : null;
+    if (redo === null || redo.parts.length === 0) return false;
+    leavingForTrail = true;
+    if (deps.landOnPreviousRead) deps.landOnPreviousRead(redo.parts);
+    const hold = readingPaused();
+    deps.guardQuietly(() => readAloud([...redo.parts], {
+      part: redo.at.part, block: redo.at.block,
+      ...(redo.at.chunk !== null ? { chunk: redo.at.chunk } : {}), hold,
+      heardMs: redo.at.heardMs || 0,
+    }))();
+    leavingForTrail = false;
+    return true;
+  }
+
   function goBackToPrevious(): boolean {
     if (!deps.takePreviousRead || !deps.landOnPreviousRead) return false;
     const entry = deps.takePreviousRead();
@@ -3998,7 +4008,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const segment = leaving.segments ? leaving.segments[leaving.segment || 0] : null;
       deps.rememberForwardRead(leaving.parts, {
         part: segment ? segment.part : 0, block: segment ? segment.block : null,
-        chunk: typeof leaving.chunk === "number" ? leaving.chunk : null,
+        chunk: typeof leaving.chunk === "number" ? leaving.chunk : null, heardMs: heardInSegment(leaving).heardMs,
       });
     }
     leavingForTrail = true;

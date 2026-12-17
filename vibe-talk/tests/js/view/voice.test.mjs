@@ -385,6 +385,13 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail keeps finis
   autoplay.rememberForward(["now"], ended(1));
   assert.deepStrictEqual(autoplay.takeForward(), { parts: ["now"], at: { part: 0, block: 1, chunk: null } });
   assert.equal(autoplay.takeForward(), null);
+  // Two Backs then two Forwards: finishing the middle read keeps the redo.
+  autoplay.rememberForward(["c"], ended(0));
+  autoplay.rememberForward(["b"], ended(0));
+  autoplay.rememberFinished(["b"], ended(2));
+  assert.equal(autoplay.takeForward().parts[0], "b");
+  assert.equal(autoplay.takeForward().parts[0], "c");
+  autoplay.takePrevious();
   autoplay.setMode("reverse");
   // Newest last, taken newest first, each with the last chunk it ended on.
   const first = ["1"];
