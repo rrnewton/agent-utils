@@ -664,7 +664,7 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
       "listen quick-reply-text keydown", "watch quick-reply-text", "listen quick-reply-text input", "listen quick-reply-text pointerdown",
       "listen quick-reply-mic mousedown", "listen quick-reply-mic click", "listen quick-reply focusout", "listen left:draft-chip click", "listen read-react click",
       "listen document pointerdown capture", "listen document pointerup capture", "listen document pointercancel capture",
-      "listen document scroll capture passive", "listen viewport resize",
+      "listen document scroll capture passive", "listen viewport resize", "listen viewport scroll",
       "listen document scroll capture passive"], "a listener was added out of the page's order");
     log.length = 0;
     fire("document", "selectionchange", event({ n: 1 }));
@@ -853,7 +853,7 @@ test("`#624 voice-page-modularity`: the keyboard's listeners are mounted in the 
     log.length = 0;
     fire("window", "resize"); fire("viewport", "scroll"); fire("left:scroll-area", "scroll"); fire("document", "wheel");
     fire("keyboard-debug", "change"); fire("virtual", "geometrychange"); fire("document", "focusin");
-    assert.deepStrictEqual(log, ["columns 0", "note 0", "settle 0", "reader 0", "checked 0", "debug 1", "note 0", "later 0", "note 0"]);
+    assert.deepStrictEqual(log, ["columns 0", "note 0", "settle 0", "reader 1", "checked 0", "debug 1", "note 0", "later 0", "note 0"]);
     keys.unmount();
     assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
   } finally {
@@ -1092,7 +1092,7 @@ test("inline-reply-keyboard-clutter: no corner Send over a reply Send already ha
   assert.equal(pressed, 1);
 });
 
-test("ios-keyboard-send: the call's box gets no corner Send, its own standing in the dock over the keyboard", () => {
+test("#3302: the call's box gets a corner Send, its dock being under an iPhone keyboard", () => {
   const { createOnScreenKeyboard } = VIEW_COMPOSER;
   const root = { clientWidth: 390, clientHeight: 844, setAttribute: () => {}, getAttribute: () => null, style: { setProperty: () => {} } };
   const corner = { id: "keyboard-send", hidden: true, style: {} };
@@ -1108,6 +1108,5 @@ test("ios-keyboard-send: the call's box gets no corner Send, its own standing in
     cornerSend: () => corner, normalSend: () => null,
   });
   keyboard.noteKeyboard();
-  assert.equal(corner.hidden, true, "a corner Send stood over the call's dock, which already holds its Send");
-  assert.equal(keyboard.pressCornerSend(), false);
+  assert.equal(corner.hidden, false, "no Send stood above the keyboard for the call's box");
 });

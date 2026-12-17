@@ -85,7 +85,7 @@ import type { Message } from "../../contract/index.ts";
 import { convertMentions } from "../../foundation/index.ts";
 import type { MentionPick } from "../../foundation/index.ts";
 import { quoteBlock } from "../../present/rows/index.ts";
-import { nodeWithin, setHiddenIfChanged, setTextIfChanged } from "../dom/index.ts";
+import { documentLeftFromRect, documentTopFromRect, nodeWithin, setHiddenIfChanged, setTextIfChanged, visibleBand } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
 import { rowQuotedBy } from "./quotes.ts";
 import { rowMessages } from "./rows.ts";
@@ -474,11 +474,9 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     const width = Number(rowSize.width) || 0;
     const height = Number(rowSize.height) || 0;
     const viewWidth = (document.documentElement && document.documentElement.clientWidth) || 0;
-    const visual0 = window.visualViewport;
-    // The visible height is the smaller viewport: a short window shrinks innerHeight, an on-screen
-    // keyboard shrinks only the visual viewport.
-    const viewHeight = Math.min(window.innerHeight || 0, (visual0 ? Number(visual0.height) : 0) || window.innerHeight || 0);
-    const viewLeft = visual0 ? Number(visual0.offsetLeft) || 0 : 0;
+    const band = visibleBand(window);
+    const viewHeight = band.bottom;
+    const viewLeft = band.left;
     const centre = (box.left + box.right) / 2;
     const left = Math.max(viewLeft + SELECTION_CHIP_EDGE_PX,
       Math.min(centre - width / 2, viewLeft + viewWidth - SELECTION_CHIP_EDGE_PX - width));
@@ -486,18 +484,16 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // takes touches on it over every layer of the page: the handles under the words, and the bar of Copy
     // and Share, which goes under them where there is no room over them. The chip stands clear of both.
     const touch = deps.inputKind() === "touch";
-    const visual = window.visualViewport;
-    const shownTop = visual ? Number(visual.offsetTop) || 0 : 0;
-    const barUnder = touch && box.top - shownTop < SELECTION_BAR_ROOM_PX;
+    const barUnder = touch && box.top - band.top < SELECTION_BAR_ROOM_PX;
     selectionChipGap = !touch ? SELECTION_CHIP_GAP_PX : SELECTION_CHIP_HANDLES_PX + (barUnder ? SELECTION_BAR_ROOM_PX : 0);
     // `#2220` strip rule (owner 339: stay placed UNDER the selection): BELOW for touch and mouse alike,
     // clear of the handles after a touch (#819); ABOVE only where there is no room below.
     const aboveGap = touch ? SELECTION_BAR_ROOM_PX : SELECTION_CHIP_GAP_PX;
-    const belowTop = Math.max(SELECTION_CHIP_EDGE_PX,
+    const belowTop = Math.max(band.top + SELECTION_CHIP_EDGE_PX,
       Math.min(box.bottom + selectionChipGap, viewHeight - SELECTION_CHIP_EDGE_PX - height));
     let top = belowTop;
     if (top < box.bottom + selectionChipGap) {
-      top = Math.max(SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
+      top = Math.max(band.top + SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
     }
     // `#2495 vibe-talk-chip-strip-short-card-straddle`. The rule above only keeps the strip inside
     // the window: below words at a short card's foot it stands over the NEXT card's header, and a
@@ -523,18 +519,18 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
       return false;
     };
     if (stripCoversOtherCard(top)) {
-      const aboveTop = Math.max(SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
+      const aboveTop = Math.max(band.top + SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
       const cardRect = quoteHeld && quoteHeld.row ? quoteHeld.row.getBoundingClientRect() : null;
       const insideTop = cardRect && height > 0
-        ? Math.max(SELECTION_CHIP_EDGE_PX,
+        ? Math.max(band.top + SELECTION_CHIP_EDGE_PX,
           Math.min(Math.max(top, cardRect.top), Math.max(cardRect.top, cardRect.bottom - height)))
         : top;
       top = [aboveTop, belowTop, insideTop].find((candidate) => !stripCoversOtherCard(candidate)) ?? insideTop;
     }
     selectionChipGap = top - box.bottom;
     // `#2220`. ONE position write, on the container. Chips never move individually.
-    row.style.left = `${Math.round(left)}px`;
-    row.style.top = `${Math.round(top)}px`;
+    row.style.left = `${Math.round(documentLeftFromRect(band, left))}px`;
+    row.style.top = `${Math.round(documentTopFromRect(band, top))}px`;
   }
 
   /**
@@ -700,9 +696,9 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     if (!quickReply && !documentReply) return;
     const form = deps.byId("quick-reply");
     const viewWidth = (document.documentElement && document.documentElement.clientWidth) || 0;
-    const visual = window.visualViewport;
-    const shownTop = visual ? Number(visual.offsetTop) || 0 : 0;
-    const shownBottom = visual ? shownTop + (Number(visual.height) || 0) : window.innerHeight || 0;
+    const band = visibleBand(window);
+    const shownTop = band.top;
+    const shownBottom = band.bottom;
     const width = viewWidth > 0 ? Math.min(QUICK_REPLY_MAX_WIDTH_PX, viewWidth - 2 * SELECTION_CHIP_EDGE_PX) : QUICK_REPLY_MAX_WIDTH_PX;
     form.style.width = `${Math.round(width)}px`;
     const height = Number(form.getBoundingClientRect().height) || 0;
@@ -711,8 +707,8 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
       Math.min((box.left + box.right) / 2 - width / 2, viewWidth - SELECTION_CHIP_EDGE_PX - width));
     const top = Math.max(shownTop + SELECTION_CHIP_EDGE_PX,
       Math.min(box.bottom + QUICK_REPLY_GAP_PX, shownBottom - SELECTION_CHIP_EDGE_PX - height));
-    form.style.left = `${Math.round(left)}px`;
-    form.style.top = `${Math.round(top)}px`;
+    form.style.left = `${Math.round(documentLeftFromRect(band, left))}px`;
+    form.style.top = `${Math.round(documentTopFromRect(band, top))}px`;
   }
 
   /** Close the quick reply, keeping what was written for the same words (`quickReplyDrafts`). */

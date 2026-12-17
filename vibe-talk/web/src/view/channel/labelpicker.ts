@@ -18,7 +18,8 @@
 import type { Message } from "../../contract/index.ts";
 import { checkLabelName, labelNamesOf } from "../../core/channels/index.ts";
 import type { LabelState } from "../../core/channels/index.ts";
-import { createListening } from "../dom/index.ts";
+import { createListening, fixedLeftFromRect, fixedTopFromRect } from "../dom/index.ts";
+import type { VisibleBand } from "../dom/index.ts";
 
 /** One known label, as the drop-down lists it (kept structurally, as `LabelDropdownEntry` is). */
 export interface LabelPickerEntry {
@@ -62,7 +63,7 @@ export interface LabelPickerDependencies {
   /** Whether the page is laid out for a phone (one column, touch): the picker hangs full width. */
   narrow(): boolean;
   /** The visible viewport (what the keyboard leaves), for placing on a phone. */
-  visibleViewport(): { top: number; height: number; width: number };
+  visibleViewport(): VisibleBand;
   /** Run an async act with its failures caught, saying them on the status line. */
   guard(run: () => Promise<void>): void;
 }
@@ -299,7 +300,7 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
       picker.style.left = `${edge}px`;
       picker.style.right = `${edge}px`;
       picker.style.width = "auto";
-      picker.style.top = `${view.top + edge}px`;
+      picker.style.top = `${fixedTopFromRect(view, view.top + edge)}px`;
       picker.style.maxHeight = `${Math.max(120, view.height - edge * 2)}px`;
       return;
     }
@@ -308,12 +309,12 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
     const left = Math.min(Math.max(box.right - width, edge), view.width - width - edge);
     picker.style.width = `${width}px`;
     picker.style.right = "auto";
-    picker.style.left = `${left}px`;
+    picker.style.left = `${fixedLeftFromRect(view, left)}px`;
     const below = box.bottom + 4;
     const room = view.top + view.height - below - edge;
     const height = picker.getBoundingClientRect().height;
     const top = room >= Math.min(height, 240) ? below : Math.max(view.top + edge, box.top - 4 - height);
-    picker.style.top = `${top}px`;
+    picker.style.top = `${fixedTopFromRect(view, top)}px`;
     picker.style.maxHeight = `${Math.max(120, view.top + view.height - top - edge)}px`;
   }
 

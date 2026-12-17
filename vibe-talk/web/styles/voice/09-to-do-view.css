@@ -1059,7 +1059,8 @@ li[data-labels-below] > .meta > .label-chips {
   top: calc(100% + 0.4rem);
   right: 0;
   width: min(22rem, calc(100vw - 1rem));
-  max-height: 50vh;
+  max-height: min(50vh, var(--visible-height, 50vh));
+  overscroll-behavior: contain;
   overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--edge);
@@ -1248,7 +1249,7 @@ li[data-labels-below] > .meta > .label-chips {
 /* All its rows show at once on a desk and an ordinary phone; it scrolls only past that. */
 #search-dates-panel {
   width: min(29rem, calc(100vw - 1rem));
-  max-height: min(40rem, 85vh);
+  max-height: min(40rem, 85vh, var(--visible-height, 85vh));
 }
 
 /* On a phone the panel hangs full width under the bar, as the bar spans it (R2), and each value
@@ -1289,7 +1290,7 @@ li[data-labels-below] > .meta > .label-chips {
   flex-direction: column;
   gap: 0.35rem;
   width: min(22rem, calc(100vw - 1rem));
-  max-height: 70vh;
+  max-height: min(70vh, var(--visible-height, 70vh));
   overflow: hidden;
   background: var(--panel);
   color: inherit;

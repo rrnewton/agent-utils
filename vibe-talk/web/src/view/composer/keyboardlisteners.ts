@@ -26,7 +26,7 @@ export interface KeyboardListenersDependencies {
   /** Whether the on-screen keyboard is up, reckoned again. */
   noteKeyboard(): void;
   /** The reader touched: the jump's moment is over. */
-  noteKeyboardReader(): void;
+  noteKeyboardReader(target?: unknown): void;
   /** A scroll of a list or the window in the jump's moment, heard by reference as it was. */
   settleOnScroll(): void;
   /** The debug readout's switch changed, and the readout drawn as stored. */
@@ -68,7 +68,7 @@ export function mountKeyboardListeners(deps: KeyboardListenersDependencies): Key
   }
   if (win) listen<Event>(win, "scroll", () => deps.settleOnScroll(), { passive: true });
   for (const type of ["touchstart", "pointerdown", "wheel"]) {
-    listen<Event>(document, type, () => deps.noteKeyboardReader(), { capture: true, passive: true });
+    listen<Event>(document, type, (event) => deps.noteKeyboardReader(type === "wheel" ? null : event.target), { capture: true, passive: true });
   }
   listen<Event>(deps.lookup("keyboard-debug"), "change", () => deps.applyKeyboardDebug(deps.keyboardDebugChecked()));
   // `ios-keyboard-send`. The Send at the keyboard's top keeps the focus in its box through the

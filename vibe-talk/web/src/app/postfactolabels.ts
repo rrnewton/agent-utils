@@ -22,6 +22,7 @@ import type { LabelPicker, LabelPickerEntry, LabelWriteAnswer } from "../view/ch
 import { messageIndex, upsertMessage, withLabelState, withoutMenuLabels } from "../core/channels/index.ts";
 import type { ChannelCanon, LabelState } from "../core/channels/index.ts";
 import type { Message } from "../contract/index.ts";
+import type { VisibleBand } from "../view/dom/index.ts";
 
 /** One message's label state as the server sends it (`LiveLabelsEvent`). */
 export interface ServedLabelState extends LabelState {
@@ -62,7 +63,7 @@ export interface PostFactoLabelsDependencies {
   /** Whether the browser says it is online. */
   online(): boolean;
   narrow(): boolean;
-  visibleViewport(): { top: number; height: number; width: number };
+  visibleViewport(): VisibleBand;
   guard(run: () => Promise<void>): void;
 }
 

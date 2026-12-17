@@ -1614,7 +1614,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // `#2119`): the listener takes no scroll mark, so it is `place` called plainly.
     const onResize = (): void => place();
     window.addEventListener("resize", onResize);
-    if (window.visualViewport) window.visualViewport.addEventListener("resize", onResize);
+    if (window.visualViewport) { window.visualViewport.addEventListener("resize", onResize); window.visualViewport.addEventListener("scroll", onResize); }
     footDock.onResize = onResize;
     footDock.watcher = watcher;
   }
@@ -1632,7 +1632,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (onScroll) scroller.removeEventListener("scroll", onScroll);
     if (onResize) {
       window.removeEventListener("resize", onResize);
-      if (window.visualViewport) window.visualViewport.removeEventListener("resize", onResize);
+      if (window.visualViewport) { window.visualViewport.removeEventListener("resize", onResize); window.visualViewport.removeEventListener("scroll", onResize); }
     }
     mount.removeAttribute("data-foot-docked");
     mount.style.removeProperty("top");

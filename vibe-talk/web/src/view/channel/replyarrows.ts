@@ -10,6 +10,7 @@ import { idsOf, rowShown } from "./rows.ts";
 import { replyArrowOf, setArrowReach, setMarkerLift } from "./replies.ts";
 import { PULL_WAIT_MS } from "./pull.ts";
 import { expandLandedRow } from "./fold.ts";
+import { visibleBand } from "../dom/index.ts";
 
 /** How far below the floating line a row lands, so its top edge is not flush against the pill. */
 export const REPLY_LANDING_GAP_PX = 8;
@@ -382,8 +383,7 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     // keyboard), and only the client height is ever on screen at once.
     if (area.clientHeight > 0) foot = Math.min(foot, box0.top + area.clientHeight);
     try {
-      const visual = typeof window !== "undefined" ? window.visualViewport : null;
-      if (visual && visual.height > 0) foot = Math.min(foot, visual.height);
+      if (typeof window !== "undefined") { const shown = visibleBand(window); if (shown.height > 0) foot = Math.min(foot, shown.bottom); }
     } catch (_error) {
       // No visual viewport to read: the scroller's own foot stands.
     }

@@ -9,6 +9,7 @@
 import { shrinkCase } from "./anchorpolicy.ts";
 import type { AnchorCheck } from "./anchorpolicy.ts";
 import { HIT_SEAM_MARK, shownRowFor } from "./rows.ts";
+import { visibleBand as calibratedBand } from "../dom/index.ts";
 
 /**
  * Why the change a mark is taken for happens (`#2354 two-column-search-replies-place-left-scroll`,
@@ -409,6 +410,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * event, standing there within a pixel, is the write's own echo, never the reader's, even with the
    * reader's hand still on the list (a starved device can report the fling's end long after it). */
   let echoTop: number | null = null;
+  /** `#3302`: keeper corrections held while a fling owns the list, flushed as it settles. */
+  const heldHolds: Array<() => void> = [];
   /** Rendering frames since the reader's open gesture last scrolled (or opened), and whether a frame
    * loop is counting them (`watchQuiet`). */
   let quietFrames = 0;
@@ -430,6 +433,9 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     readerHand = false;
     handScrolled = false;
     handUnstamped = false;
+    // `#3302`: on iOS a scrollTop write during momentum stops the fling dead, so keeper
+    // corrections wait for the gesture; deliberate jumps never queued here.
+    for (const hold of heldHolds.splice(0)) hold();
   }
 
   /**
@@ -689,8 +695,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * taking every row up by the shrink.
    */
   function writeHold(area: HTMLElement, anchor: Element, delta: number): void {
-    // A hold that would move nothing writes nothing and grows no room (`#2066`).
     if (Math.abs(delta) <= 0.5) return;
+    if (handScrolled) { heldHolds.push(() => writeHold(area, anchor, delta)); return; }
     const wanted = area.scrollTop + delta;
     const max = area.scrollHeight - (area.clientHeight || 0);
     // `#2564`: scrollHeight is the content's height rounded to a whole pixel, and the browser lands the write on the
@@ -1112,8 +1118,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   /** The band the reader actually sees, in viewport coordinates: shrunk by the keyboard. */
   function visibleBand(area: HTMLElement): { head: number; foot: number } {
     const box = area.getBoundingClientRect();
-    const visual = typeof window !== "undefined" ? window.visualViewport : null;
-    const band = visual ? { head: 0, foot: visual.height } : { head: box.top, foot: box.bottom };
+    const shown = typeof window !== "undefined" ? calibratedBand(window) : null;
+    const band = shown && shown.height > 0 ? { head: Math.max(box.top, shown.top), foot: Math.min(box.bottom, shown.bottom) } : { head: box.top, foot: box.bottom };
     // The bottom chrome (the dock bar) stands over the foot of the screen: a composer
     // kept merely inside the visual viewport can still sit under it with its Send row
     // cut off (`#1839`, liaison on the first shots). The band ends at the bar's top.
@@ -1562,12 +1568,9 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     const box = area.getBoundingClientRect();
     let head = box.top;
     let foot = box.bottom;
-    const visual = typeof window !== "undefined" ? window.visualViewport : null;
-    if (visual) {
-      // Rects are read in the visual viewport's own coordinates, whose
-      // visible band is [0, height]; the keyboard's shrink shows up here.
-      head = Math.max(head, 0);
-      foot = Math.min(foot, visual.height);
+    if (typeof window !== "undefined") {
+      const shown = calibratedBand(window);
+      if (shown.height > 0) { head = Math.max(head, shown.top); foot = Math.min(foot, shown.bottom); }
     }
     if (foot <= head) return [];
     // `#1913`: the rows handed in stand displayed (the caller leaves out hidden ones, whose

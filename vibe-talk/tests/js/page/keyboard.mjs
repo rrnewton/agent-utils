@@ -31,6 +31,7 @@ test("`#429 keyboard-hides-bar`: both rows go while the keyboard is up, only on 
   // The channel view only: the call's view keeps its dock over the keyboard (`#241 voice-composer`).
   for (const rule of body.matchAll(/([^{}]+)\{[^{}]*\}/g)) {
     for (const selector of rule[1].split(/,\s*(?=:root)/)) {
+      if (selector.includes("#voice-composer")) continue; // `#3302`: the call's box is fitted in its own view
       assert.match(selector.trim(), /^:root\[data-keyboard="open"\]\[data-pane="discord"\](?::not\(\[data-screen="(?:settings|help)"\]\)|\[data-bar-placement="top"\]|:not\(\[data-call\]\)|:not\(\[data-read-active\]\[data-read-shown\]\))* /,
         `a keyboard rule reaches past the channel view: ${selector.trim()}`);
     }

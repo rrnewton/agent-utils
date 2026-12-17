@@ -20,3 +20,5 @@ export type { Geometry, GeometryDependencies, GeometryName } from "./geometry.ts
 export { insertSanitizedHtml } from "./html.ts";
 export type { Listening, SizeWatcher, SizeWatching } from "./listening.ts";
 export { foldSectionKeys, foldSectionsByHeading, openSectionKeys, setAllSections } from "./collapse.ts";
+export { calibrateVisibleBand, documentBottomFromRect, documentLeftFromRect, documentTopFromRect, fixedLeftFromRect, fixedTopFromRect, rectWithinBand, visibleBand } from "./viewport.ts";
+export type { VisibleBand, VisualViewportLike, ViewportMeasure, WindowLike } from "./viewport.ts";

@@ -8,7 +8,7 @@
 // for a tapped defined term, opens the full-screen glossary (glossarypanel.ts).
 
 import type { MessageLinkRef } from "../../foundation/index.ts";
-import { createListening } from "../dom/index.ts";
+import { createListening, documentLeftFromRect, documentTopFromRect, visibleBand } from "../dom/index.ts";
 import { setHiddenIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
 import { createGlossaryPanel, glossaryMatchAt, glossarySourceTarget } from "./glossarypanel.ts";
@@ -145,7 +145,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     const width = Number(size.width) || 300;
     const height = Number(size.height) || 120;
     const viewWidth = (document.documentElement && document.documentElement.clientWidth) || 0;
-    const viewHeight = window.innerHeight || 0;
+    const band = visibleBand(window);
+    const viewHeight = band.bottom;
     const left = Math.max(8, Math.min(anchor.left, viewWidth - 8 - width));
     // `#2188 vibe-talk-wtf-popover-below-chip`. Below the chip it spawned from, never over it: when the
     // WTF? chip stands, the popover starts under the chip (and under the selection), whichever is lower.
@@ -156,10 +157,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     if (top + height > viewHeight - 8) {
       // No room below: above the selection, and still never over the chip.
       const aboveFrom = chipRect ? Math.min(anchor.top, chipRect.top) : anchor.top;
-      top = Math.max(8, aboveFrom - height - 8);
+      top = Math.max(band.top + 8, aboveFrom - height - 8);
     }
-    box.style.left = `${Math.round(left)}px`;
-    box.style.top = `${Math.round(top)}px`;
+    box.style.left = `${Math.round(documentLeftFromRect(band, left))}px`;
+    box.style.top = `${Math.round(documentTopFromRect(band, top))}px`;
   }
 
   function showPopover(

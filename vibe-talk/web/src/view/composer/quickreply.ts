@@ -183,6 +183,7 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
   const viewport = deps.visualViewport();
   if (viewport && typeof viewport.addEventListener === "function") {
     listen<Event>(viewport, "resize", () => deps.placeQuickReply());
+    listen<Event>(viewport, "scroll", () => deps.placeQuickReply());
   }
   // A list scrolled under the selection carries the words, and the chip goes with them.
   listen<Event>(document, "scroll", () => { if (deps.selectionHeld()) deps.placeSelectionChip(); }, { capture: true, passive: true });

@@ -8,7 +8,8 @@
 
 import { mentionTriggerAt, rankMentionCandidates } from "../../foundation/index.ts";
 import type { MentionCandidate, MentionPick, MentionTrigger } from "../../foundation/index.ts";
-import { createListening } from "../dom/index.ts";
+import { createListening, fixedLeftFromRect, fixedTopFromRect } from "../dom/index.ts";
+import type { VisibleBand } from "../dom/index.ts";
 import type { ComposerKeyEvent } from "./keys.ts";
 
 /** What the popup asks of the page. */
@@ -26,7 +27,7 @@ export interface MentionPopupDependencies {
   /** Whether the page is laid out for a phone: the popup hangs full width there. */
   narrow(): boolean;
   /** The visible viewport (what the keyboard leaves), for placing on a phone. */
-  visibleViewport(): { top: number; height: number; width: number };
+  visibleViewport(): VisibleBand;
 }
 
 /** The popup's commands. */
@@ -107,14 +108,14 @@ export function mountMentionPopup(deps: MentionPopupDependencies): MentionPopup 
         popup.style.width = `${width}px`;
         const room = Math.max(0, whole(rect.top) - whole(view.top) - POPUP_GAP_PX - POPUP_GAP_PX);
         popup.style.maxHeight = `${room}px`;
-        popup.style.top = `${Math.max(whole(view.top) + POPUP_GAP_PX, whole(rect.top) - POPUP_GAP_PX - whole(popup.getBoundingClientRect().height))}px`;
+        popup.style.top = `${fixedTopFromRect(view, Math.max(whole(view.top) + POPUP_GAP_PX, whole(rect.top) - POPUP_GAP_PX - whole(popup.getBoundingClientRect().height)))}px`;
         return;
       }
       popup.style.width = `${whole(rect.width)}px`;
-      popup.style.left = `${whole(rect.left)}px`;
+      popup.style.left = `${fixedLeftFromRect(view, whole(rect.left))}px`;
       const height = whole(popup.getBoundingClientRect().height);
       const above = whole(rect.top) - POPUP_GAP_PX - height;
-      popup.style.top = `${above >= POPUP_GAP_PX ? above : whole(rect.bottom) + POPUP_GAP_PX}px`;
+      popup.style.top = `${fixedTopFromRect(view, above >= view.top + POPUP_GAP_PX ? above : whole(rect.bottom) + POPUP_GAP_PX)}px`;
     } catch (_error) {
       // A host that cannot measure keeps the stylesheet's placement.
     }

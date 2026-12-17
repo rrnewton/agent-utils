@@ -116,6 +116,15 @@ IOS_VIEWPORT_JS = """(() => {
         || Object.getOwnPropertyDescriptor(Window.prototype, 'innerHeight');
     const events = new EventTarget();
     const sim = {height: null, offsetTop: 0, inner: null};
+    // `#3302`: WebKit measures rects against the visible content rect, so its pan moves every
+    // rect with it. Without this the simulation is Chrome's model and cannot see a pan counted twice.
+    const nativeRect = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function() {
+        const r = nativeRect.call(this), pan = sim.offsetTop || 0;
+        if (!pan) return r;
+        return {x: r.x, y: r.y - pan, top: r.top - pan, bottom: r.bottom - pan, left: r.left,
+            right: r.right, width: r.width, height: r.height, toJSON: () => ({})};
+    };
     const fake = {
         get width() { return real.width; },
         get height() { return sim.height === null ? real.height : sim.height; },
@@ -691,8 +700,8 @@ def ios_place(desk: Desk) -> Json:
         const list = area.getBoundingClientRect();
         const c = document.getElementById('channel-composer');
         const foot = c.getBoundingClientRect().bottom - (parseFloat(getComputedStyle(c).paddingBottom) || 0);
-        return {said: document.documentElement.getAttribute('data-keyboard'), top: v.offsetTop,
-            keys: v.offsetTop + v.height, boxTop: box.top, boxBottom: box.bottom, sendBottom: send.bottom, listBottom: list.bottom,
+        return {said: document.documentElement.getAttribute('data-keyboard'), top: v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY,
+            keys: v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY + v.height, boxTop: box.top, boxBottom: box.bottom, sendBottom: send.bottom, listBottom: list.bottom,
             foot,
             scroll: area.scrollTop, furthest: area.scrollHeight - area.clientHeight,
             room: getComputedStyle(document.getElementById('channel-composer')).getPropertyValue('--keyboard-inset').trim(),
@@ -732,7 +741,7 @@ def wait_ios_row(desk: Desk, why: str) -> None:
     """Wait until the row stands where `ios_row_flush` will hold it, by the same measurements."""
     desk.wait_for("() => { const v = window.visualViewport; "
                   "const s = document.getElementById('channel-send').getBoundingClientRect(); "
-                  f"const gap = v.offsetTop + v.height - s.bottom; "
+                  f"const gap = v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY + v.height - s.bottom; "
                   f"return document.documentElement.getAttribute('data-keyboard') === 'open' && gap >= -1 && gap <= {FOOT_SLACK_PX}; }}",
                   why)
 
@@ -748,7 +757,7 @@ ROW_STABLE_JS = """(args) => new Promise((resolve) => {
     const v = window.visualViewport;
     const area = document.getElementById('scroll-area');
     const send = document.getElementById('channel-send').getBoundingClientRect();
-    const one = {gap: Math.round((v.offsetTop + v.height - send.bottom) * 10) / 10,
+    const one = {gap: Math.round((v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY + v.height - send.bottom) * 10) / 10,
                  scroll: Math.round(area.scrollTop),
                  furthest: Math.round(area.scrollHeight - area.clientHeight),
                  said: document.documentElement.getAttribute('data-keyboard')};
@@ -787,8 +796,8 @@ def wait_ios_flush(desk: Desk, why: str, *, above: float = 0) -> None:
                   "const b = document.getElementById('channel-compose-text').getBoundingClientRect(); "
                   "const c = document.getElementById('channel-composer'); "
                   "const foot = c.getBoundingClientRect().bottom - (parseFloat(getComputedStyle(c).paddingBottom) || 0); "
-                  f"const gap = v.offsetTop + v.height - foot; "
-                  f"return document.documentElement.getAttribute('data-keyboard') === 'open' && gap >= -1 && gap <= {above + 1} && b.top >= v.offsetTop; }}",
+                  f"const gap = v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY + v.height - foot; "
+                  f"return document.documentElement.getAttribute('data-keyboard') === 'open' && gap >= -1 && gap <= {above + 1} && b.top >= v.offsetTop + document.documentElement.getBoundingClientRect().top + window.scrollY; }}",
                   why)
 
 

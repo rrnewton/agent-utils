@@ -10,7 +10,7 @@
 import { createFilterChanges } from "./filterchanges.ts";
 import type { FilterChanges } from "./filterchanges.ts";
 import { idsOf, isMessageRow, isPlacedHit, standingRow } from "./rows.ts";
-import { nodeWithin } from "../dom/index.ts";
+import { nodeWithin, visibleBand } from "../dom/index.ts";
 import { timeOf } from "../../core/channels/index.ts";
 
 /** The message the last filter change kept in place (`freshFilterState`). */
@@ -547,8 +547,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     let foot = pane ? pane.foot() : area.getBoundingClientRect().top + (area.clientHeight || 0);
     // The screen the reader sees: above an open keyboard, and above the dock bar where it stands
     // over the list's foot (as the scroll owner's visible band has it).
-    const visual = typeof window !== "undefined" ? window.visualViewport : null;
-    if (visual && visual.height > 0) foot = Math.min(foot, visual.offsetTop + visual.height);
+    if (typeof window !== "undefined") { const shown = visibleBand(window); if (shown.height > 0) foot = Math.min(foot, shown.bottom); }
     try {
       const dock = deps.el("dock").getBoundingClientRect().top;
       if (dock > head && dock < foot) foot = dock;

@@ -67,6 +67,7 @@ import { createInputKinds, createLastPane, listDrawCount } from "../view/channel
 import { NEWLINE_KEYS, SEND_KEYS } from "../view/composer/index.ts";
 import type { InputKinds, LastPane } from "../view/channel/index.ts";
 import { createSingleKeys } from "../core/settings/index.ts";
+import { visibleBand } from "../view/dom/index.ts";
 import type { DeviceSettings, SingleKeys } from "../core/settings/index.ts";
 
 /** A column of the page, as the keyboard composition reads it. */
@@ -420,7 +421,7 @@ export function createKeyboardComposition<
       const area = deps.leftEl("scroll-area");
       const over = ["scroll-tools", "read-steer", "status-line"].reduce((room, id) =>
         room + (deps.leftEl(id).hidden ? 0 : deps.leftEl(id).getBoundingClientRect().height), 0);
-      return area.getBoundingClientRect().top + (area.clientHeight || 0) - over;
+      return Math.min(area.getBoundingClientRect().top + (area.clientHeight || 0) - over, (visibleBand(window).height > 0 ? visibleBand(window).bottom : Infinity));
     },
     context: () => deps.inColumn(deps.mainColumn(), () => JSON.stringify([deps.channelContextKey(), deps.pinsOnly()])),
     marks: new Map(),
@@ -439,7 +440,7 @@ export function createKeyboardComposition<
       const area = deps.leftEl("side-scroll");
       const jump = deps.leftEl("side-jump-newest");
       const over = jump.hidden ? 0 : deps.leftEl("side-tools").getBoundingClientRect().height;
-      return area.getBoundingClientRect().top + (area.clientHeight || 0) - over;
+      return Math.min(area.getBoundingClientRect().top + (area.clientHeight || 0) - over, (visibleBand(window).height > 0 ? visibleBand(window).bottom : Infinity));
     },
     context: () => deps.inColumn(deps.sideColumn(), () => JSON.stringify([deps.channelContextKey(), deps.sideColumn().mode])),
     marks: new Map(),

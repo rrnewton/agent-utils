@@ -7,7 +7,8 @@
 // the legacy script opens the section.
 
 import type { ClockPort } from "../../ports/index.ts";
-import { isTextField, nodeWithin } from "../dom/index.ts";
+import { calibrateVisibleBand, documentBottomFromRect, isTextField, nodeWithin } from "../dom/index.ts";
+import type { VisibleBand } from "../dom/index.ts";
 import type { GeometryName } from "../dom/index.ts";
 import { COMPOSER_FIELDS } from "./keys.ts";
 
@@ -27,14 +28,21 @@ const KEYBOARD_SETTLE_MS = 1200;
 /** The channel's and the right column's box: each with its composer (its Send and state line kept for the readout's names). */
 const KEYBOARD_FIT_PARTS: Readonly<Record<string, readonly [string, string, string]>> = {
   "channel-compose-text": ["channel-composer", "channel-send", "channel-compose-state"],
+  // `#3302`: the thread title stands in the composer's own row, so naming a thread keeps the fit
+  // instead of clearing it and dropping Send under the keyboard.
+  "channel-thread-title": ["channel-composer", "channel-send", "channel-compose-state"],
   "side-compose-text": ["side-composer", "side-send", "side-compose-state"],
+  // `#3302`: the call's composer is inside the scroller and its dock is under an iPhone keyboard,
+  // so it needs the same jump the channel gets.
+  "compose-text": ["voice-composer", "send-text", "call-recap"],
 };
 
 /**
  * `ios-keyboard-send`. Each sending box's own Send, the one its row already holds: the Send at the
  * keyboard's top presses this very button, so the two can never become two opinions about sending.
  * The call's box is not here: its Send stands in the dock, which stays over the keyboard in the
- * call's view (`#241 voice-composer`), so it is never the one the keyboard covers.
+ * call's view only on a browser that resizes its layout for the keyboard; on an iPhone the dock
+ * is under the keys (`#3302`), so the call's box is here too.
  */
 const KEYBOARD_SEND_PARTS: Readonly<Record<string, string>> = {
   "channel-compose-text": "channel-send",
@@ -42,6 +50,7 @@ const KEYBOARD_SEND_PARTS: Readonly<Record<string, string>> = {
   "reply-text": "reply-send",
   "quick-reply-text": "quick-reply-send",
   "discuss-followup": "discuss-send",
+  "compose-text": "send-text",
 };
 
 /** The room the Send at the keyboard's top keeps above the keys, in CSS pixels. */
@@ -101,7 +110,7 @@ export interface OnScreenKeyboard {
   /** Decide again whether the on-screen keyboard is up, tell the stylesheet when that changes, and fit. */
   noteKeyboard(): void;
   /** The reader touching, pressing or turning a wheel: the jump's moment is over. */
-  noteKeyboardReader(): void;
+  noteKeyboardReader(target?: unknown): void;
   /** A scroll the browser made in the jump's moment: the jump is made again. */
   settleOnScroll(): void;
   /**
@@ -162,15 +171,30 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     fitted: Element | null; fittedHeight: number; settling: boolean; generation: number; readerMoved: boolean;
     inset: number; lastFit: { target: number; moved: number; field: string } | null;
     fittedArea: HTMLElement | null; fittedRoom: number; inputDue: boolean;
-    cornerField: Element | null; cornerShown: boolean;
+    cornerField: Element | null; cornerShown: boolean; settledAt: string;
   } = { up: false, shown: false, tallest: new Map(), width: -1, turnedAt: null, fitted: null,
     fittedHeight: 0, settling: false, generation: 0, readerMoved: false, inset: 0, lastFit: null,
-    fittedArea: null, fittedRoom: 0, inputDue: false, cornerField: null, cornerShown: false };
+    fittedArea: null, fittedRoom: 0, inputDue: false, cornerField: null, cornerShown: false, settledAt: "" };
 
   /** Whether the readout is drawn; see `showKeyboardDebug`. */
   let keyboardDebug = false;
   /** The readout's own redraw while it is drawn, for what moves with no event of the page's: its timer, or 0. */
   let keyboardDebugTimer: unknown = 0;
+
+  /** The visible band in rect coordinates (`#3302`): one calibration for every measure below. */
+  function band(viewport: Viewport | null = deps.viewport()): VisibleBand {
+    const root = deps.root();
+    const rect = root && typeof root.getBoundingClientRect === "function" ? root.getBoundingClientRect() : null;
+    return calibrateVisibleBand({
+      viewport,
+      rootTop: rect ? rect.top : -(deps.scrollY() || 0),
+      rootLeft: rect ? rect.left : 0,
+      scrollY: deps.scrollY() || 0,
+      clientHeight: (root && root.clientHeight) || 0,
+      clientWidth: (root && root.clientWidth) || 0,
+      innerHeight: deps.innerHeight() || 0,
+    });
+  }
 
   function noteKeyboard(): void {
     const field = deps.activeElement();
@@ -234,6 +258,7 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     } else if (fit && onScreenKeyboard.settling) {
       settleKeyboardFit(fit);
     }
+    if (deps.writeGeometry) deps.writeGeometry("--visible-height", `${Math.round(band(viewport).height)}px`);
     renderCornerSend(shown, field, viewport);
     renderKeyboardDebug();
   }
@@ -265,25 +290,22 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
       if (!normal) show = true;
       else if (typeof normal.getBoundingClientRect === "function") {
         const rect = normal.getBoundingClientRect();
-        const keysTop = viewport ? (Number(viewport.offsetTop) || 0) + (Number(viewport.height) || 0)
-          : deps.innerHeight() || 0;
-        const viewTop = viewport ? Number(viewport.offsetTop) || 0 : 0;
-        const onScreen = rect.bottom > rect.top && rect.bottom > viewTop && rect.top < keysTop;
-        show = !onScreen;
+        const shown = band(viewport);
+        show = !(rect.bottom > rect.top && rect.bottom > shown.top && rect.top < shown.bottom);
       } else show = true;
       if (show) {
-        const keysTop = viewport ? (Number(viewport.offsetTop) || 0) + (Number(viewport.height) || 0)
-          : deps.innerHeight() || 0;
-        let foot = Math.max(0, Math.floor((deps.innerHeight() || 0) - keysTop)) + KEYBOARD_SEND_GAP_PX;
+        const shown = band(viewport);
+        const keysTop = shown.bottom;
+        let foot = Math.max(0, Math.floor(documentBottomFromRect(shown, keysTop))) + KEYBOARD_SEND_GAP_PX;
         // `#1813 vibe-talk-overlays-center-on-channel-pane`: while Discuss is docked under
         // the list on a phone, the channel pane's foot is the sheet's top, well above the
         // keyboard's top: the corner Send stands at the pane's foot, never over the sheet.
         const area = ["scroll-area", "side-scroll"].map((id) => deps.lookup(id))
           .find((list) => list && nodeWithin(list, cornerField));
         if (area && typeof area.getBoundingClientRect === "function") {
-          const paneFoot = area.getBoundingClientRect().bottom + (viewport ? Number(viewport.offsetTop) || 0 : 0);
+          const paneFoot = area.getBoundingClientRect().bottom;
           if (paneFoot < keysTop) {
-            foot = Math.max(foot, Math.max(0, Math.floor((deps.innerHeight() || 0) - paneFoot)) + KEYBOARD_SEND_GAP_PX);
+            foot = Math.max(foot, Math.max(0, Math.floor(documentBottomFromRect(shown, paneFoot))) + KEYBOARD_SEND_GAP_PX);
           }
         }
         const style = (button as HTMLElement).style as { bottom?: string } | undefined;
@@ -315,6 +337,7 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     onScreenKeyboard.settling = true;
     const generation = ++onScreenKeyboard.generation;
     onScreenKeyboard.lastFit = null;
+    onScreenKeyboard.settledAt = "";
     settleKeyboardFit(field);
     deps.clock.setTimeout(() => {
       if (onScreenKeyboard.generation === generation) onScreenKeyboard.settling = false;
@@ -327,12 +350,24 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
    * under the keys).
    */
   function settleKeyboardFit(field: Element): void {
+    // `#3302`: converge rather than fight Safari for a fixed spell. Once the band and the list's
+    // own scroll are where the last jump left them, the jump's own scroll event asks for nothing.
+    const shown = band();
+    const where = composerFit(field);
+    const mark = `${field.id}:${Math.round(shown.top)}:${Math.round(shown.bottom)}:${Math.round(shown.rootTop)}:${where ? Math.round(where.area.scrollTop) : 0}`;
+    if (mark === onScreenKeyboard.settledAt) return;
     renderKeyboardInset(keyboardInset(field));
     fitComposerToKeyboard(field);
+    const after = composerFit(field);
+    onScreenKeyboard.settledAt = `${field.id}:${Math.round(shown.top)}:${Math.round(shown.bottom)}:${Math.round(shown.rootTop)}:${after ? Math.round(after.area.scrollTop) : 0}`;
   }
 
-  function noteKeyboardReader(): void {
+  function noteKeyboardReader(target?: unknown): void {
     if (!onScreenKeyboard.fitted) return;
+    // `#3302`: a tap in the box to place the caret is not the reader scrolling away, so a keyboard
+    // that then grows still gets its jump. A scroll elsewhere still ends the moment.
+    const where = composerFit(onScreenKeyboard.fitted);
+    if (target && where && nodeWithin(where.composer, target as Element)) return;
     onScreenKeyboard.readerMoved = true;
     onScreenKeyboard.settling = false;
   }
@@ -349,8 +384,7 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     const viewport = deps.viewport();
     const where = composerFit(field);
     if (!viewport || !where) return 0;
-    const keysTop = (Number(viewport.offsetTop) || 0) + (Number(viewport.height) || 0);
-    return Math.max(0, Math.floor(where.area.getBoundingClientRect().bottom - keysTop));
+    return Math.max(0, Math.floor(where.area.getBoundingClientRect().bottom - band(viewport).bottom));
   }
 
   /** Tell the stylesheet what the keyboard covers (`--keyboard-inset`), which a composer keeps as room under itself. */
@@ -411,8 +445,7 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     // (`fittedFoot`), so the two never move the list against each other.
     const footBottom = composerFoot(composer);
     const viewport = deps.viewport();
-    const keysTop = viewport ? (Number(viewport.offsetTop) || 0) + (Number(viewport.height) || 0) : deps.innerHeight() || 0;
-    const target = Math.min(area.getBoundingClientRect().bottom, keysTop);
+    const target = Math.min(area.getBoundingClientRect().bottom, band(viewport).bottom);
     const off = footBottom - target;
     if (Math.abs(off) >= 1) deps.nudge(area, off);
     // The room past the rows' foot is all the list keeps below the fitted foot: the keyboard's
@@ -473,7 +506,8 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     const footRect = where ? rect(where.foot) : boxRect;
     const areaRect = rect(area);
     const top = viewport ? Number(viewport.offsetTop) || 0 : 0;
-    const keysTop = viewport ? top + (Number(viewport.height) || 0) : deps.innerHeight();
+    const shown = band(viewport);
+    const keysTop = shown.bottom;
     const last = onScreenKeyboard.lastFit;
     const root = deps.root();
     readout.textContent = [
@@ -486,7 +520,8 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
         ? `visualViewport height ${n(viewport.height)}  offsetTop ${n(top)}  pageTop ${n(viewport.pageTop)}` +
           `  scale ${typeof viewport.scale === "number" ? viewport.scale.toFixed(2) : "-"}`
         : "visualViewport none",
-      `keys top ${n(keysTop)}  box top ${n(boxRect && boxRect.top)} bottom ${n(boxRect && boxRect.bottom)}` +
+      `band ${n(shown.top)}..${n(shown.bottom)} rootTop ${n(shown.rootTop)}` +
+        `  keys top ${n(keysTop)}  box top ${n(boxRect && boxRect.top)} bottom ${n(boxRect && boxRect.bottom)}` +
         `  foot ${where && where.foot !== box ? where.foot.id : "box"} ${n(footRect && footRect.bottom)}` +
         `  foot - keys ${n(footRect ? footRect.bottom - keysTop : undefined)}`,
       `list ${area ? area.id : "-"} top ${n(areaRect && areaRect.top)} bottom ${n(areaRect && areaRect.bottom)}` +

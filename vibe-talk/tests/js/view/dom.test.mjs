@@ -273,7 +273,7 @@ test("`#2277 vibe-talk-key-scroll-freezes-11-26`: the geometry is handed to ever
   assert.deepStrictEqual(written.map((line) => line.split(" ")[0]), [...CHIPS_FOOT_CONSUMERS]);
   written.length = 0;
   geometry.write("--keyboard-inset", "300px");
-  assert.deepStrictEqual(written, ["channel-composer --keyboard-inset 300px", "side-composer --keyboard-inset 300px"]);
+  assert.deepStrictEqual(written, ["channel-composer --keyboard-inset 300px", "side-composer --keyboard-inset 300px", "voice-composer --keyboard-inset 300px"]);
 });
 
 test("`#624 voice-page-modularity`: undo stamps only rise, so two offers up at once always have an order", () => {

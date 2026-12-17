@@ -11,6 +11,8 @@
 // and the jump are the reply session's; this owner only lists them and asks for the one picked.
 
 import { briefAge } from "../../present/time/index.ts";
+import { fixedLeftFromRect, fixedTopFromRect } from "../dom/index.ts";
+import type { VisibleBand } from "../dom/index.ts";
 
 /** A draft as the list reads it (the reply session's `OfferedDraft`). */
 export interface DraftsListDraft {
@@ -55,7 +57,7 @@ export interface DraftsListDependencies extends DraftsListDescribing {
   /** Whether the page is a phone's width: the list goes full width at the top. */
   narrow(): boolean;
   /** The part of the page the keyboard leaves, in viewport coordinates. */
-  visibleViewport(): { top: number; height: number; width: number };
+  visibleViewport(): VisibleBand;
   /** The back levels changed: put the history in step (`scheduleBackSync`). */
   changed(): void;
   /** Run `run`, its failure reported where the page reports them. */
@@ -208,7 +210,7 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
       list.style.left = `${edge}px`;
       list.style.right = `${edge}px`;
       list.style.width = "auto";
-      list.style.top = `${view.top + edge}px`;
+      list.style.top = `${fixedTopFromRect(view, view.top + edge)}px`;
       list.style.maxHeight = `${Math.max(120, view.height - edge * 2)}px`;
       return;
     }
@@ -218,12 +220,12 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
     const left = Math.round(Math.min(Math.max(box.right - width, edge), view.width - width - edge));
     list.style.width = `${width}px`;
     list.style.right = "auto";
-    list.style.left = `${left}px`;
+    list.style.left = `${fixedLeftFromRect(view, left)}px`;
     // Over the chip where it fits (the chip stands at the list's foot), else under it.
     const height = list.getBoundingClientRect().height;
     const above = box.top - 4 - height;
     const top = Math.round(above >= view.top + edge ? above : Math.min(box.bottom + 4, view.top + view.height - edge - height));
-    list.style.top = `${Math.max(view.top + edge, top)}px`;
+    list.style.top = `${fixedTopFromRect(view, Math.max(view.top + edge, top))}px`;
     list.style.maxHeight = `${Math.max(120, view.top + view.height - Math.max(view.top + edge, top) - edge)}px`;
   }
 

@@ -68,8 +68,9 @@
   /* `#1527`: the pane measures `#1524`'s bound fit now that the ask stands
    * beside the head; the query below reads this box either way. */
   container-type: inline-size;
-  height: var(--discuss-docked-height, 50dvh);
+  height: min(var(--discuss-docked-height, 50dvh), var(--visible-height, 100dvh));
   overflow-y: auto;
+  overscroll-behavior: contain;
   /* The uncovered line at the pane's foot must be able to scroll clear of
      the phone's pinned ask bar (`#1843`). */
   scroll-padding-bottom: calc(3.5rem + env(safe-area-inset-bottom));
@@ -1903,6 +1904,7 @@ stay its owner's (#1524). The pane itself already ends above the
   min-height: 0;
   max-height: 40%;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 @media (min-width: 900px) and (pointer: fine) {

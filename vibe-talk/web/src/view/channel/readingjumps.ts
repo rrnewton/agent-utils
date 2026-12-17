@@ -2,7 +2,7 @@
 // to a reply; `#624 voice-page-modularity`, moved from the legacy script's wiring into view/channel for the plan's
 // step 17). What each does is the page's; mounted once, in the page's order, and taken down again.
 
-import { createListening, nodeWithin } from "../dom/index.ts";
+import { createListening, documentLeftFromRect, documentTopFromRect, nodeWithin, visibleBand } from "../dom/index.ts";
 
 /** How long a press on the Bookmark chip is held before it offers Clear, in milliseconds (the row hold's). */
 const BOOKMARK_HOLD_MS = 450;
@@ -83,7 +83,8 @@ export function mountReadingJumps(deps: ReadingJumpsDependencies): ReadingJumps 
       const popBox = popover.getBoundingClientRect();
       if (!chipBox.width || !popBox.width) return;
       const viewWidth = document.documentElement?.clientWidth || chipBox.right;
-      const viewHeight = (typeof window !== "undefined" ? window.innerHeight : 0) || chipBox.bottom;
+      const band = typeof window !== "undefined" ? visibleBand(window) : null;
+      const viewHeight = band ? band.bottom : chipBox.bottom;
       const gap = 8;
       const width = popBox.width;
       const height = popBox.height || 52;
@@ -99,10 +100,8 @@ export function mountReadingJumps(deps: ReadingJumpsDependencies): ReadingJumps 
       }
       const top = bookmarkPopoverTop(chipBox.top, chipBox.bottom, height, viewHeight, toast);
       // Absolute in document coordinates (the popover stands beside the glossary popover).
-      const scrollX = typeof window !== "undefined" ? window.scrollX || 0 : 0;
-      const scrollY = typeof window !== "undefined" ? window.scrollY || 0 : 0;
-      popover.style.left = `${Math.round(left + scrollX)}px`;
-      popover.style.top = `${Math.round(top + scrollY)}px`;
+      popover.style.left = `${Math.round(band ? documentLeftFromRect(band, left) : left)}px`;
+      popover.style.top = `${Math.round(band ? documentTopFromRect(band, top) : top)}px`;
     } catch {
       // A host that cannot measure keeps the stylesheet's placement.
     }

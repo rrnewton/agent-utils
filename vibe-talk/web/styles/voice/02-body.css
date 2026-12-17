@@ -15,6 +15,7 @@
 @property --read-steer-clearance { syntax: "*"; inherits: false; }
 @property --read-steer-height { syntax: "*"; inherits: false; }
 @property --keyboard-inset { syntax: "*"; inherits: false; }
+@property --visible-height { syntax: "*"; inherits: false; }
 /* `#1976 vibe-talk-client-perf`. The search head's reserved room (`--bucket-head`,
    09-to-do-view.css) is not inherited either, for the same reason: it stood on
    #screen-main, so a search standing or settling restyled every element of every

@@ -80,7 +80,7 @@ import {childByClass,
   scrollsItself,
   setHiddenIfChanged,
   setTextIfChanged,
-  shownNode,} from "../view/dom/index.ts";
+  shownNode, visibleBand,} from "../view/dom/index.ts";
 import {SCREEN_TITLES, WELCOME_DISMISSED_KEY, createActionMenu, createChannelDirectoryView, createDeploymentWords, createChannelSelection, createChipsOverComposer, createControlBar, createEarlyTaps, createFreezeWatch, createClientDebug, CLIENT_DEBUG_COOKIE, createPromptsTray, createReaderRow, createReplySight, createPageNavigation, createScreens, createScreenShowing, createGotoMessage, createShellNotices, createPageVisibility, createUndoOffer, createUndoStamps, createWelcome, modHeld, mountDocumentListeners, mountKeyListeners, mountMenuOpeners, mountPageListeners, pageStep, swallow} from "../view/shell/index.ts";
 import {KEYBOARD_SEND_PARTS,
   NEWLINE_KEYS,
@@ -7390,18 +7390,13 @@ const draftsList = createDraftsList({
     return held ? messageText(/** @type {any} */ (held)) : "";
   },
   narrow: () => document.documentElement.clientWidth < 700,
-  visibleViewport: () => {
-    const view = window.visualViewport;
-    return view
-      ? { top: view.offsetTop, height: view.height, width: view.width }
-      : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
-  },
+  visibleViewport: () => visibleBand(window),
   changed: () => scheduleBackSync(),
   guard: (run) => { void guardQuietly(run)(); },
 });
 draftsListRef = draftsList;
 // The keyboard opening or closing moves what the list may cover: place it again.
-window.visualViewport?.addEventListener("resize", () => draftsList.refresh());
+for (const kind of ["resize", "scroll"]) window.visualViewport?.addEventListener(kind, () => draftsList.refresh());
 // Which kept drafts were left with "Start a new thread" ticked is the reply drafts' (`startsThread`).
 
 const dictation = createDictation({
@@ -10923,12 +10918,7 @@ function mountMentions(box, keyFor, channelFor, threadFor) {
     },
     forgetInsertion: (field) => composerKeys.forgetInsertion(field),
     narrow: () => document.documentElement.clientWidth < 700,
-    visibleViewport: () => {
-      const view = window.visualViewport;
-      return view
-        ? { top: view.offsetTop, height: view.height, width: view.width }
-        : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
-    },
+    visibleViewport: () => visibleBand(window),
   });
   mentionPopups.set(box, popup);
   application.track(popup);
@@ -10963,7 +10953,7 @@ mountMentions(
   () => selection().threadId,
 );
 // The keyboard opening or closing moves what the popup may cover: place it again.
-window.visualViewport?.addEventListener("resize", () => {
+for (const kind of ["resize", "scroll"]) window.visualViewport?.addEventListener(kind, () => {
   for (const popup of mentionPopups.values()) if (popup.open()) popup.refresh();
 });
 
@@ -11133,12 +11123,7 @@ const postFactoLabels = mountPostFactoLabels({
   saveChannelScope: () => saveChannelScope(),
   online: () => connectivity.online(),
   narrow: () => document.documentElement.clientWidth < 700,
-  visibleViewport: () => {
-    const view = window.visualViewport;
-    return view
-      ? { top: view.offsetTop, height: view.height, width: view.width }
-      : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
-  },
+  visibleViewport: () => visibleBand(window),
   guard: (run) => { void guardQuietly(run)(); },
 });
 postFactoLabelsRef = postFactoLabels;
@@ -11146,7 +11131,7 @@ application.track(postFactoLabels.picker);
 // `#2884`: the Drafts list, made before the application; tracked here, where it exists.
 application.track(draftsList);
 // The keyboard opening or closing moves what the picker may cover: place it again.
-window.visualViewport?.addEventListener("resize", () => { if (postFactoLabels.picker.isOpen()) postFactoLabels.picker.refresh(); });
+for (const kind of ["resize", "scroll"]) window.visualViewport?.addEventListener(kind, () => { if (postFactoLabels.picker.isOpen()) postFactoLabels.picker.refresh(); });
 
 const filterChips = mountFilterChips({
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),

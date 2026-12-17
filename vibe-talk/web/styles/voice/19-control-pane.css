@@ -432,7 +432,7 @@
   :root[data-keyboard="open"][data-pane="discord"] #control-pane {
     grid-template-rows: 2.75rem;
     padding-top: 0.35rem;
-    padding-bottom: calc(0.35rem + env(safe-area-inset-bottom));
+    padding-bottom: 0.35rem; /* `#3302`: the inset does not move for the keyboard */
   }
 
   /* `#532 shift-o-latency`. Named by class, the tile's controls and its speed popover, never as a bare
@@ -504,7 +504,20 @@
     padding-bottom: var(--keyboard-inset, 0px);
   }
 
+  :root[data-keyboard="open"][data-pane="voice"] #voice-composer {
+    padding-bottom: var(--keyboard-inset, 0px);
+  }
+
+  /* `#3302`: the thread title and the call's box are fitted too, so focus there keeps Send in sight. */
   :root[data-keyboard="open"][data-pane="discord"] :is(#channel-composer, #side-composer):has(> textarea:focus) {
+    --keyboard-fit: on;
+  }
+
+  :root[data-keyboard="open"][data-pane="discord"] #channel-composer:has(> #channel-thread-title:focus) {
+    --keyboard-fit: on;
+  }
+
+  :root[data-keyboard="open"][data-pane="voice"] #voice-composer:has(> textarea:focus) {
     --keyboard-fit: on;
   }
 
@@ -836,4 +849,11 @@
   border-radius: 0.6rem;
   background: var(--theirs);
   color: inherit;
+}
+
+/* `#3302`: iOS zooms to a focused field under 16px and does not zoom back out. */
+@media (pointer: coarse) {
+  :is(textarea, select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="hidden"])) {
+    font-size: max(1rem, 16px);
+  }
 }

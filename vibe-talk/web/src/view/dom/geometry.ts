@@ -19,7 +19,8 @@ export type GeometryName =
   | "--scroll-tools-height"
   | "--read-steer-clearance"
   | "--read-steer-height"
-  | "--keyboard-inset";
+  | "--keyboard-inset"
+  | "--visible-height";
 
 /**
  * The elements that stand on the chips' foot (`--chips-foot`, worked out in each of their own rules
@@ -49,7 +50,8 @@ export const GEOMETRY_CONSUMERS: Readonly<Record<GeometryName, { readonly live: 
       held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list"],
     },
     "--read-steer-height": { live: CHIPS_FOOT_CONSUMERS, held: ["screen-main", "scroll-area", "side-scroll"] },
-    "--keyboard-inset": { live: ["channel-composer", "side-composer"], held: [] },
+    "--keyboard-inset": { live: ["channel-composer", "side-composer", "voice-composer"], held: [] },
+    "--visible-height": { live: ["discuss-panel", "glossary-panel", "labels-panel", "search-dates-panel", "label-picker", "drafts-list"], held: [] },
   });
 
 /** What writing the geometry asks of the page. */
