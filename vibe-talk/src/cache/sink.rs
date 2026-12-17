@@ -4035,14 +4035,14 @@ impl Sink {
             if more_held {
                 view.rows.remove(0);
             }
-            // A text a push brought that no read has proven whole is not handed out, and the step
-            // may not leave it out either: the provider's step reads it whole. And a step whose
+            // `#3235`: a text no read proved whole is withheld below and named
+            // in the step's notice, as a newest page already did. Refusing the
+            // whole step for one such row left 33 held messages unreachable
+            // while the walk queued behind refresh. A step whose
             // oldest row is no older than the page's (more than a step of messages in one
             // millisecond) would hand back the same rows for ever: the provider's cursors get past
             // them.
-            if view.rows.iter().any(|row| row.content_partial)
-                || (more_held && view.rows.first().is_some_and(|row| row.created_ms >= at_ms))
-            {
+            if more_held && view.rows.first().is_some_and(|row| row.created_ms >= at_ms) {
                 return None;
             }
             let thread = matches!(scope, Scope::Thread(_));
@@ -4081,7 +4081,7 @@ impl Sink {
             };
             // A drop the writer has not recorded yet counts as one it has, as for a serve.
             let dropped_ms = view.dropped_ms.max(cache.last_drop_ms(&chan));
-            if dropped_ms.is_some_and(|dropped| listed_ms <= dropped) {
+            if is_proven && dropped_ms.is_some_and(|dropped| listed_ms <= dropped) {
                 return None;
             }
             let newer = match cache.newest(&chan, &scope, newer_cap) {

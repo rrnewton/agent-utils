@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.10.5 — 2026-12-16
+
+A text no read proved whole is withheld and named in the step's notice, as a newest page already did, instead of refusing every held row below it (#3235).
+
 ## 0.10.4 — 2026-12-16
 
 The refresh cadence is read before the configuration moves into the state (#3235).

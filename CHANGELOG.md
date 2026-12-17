@@ -63,6 +63,7 @@ Older changes are in the git history. If your team went down, start with the
 - farmd 0.14.0: `farmd dashboard` serves a read-only loopback page rendered in Rust from `farmd/dashboard/v1`, one health snapshot wrapped whole plus the configured local capacity and doctor's storage tiers without paths, with GPU caps, VM installs, and CPU time named unavailable rather than zeroed and terminal counts labelled as the retention window's; a per-process token in the URL fragment guards the snapshot, since loopback isn't a boundary, and the server owns the five-second poll however many tabs are open. `farmd tray --once` prints the typed tray state, red when the backend doesn't answer and "Open dashboard" by default, while a bare `tray` refuses because neither adapter exists yet and Windows needs a port first; fixtures, tests, and a screenshot script ride along, and the dashboard library, integration, and shell suites have run focused against the folded tree, with the screenshots opened and read; a full validation gate, a live farm, HTCondor, and a tray adapter remain unproven (#3105 farmd-tray-dashboard, first slice).
 
 **vibe-talk**
+- vibe-talk 0.10.5: one unproven text no longer refuses a whole older step (#3235).
 - vibe-talk 0.10.4: the binary builds with its refresh cadence (#3235).
 - vibe-talk 0.10.3: older messages vibe-talk holds, and notices that can go (#3235).
 - vibe-talk 0.10.2: a flipped message never takes the reader back (#3234).
