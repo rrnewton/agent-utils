@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ops
 created_at: 2026-10-27T12:46:36.873314992+00:00
-updated_at: 2026-10-27T12:46:36.873314992+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -27,3 +27,16 @@ Done 2026-10-27 (private deployment; vibe-talk unchanged):
 # Acceptance Criteria
 
 A conversation failure on the production voice path is detected within the current cadence interval (1-4 h) and reported to the coordinator with the underlying error, not only the read-aloud path. Open item: deploy the backend build whose error message names the sub-exception (waits for a maintenance window; the owner is using voice), then check that a forced failure's error frame names the leaf exception.
+
+# Notes
+
+[spacecraft-preview] The smoke test itself is done and recorded above, and the
+2026-11-06 boot inventory still lists vibe-talk-voice-smoke.timer as enabled
+and active. Nothing in the tree says what cadence it runs now that the
+2026-10-30 window has passed, and I can't verify host-private state from here.
+
+Open item unchanged: deploy the backend build that unwraps exception groups,
+then check that a forced failure's error frame names the leaf exception. The
+draft was staged on 2026-10-27 and no record says it went live. Whoever holds
+the private voice stack can probably close this in minutes, either by naming
+the deployed release or by saying a later release carried the change.

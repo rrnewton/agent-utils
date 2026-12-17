@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-no-copy-dated-answer: no copy, unrouted and untagged timeline reads answer dated at once'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -29,3 +30,18 @@ The sink classifies instead of declining: no copy, a failed copy read, an unrout
 ## Implementation
 
 Implemented as designed, uncommitted at the time of writing. A sink with no copy subsystem expected at all (no lifecycle started and no cache ever installed, a test or tool state) keeps the in-band path rather than claiming a copy failed.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `dd2112933c`, with `1429733702` and `8aac63eb79`
+following the new answers in the browser setups. The sink classifies
+instead of declining, so no copy, a failed copy read, an unrouted channel
+and an unsupported thread list are named reasons, and page-shaped reads
+answer dated empty at once with one behind read where a routed client
+exists. A no-copy landed page is kept past one poll, miss-only, and the
+page route keeps and publishes its no-copy page under claim and schedule
+discipline. Untagged HTTP timeline reads decouple at the handler under a
+server-assigned reason while internal recap, tool, span and count reads
+stay in-band. Search serves labelled while re-proving; suspended and
+mismatched providers are still refused, and fills, mentions and labels
+keep the strict gate.

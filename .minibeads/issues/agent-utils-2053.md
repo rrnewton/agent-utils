@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-pace-has-no-effect: Pace reaches no voice that cannot take a rate, and says so'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - read-aloud
 - ui
 created_at: 2026-11-21T10:23:00-05:00
-updated_at: 2026-11-21T10:23:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -42,3 +43,18 @@ Approved by coordb as (a)+(b), 2026-11-21:
 Landed on main as da38989d (replay of gated 9b30c346, verified tree 12e1a9e8), 2026-11-22: (a) and (b) as designed above. Gate 216 steps: 215 pass, the one red step (windowed-refresh-browser, untouched scroll code under host loadavg 281) passed on its solo rerun; ledger head_sha verified.
 
 Follow-up, the same day (owner 281, fast-track): the Pace TOOLBAR BUTTON still looked live on the closed bar — only the popover's controls were greyed. The tile now carries `aria-disabled` at the bar's 0.45 fade (never `disabled`, so its tap still opens the popover with the reason), its title and aria saying "Pace isn't available with this voice", on phone and desktop toolbars alike; covered by the page shard, the availability walk's closed-bar assertions, and closed-toolbar screenshots.
+
+# Notes
+
+[spacecraft-preview] Closing: this landed whole in da38989d2a, with the
+closed-bar tile following the same day in 88ef097b4a, and it stayed open only
+because nobody came back to it. Piper takes the pace as a clamped length
+scale and kokoro takes the clamped pace itself (scripts/local_tts_sidecar.py,
+proved by its recording-fake --self-test), the cascade serializes
+pace_supported: false while capable backends omit the field, and the page greys
+the stepper, the box and the tile with "Pace isn't available with this voice"
+in the help, the title and the aria. The device voice always stays live.
+tests/pace_availability_browser.py walks it at 412 and 1280 in both themes.
+
+The missing slider isn't residue here. This issue never asked for one; #673
+holds that, and it stays open.

@@ -1,6 +1,6 @@
 ---
 title: 'vt-reader-highlight-sync: light the sentence by the speech alone, never backward'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: vt-page
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-09T00:00:00-08:00
-updated_at: 2026-12-09T00:00:00-08:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -31,3 +32,16 @@ character-weighted, keyed by pace+source+voice; citation-free sentence
 weights. No TTS boundary event exists on the wire, so a streaming first
 block still rides the estimate until it arrives whole. Browser walk
 registered as vibe-talk.check.read-highlight-sync-browser (210).
+
+# Notes
+
+## Resolution (2026-12-17 reconciliation)
+
+Shipped in `5404e9a541`: the light follows the speech alone, silence and
+citations weigh nothing, and the learned rate is speech-only and keyed by
+pace, source, and voice. One rule here was deliberately replaced later.
+#3238 vibe-talk-reader-state removed "never backward inside a segment"
+(`035fe7c5ce`) because a bad pace estimate stuck the light sentences ahead;
+the light now resyncs to arrived speech in both directions, and the walk
+asserts that steady speech still never moves it back. Further reader sync
+work belongs to #3238.

@@ -1,13 +1,14 @@
 ---
 title: 'page-route-cache-answer: the non-threading channel view answers from the copy like the timeline does'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -27,3 +28,15 @@ Give `/page` the timeline's contract for page callers: a newest page the copy ho
 # Notes
 
 From the #2843 audit, V7, path P22. Related: #649 voice-agent-tools (the tool-read cache branch this extends to page callers).
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed. `/page` answers a page caller from the copy the way a
+timeline read does: held rows dated at once with the upstream read behind
+them, a cold or gated copy dated empty naming the miss or the gate, and
+step-backs on the timeline's older machinery (`a18e0387e6`, `f32a4d3bfc`,
+`e8b5edf155`, `c9178829eb`, `c1b092ab9b`). Spans keep proven-or-upstream
+for cursor honesty and tool reads carry no dating. One clause landed a day
+later under #3207: a behind page now publishes what it brought in every
+case, so a cold channel fills by event rather than waiting for the next
+poll.

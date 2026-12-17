@@ -7,7 +7,7 @@ labels:
 - agentctl
 - tabs
 created_at: 2026-12-08T11:52:59-08:00
-updated_at: 2026-12-08T11:52:59-08:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -41,3 +41,15 @@ A profile/role coordinator mark with zero reports no longer ranks as a coordinat
 - Mutation check: swapping the pinned/worker classes and inverting the count order each turn tests red; both mutations are restored.
 - agentctl reports 0.2.0 in both editions (manifest, Python `__version__`, `Cargo.lock` via cargo metadata, build-provenance test), with the changelog entry in the same stack; sibling crates stay 0.1.0.
 - The harness support matrix is updated in the same commit if a per-harness cell changes, and the user guide's tab-ordering section states the policy in owner terms.
+
+# Notes
+
+## Residue (2026-12-17 reconciliation)
+
+The policy shipped in both editions with its ordering tests and
+differential case (`2145b784f5` plus three review rounds), and the 0.2.0
+bump landed with it (`b2458d983a`); redeployment was never part of this
+issue. One bookkeeping item remains: nobody recorded the mutation check,
+where swapping the pinned and worker classes, and inverting the count
+order, should each turn tests red. The same reconciliation closes #2745 as
+superseded by this policy. Record the mutation check, then close this.

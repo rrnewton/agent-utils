@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - slack
 created_at: 2026-10-23T14:57:06.400790769+00:00
-updated_at: 2026-10-23T14:57:06.400790769+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -22,3 +22,20 @@ updated_at: 2026-10-23T14:57:06.400790769+00:00
 # Acceptance Criteria
 
 A fake-bridge test posts a long multi-paragraph message with quotes: each part escaped exactly once, within 4000 bytes, cut at a paragraph, line breaks kept. A page test combines a root with its author's continuation replies in its thread and keeps other roots apart. A standalone test covers the bridge patch (post flag, read format, line-break rebuild).
+
+# Notes
+
+[spacecraft-preview] vibe-talk's half shipped in dd1beeba60 and still stands:
+a bridge that states no size is cut at 4,000 bytes as sent, and a thread root
+may head a combined row with its author's continuation replies. Both
+acceptance tests are in the tree (tests/post_split.rs
+a_long_quoted_slack_post_through_a_bridge_is_cut_at_paragraphs_and_escaped_once;
+tests/js/page/replies.mjs, the #463 combined-row test).
+
+Still open: items 1 and 2 and their standalone test. The bridge patch
+(posting mrkdwn as --slack-mrkdwn, reading mrkdwn explicitly, rebuilding line
+breaks from rich_text) isn't in this repository, and nothing here reads
+rich_text. #1606 refers to the fidelity work as prior art, which suggests a
+private shim release, but the tree can't prove the deployed bridge does either
+thing. Close this when someone records the shim release that carries both, with
+its test, or when the bridge path is retired.

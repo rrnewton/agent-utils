@@ -1,6 +1,6 @@
 ---
 title: 'documents-nav-outline-tree: move the two-row navigator into the scrubber, built from the outline tree'
-status: open
+status: closed
 priority: 1
 issue_type: task
 labels:
@@ -9,7 +9,8 @@ labels:
 depends_on:
   agent-utils-1508: blocks
 created_at: 2026-11-14T00:00:00+00:00
-updated_at: 2026-11-14T00:00:00+00:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -48,3 +49,23 @@ Unit tests on the pure model (`tests/js/view/documents-sections.test.mjs`): tree
 # Notes
 
 [watermelon-full-preview] Lane mu-docnav, owner UI fast track (request 066). Sibling lanes: mu-outlinelist #1542 documents-outline-list (outline pop-up rendering and stay-open only), mu-docbar #1544 (control bar and pop-up placement). Agreed split with #1542: this lane does not touch the outline drawing or its styles; #1542 does not touch the section model, navigator or scrubber. Whoever lands second rebases onto the new main and re-gates.
+
+## Resolution
+
+Closed 2026-12-17 in tracker reconciliation at d54e275c88. The change as
+written landed in 52bb068d2b (2026-11-14): the two-row navigator left the
+reader's head for the orange scrubber, built from the section tree, one
+chunk exactly one block, section numbers and local places instead of raw
+global indices, path-only unfolding with nested outlines and one ellipsis
+per hidden run, and the flat timeline hidden during a document read. Unit
+tests in tests/js/view/documents-sections.test.mjs and the real-server walk
+in tests/documents_scrubber_browser.py covered the model, the table case,
+placement, fit and exact landings at phone and desktop widths.
+
+The owner then redesigned the navigator under #2266, which is closed and
+deployed: every section flat as "§ 1.2 Title", unnumbered chunk ticks, rows
+that scroll, fixed geometry and body taps that land where tapped. Today's
+code (view/documents/reader.ts) follows #2266, so this issue's ellipsis
+windowing and local paragraph labels are superseded rather than unmet. No
+residue remains here; #2266's deferred block-cut divergence was never a
+clause of this issue.

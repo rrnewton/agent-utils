@@ -8,7 +8,7 @@ labels:
 - chat
 - vibe-talk
 created_at: 2026-12-16T23:02:33.224096257+00:00
-updated_at: 2026-12-16T23:02:33.224096257+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -116,3 +116,30 @@ live sink is configured by this slice.
 - The consumer slice proves the credential, the channel refusal, the v1
   validation, the atomic write and the unchanged-revision skip, and it's
   deployed before any bridge enables the kind.
+
+# Notes
+
+[spacecraft-preview] Both halves shipped on 2026-12-16, so the design is no
+longer owed. d797a679fe is the producer in agentctl 0.33.0: short_refs.snapshot
+is opt-in per sink, the running bridge offers each channel's whole document
+beside binding health on its first check, on a change and on a five-minute
+heartbeat, records are rebuilt field by field, and a damaged or oversized
+document queues nothing without advancing a stamp. 11d5756ef3 is the consumer
+in vibe-talk 0.10.0: POST /api/v1/live/short-refs checks the ingest credential
+before reading the body, refuses channels this server doesn't read and channels
+a local file already covers, validates the v1 document whole, and writes
+atomically without rewriting an unchanged document. Tests stand on both sides,
+queue proof and the token's absence from argv included. The shared credential
+is still the only one, and per-bridge rotation has no issue.
+
+What I couldn't prove from main is the deployment this was built for. Nothing
+records a short_refs_received_dir, a second sink entry on any bridge, or a
+remote reference linking, and the route refuses where that directory isn't
+configured. #3230 doesn't cover it, because it asks for the local files.
+There's one small code gap beside it: main.rs joins a received file only for
+configured channels, while the route accepts a channel added from inside the
+app, so such a snapshot is accepted and never read.
+
+Close this when one remote bridge's numbers demonstrably link in a reader that
+doesn't share its disk, with the order recorded, and when added channels either
+join the reader or are refused.

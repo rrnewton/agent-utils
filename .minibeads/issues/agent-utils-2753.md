@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-history: read past owner messages from the local cache with cache-only commands'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
 - vibe-talk
 - skills
 created_at: 2026-12-03T16:51:47-05:00
-updated_at: 2026-12-03T16:51:47-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -32,3 +33,19 @@ updated_at: 2026-12-03T16:51:47-05:00
 # Notes
 
 The number is pre-assigned. The allowed set is deliberately narrower than the CLI surface: the cache-only reads need no server and no credential, while the recap and server-search commands need a running server and a read credential, so they stay out of this skill even though the binary offers them. Installing the user-level link is a separate step after landing; this change only documents the command and target path.
+
+## Resolution
+
+Closed 2026-12-17 in tracker reconciliation at d54e275c88. 58b41deae6 added
+skills/vibe-talk-history/SKILL.md beside the recap skill, and skills/README.md
+lists it there. The skill finds the binary through VIBE_TALK_BIN or the
+generic default under the user home, allows only the four cache-only reads
+with their flags, forbids recap, search-server, the server itself and every
+posting path, and carries the privacy rules and the exact user-level link
+command. It names no host or identifier. check_client_names.py and
+check_issue_parse.py pass at HEAD; I didn't run the package-contract step,
+and the pre-gate text review isn't recorded.
+
+Installing the user-level link was explicitly a separate step, and it still
+hasn't happened on this host, so the skill reaches only sessions started in
+this repository until someone runs the documented command.

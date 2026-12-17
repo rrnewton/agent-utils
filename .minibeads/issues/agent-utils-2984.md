@@ -1,6 +1,6 @@
 ---
 title: 'vt-banner-compact: make the trouble banner one line with a dismiss X'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: vt-page
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-09T00:00:00-08:00
-updated_at: 2026-12-09T00:00:00-08:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -30,3 +31,13 @@ dismissal is superseded by the synced one.
 
 Phone: the short text ellipsizes on one line; Details and X stay at the
 right. Touch targets stay 2.75rem.
+
+# Notes
+
+## Resolution (2026-12-17 reconciliation)
+
+Shipped in `279616f848` and still current: the trouble banner is one
+2.75rem line with plain-text standings, Details inline, and a dismiss X at
+the right, ellipsizing on a phone while the controls stay put. Dismissal
+rides #2720's synced per-failure identity. The browser scene measured
+140px before and green after.

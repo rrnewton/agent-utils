@@ -9,7 +9,7 @@ labels:
 - agentctl
 - chat
 created_at: 2026-12-05T02:28:00-05:00
-updated_at: 2026-12-05T03:40:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -48,3 +48,25 @@ Parts B and C (after A):
 Owner request 2:02-2:03 AM ET 12-05 via coordb; the number was pre-assigned. Motivation: at 1:56-1:58 AM ET on 12-05, the owner's walk up the long thread to find the root's `!@` pin used up the Slack `conversations.replies` rate bucket. app.log shows "a step back's walk of older history ended … refusals=4 outcome=chat_error" (86 s); then the page's cache-first re-read failed, because the server refused `conversations.replies` while that bucket was known to be empty. The owner saw "Refresh failed". So the card marker saves both the scroll and the owner's Slack quota — which is why "no new Slack reads" is a requirement, not a preference: a marker bought with replies reads would spend the bucket it exists to save.
 
 Related: #2713 agentctl-chat-one-thread-per-agent (replaced endings and their notices), #2744 agentctl-chat-binding-follows-token-not-name (rename-follow and revive endings), #2809 chat-bridge-rename-strands-requests (operator retire/retarget), #917 chat-bang-commands (bindings), #1550 thread-list-pins (the root parse and pin default this reuses). #2810 (binding survives revive) had no issue file on main when this was designed; under either of its outcomes the bridge's revive/follow notice must carry the stamp (active under the successor's name if the binding survives, ended with reason `agent-revived` if it ends) — vibe-talk displays the stamp and decides no revive policy. Known limits: if the bridge never runs again after an agent stops, no ending stamp is posted and the card keeps the last stamp until the bridge next passes; the bridge is the only writer that can end a binding. A renamed agent's card shows its old name until #2744 part B / #2809 settle rename behaviour (A: pinned under the old name; C: live under it until the follow notice stamps the new name). In A, a refused `!@x` shows plain `@x` and can strike the older thread until B's `none` stamp lands with C; supersessions by `chat open-thread` or an in-thread `!@` are invisible until C. The unconfirmed `@name?` look (C, for an `opening` stamp) is a deliberate addition beyond the owner's two looks. Per-message display of `from_agent` on message rows is a follow-up; the stamp is carried now so it needs no second bridge change. Design history: rev 6 (cold review d1, delta d2, follow-ups d3-d5), liaison approvals 1889 (split A), 1892 (muted pinned), 1904 (code word).
+
+## Update (2026-12-17 reconciliation)
+
+Part A shipped and is current: thread cards name the pinned agent and strike
+it when a newer thread took the pin, with no new Slack reads
+(`vibe-talk/tests/thread_binding.rs`). One deviation stands on purpose —
+`ThreadSummary.binding` is omitted rather than serialized as null
+(`585731fc08`), so older summaries decode and the page falls back to the
+root record. The full screenshot matrix, R17 set, and design review were
+never recorded.
+
+Parts B and C no longer describe the plan. The bridge doesn't stamp Slack
+metadata; it publishes `binding-health.json` (#3056 chat-binding-health,
+landed in `e8bb5768a2`), and authorship rides chat events (#3060
+chat-authorship-events, agentctl half in `81a16a7927`). What remains, in
+order: #3057 vibe-talk-binding-health, which is the owner-visible half and
+hasn't started — vibe-talk reads no binding health today, so a card still
+can't tell live from disconnected; #3060's vibe-talk slices (stamp store,
+wake consumer, display) for `from_agent`; and two gaps neither successor
+names, namely suppressing a refused `!@x` pin and deciding whether the
+unconfirmed `@name?` look still earns its place. Live, ended, and
+unconfirmed markers don't exist on the card yet.

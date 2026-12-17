@@ -10,7 +10,7 @@ labels:
 - performance
 - scroll
 created_at: 2026-11-27T19:55:00-05:00
-updated_at: 2026-11-30T18:45:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -119,3 +119,33 @@ Still open:
 ## Progress (R5b count, 2026-11-30)
 
 The R5b count landed as 1e3b5074b (gated 7c5aa7d76; the owner gate's one red, read-aloud-blocks-browser, passed its solo rerun on liaison 1360's condition). A gap the page could not count itself now says "N messages not loaded" (or "N+" while the server's copy may not hold the whole history), counted from R5a's layout route, asked once per gap's edges. Main inheriting All's gaps was not walked in the count step; the HEIGHT step's walk covers it.
+
+[spacecraft-preview] The programme is mostly live, and the issue needs its
+checklist brought up to date rather than another slice. Landed: #2422 search
+pins (aace00b30c), #2427 residency (3c5da567d0), S-t1 thread layout
+(ae182bb0ce), R1 one strategy (2c2a8811a7), the around read (99a3399b13), R2
+islands and an O(1) Newest (0b5e64b770), R3 links (be48d159c0), R4 search
+islands (c6a36d042a), R5a channel layout (f62f975d5b), R5b count and height
+(1e3b5074b2, 4482bf6432, a3f84a96cd), #2617 stay-put (01d39782c2) and #2862's
+Lazy/Balanced/Eager tuning of the one strategy (5b7589322a).
+
+Two clauses were redirected and should be struck. A gap is one dashed box at
+min(actual height, one median message) with its count, per the owner on
+11-30, not one box per message; and R1 deleted the render window on purpose,
+so every held row is mounted and residency bounds the list.
+
+Still owed:
+
+- R5c, a skeleton-first cold open for Main and All, and the Documents, threads
+  list and Discuss follow-ups, which weren't filed either.
+- R6, the dataReachBack rename and trim. It still defaults to 300/5,000 beside
+  a residency budget of hundreds, and #2599/#2603 are closed, so nothing
+  blocks it.
+- #2620, where a second link newer than the standing island never lands.
+  placeStretch has no disconnected-newer case, so "links always work" isn't
+  true yet.
+- O4 (a timeline request carrying what the page holds) was never attempted,
+  and no layout packet rides the timeline answer; the page reads R5a's route
+  separately for gap measures.
+- The stated proof scale. The real-router walk seeds 1,200 messages and
+  residency 400, not 5,000 with a link to 2,500.

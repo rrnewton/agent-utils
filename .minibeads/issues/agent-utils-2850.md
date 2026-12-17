@@ -1,13 +1,14 @@
 ---
 title: 'older-step-no-wait: a step back answers from the copy or pending at once, never after an upstream wait'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +36,14 @@ older_step no longer waits: the OLDER_WAIT timeout and the walk's oneshot are de
 ## Residual (2026-12-10 re-audit) and implementation
 
 Only the literal older reason got the pending machinery; a search walk's older steps walked the provider inline, unbounded at the route. Reason=search (and an untagged HTTP timeline step) now shares the one walk, landed page, backoff and older event exactly; the server's own tool, Discuss and internal walks stay in-band. On the client, a pending search step burns no page budget and does not end the walk as done in either the column walk or the cards/replies walk: it resumes by the older event or recheck where that plumbing exists and by a bounded injected-clock recheck where it does not, and a backed-off step is failed, not done.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed. `230eec408d` deleted the 1.5 s wait and the walk's
+oneshot, so every step back answers proven rows, held rows, or pending at
+once, and the walk's result arrives by the `older` event with its page
+kept under the walk's own cursor. `dd2112933c` brought search and untagged
+HTTP steps onto the same one-walk machinery, which the first landing had
+left walking the provider inline. Refusal backoff and one walk per view
+are unchanged, and #3235 has since made held-but-unproven rows answer
+instead of pending where the copy has them.

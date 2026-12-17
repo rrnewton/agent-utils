@@ -24,3 +24,5 @@ A design document for discussion: the talker/thinker split (a fast voice model t
 # Notes
 
 Filed by the coordinator; the owning lane refines this file.
+
+Owner, Dec 10: the agent must also answer questions about the interface itself, like "how many unread messages exist below the one we're reading", not only drive it. That requirement wasn't recorded anywhere before the December directive audit.

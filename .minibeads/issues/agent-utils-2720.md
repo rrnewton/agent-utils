@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-summaries-banner-dismiss: dismiss the summaries health banner per failure, synced'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-bannerdismiss
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-02T10:09:38-05:00
-updated_at: 2026-12-02T10:09:38-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -152,3 +153,20 @@ the disk twice; in-turn checks (BUILD.txt naming the shot commit, the
 served asset names from the run's server log, the matrix and missing-cell
 notes) still apply. From then on, evidence runs start only on the
 coordinator's slot message naming the lane.
+
+## Resolution
+
+Closed 2026-12-17 in tracker reconciliation at d54e275c88. 4574647ba9
+shipped per-failure dismissal: class-and-kind identity in
+core/settings/healthbanner.ts, one synced client-settings key, an in-flow
+marker one tap from the warning, and clearing only on a full refresh that
+saw a different failure or none, so a flap inside one outage stays dismissed
+and a recurrence after recovery shows again.
+
+The page test in tests/js/page/rows.mjs walks dismiss, same failure,
+volatile counts, degraded to fallback, recovery and recurrence, with a
+reload leg beside it, and summarizer_health_browser.py covers dismiss,
+reload and a new trouble in Chromium. The matrix is counted in the Notes
+above, and eab953bf7a answered the design review's R9 finding. #2984 later
+compacted the banner to one line on top of this dismissal, which is its own
+open issue rather than residue here.

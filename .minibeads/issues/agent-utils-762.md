@@ -6,7 +6,7 @@ issue_type: task
 labels:
 - agent-teams
 created_at: 2026-11-02T16:26:35.760597235+00:00
-updated_at: 2026-11-02T16:26:35.760597235+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -25,3 +25,13 @@ rows do not count. It is a fail-fast scan, not a lock.
 
 Remaining: accepted-to-receipt alarm, per-destination status health, and
 watcher escalation to coordinator then owner. This issue stays open.
+
+[spacecraft-preview] Verified against d54e275c88, and the status note above
+holds. Exit 77 backpressure stands in rs/agent-teams/src/cli.rs with its age
+and count boundaries tested, and --queue-anyway overrides it.
+
+Remaining, as stated: an alarm when accepted doesn't reach a delivery receipt
+within T, per-destination health in status, and watcher escalation to the
+coordinator and then the owner. One addition — the scan keys on team@host
+only, so the "or route" half of the original ask isn't covered either. #904
+carries delivery outcomes and shouldn't be read as covering the age alarm.

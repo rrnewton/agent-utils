@@ -1,13 +1,14 @@
 ---
 title: 'documents-held-first-paint: Documents paints what the server holds before any fetch'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -43,3 +44,17 @@ From the #2843 audit, V8, path P23. Related: #2059 vibe-talk-ui-latency-architec
 - Explicit download, bulk fetch-visible/since and Refresh keep `wait: true`: their busy cards, progress and counts are the outcome, and the design's behind batch is fetch-recent. No tool fetches today (the document tools and speech prepare read the held copy, pinned by test while a flight is out); a caller under the server's tool reason still waits. Freshness stays awaited (15 s, state-sync `NotChat`); fetch and fetch-recent are asserted `Held` with the fetcher held, `wait: true` a named condition.
 - Mention lifetime closed both ways: the store's index guard linearizes the insert with unindexing, a stored-nothing waiter gets `unknown_document` and its event `{stored: false}` alone, and search filters to indexed copies before matching and before `searched`.
 - Residuals: flight and last-error state are in memory (a restart leaves the held copy and no flag, which the poll reads as finished); a cache purge does not cancel a flight already out, so its copy can store after the purge, as an in-flight fetch always could; every held open still spends one behind refresh, now single-flighted across devices and explicit runs.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in two halves. `1f92297ab6` made the reader and list
+paint what the server holds before any fetch — held copy, index identity,
+or the bare key, each with its fetching state said in place — and
+`35a6f8a1ed` moved the fetch itself behind the answer, with one flight per
+key shared by the reader, an explicit download and a queued batch slot,
+completion published as a `document` live event, and a bounded flag poll
+where no event arrives. The 15 s deadline is now the behind read's bound
+and its readable failure over the held copy, never a gate on first paint.
+Known limits, named rather than hidden: every held open spends one behind
+refresh, flight state doesn't survive a restart, and explicit download
+and freshness stay awaited because their outcome is the point.

@@ -1,13 +1,14 @@
 ---
 title: 'chat-rebind-thread: move one existing thread to a live agent safely'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - agentctl
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T13:47:54-08:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -110,3 +111,21 @@ test, build, or gate result.
   moves no tab itself.
 - Help and chat guide give the broken-thread repair sequence and say when a
   whole-bridge repoint is still the right tool.
+
+# Notes
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed. `a44e598208` (agentctl 0.15.0) adds
+`chat rebind-thread` as a service-applied journal: one durable operation
+in `rebind.json`, applied only between owner-loop passes, at startup or in
+a tick, or by the command under the runner lease. The flip journals the
+thread's retained permanent-owner requests in the same state-lock hold,
+ends the old row as `rebound`, appends the new row with one thread notice
+and one parent notice, then settles only the journaled work by queue
+evidence, and a prepared journal holds every typing pass until it
+finishes. Dry runs write no logical state, absent rows need retained
+evidence, and one pending bridge operation excludes the others. The lane
+didn't run its own tests; a later full gate's sole red was an unrelated
+reload-safe fixture, and clippy over all targets has run clean since. The
+headless parent-notice loop limit remains separate work.

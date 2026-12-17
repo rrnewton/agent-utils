@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-read-lock-preempt: a superseded or reader-entered read preempts the one read lock, and a drawn jump target ends the wait'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +36,17 @@ The honest cost: flipping views against a slow upstream now starts a server read
 ## Implementation
 
 Implemented as designed, uncommitted at the time of writing. The page fixture's fetch honours its signal centrally and a current browser's AbortController stands by default, one search test naming its absence. No new tuning constants. Unverified: an abort landing inside the walk back and a partial chain's replay settle are coded and unit-adjacent but have no page case of their own, and no browser pixel test was added.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `096ad8bab0`. One lock still guards the shared store,
+but its holder now has an identity and one cancellation for its whole
+chain: a superseded holder or a reader's act in the other column preempts,
+the same identity never does, background reads queue and coalesce as
+before, and a victim whose identity is still its column's requeues with
+every reason merged, so a reset is never collapsed into a delta. Jumps
+that name a message also end the moment that row is drawn, saved rows
+included. The honest cost stands as written — flipping views against a
+slow upstream starts a server read per flip, which the decoupling work is
+what makes affordable. No browser pixel test covers this, and an abort
+inside the walk back has no page case of its own.

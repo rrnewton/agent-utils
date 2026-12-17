@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - vibe-talk
 created_at: 2026-12-01T12:47:00-05:00
-updated_at: 2026-12-01T12:47:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -38,3 +38,20 @@ Rule 370 holds throughout: toggling Packed/Unpacked, changing K, and peeling nev
 # Notes
 
 [watermelon-full-preview] Filed 2026-12-01 by mu-packk from the owner's 12:01 PM ET request the same day. Nearby lanes: `#2618` (the reply dot gathers; landed) and `#2632 vibe-talk-thread-unread-count-one-fold` (in progress) — the "M unread" count is that issue's one fold over the page's read state, consumed here, never recounted. UI rules R9, R11, R12, R16 and R17 apply.
+
+## Reconciliation 2026-12-17 — behaviour done, evidence clause unmet
+
+ab8bd78e08 shipped the one Packed/Unpacked toggle with All or Last K
+(default 3, synced, kept "unread" becoming Last K) and the single fold line
+in present/rows/labels.ts, counting unread from real read state for card
+runs, Fold read runs, Shift+O folds and Last K tails alike. d00d7ddd96
+added the incremental card press and the N unread press. Page tests, browser
+scenes and the pack-stillness trace cover the behaviour.
+
+Residue is evidence only: the acceptance asks for a 200-message thread with
+several threads' latest replies on one phone screen (the fixture has twelve
+replies), a 0.5 px frame trace for changing K and peeling as well as
+toggling, negative walks on the old page, the full UI matrix from the gated
+head, and an advisory design review. None of those is recorded. If the
+coordinator waives the matrix for shipped behaviour, the 200-message and
+peel-trace legs are the ones worth actually running.

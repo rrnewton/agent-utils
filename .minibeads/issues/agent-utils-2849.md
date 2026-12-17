@@ -1,13 +1,14 @@
 ---
 title: 'slackthread-place-cache-first: narrowed channels and placement reads answer from held rows'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +36,16 @@ Arm 1: the three SlackThread early-Nones (stale_timeline, thread_layout_rows, he
 ## Residual (2026-12-10 re-audit) and implementation
 
 The support predicate could never support the real client calls: both place and reply-place read Flat, which has no thread root, and a thread whose root was unheld fell through to the fallback wait. A narrowed channel's Flat also had no stale answer. The support gate is deleted: held rows answer dated at once on every shape (a narrowed channel's Flat from its Main scope), cold/gated answers the dated miss, and a placing read always wants a correction behind it — a fresh listing does not suppress it, and a busy claim or a schedule not due arms the existing bounded retry instead of dropping it. On the client, a dated placing answer marks no uncarried unplaced id answered (carried rows still place), and a dated reply-place whose target is absent posts nothing and says the channel is still being read, rather than definitively not among the newest.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed. `c475984e68` gave narrowed Slack threads a dated answer
+from their Main scope, and `dd2112933c` fixed the residual the re-audit
+found: the placement support gate is deleted, because both placing calls
+read Flat and Flat has no thread root to support them with. Held rows now
+answer dated at once on every shape, cold and gated reads answer the dated
+miss, and a placing read always wants a correction behind it. On the
+client, a dated answer places only what it carries, so nothing claims a
+thread the copy doesn't support, and a reply-place whose target is absent
+says the channel is still being read. The #308 placement suite stands
+unchanged beside the new dated cases.

@@ -4,7 +4,7 @@ status: open
 priority: 0
 issue_type: bug
 created_at: 2026-10-30T16:38:09.735068150+00:00
-updated_at: 2026-10-30T16:38:09.735068150+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -28,3 +28,33 @@ Measured on the live Slack instance (2026-10-30):
 3. A tail layer that merges N event sources by event id: the owner tail plus one tail as the chat bridge's own app identity today, more identities later. Message and reaction events are applied directly to the cache and published at once. Reads become reconciliation. Senders that no tail covers still arrive through those reads.
 4. Each fact (new message, reply, reaction, edit, delete, thread-root status) is published on its own, never held back until another fact triggers a re-read.
 5. Root-cause the adapter's memory (about 900 MB against a 1 GB MemoryHigh) and the upstream tail's frequent exits.
+
+# Notes
+
+[spacecraft-preview] Three commits delivered the useful half, and later work
+overtook the deploy item. ad46890acc re-reads threads the cache is short of
+after a seed and marks stand-in answers incomplete, 0207f08e0f and 19d6c70daf
+push a bridge's own posts and reactions through event sinks, 59bdbdcdbc
+retired the Python adapter (the ~1 GiB was the vendor CLI's runtime; the exits
+were a startup race plus the old hints mode), and d4aceb238f records push live
+at 765ms to 4.4s with polling demoted to reconciliation.
+
+Still open, because the delivered design isn't the specified one:
+
+- No tail layer merges N sources by event id. One owner tail plus bridge
+  pushes is what stands, nothing tails as the bridge's app identity, and #1694
+  wants fewer tails rather than owning this.
+- Other people's reactions still arrive only through a poller read. The
+  parser keeps a reaction record's conversation and throws its content away.
+  Edits and deletions likewise depend on the relist, which reaches the newest
+  page and recently active threads of watched channels, and a bridge's own
+  update or delete records nothing at all.
+- A young gap is still invisible. #3219 says "failed" at once only where a
+  stale_reason other than refreshing stands, so an incomplete copy under two
+  minutes old reads fresh, and a test asserts that.
+- Completeness has holes the first part didn't close: incompleteness() is
+  called only from stood_in(), so a page served straight from the cache never
+  consults the unreconciled marks, and an unapplied or content-free stream
+  record marks nothing.
+
+Whether every bridge has a sink configured isn't visible from main either.

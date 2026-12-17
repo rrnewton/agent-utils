@@ -1,6 +1,6 @@
 ---
 title: 'pace-stepper: the Pace popover is a [-] [100%] [+] stepper, with no slider'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
@@ -8,7 +8,8 @@ labels:
 - read-aloud
 - ui
 created_at: 2026-10-26T23:00:02.158082267+00:00
-updated_at: 2026-10-26T23:00:02.158082267+00:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -18,3 +19,12 @@ updated_at: 2026-10-26T23:00:02.158082267+00:00
 # Acceptance Criteria
 
 Page tests for stepping, clamping, typed values, arrows and a mid-read change by either voice; a Chromium walk at 393x852 touch and 1280x800 with screenshots.
+
+# Notes
+
+[spacecraft-preview] Shipped in 6821131317 and unchanged in shape since: the
+slider is gone, [-] [100%] [+] steps by ten within 50-200%, the box takes a
+typed percent on Enter or blur, arrows step it, and a mid-read change is taken
+up by either voice. Page tests cover stepping, clamping, typing, arrows and
+both mid-read paths (tests/js/page/read-aloud.mjs), and
+tests/pace_stepper_browser.py walks it at 393x852 touch and 1280x800.

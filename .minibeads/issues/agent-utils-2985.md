@@ -1,6 +1,6 @@
 ---
 title: 'vt-reader-huge-msg-scroll: start huge-message reads at the top and follow downward'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: vt-page
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-09T00:00:00-08:00
-updated_at: 2026-12-09T00:00:00-08:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -29,3 +30,14 @@ never deltas negative for a long sentence already on screen. Fitting rows
 keep middle-third centring. The jump-to-reading chip lands tall rows on the
 lit sentence by the same rule. Browser walk registered as
 vibe-talk.check.read-huge-follow-browser (209).
+
+# Notes
+
+## Resolution (2026-12-17 reconciliation)
+
+Shipped in `87031d2196` after the red walk in `d92604811d`, and still
+current in `followscroll.ts`: a target in a row taller than the port aligns
+to the head of the visible area, is left alone while wholly in it, lands a
+quarter down when it exits the foot, and never moves the list back up.
+Fitting rows keep middle-third centring, and the jump-to-reading chip
+follows the same rule.

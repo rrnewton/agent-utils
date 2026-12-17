@@ -8,7 +8,7 @@ labels:
 - chat
 - watch
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-15T00:00:00-08:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -157,3 +157,17 @@ acceptance fixtures are core, reader, discovery, production-facts,
 and CLI fixtures, not
 one live-shape fixture per audit layer; two watchers on one registry
 stay an operator limit. Python none.
+
+## Residue (2026-12-17 reconciliation)
+
+The alerting landed in `5b6b1969f2` (agentctl 0.16.0) on the alias
+prerequisite `6881481ca5`: every full `watch-agents` pass checks its own
+registry's discovered bridges, one episode per bridge goes to a
+proved-live agent else the owner-alarm bridge else a visibly failing
+`bridge_alerts` envelope, and `chat alarm ack --bridge-down` stamps
+acknowledgement. What keeps this open is evidence, not behaviour. The
+four-full-bridge budget measurement still hasn't run, so 20 seconds rests
+on #3056's fixture, and nobody has recorded the incident fixture failing
+before the fix or closed the audit's per-layer matrix in live shape. Two
+watchers on one registry also stay an operator limit. Measure the budget,
+record those fixtures, and this closes.

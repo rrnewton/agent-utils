@@ -1,13 +1,14 @@
 ---
 title: 'delivery-latency: a rate-limited channel must not silence the live poller'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - live
 created_at: 2026-12-14T12:00:00-05:00
-updated_at: 2026-12-14T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -37,3 +38,9 @@ Not in this change: lowering the 120-second interval, or any push producer. Prop
 # Notes
 
 Follow-ups not done here: cap an owed-thread retry's re-read to the owed threads (refresh volume, the other half of the audit's budget finding); a client drawn/below-fold line for a live arrival, which needs page work and its layout suites; the interval and push proposal in Design. Unverified until a deployment runs it: the arrival line's lag distribution in production, and refresh behaviour at three quarters under a learned ceiling.
+
+Resolution: landed in 42aa49fd94 (vibe-talk 0.5.9), and the budget share was tightened again in d4aceb238f.
+
+Every acceptance clause is in the tree. The live poll loop keeps per-channel due instants, so a rate-limited channel is due one second after the provider's Retry-After while any other failure keeps the capped doubling for that channel alone; healthy channels and their hints keep the cadence, and a hint still can't shorten its own channel's backoff. The paused-clock tests in vibe-talk/src/live.rs prove the exact 13s and 26s retries beside a neighbour read at every periodic pass. Refresh can't take live work's reservation any more — it shipped at three quarters of each method's ceiling as designed, and the push-banner work later cut it to half on fresh measurements, so the current bound is stricter than this issue asked for, with the budget test updated to match. The cache also writes one INFO line on the first offer of a recent message, carrying lag_ms, source, kind and home scope and nothing of the message itself.
+
+Deliberate limits, none of them this issue's scope: the 120-second interval wasn't lowered here, push arrived under the later banner and doctor work, and the follow-ups this issue names — capping an owed-thread retry's re-read, a client drawn/below-fold line for a live arrival, and the interval proposal — still need issues of their own. The production lag distribution also isn't recorded in the tree; the arrival line makes it measurable, but nobody has written the numbers down here.

@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-02T09:44:00-05:00
-updated_at: 2026-12-02T09:44:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +35,20 @@ Today's behaviour, verified on main: an autoplay advance (`createAutoplay.nextAf
 Number pre-assigned by coordb; owner thread 448 via the liaison 1483. Filed by mu-autoplaytop, issue file only; code follows the coordinator's stacking decision.
 
 Related: `#2617 vibe-talk-jump-target-stays-put` (owns the shared target landing this change reuses), `#2623 vibe-talk-autoplay-back-to-previous-message` (waits for `#2617`; same landing order), `#1588` (follow the highlighted sentence), `#2589` (a manual scroll is not fought), ui-rules R11/R12/R15/R16/R17.
+
+## Reconciliation 2026-12-17 — landed for the cloud voice, device voice still centres
+
+This issue was never untouched; only its file was. 71d8567e74 and 35a173cb4d
+(2026-12-02) made every autoplay advance land top-aligned through #2617's
+target landing, short messages included, with banners counted in the one
+head clearance and manual starts unchanged. tests/autoplay_topalign_browser.py
+walks the banner plus taller-than-viewport case with a negative control, it
+ran green on Dec 3, and c4925e68a9 records it still passing on Dec 15 beside
+reverse autoplay.
+
+Residue: the device voice. readAloud sets pendingAdvance, then the
+browser-speech branch discards it, and showReadingPosition centres a fitting
+row in the middle third as before. The wording doesn't exclude that voice.
+The screenshot matrix, advisory design review and BUILD.txt aren't recorded
+either. Consuming the advance flag in the device path, with a walk leg for
+it, is the substance that's left.

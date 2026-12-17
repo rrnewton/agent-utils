@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -58,3 +58,16 @@ Every fix is tested load-invariantly (owner rule: count requests and their order
 # Notes
 
 Prior work read fresh for this audit, not trusted: #1227 poll-storm-stale-thread (page reads no longer start upstream reads; server-scheduled refresh publishes by live event — present and holding where cache-first applies), #2059 vibe-talk-ui-latency-architecture-review (fetch-gated first paints), #384 cache-serve and #622 cache-first-reads (the design being audited), #2582 freshness-pill-blames-provider (the pill's evidence rule on this same deployment). Deployment host, build and configuration of the Discord instance are unverified; no live server was read for this audit, and no other team's unit or config was read.
+
+## Residue (2026-12-17 reconciliation)
+
+The fixes mostly landed: #2845-#2848 are closed, #2849-#2852 have
+implementations recorded in their files, and a Dec 10 re-audit filed
+#3200-#3207, whose fixes also landed. This parent stays open because its
+own acceptance isn't met yet. The 2026-12-17 reconciliation closes
+#2849-#2852 and #3200-#3207 on their fixes, but red-before evidence
+isn't collected for all eight, and nobody has re-run the path table after
+the Dec 10 fixes to show that no first rendered row waits on upstream. That
+final table also has to name the bounded waits that remain on purpose —
+Documents freshness and explicit download at 15 s, #3207's accepted
+poll-bounded cases — with the owner's acceptance recorded here.

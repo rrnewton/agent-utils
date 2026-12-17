@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-15T04:16:50-08:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -210,3 +210,18 @@ deletes emitting no event; no-token and request-key negatives on the
 whole record; multi-sink subsets; a multi-channel document; CLI and
 Python writes queueing no wake; a wake flood dropping a post; and
 per-harness fixtures. Unrun: no cargo or gate ran.
+
+## Residue (2026-12-17 reconciliation)
+
+Agentctl's half stands: `81a16a7927`, `831f52469a` and `c65f893b2a`
+(0.18.0–0.18.2) stamp every bridge post with a closed kind and origin or
+`unknown`, carry the exact binding row where one is in hand, and queue one
+opt-in `binding.changed` wake per changed binding-health revision the
+running publisher wrote. Nothing consumes any of it. Vibe-talk's sink
+ingest still requires a message id and reads only the provider sender, so
+V1 checked ingest and the stamp store, V2 the wake consumer, and V3 the
+open-thread display are all unbuilt, with V2 and V3 waiting on #3057. The
+acceptance matrix the cold review listed is also still owed, along with a
+run of the authorship tests and a measured proved-caller rate. The legacy
+fixed-text backfill seam is accepted for this issue and stated in the
+guide, so it isn't part of the residue.

@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-transcript-pending-open: an unclassified transcript day answers pending at once'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -30,3 +31,15 @@ The landed poll is deleted. A newest, unclassified, dated page answers 200 at on
 ## Implementation
 
 Implemented as designed, uncommitted at the time of writing.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `04d91b5163`. The landed poll is gone: a newest,
+unclassified, dated page answers 200 at once with `classification_pending`
+and its rows cleared, unclassified without a dated page is the real 404,
+and an unclassified before step is 404 immediately instead of polling for
+a walk that never keeps that key. Pending doesn't claim a read is running
+this instant. The client re-reads on its follow interval whether it's
+following or not, adopts the first real answer whole including its cursor,
+reruns the walk it was headed for, and stops at a cap with the status said
+out loud.

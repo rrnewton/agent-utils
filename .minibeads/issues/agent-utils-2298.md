@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-26T11:06:00-05:00
-updated_at: 2026-11-26T11:06:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -34,3 +34,18 @@ The review pilot is advisory only: it produces a violations list (rule, where, c
 # Notes
 
 [watermelon-full-preview] Owner request 2026-11-26, relayed by the coordinator. #2297 vibe-talk-settings-header-layout fixes the Settings header itself; this issue must not touch page code or duplicate that fix. The rules file lands only on the coordinator's go-ahead after the usual gate. If the pilot finds real defects in landed work, file them as separate issues rather than widening this one.
+
+## Reconciliation 2026-12-17 — nearly done, one deliverable lost
+
+The rules file landed (eeaa7040b1, vibe-talk/docs/ui-rules.md, R1-R17), the
+sourced survey and the advisory pilot over Settings, #2277, #2279 and #2285
+are in the harness report
+ai_docs/reports/research/2026-11-26-llm-intentional-ui-design.md, and the
+findings became #2301. No page code was touched.
+
+Residue, and the only reason this stays open: the reusable reviewer brief
+and the pilot crops lived in ~/agent_scratch/ui-review/, which no longer
+exists, so the coordinator can't run the same pass without rewriting the
+brief. Restore the brief somewhere durable — beside ui-rules.md, or in the
+harness repo with the report — and this closes. Advisory reviews have run
+on later UI changes, so the practice itself isn't in question.

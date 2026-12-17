@@ -1,12 +1,13 @@
 ---
 title: 'vibe-talk-shortcut-hover-hints: every button with a keyboard shortcut shows it on hover'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
 - vibe-talk
 created_at: 2026-11-22T10:10:00-05:00
-updated_at: 2026-12-06T13:45:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -37,3 +38,22 @@ States where Cmd+2 still does not choose a view, by design: on the sign-in or we
 # Notes
 
 Implementation: two commits on a stack over the in-flight card-binding work — the Cmd+2 fix with Cmd+5/9 joining the keymap, then the hover tooltip with its registry gaps closed. Focused checks and stills go to review before landing under the owner-UI fast path; the full validation gate runs on the landed result afterwards.
+
+## Resolution
+
+Closed 2026-12-17 in tracker reconciliation at d54e275c88; this was tracker
+lag. ef46ac4e92 made Cmd+1 to Cmd+4 choose their view from Documents and
+moved Cmd+5/9 into the keymap, and d6c5195f07 added registry-driven hover
+hints for every bound button, in the reader's modifier words, on fine
+pointer or keyboard focus only. The stack was reverted (aba69783ba) for
+seven voice_page reds, re-landed (1e3267e9c1) and fixed forward
+(c0ca22e16a); 860944fa56 answered the advisory design review and
+b0b4066954 re-shot the phone stills under real phone metrics.
+
+Coverage in the tree: an every-binding assertion in
+tests/js/app/keyboard.test.mjs, a page acceptance loop over both platforms
+and switch states plus Cmd+2 from Documents in tests/js/page/keyboard.mjs,
+and hover, dark, Discuss and coarse-pointer phone legs in
+tests/keyboard_browser.py. The by-design states where Cmd+2 stays the
+browser's are explained above. One small thing isn't in the tree: the
+written note beside the stills saying what they cannot prove.

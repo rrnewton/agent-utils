@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-full-width-messages: only my messages show narrower on phone, and an unclassified author says so'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 assignee: vt-width030
 labels:
 - vibe-talk
 created_at: 2026-12-16T17:44:11.854696550+00:00
-updated_at: 2026-12-16T17:44:11.854696550+00:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -31,3 +32,13 @@ Before, measured in Chromium at iPhone 16 width (393px, coarse pointer) in All w
 After, same cast and method (mean of full lines from Chromium ranges, last line dropped): the unclassified threaded agent in All went from 40.2 to 48.2 characters a line, box 0..393 and body 304px to 374px starting 13px in; in the thread, 41.9 to 51.4. The classified coding agent gained the lane too, 46.9 to 47.7 in All (body 357px to 374px) and 49.1 to 50.3 in the thread. A person matches the agent's width with a "· person" pill. The owner's threaded row and the deliberate other bot stayed narrower. On a desk the reading column holds: unknown takes the agent's frame exactly, banner and warning edge included, while a person keeps the third-party inset; in two columns the agent property is nothing, so unknown spans its column.
 
 Other views, checked: Main, the thread, pinned and the right column share the speaker rules, so they take the fix with All. The Threads cards still sit 12px in from each edge on a phone and an unpacked row keeps its bridge gutter inside the card, which is the bridge's touch target rather than a speaker inset. The voice transcript's other speaker still gives up 15% on the right (`06-two-speakers.css`); that two-speaker geometry is a separate design and this change doesn't touch it. The side column's pinned list has no speaker rules at all, which predates this work and wants its own look. Discuss already runs to its panel's edges. The strip's hit box kept its 22px and now stands over the row's first few pixels, so a tap on the very first characters selects the thread; the reader light's 0.2rem shadow still fits inside the tighter padding, which I checked in the CSS rather than by playing audio.
+
+# Notes
+
+Resolution: landed in 9343a42a53 (vibe-talk 0.7.0).
+
+A bot nobody has named the coding agent, the owner or a deliberate other bot is unknown now, beside other-human and other-bot, and a provider non-bot counts as a confirmed person so the banner doesn't become noise. On a phone the coding agent, a person and an unclassified bot all run edge to edge with the thread strip's colour on the edge itself; only the owner's messages and a deliberately chosen other bot stay narrower. Unknown carries a warning banner at the top of its message, and tapping it opens Settings straight to Who is who for that account, where the picker says unclassified instead of showing a bucket nobody chose. A person's name wears a pill that says they are one, since width no longer sets them apart. On a desk the reading column holds: a person keeps the third-party inset, while unknown takes the agent's frame exactly, so it never looks settled.
+
+Inner room got tighter too, especially on the left. Measured in Chromium at iPhone 16 width with the same cast, the unclassified threaded agent went from 40.2 to 48.2 characters a line in All and from 41.9 to 51.4 in the thread, and the classified coding agent gained the lane as well. Main, pinned and the right column share the speaker rules, so they take the fix with All.
+
+Deliberate limits: the reply arrow and gathered bridge keep their touch targets, as confirmed; Threads cards still sit 12px in on a phone; the voice transcript's two-speaker geometry is a separate design; and the side column's pinned list has no speaker rules at all, which predates this work and wants its own look. Browser walks that priced the old inset were #3224.

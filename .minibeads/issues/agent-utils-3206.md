@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-paint-landed-pages: delta and Documents pages paint as they land, and edit and delete frames paint at once'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +36,17 @@ An edit frame merges onto the held copy — the words and their rendered, headed
 ## Implementation
 
 Implemented as designed, uncommitted at the time of writing, the plain channel included rather than split. Existing negative controls written when only a read could bring an edit or removal now also turn frame paint off, so each still proves its own rule; a reply to a removed message is opened before the frame, since the row goes with it. No new tuning constants. Unverified: no browser pixel test (the fixture anchor assertions are the floor, and it has no browser scroll anchoring), and the pending walk back, a foot reader's partial delta and a Documents mid-chain failure have no case of their own.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `096ad8bab0`. Each delta page paints as it lands with
+the reader held and only the final page claiming freshness, a Documents
+deep refresh paints each page fresh merged over the held window so the
+window and its anchor stand, and an edit or delete frame paints what it
+already knows at once — threaded and plain channels alike — with the
+mutation re-read unchanged behind both. Tail edits apply only where their
+version is known newer, a delta copy older than the store's never
+regresses an edit, and a hidden page takes the mutation into the store
+unpainted so coming back draws it. Early paint behind held rows stays out
+by name, since it would drop the reader's anchor; a gap-cover version
+would be its own issue.

@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - cache
 created_at: 2026-12-08T21:00:00Z
-updated_at: 2026-12-08T21:00:00Z
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -36,3 +36,14 @@ Also trim the add path's waiting where the evidence shows it: the registration p
 # Notes
 
 Diagnosed from instance logs in vt-req1-slow-channel-add. Related: #2848 cache-miss-at-once (this defect's design), #2846 serve-off-upstream-first, #2845 Discord cache answer, #2862 windowed lists, #2797 channel-add-state (the add's one rate-limit wait), #371 channel-search-hash (directory listing cost).
+
+## Residue (2026-12-17 reconciliation)
+
+The behaviour shipped in two halves: this issue's chain (`2fb9f37a95` and
+follow-ups) stopped the add check and directory waiting on Slack, and #2848
+cache-miss-at-once made the cold enter read answer dated and empty at once,
+with one behind read publishing by live event and refusals still reaching
+the page (`vibe-talk/tests/cache_miss_at_once.rs`). One clause remains: the
+phone/desktop, light/dark stills of the dated refreshing state and the
+landed rows. The add walk's stills show the Browse panel, not a cold
+channel filling in. Close this once those stills exist.

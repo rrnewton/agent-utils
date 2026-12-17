@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-root-has-rules: no stylesheet rule anchored at the page root makes a small show or hide re-scan the whole document'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - performance
 created_at: 2026-11-26T04:30:00-05:00
-updated_at: 2026-11-26T04:30:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -41,3 +42,21 @@ With every `:has()` rule disabled, the same toggles cost 0.0-0.2 ms. The cost gr
 # Notes
 
 Follow-up of `#2277` (coordinator decision, 2026-11-26). Measurements and the probe script came from `#2277`'s root cause. An older note in the control-pane stylesheet (`#532 shift-o-latency`) already fixed one rule of this kind whose last part named no class, id or attribute.
+
+## Resolution
+
+Closed 2026-12-17 in tracker reconciliation at d54e275c88. All three slices
+landed on 2026-11-26, plus a follow-up: 5ada91651c (pane, screen and
+Documents flags), 6eb06f671d (bar, dock and read flags, direct-child
+control-pane rules), 197fa625e2 (search, status and jump flags, and the two
+checks), and 4468101169 (the card lists name their standing highlight, kept
+by the search pass).
+
+Each flag has one owner, written beside the element's own hidden state.
+Today's stylesheets hold no root, body or frame rule with a descendant
+:has() argument; the two remaining frame-anchored rules take a direct
+child. A style test in tests/js/view/dom.test.mjs refuses a new one, and
+tests/has_restyle_browser.py counts restyled elements from the trace over
+260 rows, worst toggle 39 of 11,529 at phone size when it landed. The
+paired screenshot matrix went in the lane report, and rule subjects never
+changed.

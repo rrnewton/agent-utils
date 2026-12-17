@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-discuss-preview-cache-only: a truncated thread preview answers held at once, one page behind it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -32,3 +33,15 @@ Residuals, named: the page is asked before the oldest held row's own id, as the 
 ## Implementation
 
 Implemented as designed, uncommitted at the time of writing.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `04d91b5163`. A truncated Discuss preview answers what
+is held at once and fetches one page behind it under the view's backward
+claim, with the older walk's backoff and end event and the page offered as
+a chained listing, so the next preview really holds more. The preview
+alone carries `fetch_pending`, backed-off reads say `fetch_blocked`, and
+the panel draws the held bound usable at once while it re-previews on a
+capped, clock-injected backoff. Cache-only channel previews and an
+explicit Summarize keep their in-band shape, which is also the escape
+where a shape can make no held progress.

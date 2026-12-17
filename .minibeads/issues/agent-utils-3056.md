@@ -1,13 +1,14 @@
 ---
 title: 'chat-binding-health: publish one bridge binding truth without tokens'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - agentctl
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T13:47:54-08:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -78,3 +79,19 @@ a false empty one.
 - Help, chat guide, and changelog state that health is durable record state,
   not proved liveness, and that #2950 agentctl-tab-ordering-policy pinned is
   not a synonym for healthy. Any shared resolver proves tab order unchanged.
+
+# Notes
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed. `e8bb5768a2` (agentctl 0.12.0) puts one read model
+behind `chat binding-health [--json]` and the running bridge's
+`binding-health.json`, schema `agentctl-chat-binding-health/v1`: token-only
+resolution, missing only on a complete registry, name-only empty tokens,
+one current row per channel and thread with stable anomaly codes, request
+counts, and no raw token, path, key, text, actor or free-form reason even
+with `--show-tokens`. Advisory `ended_at_millis` and
+`superseded_by_thread_id` ride the same atomic write as an ending, and
+nothing routes on them. `6881481ca5` made a live alias target read as its
+record instead of missing. The large fixture was measured rather than
+assumed, and the display half stays with #3057, which hasn't started.

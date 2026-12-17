@@ -9,7 +9,7 @@ labels:
 - ui
 - server
 created_at: 2026-12-07T15:22:00-05:00
-updated_at: 2026-12-07T15:22:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -198,3 +198,16 @@ Split into two landings under this one issue, by the liaison's gating rule. The 
   - `#2420 relay-never-lossy` (no lossy or duplicating transport; security boundaries decided by the owner)
   - `#2617 vibe-talk-jump-target-stays-put` (the one landing)
   - ui-rules R3, R6, R7, R9, R13, R15, R16 and R17
+
+## Residue (2026-12-17 reconciliation)
+
+Landing 1 shipped in `7a2d02d340`: the Draft chip counts every channel's
+off-screen drafts, one draft still jumps as #2815 does, and several open
+the Drafts list with in-situ jumps and Back returning to the tapped row
+(D1-D4 plus the `t2t-draft-list` walk). Landing 2 hasn't started. There's
+no Send later control, picker, `scheduled_sends` table, scheduled routes,
+worker, contract types, in-place scheduled rows, or Scheduled section in
+the list, so the list still can't include scheduled sends. The server
+half keeps its gate-first terms — a full `--all` gate and a separate
+security cold review before it lands — and the late-grace, token-hold, and
+horizon questions still need the owner's answers.

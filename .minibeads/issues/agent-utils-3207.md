@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-older-pending-client: older threads wait on their walk, every read is timed, and no read holds the stream'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-10T12:00:00-05:00
-updated_at: 2026-12-10T12:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -34,3 +35,18 @@ A plain behind page publishes in every case, served ids excluded, then correctio
 # Notes
 
 Implemented as designed, uncommitted at the time of writing. The walk back behind held rows already recorded pending from the previous bundle and was verified, not redone; an event beating that walk's answer still recovers by its recheck. Residuals: a seed step with no cursor has nothing to hold a timeout by and stands as before; an async picker failure after the picker stopped is said on the side list, not as a picker retry; a full picker page does not auto-turn on the retake; the Discuss timeout shares the pending cap, so each attempt may also spend the read bound; no browser pixel test.
+
+## Resolution (2026-12-17 reconciliation)
+
+Closed as landed in `f529791462`, with `47084f3dd9` beside it. Older
+threads consume pending by event and recheck, so the button doesn't go
+idle and the picker stops without turning or claiming failure. Older,
+side, search, history, replies, Discuss GET and client-config reads share
+one bound with Stop preserved, visibility resumes the stream before the
+reads, and a cold reopen pays its read unconditionally instead of waiting
+for attach, at the stated price of one cache-priced replay read where the
+tail carries one. A plain behind page publishes what it brought in every
+case. The lane's own gate clause was satisfied afterwards rather than in
+it: full `voice_page` runs, a clean typecheck and page build, clippy with
+warnings denied, and an async gate that ran the server suite all stand in
+later commits.

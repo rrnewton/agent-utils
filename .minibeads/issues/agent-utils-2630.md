@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 assignee: mu-replylink-page
 created_at: 2026-11-30T19:00:00-05:00
-updated_at: 2026-11-30T19:00:00-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -31,3 +31,19 @@ updated_at: 2026-11-30T19:00:00-05:00
 # Notes
 
 Stacked after `#2629` (the relay contract) and `#2617` (the shared landing entry point). Local fixtures and scratch bridges only; never post as the owner. A Slack metadata header on the reply itself is `#2631`, deferred and off by default, and is not part of this issue.
+
+## Reconciliation 2026-12-17 — long thread proven, Discuss never walked
+
+The relay contract, the id vectors and the cross-read are in
+(74bb6a9049; a_relay_reply_carries_only_reply_to_and_reads_back_as_that_reply
+in src/slack/client.rs), and a post without the pointer still draws no
+arrow. The long-thread leg is well proven: a unit walk through the one
+target landing in tests/js/view/channel.test.mjs, and
+tests/reply_jumpstay_browser.py tapping the arrow in a 1,200-message fixture
+with the target held to 0.5 px per frame while rows load above and below it.
+
+Residue: the Discuss leg. No test covers a relay arrow with Discuss open,
+and view/catchup/ has no arrow code, so the claim rests on Discuss being a
+sheet over the same list and replyarrows.ts cutting the foot for it. One
+fixture walk — arrow tapped with Discuss up, answered row landed and held
+in the visible area above the sheet, Back to reply returning — closes this.

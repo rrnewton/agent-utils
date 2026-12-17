@@ -4,7 +4,7 @@ status: open
 priority: 1
 issue_type: task
 created_at: 2026-12-08T12:55:00+00:00
-updated_at: 2026-12-08T12:55:00+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -35,3 +35,18 @@ Related, not duplicates: #1904 agentctl-send-to-manager-and-children (closed), #
 - A test covers each named behaviour: the tree field and view, the daily machine-readable report row per direct report in `REGISTRY/reports/<date>/`, the hourly batched health duty silent when fine, the two role values with no enforcement, the 5-report cap warning, and the orphan ping at most once a day per orphan with no silent close.
 - The coordinator-skill fragments cover plain language and pushing back on unexplained reports.
 - Team mode stays advisory and fail-open, and message budgets and decision rights stay out of v1.
+
+# Notes
+
+## Residue (2026-12-17 reconciliation)
+
+Team mode hasn't been built, and the two pieces that landed elsewhere
+aren't the shapes asked for here. #3015 caps direct reports at 8 by default
+and refuses starts past it, where this issue wanted a warning at 5 and
+advisory behaviour throughout; #3100's hourly sweep detects rescue
+candidates rather than giving the coordinator a batched team health check.
+Still missing entirely: the design doc with its Gas Town/Orc appendix and
+the `managed_by` reconciliation (settled in practice, never written down),
+`report write` and daily rows in `REGISTRY/reports/<date>/`, the two role
+values, the "misc" lieutenant, the once-a-day orphan ping, and the
+coordinator-skill fragments on plain language and unexplained reports.

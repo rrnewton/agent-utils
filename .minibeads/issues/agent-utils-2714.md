@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-02T08:20:55-05:00
-updated_at: 2026-12-02T08:20:55-05:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -117,3 +117,19 @@ Related: #2156 vibe-talk-wtf-glossary-lookup, #2233 vibe-talk-glossary-popup,
 #457 settings-server-side, #1265 documents-star-hide, #2613
 vibe-talk-pinned-archived-style (no file overlap), #2617
 vibe-talk-jump-target-stays-put (same wiring files, different hunks).
+
+## Reconciliation 2026-12-17 — shipped, second-client test still owed
+
+8e0052ed84 shipped Hide, the synced vibe-talk.voice.glossary-hidden key,
+Settings Unhide and the Glossary Hidden badge, display-only so the terms
+route, Discuss and summaries are untouched. A hide past the 64 KB limit is
+refused by name with nothing truncated, and page tests cover hiding,
+persistence, the refusal and reload. #3228 later restyled the button with
+its own walk.
+
+Residue: the named second-client test doesn't exist. The settings frame does
+call glossaryHidden() in view/settings/sync.ts, but no test drives a hide
+from one client to another, and unhide is asserted as storage going empty
+rather than the term linking again. The advisory design review and BUILD.txt
+aren't recorded either, though the landing commit records scene 160 and 110
+stills. One fixture test for the live frame closes the substance of this.

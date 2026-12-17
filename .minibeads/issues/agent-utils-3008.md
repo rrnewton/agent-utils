@@ -8,7 +8,7 @@ labels:
 - farmd
 - local-ci
 created_at: 2026-12-12T00:00:00+00:00
-updated_at: 2026-12-12T00:00:00+00:00
+updated_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -149,3 +149,27 @@ borrows the thinking and must not wait for the ledger), and the local-ci-hub
 run engine and ledger (the worker body and result record for a later slice,
 not a queue to extend). Windows, unowned boxes, step-level distribution,
 quotas, and high availability are explicitly out of slice 1.
+
+## Update (2026-12-17 reconciliation)
+
+Slice 1 shipped in full (`7d239f74be`, `0ac6039626`) and a great deal
+landed after it: per-job containers, the governor, manifests and
+quarantine, image GC, a host store plugin, the registration portal, and an
+HTCondor backend behind the one scheduler trait. The acceptance above no
+longer describes the work, for two reasons. The eight-check spike report
+was never written — `common/docs/farmd/HTCONDOR.md` records demos and
+scratch runs instead, and says the intended network remains unproven — and
+the owner has since decided HTCondor should run for real, which
+`ai_docs/plans/2026-12-16-farm-ci-htcondor-replan.md` turns into five
+slices and a six-step migration, none of it built yet.
+
+Residue, so it isn't lost: the container spike with the launcher socket and
+advertised addresses; classification in bilateral matchmaking, proven live;
+warm ads and Rank; executor grants one at a time with live proofs; and the
+migration itself, starting with an inventory of what's actually live. Two
+decisions still need recording here rather than in a plan's margins —
+whether the reference backend stays as a local fallback, since the plan
+keeps it and the owner's words deprecated it, and whether the eight-check
+spike report is retired in favour of the replan's live proofs. The
+HTCondor programme also needs its own issue; today it has a plan and GitHub
+#410, while #3130 and the farmd detail issues cover the parts.

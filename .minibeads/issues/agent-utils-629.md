@@ -1,6 +1,6 @@
 ---
 title: 'documents-view-client: the Documents page (view button, single-column list, reader, navigator)'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
@@ -10,7 +10,8 @@ depends_on:
   agent-utils-628: blocks
   agent-utils-624: blocks
 created_at: 2026-10-28T13:42:40.600432644+00:00
-updated_at: 2026-10-28T13:42:44.024463078+00:00
+updated_at: 2026-12-17T20:30:00+00:00
+closed_at: 2026-12-17T20:30:00+00:00
 ---
 
 # Description
@@ -27,3 +28,20 @@ Build:
 # Acceptance Criteria
 
 Documents page works against the #628 documents-index-server APIs in the new module structure; view button cycles and opens the picker; Ctrl+5 opens Documents; list/fetch/freshness behaviours match the design; browser walks pass.
+
+# Notes
+
+[spacecraft-preview] Closing: the client shipped as #1022 (cb07ed2611) and
+every design element here either stands in current code or was replaced by a
+later owner design. The selector cycles three views with Ctrl+5 and ?v=docs&d=
+deep links, offering direct cells on a press rather than a long-press picker.
+The list is single-column, dimmed until fetched, newest at the bottom, with
+search, kind icons, fetch-on-tap and fetch-recent. The reader has the outline
+pop-up, mentions, in-app relative links and a real Back chain.
+
+Two clauses were superseded rather than met. #2852 replaced the "New version
+available" chip: the reader paints the held copy at once and swaps the fresh
+one in behind it (1f92297ab6), so it does swap under the reader, on purpose.
+#1541, #2266 and #2624 redesigned the navigator after #1508 had built the
+range-compressed, boundary-marked version specified here. Remaining Documents
+work lives in its own open issues, #2852 and #1541 among them.
