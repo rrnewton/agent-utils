@@ -948,6 +948,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(names.run(fetcher));
     }
     let live_limit = config.chat.default_fetch_limit;
+    let refresh_seconds = config.ingest.refresh_seconds;
     // remote-ops-audit W5: at most one thread-naming read per channel per this many seconds.
     let thread_names = Arc::new(vibe_talk::summarize::threads::ThreadNames::with_interval(
         std::time::Duration::from_secs(config.summaries.thread_naming_interval_seconds),
@@ -994,7 +995,7 @@ async fn main() -> anyhow::Result<()> {
         read_ahead: Arc::new(vibe_talk::read_ahead::ReadAhead::new()),
         landed: Arc::new(vibe_talk::cache_first::Landed::new()),
         refresh_schedule: Arc::new(vibe_talk::cache_first::RefreshSchedule::every(
-            std::time::Duration::from_secs(config.ingest.refresh_seconds),
+            std::time::Duration::from_secs(refresh_seconds),
         )),
         older_walks: Arc::new(vibe_talk::cache_first::OlderWalks::new()),
         recent_view_shadow: Arc::new(vibe_talk::recent_view::Shadow::new()),

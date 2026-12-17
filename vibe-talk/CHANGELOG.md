@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.10.4 — 2026-12-16
+
+The refresh cadence is read before the configuration moves into the state (#3235).
+
 ## 0.10.3 — 2026-12-16
 
 An older step now serves the rows this server holds even where no coverage claim reaches them, without claiming anything is absent, and the viewed thread's older walk wins over refresh instead of queueing behind it. Pending steps stop the page asking again, notices carry a dismiss control and name vibe-talk rather than the chat service the client never called, and a build check keeps every automatic request same-origin (#3235).
