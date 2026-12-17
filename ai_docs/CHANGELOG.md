@@ -7,6 +7,10 @@ No `CHANGELOG-PROTOCOL.md` exists in this repository, and the root
 rule: one line per dated document, with its date and path. Replace this rule if a
 protocol is adopted.
 
+## 2026-12-16
+
+- [The local spool and the typed validate request](plans/2026-12-16-validate-spool-typed-request.md) — gate.py spools what it ran on its own host, a translator turns that into enumerated fields or refuses by name, and farmd accepts a validate request it validates three times; profile fingerprint, image and snapshot identity, and worker facts stay the worker's to advertise. Design only, no live submission and no credit.
+
 ## 2026-12-08
 
 - [Agent-history record: paged history for a tailing liaison](plans/2026-12-08-agent-history-record.md) — rundown of the current bridge, trace, queue, chat-copy, and transcript records; audit of an optional sealed-page history with absolute cursors; keep-up options and a test plan with measurable bars. Design only, no implementation.
