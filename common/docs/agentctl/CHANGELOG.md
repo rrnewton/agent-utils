@@ -7,6 +7,19 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-17
+
+### Added
+
+- Tier0 status notices (#3131): finished turns and threshold idle
+  notices coalesce into one daemon digest per recipient, released
+  to an idle recipient after one quiet minute or a 30-minute cap,
+  with deadlines ordering eligible work below absolute tier3 and
+  spacing never waived. Queued copies are revalidated before a
+  drain, telemetry logs the releasing gate, and notices now say
+  `[agentctl daemon]` while historical parsers accept the old
+  prefix.
+
 ## [0.37.1] - 2026-12-17
 
 ### Fixed

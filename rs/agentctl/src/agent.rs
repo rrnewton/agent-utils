@@ -1019,6 +1019,11 @@ pub struct DrainOptions {
     /// nothing when this is absent or isn't a valid agent name,
     /// rather than writing a harness, a null, or a path.
     pub pacing_recipient: Option<String>,
+    /// Registry tier0 and deadline policy for this drain.
+    pub pacing_policy: agent_queue::pacing::Policy,
+    /// Whether the drain proved the recipient idle or done; the drain
+    /// fills this from the resolved pane, and unknown holds tier0.
+    pub pacing_recipient_idle: bool,
 }
 
 /// Bounded backoff between composer-unreadable re-probes within one drain.
@@ -1054,6 +1059,8 @@ impl Default for DrainOptions {
             pacing_budget: 12,
             pacing_state_dir: None,
             pacing_recipient: None,
+            pacing_policy: agent_queue::pacing::Policy::default(),
+            pacing_recipient_idle: false,
         }
     }
 }
@@ -2433,7 +2440,7 @@ pub fn prompt_size_check(text: &str) -> Result<Option<String>, String> {
 /// sender's agent name, so every later state of the prompt names its recipient without
 /// reading the queue's binding. The generation is recorded only as a token marker
 /// ([`token_marker`]); a raw token never reaches a queue record or an output.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EnqueueStamps {
     /// The recipient agent's registered name, when the sender addressed one.
     pub recipient_agent: Option<String>,
@@ -2454,6 +2461,10 @@ pub struct EnqueueStamps {
     pub pacing_tier: Option<String>,
     /// Why a blocker is time-sensitive; written only beside a tier.
     pub pacing_reason: Option<String>,
+    /// When a tier0 digest became owed; written only beside status.
+    pub pacing_owed_since: Option<f64>,
+    /// Entries in a tier0 digest flush.
+    pub pacing_entry_count: Option<usize>,
 }
 
 /// Why `provenance` is not one a raw slash command may carry, if it isn't:
@@ -2799,11 +2810,17 @@ fn enqueue_internal(
             if let Some(tier) = stamps
                 .pacing_tier
                 .as_deref()
-                .filter(|tier| matches!(*tier, "update" | "blocker"))
+                .filter(|tier| matches!(*tier, "status" | "update" | "blocker"))
             {
                 item["pacing_tier"] = json!(tier);
                 if let Some(reason) = &stamps.pacing_reason {
                     item["pacing_reason"] = json!(reason);
+                }
+                if let Some(since) = stamps.pacing_owed_since {
+                    item["pacing_owed_since"] = json!(since);
+                }
+                if let Some(entries) = stamps.pacing_entry_count {
+                    item["pacing_entry_count"] = json!(entries);
                 }
             }
             if let Some(provenance) = &stamps.raw_slash {
@@ -2896,7 +2913,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     client: &A,
     target: &Target,
     root: &Path,
-    options: DrainOptions,
+    mut options: DrainOptions,
     runtime: &dyn AgentRuntime,
     allow_legacy_workspace_binding: bool,
     priority_only: Option<String>,
@@ -3138,6 +3155,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // in failed/ any more (#1434).
     let mut reclassified = Vec::new();
     if let Ok(info) = resolve_target(client, target) {
+        // Tier0's idle gate rests on the pane this drain resolved,
+        // not the watcher's earlier observation (#3131).
+        options.pacing_recipient_idle = matches!(info.status.as_str(), "idle" | "done");
         reclassified = reclassify_unproven_locked(client, &info, root, runtime);
         quarantined.retain(|id| !reclassified.contains(id));
         delivered.extend(reclassified.iter().cloned());
@@ -3179,7 +3199,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 .collect();
         let now = unix_seconds();
         let mut judged_owner = 0_u32;
-        pending_paths
+        let due_paths: Vec<PathBuf> = pending_paths
             .into_iter()
             .filter(|path| {
                 let Ok(doc) = load_message(path) else {
@@ -3196,7 +3216,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 }
                 due
             })
-            .collect()
+            .collect::<Vec<_>>();
+        pacing_order(due_paths, options.pacing_policy)
     };
     // Prompts a working-pane batch already typed as one combined prompt.
     let mut batched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -9383,6 +9404,7 @@ pub(crate) fn pacing_due(
         return true;
     }
     let tier = match document.get("pacing_tier").and_then(Value::as_str) {
+        Some("status") if options.pacing_policy.tier0 => agent_queue::pacing::Tier::Status,
         Some("blocker")
             if document
                 .get("pacing_reason")
@@ -9403,15 +9425,82 @@ pub(crate) fn pacing_due(
         .filter(|d| sender.is_some() && d.get("sender_agent").and_then(Value::as_str) == sender)
         .filter_map(|d| d.get("confirmed_at").and_then(Value::as_f64))
         .max_by(f64::total_cmp);
-    let due = tier.due(last, last_sender, now);
+    let since = document
+        .get("pacing_owed_since")
+        .and_then(Value::as_f64)
+        .or_else(|| document.get("queued_at").and_then(Value::as_f64))
+        .unwrap_or(now);
+    let gate = (tier == agent_queue::pacing::Tier::Status)
+        .then(|| {
+            options
+                .pacing_policy
+                .tier0_gate(options.pacing_recipient_idle, last, since, now)
+        })
+        .flatten();
+    // Deadlines order eligible work; they never waive spacing
+    // (owner 250-252), so an overdue backlog can't flood the pane.
+    // Tier0's cap waives only its quiet bound: the digest still
+    // waits out ordinary recipient spacing and the idle gate.
+    let due = if tier == agent_queue::pacing::Tier::Status {
+        gate.is_some()
+            && last.is_none_or(|at| now - at >= agent_queue::pacing::Tier::Update.spacing_seconds())
+    } else {
+        tier.due(last, last_sender, now)
+    };
     if let Some((directory, recipient)) = recording {
         crate::pacing::append_telemetry(
             directory,
-            &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
+            &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"gate":gate,"oldest_age_seconds":(tier == agent_queue::pacing::Tier::Status).then_some(now - since),"entry_count":document.get("pacing_entry_count"),"at":now}),
             now,
         );
     }
     due
+}
+
+/// Eligible work below absolute tier3 by deadline (#3131): owner
+/// and stranded recovery keep their places, then deadline, higher
+/// tier, and queue order. Aged tier0 or tier1 therefore beats a
+/// fresh blocker, and an outage backlog can't starve low tiers.
+pub(crate) fn pacing_order(
+    paths: Vec<PathBuf>,
+    policy: agent_queue::pacing::Policy,
+) -> Vec<PathBuf> {
+    let mut keyed: Vec<(usize, PathBuf)> = paths.into_iter().enumerate().collect();
+    let key = |path: &Path| {
+        let Ok(document) = load_message(path) else {
+            return (1, f64::INFINITY, 0u8);
+        };
+        let id = message_id_from_path(path).unwrap_or_default();
+        if pacing_owner(&id, &document) || document.contains_key("stranded_at") {
+            return (0, 0.0, 0);
+        }
+        let tier = match document.get("pacing_tier").and_then(Value::as_str) {
+            Some("status") if policy.tier0 => agent_queue::pacing::Tier::Status,
+            Some("blocker")
+                if document
+                    .get("pacing_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.trim().is_empty()) =>
+            {
+                agent_queue::pacing::Tier::Blocker
+            }
+            _ => agent_queue::pacing::Tier::Update,
+        };
+        let since = document
+            .get("pacing_owed_since")
+            .and_then(Value::as_f64)
+            .or_else(|| document.get("queued_at").and_then(Value::as_f64))
+            .unwrap_or(f64::INFINITY);
+        (1, policy.deadline(tier, since), u8::MAX - tier.rank())
+    };
+    keyed.sort_by(|(ai, a), (bi, b)| {
+        let (ka, kb) = (key(a), key(b));
+        ka.0.cmp(&kb.0)
+            .then(ka.1.total_cmp(&kb.1))
+            .then(ka.2.cmp(&kb.2))
+            .then(ai.cmp(bi))
+    });
+    keyed.into_iter().map(|(_, path)| path).collect()
 }
 
 /// The prompt the watcher's retry should spend itself on (#3131): the
@@ -9436,7 +9525,7 @@ pub(crate) fn pacing_retry_candidate(
     let Ok(paths) = pending_in_queue_order(&directories) else {
         return (None, held);
     };
-    for path in drain_order(paths) {
+    for path in pacing_order(drain_order(paths), options.pacing_policy) {
         let Ok(id) = message_id_from_path(&path) else {
             continue;
         };
@@ -10248,6 +10337,95 @@ exit 2
         .unwrap();
         assert_eq!(reminder["sender"], "human@host-a", "{reminder}");
         assert_eq!(reminder["spent"], 2, "{reminder}");
+    }
+
+    #[test]
+    fn deadlines_order_below_tier3_and_aged_work_beats_fresh_blockers() {
+        let directory = TestDirectory::new("pacing-order");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        for (id, document) in [
+            (
+                "status-1",
+                json!({"id":"status-1","text":"s","queued_at":now,"pacing_tier":"status","pacing_owed_since":now-1790.0}),
+            ),
+            (
+                "update-1",
+                json!({"id":"update-1","text":"u","queued_at":now-540.0}),
+            ),
+            (
+                "blocker-1",
+                json!({"id":"blocker-1","text":"b","queued_at":now,"pacing_tier":"blocker","pacing_reason":"red"}),
+            ),
+            (
+                "console-1",
+                json!({"id":"console-1","text":"[from human@host-a via agentctl]\nplease","queued_at":now}),
+            ),
+        ] {
+            fs::write(
+                directory.path().join(format!("inbox/{id}.json")),
+                document.to_string(),
+            )
+            .unwrap();
+        }
+        let paths: Vec<PathBuf> = ["blocker-1", "status-1", "console-1", "update-1"]
+            .iter()
+            .map(|id| directory.path().join(format!("inbox/{id}.json")))
+            .collect();
+        let ordered: Vec<String> = pacing_order(paths, agent_queue::pacing::Policy::default())
+            .iter()
+            .filter_map(|path| message_id_from_path(path).ok())
+            .collect();
+        assert_eq!(ordered, ["console-1", "status-1", "update-1", "blocker-1"]);
+    }
+
+    #[test]
+    fn overdue_work_still_waits_out_its_spacing() {
+        let directory = TestDirectory::new("pacing-flood");
+        prepare(directory.path()).unwrap();
+        let now = unix_seconds();
+        fs::write(
+            directory.path().join("processed/done.json"),
+            json!({"id":"done","text":"x","confirmed_at":now-5.0}).to_string(),
+        )
+        .unwrap();
+        for (id, document) in [
+            (
+                "update-1",
+                json!({"id":"update-1","text":"u","queued_at":now-7200.0,"delivery_attempts":0}),
+            ),
+            (
+                "blocker-1",
+                json!({"id":"blocker-1","text":"b","queued_at":now-7200.0,"delivery_attempts":0,"pacing_tier":"blocker","pacing_reason":"red"}),
+            ),
+            (
+                "status-1",
+                json!({"id":"status-1","text":"s","queued_at":now,"delivery_attempts":0,"pacing_tier":"status","pacing_owed_since":now-7200.0}),
+            ),
+        ] {
+            fs::write(
+                directory.path().join(format!("inbox/{id}.json")),
+                document.to_string(),
+            )
+            .unwrap();
+        }
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            DrainOptions {
+                pace_messages: true,
+                ..quick_2804()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(
+            result.delivered.is_empty(),
+            "overdue backlog flooded: {result:?}"
+        );
+        assert_eq!(result.pending.len(), 3);
     }
 
     #[test]

@@ -130,3 +130,73 @@ deliberately deferred, and no help text promises it:
   named to `watch --agent-watch-state-dir` too.
 - A version. The assembler assigns it from what's ahead of the stack,
   and the stack's non-pacing parents don't ride along.
+
+## Tier0 and deadlines (owner 239/242, 2026-12-17)
+
+Finished turns without `BLOCKED:` and threshold idle notices are
+tier0, in one coalesced digest per recipient; the kind table in
+`agent_watch/tier0.rs` decides every kind explicitly, and errors,
+blocked, approval, dead and idle escalations never sink. Tier0
+releases only to an idle or done recipient, one minute after its
+last inbound delivery, with a 30-minute starvation cap that waives
+the quiet bound at the next idle observation. Telemetry records
+whether `quiet` or `cap` fired, and the reader counts both.
+
+Calibration, aggregated without bodies: the digest ledger covers
+2.46 days and 259 deduplicated digests, 242 holding only child-done
+or idle notices and 184 holding one. Of 1884 coordinator inbound
+gaps, 42.3% reached 60 seconds and 9.2% reached 300, so one minute
+should usually fire when the recipient also goes idle, while five
+would mostly have become the cap.
+
+Tier3 stays absolute top. Below it, deadlines from queued or owed
+time (tier2 2 minutes, tier1 10, tier0 30) order eligible work, so
+aged work beats fresh blockers and an outage backlog can't starve
+low tiers forever. The registry `pacing` object in `settings.json`
+carries the switch and the bounds. A pass revalidates each queued
+tier0 copy after observations and before draining, withdrawing it
+under the queue lock when a subject was dispatched, changed verdict,
+stopped or was replaced; the drain proves the recipient idle again
+before typing. Notices say `[agentctl daemon]`, while historical
+parsers keep accepting the old prefix. The daemon quotes an agent's
+own verdict line, which is where "(DONE: draft left untouched.)"
+came from: `verdict_line` takes it from vt-page's last reply.
+
+The cap is a digest flush, never a per-message timeout (owner
+246/247). When the oldest still-valid entry reaches 30 minutes and
+the recipient next goes idle or done, one digest carries every valid
+entry then pending, young ones included, after revalidation under
+the queue lock; a quiet-triggered flush does the same, and either
+clearing removes the entries and their timers together. Telemetry
+logs the trigger, oldest age and entry count, deadline ordering
+uses the digest's oldest entry, and there is no virtual-runtime
+accounting behind it.
+
+Deadlines order eligible work and never waive spacing (owner
+250-252): an overdue backlog still interrupts at pacing's rate, and
+tier0's cap waives only its quiet bound while its digest waits out
+ordinary recipient spacing and idleness. The verdict convention stays undesigned here (owner254): no live envelope prose changes until the owner accepts the lifecycle design.
+
+### Verification for lifecycle and ownership state (owner 262)
+
+Tier0 ownership isn't proved by examples alone. Before this state
+machine is trusted, a reference model tracks pending entries, the
+live queued digest, inflight and typed copies, and recipient
+idleness, then a deterministic seeded fuzz drives the same event
+stream through the model and the real Rust watcher and queue:
+observe, dispatch, verdict, stop, replace, flush, withdraw, drain,
+crash and restart at every persistence boundary. Python's library
+judgement takes the same generated pacing cases, so the editions
+can't drift on gates or spacing.
+
+The invariants are explicit. Tier3 always precedes lower work;
+spacing holds below it however overdue the backlog is; at most one
+pending tier0 digest exists per recipient; a typed copy is never
+edited; every valid entry eventually flushes at an idle observation
+past the cap; and no entry survives its subject working, stopping
+or changing generation. Crash injection kills the watcher between
+state save, queue enqueue, withdrawal and drain claim, then checks
+that restart neither loses a valid entry nor types a stale one
+twice. Failure modes include an unlistable queue, corrupt state, a
+reused message id, clock movement in both directions, and two
+watchers draining one queue.

@@ -113,6 +113,7 @@ struct Message {
     first_held: Option<f64>,
     outcome: Option<&'static str>,
     confirmed_at: Option<f64>,
+    gate: Option<String>,
 }
 
 /// What the reader couldn't use, counted rather than dropped.
@@ -212,7 +213,7 @@ fn fold(
         let delayed = row.get("delayed").and_then(Value::as_bool);
         let (Some(at), Some(tier), Some(sender), Some(queued_at), Some(due), Some(delayed)) = (
             finite(row.get("at")),
-            tier.filter(|t| ["update", "blocker", "owner"].contains(t)),
+            tier.filter(|t| ["status", "update", "blocker", "owner"].contains(t)),
             sender,
             queued_at,
             due,
@@ -259,6 +260,11 @@ fn fold(
                         first_held: delayed.then_some(at),
                         outcome: None,
                         confirmed_at: None,
+                        gate: row
+                            .get("gate")
+                            .and_then(Value::as_str)
+                            .filter(|g| ["quiet", "cap"].contains(g))
+                            .map(str::to_owned),
                     },
                 );
             }
@@ -270,6 +276,13 @@ fn fold(
                     conflicting.insert(key);
                 }
                 message.queued_at = message.queued_at.or(queued_at);
+                if let Some(gate) = row
+                    .get("gate")
+                    .and_then(Value::as_str)
+                    .filter(|g| ["quiet", "cap"].contains(g))
+                {
+                    message.gate = Some(gate.to_owned());
+                }
                 message.judgements += 1;
                 message.delayed_judgements += u64::from(delayed);
                 if delayed {
@@ -698,6 +711,8 @@ pub fn report(registry: &Path, state_dir: &Path, days: u64, now: f64) -> Result<
             "skipped_files": coverage.skipped_files,
             "day_files_outside_window": coverage.day_files_outside_window,
             "archive_problems": archive_problems,
+            "tier0_gates": {"quiet": all.iter().filter(|m| m.gate.as_deref() == Some("quiet")).count(),
+                            "cap": all.iter().filter(|m| m.gate.as_deref() == Some("cap")).count()},
             "queue_problems": coverage.queue_problems,
             "delivered_held_without_queued_time": all.iter().filter(|m| m.confirmed_at.is_some() && m.queued_at.is_none()).count(),
             "unreadable_recipient_queues": coverage.unreadable_recipient_queues,
