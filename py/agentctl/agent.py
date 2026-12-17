@@ -4192,6 +4192,7 @@ def drain(
     deadline: float | None = None,
     pending_expiry: float | None = None, pace_messages: bool = False,
     pacing_budget: int = 12, pacing_state_dir: str | None = None,
+    pacing_recipient: str | None = None,
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
@@ -4214,7 +4215,8 @@ def drain(
                       allow_legacy_workspace_binding=allow_legacy_workspace_binding,
                       deliver_while_working=deliver_while_working,
                       deadline=deadline, pending_expiry=pending_expiry, pace_messages=pace_messages,
-                      pacing_budget=pacing_budget, pacing_state_dir=pacing_state_dir)
+                      pacing_budget=pacing_budget, pacing_state_dir=pacing_state_dir,
+                      pacing_recipient=pacing_recipient)
 
 
 def _drain(
@@ -4224,7 +4226,7 @@ def _drain(
     allow_legacy_workspace_binding: bool, deliver_while_working: bool = False,
     deadline: float | None = None, pending_expiry: float | None = None,
     pace_messages: bool = False, pacing_budget: int = 12,
-    pacing_state_dir: str | None = None,
+    pacing_state_dir: str | None = None, pacing_recipient: str | None = None,
 ) -> QueueResult:
     """Serialize and drain a FIFO; poison prompts are retained in ``failed``.
 
@@ -4378,7 +4380,7 @@ def _drain(
                         continue
                 if not _pacing_due(identifier, document, done_documents, time.time(),
                                    budget=pacing_budget, state_dir=pacing_state_dir,
-                                   recipient=target.session_agent):
+                                   recipient=pacing_recipient):
                     continue
             if attempts >= max_attempts:
                 blocked = _bounded_error(
@@ -5281,8 +5283,14 @@ def _pacing_due(identifier: str, document: dict[str, object],
     Owner provenance and stranded recovery always pass. The budget
     counts owner deliveries alone, and reminders and telemetry go
     under the watcher state directory the digest reads, never a
-    queue root; with no such directory nothing is written.
+    queue root; with no such directory, or no registered recipient
+    that ``is_agent_name`` accepts, spacing still applies and nothing
+    is written. A pane target's ``session_agent`` is the harness
+    kind, never the lane.
     """
+    from agentctl import registry_layout  # that module imports this one
+    if recipient is None or not registry_layout.is_agent_name(recipient):
+        state_dir = None
     if "stranded_at" in document:
         return True
     if _is_owner_prompt(identifier, document):

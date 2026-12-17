@@ -1013,6 +1013,12 @@ pub struct DrainOptions {
     /// so a manual drain cannot strand reminders in a queue root that
     /// the digest never reads (#3131 message-pacing).
     pub pacing_state_dir: Option<Arc<Path>>,
+    /// The registered agent whose queue this drain types (#3131).
+    /// Only the managed layer knows it: a pane target's
+    /// `session_agent` is the harness kind, so pacing records
+    /// nothing when this is absent or isn't a valid agent name,
+    /// rather than writing a harness, a null, or a path.
+    pub pacing_recipient: Option<String>,
 }
 
 /// Bounded backoff between composer-unreadable re-probes within one drain.
@@ -1047,6 +1053,7 @@ impl Default for DrainOptions {
             pace_messages: false,
             pacing_budget: 12,
             pacing_state_dir: None,
+            pacing_recipient: None,
         }
     }
 }
@@ -3180,16 +3187,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 };
                 let id = message_id_from_path(path).unwrap_or_default();
                 let owner = pacing_owner(&id, &doc);
-                let due = pacing_due(
-                    &id,
-                    &doc,
-                    &processed,
-                    now,
-                    &options,
-                    target.session_agent.as_deref(),
-                    true,
-                    judged_owner,
-                );
+                let due = pacing_due(&id, &doc, &processed, now, &options, true, judged_owner);
                 if owner && due {
                     judged_owner += 1;
                 }
@@ -9281,7 +9279,7 @@ pub(crate) fn pacing_sender(document: &Map<String, Value>) -> String {
 pub(crate) fn record_pacing_budget(
     directory: &Path,
     sender: &str,
-    recipient: Option<&str>,
+    recipient: &str,
     spent: u32,
     budget: u32,
     now: f64,
@@ -9313,10 +9311,19 @@ pub(crate) fn pacing_due(
     processed: &[Map<String, Value>],
     now: f64,
     options: &DrainOptions,
-    recipient: Option<&str>,
     record: bool,
     judged_owner: u32,
 ) -> bool {
+    // Recording needs a registered recipient as well as a state
+    // directory. Spacing still applies without one, because
+    // bookkeeping must never hold a prompt, but no row is written.
+    let recording = record
+        .then(|| {
+            let recipient = options.pacing_recipient.as_deref()?;
+            agent_queue::registry::is_agent_name(recipient)
+                .then_some((options.pacing_state_dir.as_deref()?, recipient))
+        })
+        .flatten();
     if document.contains_key("stranded_at") {
         // Delivery recovery, not a new interruption: it passes and
         // spends no budget.
@@ -9339,40 +9346,38 @@ pub(crate) fn pacing_due(
         // Owner provenance never waits, a valid owner-console slash
         // command included. The budget counts owner deliveries in
         // the last hour alone, and exhaustion only reminds.
-        if record {
-            if let Some(directory) = options.pacing_state_dir.as_deref() {
-                let sender = owner_slash
-                    .as_ref()
-                    .map(|provenance| provenance.sender.clone())
-                    .unwrap_or_else(|| pacing_sender(document));
-                append_pacing_row(
+        if let Some((directory, recipient)) = recording {
+            let sender = owner_slash
+                .as_ref()
+                .map(|provenance| provenance.sender.clone())
+                .unwrap_or_else(|| pacing_sender(document));
+            append_pacing_row(
+                directory,
+                "pacing-telemetry.jsonl",
+                &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
+            );
+            let spent = processed
+                .iter()
+                .filter(|done| {
+                    done.get("confirmed_at")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|t| (0.0..3600.0).contains(&(now - t)))
+                        && pacing_owner(
+                            done.get("id").and_then(Value::as_str).unwrap_or_default(),
+                            done,
+                        )
+                })
+                .count() as u32
+                + judged_owner;
+            if spent + 1 > options.pacing_budget {
+                record_pacing_budget(
                     directory,
-                    "pacing-telemetry.jsonl",
-                    &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":"owner","due":true,"delayed":false,"at":now}),
+                    &sender,
+                    recipient,
+                    spent + 1,
+                    options.pacing_budget,
+                    now,
                 );
-                let spent = processed
-                    .iter()
-                    .filter(|done| {
-                        done.get("confirmed_at")
-                            .and_then(Value::as_f64)
-                            .is_some_and(|t| (0.0..3600.0).contains(&(now - t)))
-                            && pacing_owner(
-                                done.get("id").and_then(Value::as_str).unwrap_or_default(),
-                                done,
-                            )
-                    })
-                    .count() as u32
-                    + judged_owner;
-                if spent + 1 > options.pacing_budget {
-                    record_pacing_budget(
-                        directory,
-                        &sender,
-                        recipient,
-                        spent + 1,
-                        options.pacing_budget,
-                        now,
-                    );
-                }
             }
         }
         return true;
@@ -9399,14 +9404,12 @@ pub(crate) fn pacing_due(
         .filter_map(|d| d.get("confirmed_at").and_then(Value::as_f64))
         .max_by(f64::total_cmp);
     let due = tier.due(last, last_sender, now);
-    if record {
-        if let Some(directory) = options.pacing_state_dir.as_deref() {
-            append_pacing_row(
-                directory,
-                "pacing-telemetry.jsonl",
-                &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
-            );
-        }
+    if let Some((directory, recipient)) = recording {
+        append_pacing_row(
+            directory,
+            "pacing-telemetry.jsonl",
+            &json!({"message_id":identifier,"queued_at":document.get("queued_at"),"sender":sender,"recipient":recipient,"tier":format!("{tier:?}").to_lowercase(),"due":due,"delayed":!due,"at":now}),
+        );
     }
     due
 }
@@ -9419,7 +9422,6 @@ pub(crate) fn pacing_retry_candidate(
     root: &Path,
     exclude: Option<&str>,
     options: &DrainOptions,
-    recipient: Option<&str>,
 ) -> (Option<String>, Vec<String>) {
     let directories = QueueDirectories::new(root);
     let processed: Vec<Map<String, Value>> = std::fs::read_dir(&directories.processed)
@@ -9444,9 +9446,7 @@ pub(crate) fn pacing_retry_candidate(
         let Ok(document) = load_message(&path) else {
             continue;
         };
-        if pacing_due(
-            &id, &document, &processed, now, options, recipient, false, 0,
-        ) {
+        if pacing_due(&id, &document, &processed, now, options, false, 0) {
             candidate.get_or_insert(id);
         } else {
             held.push(id);
@@ -10018,12 +10018,15 @@ exit 2
             pace_messages: true,
             pacing_budget: 1,
             pacing_state_dir: Some(Arc::from(state.path())),
+            // The fake target's session_agent is codex, the harness.
+            // Telemetry and reminders must name this lane instead.
+            pacing_recipient: Some("wide-lane".to_owned()),
             ..quick_2804()
         };
         // The retry choice shares the judgment: the owner's prompt,
         // never the held update queued ahead of it.
         assert_eq!(
-            pacing_retry_candidate(directory.path(), None, &options, Some("codex"))
+            pacing_retry_candidate(directory.path(), None, &options)
                 .0
                 .as_deref(),
             Some("console-1")
@@ -10063,7 +10066,7 @@ exit 2
         )
         .unwrap();
         assert_eq!(reminder["sender"], "human@host-a", "{reminder}");
-        assert_eq!(reminder["recipient"], "codex", "{reminder}");
+        assert_eq!(reminder["recipient"], "wide-lane", "{reminder}");
         assert_eq!(reminder["spent"], 2, "{reminder}");
         assert!(!directory.path().join("pacing-reminders.jsonl").exists());
         // Additive telemetry identity lets a reader join a held
@@ -10078,6 +10081,7 @@ exit 2
             .find(|row| row["message_id"] == "update-1")
             .expect("held judgment");
         assert_eq!(held["delayed"], true, "{held}");
+        assert_eq!(held["recipient"], "wide-lane", "{held}");
         assert!(held["queued_at"].as_f64().is_some(), "{held}");
     }
 
@@ -10126,8 +10130,7 @@ exit 2
         )
         .unwrap();
         assert!(merged.delivered.is_empty(), "{merged:?}");
-        let (candidate, held) =
-            pacing_retry_candidate(directory.path(), None, &options, Some("codex"));
+        let (candidate, held) = pacing_retry_candidate(directory.path(), None, &options);
         assert_eq!(candidate.as_deref(), Some("console-1"));
         assert_eq!(held, ["update-1"]);
         let idle = FakeAgent::new(&["idle"]);
@@ -10188,8 +10191,7 @@ exit 2
             pace_messages: true,
             ..quick_2804()
         };
-        let (candidate, _) =
-            pacing_retry_candidate(directory.path(), None, &options, Some("codex"));
+        let (candidate, _) = pacing_retry_candidate(directory.path(), None, &options);
         assert_eq!(candidate.as_deref(), Some("stalled-1"));
     }
 
@@ -10226,6 +10228,7 @@ exit 2
             pace_messages: true,
             pacing_budget: 1,
             pacing_state_dir: Some(Arc::from(state.path())),
+            pacing_recipient: Some("wide-lane".to_owned()),
             ..quick_2804()
         };
         assert!(pacing_owner(
@@ -10249,6 +10252,62 @@ exit 2
         .unwrap();
         assert_eq!(reminder["sender"], "human@host-a", "{reminder}");
         assert_eq!(reminder["spent"], 2, "{reminder}");
+    }
+
+    #[test]
+    fn pacing_without_a_registered_recipient_spaces_but_writes_no_rows() {
+        // #3131: a library drain that can't name the registered
+        // recipient still spaces the update, and a path-shaped name
+        // gets the same treatment. Neither may leave telemetry or a
+        // reminder a reader would have to guess at.
+        for recipient in [None, Some("../worker".to_owned())] {
+            let directory = TestDirectory::new("pacing-no-recipient");
+            let state = TestDirectory::new("pacing-no-recipient-state");
+            prepare(directory.path()).unwrap();
+            let now = unix_seconds();
+            for (lane, id, document) in [
+                (
+                    "processed",
+                    "chat-done",
+                    json!({"id": format!("chat-{}", "a".repeat(64)), "text": "owner", "confirmed_at": now - 5.0}),
+                ),
+                (
+                    "inbox",
+                    "update-1",
+                    json!({"id": "update-1", "text": "held", "queued_at": now, "delivery_attempts": 0}),
+                ),
+                (
+                    "inbox",
+                    "console-1",
+                    json!({"id": "console-1", "text": "[from human@host-a via agentctl]\nplease", "queued_at": now, "delivery_attempts": 0}),
+                ),
+            ] {
+                fs::write(
+                    directory.path().join(format!("{lane}/{id}.json")),
+                    document.to_string(),
+                )
+                .unwrap();
+            }
+            let options = DrainOptions {
+                pace_messages: true,
+                pacing_budget: 0,
+                pacing_state_dir: Some(Arc::from(state.path())),
+                pacing_recipient: recipient,
+                ..quick_2804()
+            };
+            let fake = FakeAgent::new(&["idle"]);
+            let result = drain_with_runtime(
+                &fake,
+                &target(),
+                directory.path(),
+                options,
+                &FakeRuntime::default(),
+            )
+            .unwrap();
+            assert_eq!(result.pending, ["update-1"], "{result:?}");
+            assert!(!state.path().join("pacing-telemetry.jsonl").exists());
+            assert!(!state.path().join("pacing-reminders.jsonl").exists());
+        }
     }
 
     /// Whether `text` holds a control character other than a line feed or tab.
