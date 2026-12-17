@@ -1134,6 +1134,7 @@ pub fn append(registry_root: &Path, name: &str, mut entry: Map<String, Value>) -
 struct Archived {
     name: String,
     generation: Generation,
+    queue: PathBuf,
 }
 
 struct ArchiveScan {
@@ -1192,11 +1193,35 @@ fn archive_scan(registry_root: &Path, wanted: Option<&[String]>) -> ArchiveScan 
             continue;
         }
         match record_generation(&record, &record_path, None) {
-            Ok((name, generation)) => scan.records.push(Archived { name, generation }),
+            Ok((name, generation)) => scan.records.push(Archived {
+                name,
+                generation,
+                queue: path.join("queue"),
+            }),
             Err(problem) => scan.problems.push(problem),
         }
     }
     scan
+}
+
+/// Every archived generation's queue by name, with the scan's
+/// problems beside them: the one definition of what an archive is,
+/// shared with readers outside lineage (#3131 pacing). A recordless
+/// directory and a failed adoption diagnostic contribute neither a
+/// queue nor a problem, and a problem means the census is partial,
+/// which a caller must not read as a shorter complete one.
+pub(crate) fn archived_queues(
+    registry_root: &Path,
+) -> (BTreeMap<String, Vec<PathBuf>>, Vec<String>) {
+    let scan = archive_scan(registry_root, None);
+    let mut queues: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for archived in scan.records {
+        queues
+            .entry(archived.name)
+            .or_default()
+            .push(archived.queue);
+    }
+    (queues, scan.problems)
 }
 
 fn transcript(generation_entry: &Value) -> Option<String> {

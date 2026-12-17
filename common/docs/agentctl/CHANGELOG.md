@@ -7,6 +7,19 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-16
+
+### Fixed
+
+- Incomplete pacing evidence reads as uncertain (#3131
+  message-pacing). Only absence reads as empty: an unlistable
+  telemetry directory fails the report by name, and a held outcome
+  is uncertain when the archive census or a queue search couldn't
+  see everything, unless two copies already prove ambiguity. Joins
+  cover the six item lanes and failed archives in live and archived
+  queues under the same identity bar, and coverage reconciles
+  conflicting rows, skipped files, and day files outside the window.
+
 ## [0.35.0] - 2026-12-16
 
 ### Added

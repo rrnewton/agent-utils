@@ -5275,7 +5275,7 @@ def _append_pacing_telemetry(directory: str, row: dict[str, object], now: float)
         day = int(now // 86_400)
         date = datetime.date(1970, 1, 1) + datetime.timedelta(days=day)
         path = os.path.join(root, f"{date.isoformat()}.jsonl")
-        descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+        descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             prefix = ""
             if os.fstat(descriptor).st_size:
