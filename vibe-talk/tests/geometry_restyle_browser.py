@@ -84,7 +84,7 @@ def census() -> dict[str, list[str]]:
         for part in re.findall(r"(?:live|held):\s*(CHIPS_FOOT_CONSUMERS|\[[^\]]*\])", body):
             ids += chips_ids if part == "CHIPS_FOOT_CONSUMERS" else re.findall(r'"([\w-]+)"', part)
         found[name] = ids
-    assert len(found) == 7, f"the census read {sorted(found)}"
+    assert len(found) == 8, f"the census read {sorted(found)}"
     return found
 
 

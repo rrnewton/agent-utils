@@ -631,6 +631,16 @@
     display: none;
   }
 
+  /* `#3302`: the status pill and autoplay banner stand at the layout foot, so they cover Send
+     while the keyboard is up; they stand down as the chips do. */
+  :root[data-keyboard="open"][data-pane="discord"] :is(#status-line, #autoplay-turn) {
+    display: none;
+  }
+
+  :root[data-keyboard="open"][data-pane="voice"] :is(#status-line, #autoplay-turn) {
+    display: none;
+  }
+
   /* `#2920`: the thread mark stands down with them, so the lane the list keeps for it at its foot, and the extra
      room above the channel's box, stand down too (20-desktop-regime.css): the box keeps the chips' room alone. */
   :root[data-keyboard="open"][data-pane="discord"] #screen-main[data-thread-mark] > #scroll-area {
@@ -856,4 +866,8 @@
   :is(textarea, select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="hidden"])) {
     font-size: max(1rem, 16px);
   }
+
+  /* The first-share sentence still fits one phone row at that size. */
+  .first-share-line { flex-wrap: nowrap; gap: 0.15rem; font-size: 0.78rem; }
+  .first-share-field input { padding-inline: 0; }
 }

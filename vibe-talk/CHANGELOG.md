@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.8 — 2026-12-17
+
+The iPhone keyboard fix's async gate found four misses, now fixed at source: the new viewport suite is owned, the geometry census carries the visible height, the first-share sentence keeps one phone row at 16px, and the status pill stands down while the keyboard is up (#3302).
+
 ## 0.11.7 — 2026-12-17
 
 The iPhone keyboard no longer covers Send by the width of Safari's pan. WebKit measures rects against the visible viewport while Chrome doesn't, and the page now calibrates one visible band for the composer fit, popups, and panels instead of counting the pan twice; the call box and thread title get fits, keeper corrections wait out a fling, and phone fields keep a 16px floor (#3302).
