@@ -308,7 +308,7 @@ const BROWSER_MESSAGES: &[(&str, &str)] = &[
     // title, and a timed heading the browser check gives a long slug.
     (
         "build-bot",
-        "[devbig449 agent-utils lead] That's the gap, honestly: neither place teaches it \
+        "[buildhost449 tooling lead] That's the gap, honestly: neither place teaches it \
          reliably.",
     ),
     (

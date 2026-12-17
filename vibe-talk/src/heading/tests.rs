@@ -614,14 +614,14 @@ fn a_colon_clause_is_not_a_title_but_a_label_is() {
     // saved no line, because the whole sentence fitted one.
     assert_eq!(
         read(
-            "[devbig449 agent-utils lead] That's the gap, honestly: \
+            "[buildhost449 tooling lead] That's the gap, honestly: \
              neither place teaches it reliably."
         ),
         heading(
-            "devbig449 agent-utils lead",
+            "buildhost449 tooling lead",
             None,
             None,
-            "[devbig449 agent-utils lead] "
+            "[buildhost449 tooling lead] "
         )
     );
     for content in [
