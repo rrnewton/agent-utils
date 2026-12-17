@@ -1,0 +1,190 @@
+---
+title: 'agentctl-transfer-registration: move a live owned agent between registries without changing who it is'
+status: open
+priority: 1
+issue_type: feature
+labels:
+- agentctl
+created_at: 2026-12-17T01:05:00Z
+updated_at: 2026-12-17T01:05:00Z
+---
+
+# Description
+
+Promoting a live lane into another registry — as that registry's
+coordinator, or under a sub-coordinator there — isn't possible today
+without ending the runtime or inventing a new identity for it.
+Nothing moves a live record between registries, and nothing retires
+a valid one while its harness keeps running.
+
+The nearby commands each stop short, and the audit behind this issue
+checked them in code rather than in their guides:
+
+- `adopt` registers the pane as foreign under a freshly minted
+  token. It drops the slot, queue, purpose, `created_by`,
+  environment names, launch history, and former tokens, because it
+  only knows what the live pane reports.
+- `retire-stale-registration` archives metadata without touching a
+  runtime, but its proof only accepts a missing pane or a replaced
+  presentation. A registration that still matches its live pane
+  refuses by design.
+- `stop` archives the complete record and queue by closing the
+  owned tab. That's an ending, not a move.
+- Restore's `also_registered` points another registry's coordinator
+  record at the coordinator's live pane, by anchoring or re-adopting
+  it. It's coordinator-only duplication: the source stays owned, the
+  other side gets an adopted record, and two registries then drive
+  one pane.
+- `manage` and `delegate` move manager edges inside one registry,
+  `move` changes a Herdr workspace, and `promote` only marks a live
+  `launch_failed` record running. None of them crosses a registry.
+
+So the operator's choices are all bad in a different way: lose the
+conversation, lose the identity that bindings and edges resolve by,
+or leave two records driving one pane.
+
+```sh
+agentctl --registry SOURCE transfer-registration NAME \
+  --to-registry DIR (--managed-by MANAGER | --clear-manager) \
+  [--as-coordinator] [--expected-token TOKEN] [--dry-run]
+```
+
+# Design
+
+The first slice covers one live owned interactive Herdr agent, with
+`--dry-run` in it from the start. Foreign, relay, tmux, headless,
+and cloud records refuse by name until their own slices prove them;
+a record this command can't carry whole doesn't move in part.
+
+**Identity doesn't change.** The destination record keeps the same
+token and former-token proof (`former_tokens`, name history, former
+names), adapter, pane, tab, terminal, harness pin, native session,
+slot and slot project, profile, launch spec, environment names,
+purpose, pinned and standing flags, `created_by`, goal, paused
+state, and record schema with its unknown keys. Only `managed_by`
+changes, plus the transfer entry the journal and lineage record.
+Same-token bindings therefore keep resolving to the same generation
+when a bridge reads the destination registry, and the command
+doesn't rewrite binding rows to get there.
+
+The queue moves whole: both inboxes, inflight, processed, failed,
+and the cancellation lanes. Processed history isn't bookkeeping —
+it's what recognises a retried message id instead of typing it
+again — so leaving it behind would break duplicate suppression.
+Per-agent artifacts and lineage travel by manifest, and an unknown
+artifact refuses by name rather than dropping quietly. The progress
+declaration moves too. Landing holds don't: they're name-keyed
+registry state about a chain of agents, not token proof, so an
+active hold naming this agent on either side refuses until the
+operator settles it. Live rename aliases carry when the destination
+names are free and refuse when they aren't.
+
+**Placement is explicit.** `--managed-by NAME` or `--clear-manager`
+is required, with no guessing default, because a source edge can't
+name a destination manager. `--as-coordinator` is its own flag and
+requires `--clear-manager`; designation goes through the existing
+designation seam under its locks, and the report names any reports
+that seam rewires. A source designation still naming this agent
+refuses, since the operator has to designate a successor there
+first. Children left behind stay where they are and get named in the
+report — their edges name the source registry and this token, so
+control decisions skip them rather than inventing a parent. The
+direct-report cap warns instead of refusing, as adoption does,
+because this is recovery-shaped placement of a lane that already
+exists.
+
+**The destination refuses what adoption refuses.** A duplicate pane,
+terminal, or native session, an existing name, a live alias
+collision, pending rename, revive, move, or transfer journals on
+either side, unreadable neighbors, and a workspace policy that
+doesn't match the pane's live label all refuse before any write, with
+the conflicting key named. The profile the record names has to
+resolve in the destination to the definition a later restart would
+apply; a missing or different profile refuses by name instead of
+surprising the first revive. No tab movement is promised: the pane
+stays in its workspace, and a policy mismatch is the operator's cue
+to move it first or fix the policy.
+
+**One journal covers both registries.** The immutable plan carries
+one transfer id, both registry identities, the exact record digest,
+the artifact and queue manifest, the placement, and the binding
+scope it checked, and it's published in both registries so either
+side can see the transfer standing. A pending transfer journal
+quiesces the named agent everywhere it matters — drains, sends, and
+lifecycle verbs refuse it by name — which is what makes the
+in-between states safe rather than merely brief.
+
+Locking follows the global order the tree commands settled, taken
+for both registries in canonical registry order so opposite
+transfers queue instead of deadlocking. The source stays quiesced
+under its lifecycle and queue locks, and the pane lock is held
+across the flip, so no drain types while ownership changes. The
+destination directory is staged outside the active namespace first,
+then proved there: the destination loaders read the record and
+queue, the live pane, terminal, harness pin, and session still
+match, and the manifest hashes check out. Only after that proof does
+the staged directory become the active record, get read back in
+place, and only then does the source archive. A crash anywhere
+leaves the journal standing and the agent drainable nowhere, never
+in two places; rerunning the same command derives the phase from
+the journal and the hashed state it finds, refuses state it didn't
+create, and finishes to one end state.
+
+The source archive is proof, not a second copy of the work: it names
+the destination registry, transfer id, token marker, placement, and
+queue manifest, and it holds no queue items a later revive could
+carry back. Commands that were waiting on the source name find that
+proof and refuse naming the destination, instead of recreating a
+record.
+
+**Rollback is a reverse transfer, not time travel.** Naming the
+transfer id moves the same token back under the same journal
+discipline, carrying the queue and history as they stand then, with
+an explicit manager choice again and proof archived on the side the
+agent leaves. A reused name, a different token, or a destination
+that no longer passes the checks refuses by name. Prompts typed in
+between stay typed, and the report says so plainly.
+
+**Services stay out of the command, and the report names them.**
+Watchers, restore desired sets (pinned lists, exclusions, the
+coordinator, and `also_registered`), bridge discovery entries and
+units, inbox and tab-hygiene state, settings, and profiles are
+registry-level state that doesn't move; the report lists every one
+still referencing the agent, and anything it couldn't check is
+named unchecked rather than empty. This matters most for restore: a
+paused record still has a running lifecycle, so a registry-derived
+desired set would revive it at boot on whichever side still lists
+it. The dry run prints the same report the real run would, while
+taking no locks and writing nothing.
+
+# Acceptance Criteria
+
+- [ ] A live Muse lane and a live Claude lane each transfer with
+  token, former proof, slot, queue, profile, and launch spec
+  unchanged, and no pane close, signal, or typing happens on the
+  way. A bound bridge thread still routes to the same generation
+  afterward.
+- [ ] A crash at each journal step, rerun, reaches one end state:
+  never two drainable records, never registered nowhere once the
+  journal stands, and no prompt typed twice, inflight items with a
+  dead claimant included.
+- [ ] The refusals above each name their key and change nothing, and
+  the cap warns without refusing. Children left behind, registry
+  state that didn't move, and services still referencing the agent
+  appear in the report, dry run included.
+- [ ] Coordinator and sub-coordinator placement both work, restart
+  and revive run in the destination from the carried profile and
+  slot, and rollback returns the same token with proof on both
+  sides.
+- [ ] Python behavior is stated in the harness support matrix in the
+  same commit as the verb, with the guides and changelog matching
+  the code.
+
+# Notes
+
+One smaller trap belongs in the same audit trail: a stopped headless
+agent reports `agent_status` stopped with no probe error, because
+the status path doesn't probe a record that isn't running. That
+reads as a clean probe to anything checking only the error field,
+so transfer must judge liveness from the record and the live pane
+proof itself, never from an absent probe error.
