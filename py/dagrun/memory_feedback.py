@@ -578,8 +578,11 @@ def apply_memory_admissions(
 def raised_learned_baseline(current: int | None, killed_cap: int, ceiling: int, factor: float) -> int:
     """Baseline whose cap is 1.5x a zero-test kill, bounded by the run ceiling."""
     target = min(ceiling, killed_cap * 3 // 2)
-    needed = int(target / factor) + 1 if factor > 0 else target
-    return max(current or 0, needed) if target > killed_cap else (current or needed)
+    if target <= killed_cap:
+        return current or 0
+    # Floor, never +1: the derived cap must stay inside the ceiling.
+    needed = int(target / factor) if factor > 0 else target
+    return needed if (current or 0) * factor <= ceiling else needed
 
 def apply_zero_test_raises(cfg, admissions, ceiling):
     """Raise only learned caps killed before one test; hard caps never move."""

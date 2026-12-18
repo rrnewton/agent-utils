@@ -605,14 +605,14 @@ pub fn raised_learned_baseline(
 ) -> i64 {
     let target = ceiling.min(killed.saturating_mul(3) / 2);
     let needed = if factor > 0.0 {
-        (target as f64 / factor) as i64 + 1
+        (target as f64 / factor) as i64
     } else {
         target
     };
     if target > killed {
-        current.unwrap_or(0).max(needed)
+        needed
     } else {
-        current.unwrap_or(needed)
+        current.unwrap_or(0)
     }
 }
 /// Raise only learned caps killed before one test; hard caps never move.
