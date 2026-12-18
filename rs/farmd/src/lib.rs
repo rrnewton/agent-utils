@@ -422,7 +422,7 @@ pub struct ValidateRequest {
     /// Selection, gates only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
-    /// All four enumerated options for gates, including false ones.
+    /// All four gate options; the empty map is the canonical rerun form.
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, bool>,
     /// Preflight failures.
@@ -454,7 +454,7 @@ pub struct ValidateRequest {
     pub stop_after_preflight: Option<bool>,
 }
 
-/// Serde would otherwise treat a missing Option as None.
+/// A present key must carry its inner type; default handles absence.
 fn present_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2583,7 +2583,17 @@ mod tests {
             &gate.replace("\"kind\":", "\"keep_going\": null, \"kind\":")
         )
         .is_err());
-        // options: the empty map is the canonical stored form on reruns.
+        for key in ["stop_after_preflight", "preflight_failed_steps"] {
+            assert!(serde_json::from_str::<ValidateRequest>(
+                &generated.replace("\"kind\":", &format!("\"{key}\": null, \"kind\":"))
+            )
+            .is_err());
+        }
+        let mut false_rerun = clean.clone();
+        false_rerun.validate.as_mut().unwrap().keep_going = Some(false);
+        assert!(validate_spec(&false_rerun, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(!validate_spec(&spec, false)
             .unwrap_err()
