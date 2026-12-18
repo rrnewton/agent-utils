@@ -696,6 +696,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="OPT-IN: additionally derive rss_baseline_bytes from the profile store's UNCENSORED peaks only. A peak that reached its applied memory.max proves the step used all it was allowed, not what it wanted, so such samples raise the estimate as a floor and never lower it; a step without enough uncensored evidence keeps its authored hint and the reason is printed",
     )
     run_p.add_argument(
+        "--zero-test-memory-raises",
+        action="store_true",
+        help="OPT-IN, raise-only: a step the profile store proves was OOM-killed at its own baseline-derived cap before completing one test gets an installed-cap floor of 1.5x that cap, bounded by learned_mem_cap_ceiling_bytes. Unlike --profile-memory-feedback this never lowers a baseline and never estimates one",
+    )
+    run_p.add_argument(
         "--profile-sync",
         metavar="BACKEND",
         default=None,
@@ -1378,7 +1383,12 @@ def _resolve_feedback_dir(perf_dir_arg: str | None, no_feedback: bool) -> str | 
 
 
 def _apply_memory_feedback(
-    cfg: DagConfig, authored: DagConfig, feedback_dir: str | None, enabled: bool, ceiling: int | None = None
+    cfg: DagConfig,
+    authored: DagConfig,
+    feedback_dir: str | None,
+    enabled: bool,
+    ceiling: int | None = None,
+    raise_only: bool = False,
 ) -> DagConfig:
     """Apply censoring-aware profile memory feedback to ``cfg``, reporting every decision.
 
@@ -1403,11 +1413,12 @@ def _apply_memory_feedback(
     """
     if not enabled:
         return cfg  # disabled feedback reads no store
+    flag = "--zero-test-memory-raises" if raise_only else "--profile-memory-feedback"
     baselines = {step.tag: step.hint.rss_baseline_bytes for step in authored.steps}
     if feedback_dir is None:
         # Nothing to undo: with the reader off, the plan never learned a baseline either.
         print(
-            f"{PROG}: --profile-memory-feedback: --no-profile-feedback disables the profile-store "
+            f"{PROG}: {flag}: --no-profile-feedback disables the profile-store "
             "reader, so no estimate is derived and every authored hint is used as written",
             file=sys.stderr,
         )
@@ -1415,27 +1426,31 @@ def _apply_memory_feedback(
     admissions = load_memory_admissions(feedback_dir)
     if not admissions:
         print(
-            f"{PROG}: --profile-memory-feedback: no profile store for this machine/container "
+            f"{PROG}: {flag}: no profile store for this machine/container "
             f"identity under {feedback_dir}; every authored hint is retained",
             file=sys.stderr,
         )
-        return apply_memory_admissions(cfg, {}, baselines)
+        return cfg if raise_only else apply_memory_admissions(cfg, {}, baselines)
     configured = cfg.learned_mem_cap_ceiling_bytes
     bound = min(configured, ceiling) if configured is not None and ceiling is not None else configured
-    result = apply_zero_test_raises(
-        apply_memory_admissions(cfg, admissions, baselines), admissions, bound, baselines
-    )
+    base = cfg if raise_only else apply_memory_admissions(cfg, admissions, baselines)
+    result = apply_zero_test_raises(base, admissions, bound, baselines)
     final = {step.tag: step for step in result.steps}
     for tag in sorted(final.keys() & admissions.keys()):
+        if raise_only and not admissions[tag].zero_test_oom_cap_bytes:
+            continue
         print(
-            _memory_admission_line(admissions[tag], baselines.get(tag), final[tag]),
+            _memory_admission_line(admissions[tag], baselines.get(tag), final[tag], flag),
             file=sys.stderr,
         )
     return result
 
 
 def _memory_admission_line(
-    admission: MemoryAdmission, authored: int | None, final: Step | None = None
+    admission: MemoryAdmission,
+    authored: int | None,
+    final: Step | None = None,
+    flag: str = "--profile-memory-feedback",
 ) -> str:
     """One human-readable line stating the decision AND the evidence behind it.
 
@@ -1450,14 +1465,10 @@ def _memory_admission_line(
         and admission.zero_test_oom_cap_bytes
         and final.hint.learned_cap_ceiling_bytes
     ):
-        baseline = final.hint.rss_baseline_bytes
         verdict = (
-            f"rss_baseline_bytes={baseline}; zero-test OOM at "
-            f"{admission.zero_test_oom_cap_bytes}, installed cap bounded by ceiling "
+            f"zero-test OOM at {admission.zero_test_oom_cap_bytes}; installed cap "
+            f"floor {final.hint.learned_cap_floor_bytes}, bounded by ceiling "
             f"{final.hint.learned_cap_ceiling_bytes}"
-            if baseline is not None
-            else f"no baseline; zero-test OOM at {admission.zero_test_oom_cap_bytes}, "
-            f"installed cap bounded by ceiling {final.hint.learned_cap_ceiling_bytes}"
         )
     elif admission.source == "profile":
         verdict = f"rss_baseline_bytes={admission.rss_baseline_bytes}"
@@ -1466,7 +1477,7 @@ def _memory_admission_line(
     else:
         verdict = "keeping the authored hint"
     return (
-        f"{PROG}: --profile-memory-feedback: {admission.step}: {verdict} "
+        f"{PROG}: {flag}: {admission.step}: {verdict} "
         f"[{admission.uncensored_samples} uncensored, {admission.censored_samples} censored, "
         f"{admission.unknown_samples} unprovenanced of {admission.samples}; {admission.reason}]"
     )
@@ -4612,7 +4623,13 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # is handed the PRE-plan config as well, so a step it declines to estimate goes back to its
     # authored baseline (or a larger proven floor) when this stricter path declines to estimate.
     cfg = _apply_memory_feedback(
-        cfg, authored, feedback_dir, bool(getattr(ns, "profile_memory_feedback", False)), effective_max_mem_bytes
+        cfg,
+        authored,
+        feedback_dir,
+        bool(getattr(ns, "profile_memory_feedback", False))
+        or bool(getattr(ns, "zero_test_memory_raises", False)),
+        effective_max_mem_bytes,
+        raise_only=not bool(getattr(ns, "profile_memory_feedback", False)),
     )
     # Compatibility flag: the SMALL forcing-function caps are already active by default. Reassert
     # the same values so older callers keep working and announce that the flag is now redundant.

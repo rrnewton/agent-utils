@@ -137,10 +137,19 @@ pub(crate) fn step_mem_cap_for_inner_jobs_optional(
     mem_cap_factor: f64,
     default_cap_bytes: Option<i64>,
 ) -> Option<i64> {
-    let mut cap = step_mem_cap_bytes(step, mem_cap_factor, default_cap_bytes)?;
+    let cap = step_mem_cap_bytes(step, mem_cap_factor, default_cap_bytes);
     if step.hint.hard_mem_max_bytes.is_some_and(|value| value > 0) {
-        return Some(cap);
+        return cap;
     }
+    let Some(mut cap) = cap else {
+        let floor = step.hint.learned_cap_floor_bytes.filter(|n| *n > 0)?;
+        return Some(
+            step.hint
+                .learned_cap_ceiling_bytes
+                .filter(|n| *n > 0)
+                .map_or(floor, |ceiling| floor.min(ceiling)),
+        );
+    };
     if let Some(jobs) = inner_jobs.filter(|_| step_classification(step) == StepClass::CpuBound) {
         if let Some(measured_width) = step
             .hint
@@ -158,6 +167,9 @@ pub(crate) fn step_mem_cap_for_inner_jobs_optional(
             // the same operation, avoiding binary64 drift above 2^53.
             cap = cap.max(scaled_for_width_i64(cap, jobs));
         }
+    }
+    if let Some(floor) = step.hint.learned_cap_floor_bytes.filter(|n| *n > 0) {
+        cap = cap.max(floor);
     }
     Some(
         step.hint

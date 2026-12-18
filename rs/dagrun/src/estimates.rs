@@ -2304,6 +2304,7 @@ pub fn apply_plan_to_config(cfg: &DagConfig, plan: &Plan) -> DagConfig {
                         None
                     },
                     learned_cap_ceiling_bytes: step.hint.learned_cap_ceiling_bytes,
+                    learned_cap_floor_bytes: step.hint.learned_cap_floor_bytes,
                     hard_mem_max_bytes: step.hint.hard_mem_max_bytes,
                     classification: step.hint.classification,
                     preferred_inner_jobs: inner,
