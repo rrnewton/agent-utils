@@ -80,12 +80,25 @@ def _free_text(value: object, kind: str) -> dict[str, object] | None:
 def _identity(entry: Mapping[str, object]) -> dict[str, object]:
     identity = _dict(entry.get("identity"))
     facts = _dict(entry.get("spool_facts"))
-    base_sha = identity.get("base_ref_sha") or facts.get("effective_base_ref_sha")
+    # The spool identity is the single source (#3182). Old entries aren't
+    # repaired from pre-queue facts, and every other half only checks it.
+    if not identity.get("base_ref_sha"):
+        raise Refusal("identity-unbound")
+    receipt = _dict(_dict(entry.get("receipt")).get("identity"))
+    ledger = _dict(entry.get("ledger_row"))
+    for label, other in (("receipt", receipt), ("ledger", ledger)):
+        for field in ("head_sha", "tree_at_start", "base_ref_sha", "merge_base_sha"):
+            if other.get(field) and other[field] != identity.get(field):
+                raise Refusal(f"identity-disagreement:{label}.{field}")
+    for field, fact in (("base_ref_sha", "effective_base_ref_sha"),
+                        ("merge_base_sha", "effective_merge_base_sha")):
+        if facts.get(fact) and facts[fact] != identity.get(field):
+            raise Refusal(f"identity-disagreement:{field}")
     result = {
         "head_sha": identity.get("head_sha"),
         "tree_sha": identity.get("tree_at_start"),
-        "base_ref_sha": base_sha,
-        "merge_base_sha": identity.get("merge_base_sha") or facts.get("effective_merge_base_sha"),
+        "base_ref_sha": identity.get("base_ref_sha"),
+        "merge_base_sha": identity.get("merge_base_sha"),
     }
     for field in ("head_sha", "tree_sha", "base_ref_sha"):
         if not isinstance(result[field], str) or not _SHA.match(str(result[field])):
@@ -95,7 +108,6 @@ def _identity(entry: Mapping[str, object]) -> dict[str, object]:
         # untracked files, and the index state tests might inspect.
         raise Refusal("dirty-tree")
     return result
-
 
 def _common(entry: Mapping[str, object]) -> dict[str, object]:
     row = _dict(entry.get("ledger_row"))

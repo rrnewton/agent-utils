@@ -5024,6 +5024,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         preflight_root = _repo_root()
         preflight_identity, preflight_base, preflight_merge_base = _identity_at_start(
             preflight_root, base_ref)
+        spool_facts = _measure_effective_base(
+            spool_facts, preflight_root, base_ref, preflight_identity[0])
         # $GATE_PREFLIGHT_COMMAND replaces the checks, so it needs no selection.
         steps, note = ((list(PREFLIGHT_STEPS), None) if os.environ.get("GATE_PREFLIGHT_COMMAND")
                        else preflight_selection(base_ref))
@@ -5226,6 +5228,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     # #2311: the checkout this run tests, read again when it ends.
     identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
         Path.cwd(), base_ref)
+    spool_facts = _measure_effective_base(
+        spool_facts, Path.cwd(), base_ref, identity_at_start[0])
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5629,6 +5633,33 @@ def _validate_facts(command: list[str], base_ref: str | None) -> dict[str, objec
     }
 
 
+def _measure_effective_base(
+        facts: dict[str, object], root: Path, base_ref: str | None,
+        head: str | None) -> dict[str, object]:
+    """The effective base beside the tree it belongs to (#3182).
+
+    Recognition runs early, but a queue wait can move the ref and the
+    checkout. Refreshing here, with nulls on failure, keeps the bound
+    base and tree from different moments. A refusal never ran validate,
+    so this pins the would-be validate base as request identity.
+    """
+    if facts.get("recognised_validate") is not True:
+        return facts
+    effective = base_ref or "origin/main"
+    base_sha = _git_rev_parse(effective, root, commit=True)
+    merge_base = None
+    if head and base_sha:
+        try:
+            done = subprocess.run(["git", "merge-base", head, base_sha], cwd=root,
+                                  capture_output=True, text=True, timeout=10)
+            merge_base = done.stdout.strip() if done.returncode == 0 else None
+        except Exception:
+            merge_base = None
+    return {**facts, "effective_base": effective,
+            "effective_base_ref_sha": base_sha,
+            "effective_merge_base_sha": merge_base}
+
+
 def _evidence_dir_for(
         command: list[str], run_id: str, facts: dict[str, object] | None = None,
 ) -> tuple[list[str], Path | None, dict[str, object]]:
@@ -5673,6 +5704,46 @@ def _spool_run(
     run_id = row.get("run_id")
     spool_id = run_id if isinstance(run_id, str) and run_id else (
         f"{time.time_ns()}-{uuid.uuid4().hex[:8]}")
+    # One identity for the entry, its receipt, and any request translated
+    # from it (#3182 validate-default-base-identity). Validate defaults
+    # --base to origin/main and the facts above resolved that exact ref
+    # beside the tree, so filling a missing base from them pins the
+    # base validate would resolve rather than guessing. The ledger row
+    # keeps its own meaning; only the spool copy is bound. A rerun
+    # inherits the rescued run's base only when that entry is still in
+    # the spool and names the same head and tree.
+    bound = dict(row)
+    facts = dict(facts or {})
+    if facts.get("recognised_validate") is True and not bound.get("base_ref_sha"):
+        for field, fact in (("base", "effective_base"),
+                            ("base_ref_sha", "effective_base_ref_sha"),
+                            ("merge_base_sha", "effective_merge_base_sha")):
+            bound[field] = facts.get(fact)
+    elif (getattr(args, "rerun", False) and bound.get("kind") == "exclusive-rerun"
+          and isinstance(getattr(args, "rescues", None), str)
+          and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.rescues)
+          and ".." not in args.rescues and not bound.get("base_ref_sha")):
+        _sha = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+        try:
+            rescued = json.loads((root / f"{args.rescues}.json").read_text(encoding="utf-8"))
+            rescued_id = rescued.get("identity") if isinstance(rescued, dict) else None
+            receipt_id = ((rescued.get("receipt") or {}).get("identity")
+                          if isinstance(rescued, dict) else None)
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+            rescued, rescued_id, receipt_id = None, None, None
+        if (isinstance(rescued, dict) and rescued.get("schema") == SPOOL_SCHEMA
+                and rescued.get("run_id") == args.rescues
+                and isinstance(rescued_id, dict)
+                and all(_sha(bound.get(f)) and _sha(rescued_id.get(f))
+                        and bound[f] == rescued_id[f]
+                        for f in ("head_sha", "tree_at_start"))
+                and _sha(rescued_id.get("base_ref_sha"))
+                and (not isinstance(receipt_id, dict) or all(
+                    not receipt_id.get(f) or receipt_id[f] == rescued_id.get(f)
+                    for f in ("head_sha", "tree_at_start", "base_ref_sha", "merge_base_sha")))):
+            for field in ("base", "base_ref_sha", "merge_base_sha"):
+                bound[field] = rescued_id.get(field)
+            facts["identity_from_rescued_run"] = args.rescues
     plan: object = None
     plan_unavailable: str | None = None
     if evidence_dir is not None:
@@ -5709,7 +5780,7 @@ def _spool_run(
             "present": [k for k in _SPOOL_PRESENT_ENV if k in os.environ],
             "validate_env": _validate_env_facts(),
         },
-        "identity": {field: row.get(field) for field in (
+        "identity": {field: bound.get(field) for field in (
             "head_sha", "tree_at_start", "tree_at_end", "head_sha_at_end",
             "base", "base_ref_sha", "merge_base_sha")},
         "head_tree_sha": _git_rev_parse(f"{row.get('head_sha')}^{{tree}}", Path.cwd())
@@ -5731,7 +5802,7 @@ def _spool_run(
     try:
         receipt_module = _sibling_module("validate_receipt")
         entry["receipt"] = receipt_module.build_receipt(
-            row, venue="local", evidence_dir=evidence_dir,
+            bound, venue="local", evidence_dir=evidence_dir,
             granted_cpus=entry["granted_cpus"] if isinstance(entry["granted_cpus"], int) else None,
             known_red_date=str(entry["gate_date"]),
             rescues_run_id=getattr(args, "rescues", None))

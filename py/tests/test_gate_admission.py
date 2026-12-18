@@ -5019,3 +5019,103 @@ def test_the_receipt_builds_before_retention_prunes_the_run(
     assert entry["receipt"] is not None, entry["receipt_unavailable"]
     assert entry["receipt"]["steps"]["a.step"]["outcome"] == "passed"
     assert entry["granted_cpus"] > 0
+
+def test_spool_binds_default_base_and_proven_rerun_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3182: receipt, entry and request carry one identity."""
+
+    import argparse
+
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool"))
+    script = str(gate._repo_root() / "scripts" / "validate.py")
+    head, tree = gate._tree_identity(Path.cwd())
+    row = {"run_id": "gate-1", "kind": "gate", "head_sha": head,
+           "tree_at_start": tree, "tree_at_end": tree, "head_sha_at_end": head,
+           "base": None, "base_ref_sha": None, "merge_base_sha": None,
+           "verdict": "pass", "exit_code": 0, "payload_started": False,
+           "passed_steps": [], "failed_steps": [], "incomplete_steps": []}
+    facts = gate._validate_facts([PY, script], None)
+    gate._spool_run(argparse.Namespace(ledger=None, cls="shared", rescues=None),
+                    [PY, script], row, None, facts)
+    entry = json.loads((tmp_path / "spool" / "gate-1.json").read_text())
+    assert entry["identity"]["base"] == "origin/main"
+    assert entry["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
+    assert entry["receipt"]["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
+    assert entry["identity"]["merge_base_sha"] == facts["effective_merge_base_sha"]
+    assert entry["receipt"]["identity"]["merge_base_sha"] == facts["effective_merge_base_sha"]
+    assert entry["ledger_row"]["base_ref_sha"] is None  # the ledger keeps its meaning
+
+    # An explicit base stays exactly as recorded.
+    explicit = {**row, "run_id": "gate-2", "base": "HEAD",
+                "base_ref_sha": head, "merge_base_sha": head}
+    gate._spool_run(argparse.Namespace(ledger=None, cls="shared", rescues=None),
+                    [PY, script, "--base", "HEAD"], explicit, None,
+                    gate._validate_facts([PY, script, "--base", "HEAD"], "HEAD"))
+    entry = json.loads((tmp_path / "spool" / "gate-2.json").read_text())
+    assert entry["identity"]["base_ref_sha"] == head
+
+    # A rerun inherits only a rescued entry naming the same head and tree.
+    rerun = {**row, "run_id": "rerun-1", "kind": "exclusive-rerun"}
+    gate._spool_run(argparse.Namespace(ledger=None, cls="exclusive", rescues="gate-1", rerun=True),
+                    ["dagrun", "run", "--selected=a.step"], rerun, None, {})
+    entry = json.loads((tmp_path / "spool" / "rerun-1.json").read_text())
+    assert entry["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
+    assert entry["spool_facts"]["identity_from_rescued_run"] == "gate-1"
+    moved = {**rerun, "run_id": "rerun-2", "tree_at_start": "0" * 40}
+    gate._spool_run(argparse.Namespace(ledger=None, cls="exclusive", rescues="gate-1", rerun=True),
+                    ["dagrun", "run", "--selected=a.step"], moved, None, {})
+    entry = json.loads((tmp_path / "spool" / "rerun-2.json").read_text())
+    assert entry["identity"]["base_ref_sha"] is None
+    assert entry["identity"]["merge_base_sha"] is None
+    # Unknown, moved-head, missing, non-rerun and escaping names inherit nothing.
+    cases = [
+        ("unknown", {**rerun, "head_sha": None, "tree_at_start": None}, "gate-1", True),
+        ("moved-head", {**rerun, "head_sha": "0" * 40}, "gate-1", True),
+        ("missing", rerun, "no-such", True),
+        ("plain", rerun, "gate-1", False),
+        ("escape", rerun, "../outside", True),
+    ]
+    for name, case_row, rescues, is_rerun in cases:
+        gate._spool_run(
+            argparse.Namespace(ledger=None, cls="exclusive", rescues=rescues,
+                               rerun=is_rerun),
+            ["dagrun", "run", "--selected=a.step"],
+            {**case_row, "run_id": name}, None, {})
+        got = json.loads((tmp_path / "spool" / f"{name}.json").read_text())
+        assert got["identity"]["base_ref_sha"] is None, name
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_base_identity_moves_with_the_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool) -> None:
+    """#3182: a ref moving during preflight can't leave a stale binding."""
+
+    root, _ = _gated_repo(tmp_path)
+    script = root / "scripts" / "validate.py"
+    script.parent.mkdir()
+    script.write_text("import sys; print('validate: OK')\n", encoding="utf-8")
+    _git(root, "add", "-A"); _git(root, "commit", "-q", "-m", "validate")
+    old = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "update-ref", "refs/remotes/origin/main", old)
+    _git(root, "update-ref", "refs/heads/upstream", old)
+    # Preflight moves both refs and the checkout, as a queue wait can.
+    mover = ("git commit -q --allow-empty -m moved && "
+              "git update-ref refs/remotes/origin/main HEAD && "
+              "git update-ref refs/heads/upstream HEAD")
+    gate, args = _gate_in_process(tmp_path, monkeypatch, root, mover)
+    args.no_local_preflight = "fixture"
+    monkeypatch.chdir(root)
+    command = [PY, "scripts/validate.py", "--keep-going"]
+    if explicit:
+        command += ["--base", "upstream"]
+    assert gate.run_admitted(args, command) == 0
+    [entry_path] = [p for p in (tmp_path / "gate-spool").glob("*.json")
+                    if p.name != "counters.json"]
+    entry = json.loads(entry_path.read_text())
+    moved = _git(root, "rev-parse", "HEAD").strip()
+    assert moved != old
+    assert entry["identity"]["head_sha"] == moved
+    assert entry["identity"]["base_ref_sha"] == moved
+    assert entry["identity"]["merge_base_sha"] == moved
+    assert entry["spool_facts"]["effective_base_ref_sha"] == moved
