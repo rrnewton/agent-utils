@@ -195,31 +195,26 @@ def guest() -> int:
     if os.path.lexists(coverage) or os.path.lexists(evidence_path) or not evidence_path.parent.is_dir():
         print("live-scope drill: output paths aren't fresh", file=sys.stderr)
         return 2
-    try:
-        cpus = os.cpu_count() or 1
-        max_steps, max_cpus = min(24, cpus), min(32, cpus)
-    except ValueError:
-        print("live-scope drill: width isn't an integer", file=sys.stderr); return 2
+    cpus = os.cpu_count() or 1
+    max_steps, max_cpus = min(24, cpus), min(32, cpus)
+    scratch = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY",
+               "AGENTCTL_LAYOUT_AUTO_MIGRATE", "PYTEST_DEBUG_TEMPROOT",
+               "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR")
+    if (any(not os.environ.get(k) for k in scratch)
+            or os.environ.get("GIT_CONFIG_NOSYSTEM") != "1"
+            or os.environ.get("AGENTCTL_LAYOUT_AUTO_MIGRATE") != "0"):
+        print("live-scope drill: executor scratch environment is incomplete", file=sys.stderr)
+        return 2
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
     if extra:
         print("live-scope drill: arbitrary flags aren't part of the drill", file=sys.stderr); return 2
     if cpus < 8:
         print("live-scope drill: guest needs eight CPUs", file=sys.stderr); return 2
     coverage.mkdir(parents=True)
-    # Constructed, not inherited: ambient containment or engine switches
-    # mustn't choose a route the evidence can't name.
     env = {k: os.environ[k] for k in
            ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-            "USER", "LOGNAME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY", "AGENTCTL_LAYOUT_AUTO_MIGRATE",
-            "PYTEST_DEBUG_TEMPROOT", "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR") if k in os.environ}
+            "USER", "LOGNAME", "LANG", "LC_ALL", *scratch) if k in os.environ}
     env["AGENT_UTILS_CROSS_COVERAGE_DIR"] = str(coverage)
-    scratch = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY",
-               "AGENTCTL_LAYOUT_AUTO_MIGRATE", "PYTEST_DEBUG_TEMPROOT",
-               "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR")
-    if any(not env.get(k) for k in scratch) or env["GIT_CONFIG_NOSYSTEM"] != "1":
-        print("live-scope drill: executor scratch environment is incomplete", file=sys.stderr)
-        return 2
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the
     # operator should watch a run this long. dagrun bounds every step.

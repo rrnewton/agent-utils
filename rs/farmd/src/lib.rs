@@ -1986,7 +1986,7 @@ mod tests {
             .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(validate_spec(&spec, false).is_err());
-        // The plan-less rerun is a real shape, so it reaches the dark
+        // The provisional plan-less rerun shape, so it reaches the dark
         // refusal rather than dying as malformed fields.
         let rerun = format!(
             r#"{{"idempotency_key":"k2","label":"k2","class":"ci","profile":"p","input":{{"kind":"git-bundle","blob_sha256":null,"commit":"{a}","tree":"{b}"}},"resources":{{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false}},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[],"validate":{{"kind":"shadow-rerun","run_id":"r2","rescues_run_id":"r1","base_ref_sha":"{a}","merge_base_sha":"{a}","head_sha":"{a}","plan":null,"selected_steps":["dagrun.differential"],"preflight_failed_steps":[],"options":{{"keep_going":true}},"pin_set_sha256":null,"expected_fingerprint":null,"keep_going":true,"gate_date":"2026-12-18","local_preflight":"passed","stop_after_preflight":false}}}}"#,
