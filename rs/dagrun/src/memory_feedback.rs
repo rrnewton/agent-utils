@@ -21,8 +21,8 @@
 //!   still applies as a floor, so a declined step is modelled at the LARGER of its authored hint
 //!   and that floor. "We do not know the peak" and "we know the peak is at least X" are different
 //!   states and must not collapse into "we know nothing".
-//! * The profile column keeps `cap_is_learned` for store compatibility. It proves only
-//!   that the hint derived a cap from a baseline, the fact journals call `cap_from_baseline`.
+//! * The profile column `cap_is_learned` means a baseline-derived cap or a floor a
+//!   zero-test raise installed. The journal's `cap_from_baseline` means the baseline alone.
 //! * `hard_mem_max_bytes` is never touched. An explicit hard cap is an instruction, not a guess.
 //!
 //! The columns read here are the ones the writer records per step; see
@@ -92,7 +92,7 @@ pub struct PeakObservation {
     pub run_failed: bool,
     /// Completed tests, when the profile recorded them.
     pub tests_completed: Option<i64>,
-    /// Profile-store name for a baseline-derived cap; journals call it `cap_from_baseline`.
+    /// Baseline-derived cap or learned floor; the journal flag means the baseline alone.
     pub cap_is_learned: bool,
     /// `memory.events` `oom_group_kill`, kept distinct because it is itself a local kill.
     pub oom_group_kills: Option<i64>,
