@@ -422,3 +422,5 @@ second attempt can't see the first. The host side records that no
 host D-Bus socket, core ledger, or CPU beyond the declaration was
 reachable. Execution waits for a legal heavy window and the
 coordinator's release.
+
+The advertisement audit in `2026-12-18-farmd-advertisement-audit.md` governs the order: the dark request can land under universal refusal, while fingerprints wait for a producer and wrapper agreement.
