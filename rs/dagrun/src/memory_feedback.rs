@@ -90,6 +90,7 @@ pub struct PeakObservation {
     pub run_failed: bool,
     /// Completed tests, when the profile recorded them.
     pub tests_completed: Option<i64>,
+    pub cap_is_learned: bool,
     /// The verdict.
     pub verdict: Censoring,
 }
@@ -175,6 +176,7 @@ pub fn peak_observation_from_row(row: &HashMap<String, String>) -> PeakObservati
         oom_events,
         run_failed,
         tests_completed: parse_int(cell(row, "tests_completed")),
+        cap_is_learned: truthy(row, "cap_is_learned"),
         verdict,
     }
 }
@@ -424,7 +426,11 @@ fn admission_for_step(
         observed_peak_bytes: observed,
         zero_test_oom_cap_bytes: observations
             .iter()
-            .filter(|o| o.tests_completed == Some(0) && o.oom_kills.is_some_and(|n| n > 0))
+            .filter(|o| {
+                o.cap_is_learned
+                    && o.tests_completed == Some(0)
+                    && o.oom_kills.is_some_and(|n| n > 0)
+            })
             .filter_map(|o| o.applied_cap_bytes)
             .filter(|n| *n > 0)
             .max(),

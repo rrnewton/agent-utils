@@ -2254,19 +2254,7 @@ fn apply_memory_feedback(
     ceiling: Option<i64>,
 ) -> DagConfig {
     if !enabled {
-        let admissions = feedback_dir
-            .map(|d| {
-                load_memory_admissions(
-                    std::path::Path::new(d),
-                    None,
-                    None,
-                    DEFAULT_MIN_UNCENSORED_SAMPLES,
-                    DEFAULT_MARGIN_PCT,
-                    None,
-                )
-            })
-            .unwrap_or_default();
-        return apply_zero_test_raises(cfg, &admissions, ceiling);
+        return cfg.clone();
     }
     let baselines: BTreeMap<String, Option<i64>> = authored
         .steps

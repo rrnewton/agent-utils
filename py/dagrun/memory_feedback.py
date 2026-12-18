@@ -114,6 +114,7 @@ class PeakObservation:
     #: going, so it is censored rather than an observation of demand.
     run_failed: bool = False
     tests_completed: int | None = None
+    cap_is_learned: bool = False
 
 
 def _blank(value: str | None) -> bool:
@@ -183,7 +184,6 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         oom_events=oom_events,
         timed_out=_truthy(row.get("timed_out")) or _truthy(row.get("cpu_timed_out")),
         run_failed=run_failed,
-        tests_completed=_parse_int(row.get("tests_completed")),
     )
     return PeakObservation(
         step=step,
@@ -197,6 +197,8 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         throttle_events=throttle_events,
         oom_events=oom_events,
         run_failed=run_failed,
+        tests_completed=_parse_int(row.get("tests_completed")),
+        cap_is_learned=_truthy(row.get("cap_is_learned")),
     )
 
 
@@ -412,7 +414,7 @@ def _admission_for_step(
         censored_floor_bytes=floor,
         observed_peak_bytes=observed,
         zero_test_oom_cap_bytes=max((o.applied_cap_bytes for o in observations
-            if o.tests_completed == 0 and (o.oom_kills or 0) > 0 and o.applied_cap_bytes), default=None),
+            if o.cap_is_learned and o.tests_completed == 0 and (o.oom_kills or 0) > 0 and o.applied_cap_bytes), default=None),
     )
     if not uncensored:
         if censored and not unknown and failed:

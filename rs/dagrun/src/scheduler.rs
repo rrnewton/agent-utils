@@ -5067,6 +5067,12 @@ fn run_step(ctx: StepCtx) {
         "tests_completed".into(),
         sink.counts().completed.to_string(),
     );
+    row.insert(
+        "cap_is_learned".into(),
+        (!matches!(step.hint.hard_mem_max_bytes, Some(n) if n > 0)
+            && matches!(step.hint.rss_baseline_bytes, Some(n) if n > 0))
+        .to_string(),
+    );
     // memory.events counters, which need no subtraction to be per-step deltas (the child cgroup
     // lives exactly as long as the step). Left blank wholesale when the file could not be read, so
     // "the step had no such event" and "we never looked" stay distinct.

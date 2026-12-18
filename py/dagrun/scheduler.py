@@ -2731,6 +2731,7 @@ class Runner:
             # same answer and the writer must not flatten one into the other.
             "memory_max_bytes": "" if applied_memory_max is None else applied_memory_max,
             "tests_completed": sink.counts().completed,
+            "cap_is_learned": str(not (step.hint.hard_mem_max_bytes or 0) > 0 and (step.hint.rss_baseline_bytes or 0) > 0).lower(),
         }
         # memory.events counters, which need no subtraction to be per-step deltas (the child
         # cgroup lives exactly as long as the step). Left blank wholesale when the file could
