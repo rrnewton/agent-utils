@@ -2438,6 +2438,23 @@ mod tests {
             1
         ))
         .is_err());
+        for needle in [
+            "\"changed_paths\": [\"rs/farmd/src/lib.rs\"], ",
+            "\"groups\": null, ",
+            "\"note\": null, ",
+            "{\"because\": \"rs/farmd/src/lib.rs\", \"name\": \"farmd\"}",
+        ] {
+            let removed = if needle.starts_with('{') {
+                gate.replacen(needle, "{\"name\": \"farmd\"}", 1)
+            } else {
+                gate.replacen(needle, "", 1)
+            };
+            assert_ne!(removed, gate, "{needle}");
+            assert!(
+                serde_json::from_str::<ValidateRequest>(&removed).is_err(),
+                "{needle}"
+            );
+        }
         let mut main_phase = clean_gate.clone();
         {
             let v = main_phase.validate.as_mut().unwrap();
