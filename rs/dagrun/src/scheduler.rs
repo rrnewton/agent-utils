@@ -5113,6 +5113,8 @@ fn run_step(ctx: StepCtx) {
             .filter(|result| result.is_diagnostic_failure())
             .count()
     });
+    let cap_is_learned = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
+        && matches!(step.hint.rss_baseline_bytes, Some(base) if base > 0);
     let (abort_cause, reason, outcome_ok, outcome_no_result) = {
         let mut sh = lock_shared(&shared);
         retire(&mut sh, &step);
@@ -5196,8 +5198,6 @@ fn run_step(ctx: StepCtx) {
         // never a failure. No retry; the profile row stays ok=false (censored), so
         // the next learned cap rises; mirrored in the other edition.
         {
-            let cap_is_learned = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
-                && matches!(step.hint.rss_baseline_bytes, Some(base) if base > 0);
             let (ev_oom, ev_kill, ev_group) = match &memory_events {
                 Some(events) => (
                     events.get("oom").copied().unwrap_or(0),
@@ -5461,6 +5461,10 @@ fn run_step(ctx: StepCtx) {
                 .into_iter()
                 .map(|(key, value)| (key, JournalValue::Text(value))),
         );
+        fields.push((
+            "cap_from_baseline",
+            JournalValue::Text(cap_is_learned.to_string()),
+        ));
         // WHY this step ended as it did. Without it the record says a step was not ok, or was
         // cancelled, and never what happened -- so a cancelled step could be COUNTED and never
         // NAMED, and an unknown nobody can name is an unknown nobody can drive down. Empty on a

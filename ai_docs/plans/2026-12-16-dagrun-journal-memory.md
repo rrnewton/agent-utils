@@ -1,28 +1,28 @@
 # Per-step memory in the dagrun journal
 
-Design for #3150 dagrun-journal-memory-design. Nothing here is built: the
-gate keeps the heavy work, and this slice needs a Rust build in both
-editions before anyone should call it done.
+Design for #3150 dagrun-journal-memory-design. The first slice is built:
+both journals emit the peak, read-back ceiling, counters, and
+`cap_from_baseline`, and receipts validate those fields. Comparator sizing
+readings, `memory_high_bytes`, and `thread_peak` remain open on #3150.
 
 Dagrun already measures everything this design asks for. The profile row in
 `py/dagrun/scheduler.py` carries `peak_bytes`, the applied memory ceiling,
 and the step cgroup's `memory.events` counters, read once so the OOM count
-and the counters can't disagree. The journal's `step_end`, which is the
-evidence a receipt actually binds, carries none of it. A reader who wants to
-know whether a step OOMed at its cap therefore has to find a profile store
-that may not exist on the host that ran it, under a history that resets.
+and the counters can't disagree. Before this slice the journal's `step_end`, which is the evidence a receipt
+actually binds, carried none of it, so a reader had to find a profile store
+that might not exist on the host that ran it.
 
 ## What step_end gains
 
-The fields keep the profile row's names, because a second vocabulary for one
-measurement is how `memory_peak_bytes` happened in `analyze.py`:
+The journal keeps its existing `memory_peak_bytes` name, while receipts call
+the value `peak_bytes`. The remaining fields are:
 
 | Field | Source | Absent means |
 |---|---|---|
-| `peak_bytes` | Step cgroup `memory.peak` | The cgroup wasn't there to read |
+| `memory_peak_bytes` | Step cgroup `memory.peak` | The cgroup wasn't there to read |
 | `memory_max_bytes` | The ceiling actually applied | No ceiling was live |
 | `memory_high_bytes` | The soft ceiling, when one was set | No soft ceiling |
-| `cap_is_learned` | Whether history raised the baseline | Never absent |
+| `cap_from_baseline` | Whether the hint derives its cap from a baseline | Never absent |
 | `memory_events_low/high/max/oom/oom_kill/oom_group_kill` | Owned counters | The events file wasn't readable |
 | `thread_peak` | The sampler beside the peak | It didn't sample |
 
@@ -32,18 +32,20 @@ zero would be a measurement nobody made. Values ride as strings like the
 neighbouring counts, since the journal's readers already parse that shape
 and a mixed record helps nobody.
 
-`cap_is_learned` is the field that makes the rest comparable. A lane host's
-learned history can raise a cap a worker's reset history leaves at its
-baseline, so two runs of one step can OOM at different ceilings without
-either venue being wrong. A receipt that didn't name it would leave a reader
-guessing about exactly the case the shadow exists to surface.
+`cap_from_baseline` doesn't claim history chose the number, because the hint
+can't prove that: an authored baseline and one history raised look alike. It
+describes the hint alone, so `"true"` can honestly sit beside `"max"`, an
+unboxed step, or an ancestor's tighter read-back ceiling. The profile store
+keeps `cap_is_learned` for compatibility, with the same predicate.
 
 ## Both editions, one contract
 
 Python and Rust write the same fields from the same readings, taken at the
 same moment: after the step's process group is gone, before its cgroup is
-removed, once. The cross differential covers the field set, so an edition
-that quietly drops a counter turns a check red rather than a receipt thin.
+removed, once. The cross differential's attribution step carries a baseline
+hint and requires `cap_from_baseline: "true"` from both editions; boxed
+counter keys still need a heavy-window scenario, since their values move
+with the host.
 Version bumps and changelogs ride in the same commit for both dagrun
 components, since a journal field is user-visible evidence.
 
@@ -53,7 +55,7 @@ events to its outer scheduler, and the perflog comment already explains why
 `memory_events_max == 0` isn't proof nothing clamped a descendant. The
 journal inherits that caveat rather than restating it as a guarantee.
 
-## How the comparator should read them
+## How the comparator should read them (still owed)
 
 Memory is distributional with hard edges, and the edges are the useful part:
 
@@ -73,8 +75,8 @@ Memory is distributional with hard edges, and the edges are the useful part:
 
 Fixture cgroups in both editions, on the terms the sizing tests already use:
 a leaf with counters, a delegated root reading the local file, a step with
-no cgroup, a learned cap beside a baseline one, and reclaim at the cap
-without an OOM. The cross differential then proves the editions agree on the
-field set. No test should need a real OOM, because a check that only passes
+no cgroup, a baseline-derived flag beside a hard cap and an unboxed step, and reclaim at the cap
+without an OOM. The cross differential proves the flag; boxed counter keys remain owed
+with the heavy window. No test should need a real OOM, because a check that only passes
 when the kernel kills something on schedule is the real-time sensitivity this
 repository keeps removing.

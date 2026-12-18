@@ -159,9 +159,38 @@ def _int_or_none(value: object) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.isdigit():
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
         return int(value)
     return None
+
+
+def _memory_fields(event: Mapping[str, object], tag: str,
+                   reasons: list[str]) -> dict[str, object]:
+    def count(field: str) -> int | None:
+        value = event.get(field)
+        if value is None:
+            return None
+        got = _int_or_none(value)
+        if got is None or got < 0 or str(got) != str(value).lstrip("+"):
+            reasons.append(f"journal {tag} {field} isn't a non-negative integer")
+            return None
+        return got
+    ceiling = event.get("memory_max_bytes")
+    if ceiling is not None and not (
+        isinstance(ceiling, str)
+        and (ceiling == "max" or re.fullmatch(r"0|[1-9][0-9]*", ceiling))
+    ):
+        reasons.append(f"journal {tag} memory_max_bytes isn't an ASCII decimal string or max")
+        ceiling = None
+    flag = event.get("cap_from_baseline")
+    if flag not in (None, "true", "false"):
+        reasons.append(f"journal {tag} cap_from_baseline isn't true or false")
+        flag = None
+    return {"peak_bytes": count("memory_peak_bytes"), "memory_max_bytes": ceiling,
+            "cap_from_baseline": None if flag is None else flag == "true",
+            "memory_events": {c: count(f"memory_events_{c}")
+                              for c in ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
+                              if event.get(f"memory_events_{c}") is not None}}
 
 
 def _journal(directory: Path, reasons: list[str]) -> dict[str, object] | None:
@@ -216,6 +245,7 @@ def _journal(directory: Path, reasons: list[str]) -> dict[str, object] | None:
                 "skipped_tests": _int_or_none(event.get("skipped_tests")),
                 "diagnostic_test_failures": _int_or_none(
                     event.get("diagnostic_test_failures")),
+                **_memory_fields(event, tag, reasons),
             }
         elif event.get("event") == "step_skip" and tag not in steps:
             steps[tag] = {"outcome": "skipped", "reason": event.get("reason")}
