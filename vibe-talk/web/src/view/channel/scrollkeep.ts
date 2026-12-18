@@ -694,11 +694,18 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * holds and the foot lifts, as the policy asks, instead of the browser's clamp
    * taking every row up by the shrink.
    */
-  function writeHold(area: HTMLElement, anchor: Element, delta: number): void {
+  function writeHold(area: HTMLElement, anchor: Element, delta: number, deferred = false): void {
     if (Math.abs(delta) <= 0.5) return;
-    if (handScrolled) { heldHolds.push(() => writeHold(area, anchor, delta)); return; }
-    const wanted = area.scrollTop + delta;
-    const max = area.scrollHeight - (area.clientHeight || 0);
+    if (handScrolled) { heldHolds.push(() => writeHold(area, anchor, delta, true)); return; }
+    const max = Math.max(0, area.scrollHeight - (area.clientHeight || 0));
+    // `#3322`: a correction deferred through a fling is judged where the reader
+    // settled, not where the content changed. The reader may have reached an
+    // end meanwhile, so the end absorbs the rest; inventing room there would
+    // scroll them thousands of pixels past the rows and hide later arrivals.
+    const wanted = deferred
+      ? Math.min(Math.max(area.scrollTop + delta, 0), max)
+      : area.scrollTop + delta;
+    if (Math.abs(wanted - area.scrollTop) <= 0.5) return;
     // `#2564`: scrollHeight is the content's height rounded to a whole pixel, and the browser lands the write on the
     // nearest whole pixel no further than scrollHeight - clientHeight. Room sized from the rounded height can fall
     // short by up to a pixel, and the reader's row is then left up to a pixel off instead of at most half: room

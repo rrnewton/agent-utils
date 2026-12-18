@@ -6028,6 +6028,35 @@ test("`#2545`: a touch drag, a scroll key and a press on the scrollbar are the r
   }
 });
 
+test("`#3322`: a keeper correction deferred through a fling clamps at the end the reader reached, and invents no room", () => {
+  const { keep, area, rows, fire, settle, top } = handKeeper();
+  keep.captureScroll();
+  fire("touchstart");
+  fire("touchmove");
+  area.scrollTop += 30;
+  fire("scroll");
+  // Content above the anchor grows by far more than the list can still scroll.
+  // The correction waits for momentum, while the reader reaches the foot.
+  keep.holdRowAt(area, rows[2], 7452);
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  fire("scroll");
+  settle();
+  assert.equal(top(), area.scrollHeight - area.clientHeight,
+    "the deferred correction scrolled the reader past the rows");
+  assert.equal(keep.footRoom(area), 0, "the deferred correction invented room past the foot");
+  // A deferred correction that still fits is not dropped.
+  area.scrollTop = 300;
+  fire("touchstart");
+  fire("touchmove");
+  area.scrollTop = 330;
+  fire("scroll");
+  keep.holdRowAt(area, rows[2], 100);
+  area.scrollTop = 500;
+  fire("scroll");
+  settle();
+  assert.equal(top(), 600, "a deferred correction within the list was dropped");
+});
+
 /** `#2545`: run `body` against a fresh keeper with no `scrollend` (Safari before 26.2), a frame clock and a held clock. */
 function withNoScrollEnd(body) {
   const kept = handKeeper();

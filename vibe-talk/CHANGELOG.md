@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.11 — 2026-12-18
+
+A scroll correction deferred through a fling now clamps at the end the reader reached. It had replayed an old delta by inventing thousands of pixels of room past the rows, which also hid the next arrival's count (#3322).
+
 ## 0.11.10 — 2026-12-17
 
 A binding word stays unmolested. The composer had expanded `@kvm` inside `!@kvm-score2` into a person link; a mention now needs whitespace before it and whitespace, a comma, a period or the end after the name (#3320).

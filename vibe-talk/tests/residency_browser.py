@@ -378,6 +378,9 @@ ROW_UP = 120
 
 def press(page: "Page", selector: str, mobile: bool) -> None:
     page.evaluate("(s) => document.querySelector(s).scrollIntoView({block: 'center'})", selector)
+    page.evaluate(TWO_FRAMES_JS)
+    page.evaluate("(s) => document.querySelector(s).scrollIntoView({block: 'center'})", selector)
+    page.evaluate(TWO_FRAMES_JS)
     box = page.locator(selector).first.bounding_box()
     if box is None:
         page.evaluate("(s) => document.querySelector(s).click()", selector)
@@ -460,6 +463,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--web-root", type=Path, default=WEB_ROOT)
     parser.add_argument("--screenshots", type=Path)
     parser.add_argument("--color-scheme", choices=("dark", "light"), default="dark")
+    parser.add_argument("--only", default="", help="run only the legs whose labels contain this")
     return parser.parse_args()
 
 
@@ -483,6 +487,9 @@ def main() -> int:
             for resident, case in ((RESIDENT, ""), (20000, ""), (RESIDENT, "reply"), (RESIDENT, "read"),
                                    (LAZY_PHONE if phone else LAZY_DESK, "lazy"),
                                    (EAGER_PHONE if phone else 20000, "eager")):
+                label = f"{size}-{args.color_scheme}-resident{resident}" + (f"-{case}" if case else "")
+                if args.only and args.only not in label:
+                    continue
                 api = FakeApi()
                 server, thread_, url = serve(api, web_root)
                 try:
@@ -506,7 +513,6 @@ def main() -> int:
                         if case == "read":
                             page.add_init_script(DEVICE_VOICE)
                         page.goto(url, wait_until="load")
-                        label = f"{size}-{args.color_scheme}-resident{resident}" + (f"-{case}" if case else "")
                         if case in ("reply", "read"):
                             report.append(pinned_walk(page, api, label, case, phone, args.screenshots))
                         else:
