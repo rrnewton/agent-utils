@@ -2899,6 +2899,9 @@ def compare_test_attribution_evidence(py: list[str], rs: list[str], rep: Report)
                             ),
                             "timeout": 2,
                             "cpu_timeout": 600,
+                            # A baseline hint makes cap_from_baseline "true" even
+                            # unboxed, so parity can't pass on two false flags.
+                            "hint": {"rss_baseline_bytes": 1073741824},
                         }
                     ]
                 }
@@ -2931,7 +2934,7 @@ def compare_test_attribution_evidence(py: list[str], rs: list[str], rep: Report)
 
         def normalized(
             directory: str,
-        ) -> list[tuple[str, str, str, str, str, str, bool | None]]:
+        ) -> list[tuple[str, str, str, str, str, str, bool | None, str]]:
             rows = [
                 json.loads(line)
                 for line in Path(directory, "journal.jsonl").read_text(encoding="utf-8").splitlines()
@@ -2945,6 +2948,7 @@ def compare_test_attribution_evidence(py: list[str], rs: list[str], rep: Report)
                     str(row.get("tests_started", "")),
                     str(row.get("tests_completed", "")),
                     _journal_step_end_ok(row) if row.get("event") == "step_end" else None,
+                    str(row.get("cap_from_baseline", "")),
                 )
                 for row in rows
                 if row.get("event") in {"test_start", "test_end", "step_end"}
@@ -2970,7 +2974,9 @@ def compare_test_attribution_evidence(py: list[str], rs: list[str], rep: Report)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             rep.bad("attribution:evidence", str(exc))
         else:
-            if py_rows != rs_rows:
+            if py_rows != rs_rows or not any(
+                row[0] == "step_end" and row[7] == "true" for row in py_rows
+            ):
                 rep.bad("attribution:evidence", f"journal py={py_rows!r} rs={rs_rows!r}")
             elif not private or any("suite::gamma_the_hang" not in log for log in logs.values()):
                 rep.bad("attribution:evidence", f"private={private} logs={logs!r}")

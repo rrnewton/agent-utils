@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "dagrun"
-version = "0.21.2"
+version = "0.22.0"
 dependencies = [
  "build-stamp",
  "dagrun-model",
