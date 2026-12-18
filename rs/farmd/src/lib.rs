@@ -1023,6 +1023,37 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         .is_some_and(|x| !x.is_empty())
             })
             || (v.stop_after_preflight && v.preflight_failed_steps.is_empty())
+            || v.plan.as_ref().is_some_and(|p| {
+                let Some(o) = p.as_object() else { return true };
+                o.keys().any(|k| {
+                    ![
+                        "schema",
+                        "mode",
+                        "base",
+                        "changed_paths",
+                        "all_contract",
+                        "options",
+                        "groups",
+                        "components",
+                        "cross",
+                        "phases",
+                        "dropped_steps",
+                        "expected_cross_nodes",
+                        "expected_timing_gates",
+                        "resources",
+                    ]
+                    .contains(&k.as_str())
+                }) || p["phases"]["main"].as_array().map_or(true, |x| {
+                    x.iter().any(|t| {
+                        t.as_str()
+                            .map_or(true, |t| !safe_id(t) || t == "cross.dagrun.live-scope")
+                    })
+                }) || p["phases"]["gate_exclusive"]
+                    .as_array()
+                    .map_or(true, |x| !x.is_empty())
+            })
+            || v.admission.wait_timeout.is_some_and(|n| n > 100000.0)
+            || v.admission.memory_need_gib.is_some_and(|n| n > 100000.0)
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
@@ -2166,7 +2197,7 @@ mod tests {
         x.validate.as_mut().unwrap().admission.granted_cpus = Some(100001);
         hostile.push(x);
         let mut x = clean.clone();
-        x.validate.as_mut().unwrap().admission.priority = "x".repeat(500);
+        x.validate.as_mut().unwrap().admission.priority = "whatever".into();
         hostile.push(x);
         let mut x = clean.clone();
         {
