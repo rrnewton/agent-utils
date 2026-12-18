@@ -394,46 +394,61 @@ pub struct SubmitBody {
     pub validate: Option<ValidateRequest>,
 }
 
-/// Provisional shadow-only validate request; the lease slice owes the full translator schema. Credit isn't representable, and no
-/// argv, environment, image, snapshot, or worker field exists.
+/// Translator-shaped validate request. Credit isn't representable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateRequest {
-    /// `shadow-gate`, `shadow-rerun`, or `seeded`.
+    /// Translator schema.
+    pub schema: String,
+    /// `shadow-gate` or `shadow-rerun`.
     pub kind: String,
     /// Gate run id.
     pub run_id: String,
-    /// Rescued run, exactly for reruns.
+    /// Nested identity from the spool.
+    pub identity: ValidateIdentity,
+    /// Admission facts; free text is class plus hash.
+    pub admission: serde_json::Value,
+    /// Pinned date, preflight, and modelled environment.
+    pub pinned: serde_json::Value,
+    /// Rescued run, reruns only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescues_run_id: Option<String>,
-    /// Full base reference id.
-    pub base_ref_sha: String,
-    /// Full merge-base id.
-    pub merge_base_sha: String,
-    /// Full head id, checked against the bundle.
-    pub head_sha: String,
-    /// Structured plan, absent for reruns and some preflight refusals.
+    /// Structured plan, absent for reruns and some refusals.
     pub plan: Option<serde_json::Value>,
-    /// Rerun steps, empty otherwise.
-    #[serde(default)]
+    /// Rerun steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_steps: Vec<String>,
-    /// Preflight failures, when the local gate refused there.
-    #[serde(default)]
-    pub preflight_failed_steps: Vec<String>,
-    /// Enumerated validate options by name.
+    /// Selection, gates only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// All four enumerated options for gates, including false ones.
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, bool>,
-    /// Pin-set SHA-256, when the bundle tree proved one.
+    /// Preflight failures.
+    #[serde(default)]
+    pub preflight_failed_steps: Vec<String>,
+    /// Pin-set hash.
     pub pin_set_sha256: Option<String>,
-    /// Optional expected profile fingerprint.
-    pub expected_fingerprint: Option<String>,
-    /// Whether validate keeps going.
+    /// Keep-going, reruns only at top level.
+    #[serde(default)]
     pub keep_going: bool,
-    /// Gate date, `YYYY-MM-DD`.
-    pub gate_date: String,
-    /// `passed`, `not-required`, or `skipped`.
-    pub local_preflight: String,
-    /// Whether the job stops after preflight.
+    /// Refused preflight.
+    #[serde(default)]
     pub stop_after_preflight: bool,
+}
+
+/// Full spool identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateIdentity {
+    /// Head.
+    pub head_sha: String,
+    /// Tree.
+    pub tree_sha: String,
+    /// Base reference.
+    pub base_ref_sha: String,
+    /// Merge base.
+    pub merge_base_sha: Option<String>,
 }
 
 /// What a governed attempt that spawned cost, for sizing: memory and
@@ -810,14 +825,16 @@ pub(crate) fn unique(v: &[String]) -> bool {
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if let Some(v) = &spec.validate {
         let plan = serde_json::to_string(&v.plan).unwrap_or_default();
-        let date_ok = v.gate_date.len() == 10
-            && v.gate_date.as_bytes()[4] == b'-'
-            && v.gate_date.as_bytes()[7] == b'-'
-            && v.gate_date
+        let date_ok = v.pinned["gate_date"].as_str().unwrap_or("").len() == 10
+            && v.pinned["gate_date"].as_str().unwrap_or("").as_bytes()[4] == b'-'
+            && v.pinned["gate_date"].as_str().unwrap_or("").as_bytes()[7] == b'-'
+            && v.pinned["gate_date"]
+                .as_str()
+                .unwrap_or("")
                 .bytes()
                 .enumerate()
                 .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-        if !["shadow-gate", "shadow-rerun", "seeded"].contains(&v.kind.as_str())
+        if !["shadow-gate", "shadow-rerun"].contains(&v.kind.as_str())
             || !safe_id(&v.run_id)
             || match v.kind.as_str() {
                 "shadow-rerun" => {
@@ -831,29 +848,37 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         || (v.plan.is_none() && !v.stop_after_preflight)
                 }
             }
-            || ![&v.base_ref_sha, &v.merge_base_sha, &v.head_sha]
-                .iter()
-                .all(|x| full_oid(x))
+            || ![
+                &v.identity.base_ref_sha,
+                &v.identity.head_sha,
+                &v.identity.tree_sha,
+            ]
+            .iter()
+            .all(|x| full_oid(x))
             || v.plan.as_ref().is_some_and(|p| !p.is_object())
             || plan.len() > 1024 * 1024
             || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
-            || v.expected_fingerprint
-                .as_deref()
-                .is_some_and(|x| !sha256_id(x))
+            || v.schema != "agent-utils-validate-request/v1"
+            || !v.admission.is_object()
+            || !v.pinned.is_object()
             || !date_ok
-            || !["passed", "not-required", "skipped"].contains(&v.local_preflight.as_str())
             || v.selected_steps.len() > 4
             || v.selected_steps
                 .iter()
                 .any(|x| !safe_id(x) || x == "cross.dagrun.live-scope")
             || !unique(&v.selected_steps)
-            || v.options
-                .keys()
-                .any(|k| !["keep_going", "cross_all"].contains(&k.as_str()))
-            || v.options
-                .get("keep_going")
-                .is_some_and(|x| *x != v.keep_going)
-            || spec.input.commit.as_deref() != Some(v.head_sha.as_str())
+            || (v.kind == "shadow-gate"
+                && (v.selection.as_deref() != Some("path")
+                    || v.options.keys().map(String::as_str).collect::<Vec<_>>()
+                        != [
+                            "cross_all",
+                            "cross_differentials",
+                            "include_disabled",
+                            "keep_going",
+                        ]
+                    || v.options.get("cross_differentials") != Some(&false)
+                    || v.options.get("include_disabled") != Some(&false)))
+            || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
             return Err(bad("validate request fields"));
         }
@@ -1963,39 +1988,13 @@ mod tests {
         let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"git-bundle","blob_sha256":null,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
         let mut spec: SubmitBody = serde_json::from_str(v1).unwrap();
         assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
-        spec.validate = Some(ValidateRequest {
-            kind: "shadow-gate".into(),
-            run_id: "r1".into(),
-            rescues_run_id: None,
-            base_ref_sha: "a".repeat(40),
-            merge_base_sha: "a".repeat(40),
-            head_sha: "a".repeat(40),
-            plan: Some(serde_json::json!({"steps": []})),
-            selected_steps: vec![],
-            preflight_failed_steps: vec![],
-            options: Default::default(),
-            pin_set_sha256: None,
-            expected_fingerprint: None,
-            keep_going: true,
-            gate_date: "2026-12-18".into(),
-            local_preflight: "passed".into(),
-            stop_after_preflight: false,
-        });
+        let generated = r#"{"admission": {"class": "exclusive", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": {"class": "owner", "sha256": "e72e0962986205200e0bf2f74c86084b530afd159fb5b9ef3e265f734218c5b8"}, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "keep_going": true, "kind": "shadow-rerun", "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": null, "rescues_run_id": "gate-1", "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selected_steps": ["a.step", "b.step"]}"#;
+        spec.input.tree = Some("c".repeat(40));
+        spec.validate = Some(serde_json::from_str(generated).unwrap());
         assert!(validate_spec(&spec, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(validate_spec(&spec, false).is_err());
-        // The provisional plan-less rerun shape, so it reaches the dark
-        // refusal rather than dying as malformed fields.
-        let rerun = format!(
-            r#"{{"idempotency_key":"k2","label":"k2","class":"ci","profile":"p","input":{{"kind":"git-bundle","blob_sha256":null,"commit":"{a}","tree":"{b}"}},"resources":{{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false}},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[],"validate":{{"kind":"shadow-rerun","run_id":"r2","rescues_run_id":"r1","base_ref_sha":"{a}","merge_base_sha":"{a}","head_sha":"{a}","plan":null,"selected_steps":["dagrun.differential"],"preflight_failed_steps":[],"options":{{"keep_going":true}},"pin_set_sha256":null,"expected_fingerprint":null,"keep_going":true,"gate_date":"2026-12-18","local_preflight":"passed","stop_after_preflight":false}}}}"#,
-            a = "a".repeat(40),
-            b = "b".repeat(40)
-        );
-        let spec: SubmitBody = serde_json::from_str(&rerun).unwrap();
-        assert!(validate_spec(&spec, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
     }
 }
