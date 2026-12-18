@@ -15,7 +15,6 @@ import json
 import os
 import math
 import platform
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -118,10 +117,10 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     cpus = shape.get("cpus")
     if (invocation != shape.get("invocation") or not isinstance(invocation, dict)
             or set(invocation) != {"max_steps", "max_cpus", "extra_flags"}
-            or not isinstance(invocation.get("extra_flags"), str)
+            or invocation.get("extra_flags") != "" or type(cpus) is not int
             or any(type(invocation.get(f)) is not int for f in ("max_steps", "max_cpus"))
             or not (1 <= cast(int, invocation["max_steps"]) <= 24)
-            or not (8 <= cast(int, invocation["max_cpus"]) <= cast(int, cpus or 0))):
+            or not (8 <= cast(int, invocation["max_cpus"]) <= cpus)):
         return "the invocation isn't sane or doesn't match the trusted shape"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
@@ -203,10 +202,9 @@ def guest() -> int:
     except ValueError:
         print("live-scope drill: width isn't an integer", file=sys.stderr); return 2
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
-    try: extra_args = shlex.split(extra)
-    except ValueError:
-        print("live-scope drill: extra flags don't parse", file=sys.stderr); return 2
-    if max_steps <= 0 or max_cpus <= 0:
+    if extra:
+        print("live-scope drill: arbitrary flags aren't part of the drill", file=sys.stderr); return 2
+    if not (1 <= max_steps <= 24) or not (8 <= max_cpus <= cpus):
         print("live-scope drill: width isn't positive", file=sys.stderr); return 2
     coverage.mkdir(parents=True)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
@@ -218,7 +216,7 @@ def guest() -> int:
          "--max-steps", str(max_steps), "--max-cpus", str(max_cpus),
          "--planner", "critical-path", "--profile", "--selected",
          "cross.dagrun.live-scope,cross.dagrun.differential,"
-         "cross.dagrun.cpuset-differential", "--keep-going", *extra_args],
+         "cross.dagrun.cpuset-differential", "--keep-going" ],
         cwd=root, env=env, check=False)
     if done.returncode != 0:
         print(f"live-scope drill: graph exited {done.returncode}", file=sys.stderr)

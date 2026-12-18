@@ -51,6 +51,16 @@ def test_green_cases_alone_do_not_unlock() -> None:
         assert drill.judge_evidence(guest, {**host, key: value}, shape), key
     assert drill.judge_evidence({**guest, "online_cpus": 8}, host, shape)
     assert drill.judge_evidence({**guest, "cgroup": "/sys/fs/cgroup"}, host, shape)
+    assert drill.judge_evidence(guest, {**host, "ordinary_step_bus_reachable": True}, shape)
+    assert drill.judge_evidence(guest, host, {**shape, "cpus": "16"})
+    for flags in ("--allow-cgroup-failure", "--unsafe-no-cgroups", "--dag x", "--cores 1"):
+        bad_inv = {"max_steps": 16, "max_cpus": 16, "extra_flags": flags}
+        assert drill.judge_evidence({**guest, "invocation": bad_inv}, host,
+                                    {**shape, "invocation": bad_inv}), flags
+    assert drill.judge_evidence({**guest, "controllers": [["cpu"]]}, host,
+                                {**shape, "controllers": [["cpu"]]})
+    assert drill.judge_evidence(guest, {**host, "teardown_at": float("inf")}, shape)
+    assert drill.judge_evidence(guest, {**host, "canary_hashes": {"/host/ledger.canary": 123}}, shape)
     bad = _records(); bad[0]["skipped"] = [{"kind": "boxing"}]
     assert drill.judge_coverage(bad)
     # A boxing skip beside the delegated labels means the split wasn't boxed.

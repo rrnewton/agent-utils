@@ -432,9 +432,11 @@ every step except live-scope in production too, since ordinary steps
 could otherwise escape their caps and a drill-only namespace would
 prove a venue nobody runs. The executor owns the collector and probes that run as dagrun steps in ordinary and delegated placements in the same graph; no window opens before they exist. Farmd accepts
 only evidence its collector created and is the one calling verify.
-The executor presets the wrapper's scratch, host, width, and flag
-variables, the driver parses flags with shlex as production does, and
-farmd's trusted shape carries the exact invocation the judge requires. Its evidence schema is the one `live_scope_drill.py
+The drill runs one canonical clamped invocation, because eligibility
+keys on fingerprint and shape rather than a lane's width, and the
+worker clamps modelled widths to the shape. Extra flags are empty:
+the typed request refuses arbitrary argv, so executor options will
+become typed shape fields if a need appears. Its evidence schema is the one `live_scope_drill.py
 verify` judges: guest coverage and facts beside host fingerprint,
 teardown, reachability, CPU bound, and concurrent-attempt facts.
 The judge compares both sides with a trusted production shape supplied by farmd, rather than letting them echo each other. The guest refuses to
