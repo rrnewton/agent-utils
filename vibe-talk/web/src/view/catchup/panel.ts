@@ -2372,7 +2372,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const send = deps.byId("discuss-send") as HTMLButtonElement;
     send.disabled = true;
     send.textContent = "Sending…";
-    box.disabled = true;
+    
     sayStatus("Sending your question…");
     const latest = maybe("discuss-latest");
     if (latest !== null) {
@@ -2385,7 +2385,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     void deps.catchupFollowup(scope.channelId, scope, text).then(
       () => {
         setPending(false);
-        send.disabled = false; send.textContent = "Send"; box.disabled = false;
+        send.disabled = false; send.textContent = "Send"; 
         if (asked !== generation || !isOpen()) return;
         box.value = "";
         deps.onFollowupCleared?.(scope);
@@ -2394,7 +2394,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false);
-        send.disabled = false; send.textContent = "Send"; box.disabled = false;
+        send.disabled = false; send.textContent = "Send"; 
         if (asked !== generation || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
@@ -2971,6 +2971,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
             deps.onFollowupTyped?.((followupBox as HTMLTextAreaElement).value, lastScope);
           }
         });
+        // `#3319`: Send doesn't take focus, or the phone sheet resizes on the press.
+        listening.listen(deps.byId("discuss-send"), "mousedown", (e: Event) => e.preventDefault());
         listening.listen(deps.byId("discuss-send"), "click", () => sendFollowup());
         // `#2301` item 7: the composer holds the focus while its box or its own buttons do
         // (a tap on its Send moves the focus there before the click, and the Send keeps its
