@@ -887,6 +887,9 @@ impl ProfileManifest {
     /// Semantic validation; every hash entry point runs it first, so an
     /// invalid manifest has no fingerprint to be trusted by accident.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_host(false)
+    }
+    fn validate_host(&self, container_host: bool) -> Result<(), String> {
         let key_ok = |k: &str| {
             !k.is_empty()
                 && k.len() <= 128
@@ -935,6 +938,9 @@ impl ProfileManifest {
         // The landed executor's line, not a manifest-only promise:
         // egress is experimental pinned podman/pasta, and docker has
         // no equivalent unprivileged shape farmd has proven.
+        if container_host && self.network == "egress" {
+            return Err("network-egress-unenforceable: CONTAINER_HOST names a podman service the pasta_options pin cannot reach".into());
+        }
         if self.network == "egress" && self.executor != "podman" {
             return Err(format!(
                 "network-egress-unenforceable: {} container (egress is pinned podman/pasta only)",
@@ -948,7 +954,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -962,7 +968,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -980,7 +986,7 @@ impl ProfileManifest {
         // is why there's no governed-host case to spare here.
         if self.governed {
             if let Some(e) =
-                executor::governed_container_error(&self.executor, &self.network, false)
+                executor::governed_container_error(&self.executor, &self.network, container_host)
             {
                 return Err(e);
             }
@@ -994,7 +1000,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -1004,7 +1010,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -1015,7 +1021,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -1026,7 +1032,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
             &self.seccomp.kind,
             self.systempaths_unconfined,
         ) {
@@ -1043,7 +1049,7 @@ impl ProfileManifest {
             &self.executor,
             &self.network,
             self.governed,
-            false,
+            container_host,
         ) {
             return Err(e);
         }
@@ -2496,4 +2502,329 @@ pub fn cache_hit(
         ));
     }
     Ok(())
+}
+
+/// The one fingerprint producer. No configuration expresses cached
+/// or machine modes yet, so it produces hermetic manifests only and
+/// has no production caller or lease wiring in this slice. A loaded
+/// configuration (`worker::load_config`) is its precondition: slots,
+/// trusted submitters and the governor's pids root are load's checks,
+/// and a hand-built config gets no promise here. The observed Digest
+/// is the runtime's word; nothing proves it resolved an index.
+/// Produce from a configuration and profile name. Static refusals
+/// precede any runtime call; one preflight then supplies the only
+/// image inspection, and custody stays judged in the executor.
+pub fn produce_profile_manifest(
+    cfg: &crate::shared::WorkerConfig,
+    name: &str,
+) -> Result<ProfileManifest, String> {
+    let profile = cfg.profiles.get(name).ok_or("manifest-profile-unknown")?;
+    static_refusal(
+        profile,
+        cfg.governor.is_some(),
+        executor::container_host_set(),
+    )?;
+    let snapshot = profile.executor.preflight(false, cfg.governor.is_some())?;
+    if snapshot.image.arch != snapshot.info.arch {
+        return Err("manifest-image-arch-mismatch".into());
+    }
+    let manifest = produce_inspected(profile, &snapshot.image, cfg.governor.is_some())?;
+    manifest.validate_host(executor::container_host_set())?;
+    Ok(manifest)
+}
+fn static_refusal(
+    profile: &crate::shared::Profile,
+    governed: bool,
+    container_host: bool,
+) -> Result<(), String> {
+    if profile.placements != ["foreground"] || profile.classes.iter().any(|x| x == "soak") {
+        return Err("manifest-background-unmodelled".into());
+    }
+    if profile.cpuset {
+        return Err("manifest-cpuset-unmodelled".into());
+    }
+    if profile.executor.kind == "docker" {
+        return Err(
+            "manifest-docker-unproven: no recorded Docker inspect record proves its Digest arm"
+                .into(),
+        );
+    }
+    if profile.executor.kind != "podman" {
+        return Err(format!("manifest-no-producer: {}", profile.executor.kind));
+    }
+    if profile.argv.iter().any(|a| a.contains("{job_id}")) {
+        return Err("manifest-job-id-argv".into());
+    }
+    if !profile
+        .executor
+        .image
+        .as_deref()
+        .is_some_and(executor::digest_pinned)
+    {
+        return Err("manifest-image-not-digest-pinned".into());
+    }
+    // Every shape validate() owns, before anything spawns. The probe
+    // manifest's platform and digest are placeholders for shape
+    // checking only and never leave this function.
+    build_manifest(profile, "linux/amd64", &"0".repeat(64), governed).validate_host(container_host)
+}
+fn produce_inspected(
+    profile: &crate::shared::Profile,
+    inspection: &executor::ImageInspection,
+    governed: bool,
+) -> Result<ProfileManifest, String> {
+    let digest = inspection
+        .digest
+        .as_deref()
+        .ok_or("manifest-image-digest-absent")?;
+    let manifest = build_manifest(profile, &inspection.platform, digest, governed);
+    manifest.validate()?;
+    Ok(manifest)
+}
+fn build_manifest(
+    profile: &crate::shared::Profile,
+    platform: &str,
+    image_digest: &str,
+    governed: bool,
+) -> ProfileManifest {
+    let e = &profile.executor;
+    ProfileManifest {
+        schema: PROFILE_SCHEMA.into(),
+        sandbox_version: SANDBOX_VERSION,
+        executor: e.kind.clone(),
+        platform: platform.into(),
+        image_digest: image_digest.into(),
+        argv: profile
+            .argv
+            .iter()
+            .map(|a| {
+                a.replace("{checkout}", "/checkout")
+                    .replace("{work}", "/work")
+            })
+            .collect(),
+        env: vec![],
+        network: profile.network.clone(),
+        pids: e.pids,
+        devices: e.devices.clone(),
+        capabilities: e.capabilities.clone(),
+        identity: e.identity.clone(),
+        build_mount: e.build_mount,
+        empty_mounts: e.empty_mounts.clone(),
+        writable_rootfs: e.writable_rootfs,
+        governed,
+        seccomp: SeccompPolicy {
+            kind: e.seccomp.clone(),
+            sha256: None,
+        },
+        unmask_proc: e.unmask_proc,
+        systempaths_unconfined: e.systempaths_unconfined,
+        delegated_cgroup: e.delegated_cgroup,
+        limits: e.limits.clone(),
+        mode: RunMode::hermetic(),
+    }
+}
+
+#[cfg(test)]
+mod producer_tests {
+    use super::*;
+    #[test]
+    fn public_producer_observed_digest_and_refusals() {
+        let dir = (0..100)
+            .find_map(|_| {
+                let d = std::env::temp_dir().join(format!(
+                    "farmd-producer-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir(&d).ok().map(|()| d)
+            })
+            .expect("unique temp dir");
+        let bin = dir.join("podman");
+        let info = r#"{"version":{"Version":"1"},"host":{"security":{"rootless":true},"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpu","memory","pids"]},"store":{"graphRoot":"/x","graphDriverName":"overlay"}}"#;
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@\" >> \"$0.log\"\ncase \"$1\" in info) echo '{info}';; run) echo '--cgroups split';; image) cat \"$0.inspect\";; *) exit 9;; esac\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let record = format!(
+            r#"{{"Os":"linux","Architecture":"x86_64","Size":123,"Digest":"sha256:{}","RepoDigests":["img@sha256:{}"]}}"#,
+            "b".repeat(64),
+            "a".repeat(64)
+        );
+        std::fs::write(dir.join("podman.inspect"), format!("[{record}]")).unwrap();
+        let profile: crate::shared::Profile = serde_json::from_value(serde_json::json!({
+            "argv": ["/bin/true", "{checkout}", "{work}"], "classes": ["ci"],
+            "executor": {"kind": "podman", "image": format!("img@sha256:{}", "a".repeat(64)),
+                "binary": bin.to_string_lossy(), "pids": 64, "build_mount": true,
+                "empty_mounts": ["/test"], "seccomp": "unconfined", "unmask_proc": true,
+                "systempaths_unconfined": true, "delegated_cgroup": true}
+        }))
+        .unwrap();
+        let cfg_json = serde_json::json!({
+            "state_dir": dir.to_string_lossy(), "slots": 1, "cpus": 4,
+            "memory_bytes": 17179869184u64, "disk_bytes": 107374182400u64,
+            "allowed_submitters": ["me"],
+            "profiles": {"ci": {"argv": ["/bin/true", "{checkout}", "{work}"], "classes": ["ci"],
+                "executor": {"kind": "podman", "image": format!("img@sha256:{}", "a".repeat(64)),
+                    "binary": bin.to_string_lossy(), "pids": 64, "build_mount": true,
+                    "empty_mounts": ["/test"], "seccomp": "unconfined", "unmask_proc": true,
+                    "systempaths_unconfined": true, "delegated_cgroup": true}}},
+            "governor": {"profile": "devserver", "disk_quota": "ext4-image"}});
+        std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
+        let mut cfg = crate::worker::load_config(&dir.join("config.json")).unwrap();
+        let m = produce_profile_manifest(&cfg, "ci").unwrap();
+        assert_eq!(m.image_digest, "b".repeat(64));
+        assert!(m.governed && m.delegated_cgroup);
+        assert_eq!(m.argv, ["/bin/true", "/checkout", "/work"]);
+        assert_eq!(
+            m.fingerprint().unwrap(),
+            "75b3f945247e797de058e2cbe403b6b515910118dea00813d33edd98efe362c5"
+        );
+        assert!(
+            m.validate_host(true).is_err(),
+            "CONTAINER_HOST shape slipped"
+        );
+        let log = std::fs::read_to_string(dir.join("podman.log")).unwrap();
+        assert_eq!(
+            log,
+            format!(
+                "info --format json\nrun --help\nimage inspect img@sha256:{}\n",
+                "a".repeat(64)
+            )
+        );
+        assert_eq!(log.matches("image inspect").count(), 1, "{log}");
+        assert!(produce_profile_manifest(&cfg, "nope")
+            .unwrap_err()
+            .contains("unknown"));
+        // Inspection refusals through the public call.
+        for (body, want) in [
+            (
+                format!(
+                    "[{}]",
+                    record.replace(&format!(r#""Digest":"sha256:{}","#, "b".repeat(64)), "")
+                ),
+                "image-digest-absent",
+            ),
+            (
+                format!("[{}]", record.replace(&"b".repeat(64), "xyz")),
+                "image-digest-absent",
+            ),
+            ("[]".into(), "image-inspect-records"),
+            (format!("[{record},{record}]"), "image-inspect-records"),
+            ("{}".into(), "image-inspect-records"),
+        ] {
+            std::fs::write(dir.join("podman.inspect"), body).unwrap();
+            let e = produce_profile_manifest(&cfg, "ci").unwrap_err();
+            assert!(e.contains(want), "{e} want {want}");
+        }
+        // Static refusals spawn nothing.
+        let before = std::fs::read_to_string(dir.join("podman.log")).unwrap();
+        type Case = (fn(&mut crate::shared::Profile), &'static str);
+        let cases: Vec<Case> = vec![
+            (|p| p.placements = vec![], "background"),
+            (
+                |p| p.placements = vec!["foreground".into(), "background".into()],
+                "background",
+            ),
+            (|p| p.classes = vec!["soak".into()], "background"),
+            (|p| p.cpuset = true, "cpuset"),
+            (|p| p.executor.kind = "host".into(), "no-producer"),
+            (|p| p.executor.kind = "oci-runner".into(), "no-producer"),
+            (|p| p.executor.kind = "docker".into(), "docker-unproven"),
+            (|p| p.argv[0] = "true".into(), "bad"),
+            (|p| p.executor.pids = 0, "bad"),
+            (|p| p.network = "bogus".into(), "bad"),
+            (|p| p.argv.push("{job_id}".into()), "job-id"),
+            (
+                |p| p.executor.image = Some("img:latest".into()),
+                "not-digest-pinned",
+            ),
+        ];
+        for (mutate, want) in cases {
+            let mut x = profile.clone();
+            mutate(&mut x);
+            cfg.profiles.insert("ci".into(), x);
+            let e = produce_profile_manifest(&cfg, "ci").unwrap_err();
+            assert!(e.contains(want), "{e} want {want}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("podman.log")).unwrap(),
+            before
+        );
+        // Egress under a container host, statically.
+        let mut eg = profile.clone();
+        eg.network = "egress".into();
+        eg.executor.seccomp = "runtime-default".into();
+        eg.executor.unmask_proc = false;
+        eg.executor.systempaths_unconfined = false;
+        eg.executor.delegated_cgroup = false;
+        assert!(static_refusal(&eg, false, true)
+            .unwrap_err()
+            .contains("egress-unenforceable"));
+        assert!(static_refusal(&eg, false, false).is_ok());
+        // Mutually exclusive shapes, each its own loaded config.
+        std::fs::write(dir.join("podman.inspect"), format!("[{record}]")).unwrap();
+        let variant = |name: &str, extra: serde_json::Value, governed: bool| {
+            let mut ex = serde_json::json!({"kind": "podman",
+                "image": format!("img@sha256:{}", "a".repeat(64)), "binary": bin.to_string_lossy()});
+            ex.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut c = serde_json::json!({"state_dir": dir.to_string_lossy(), "slots": 1, "cpus": 4,
+                "memory_bytes": 17179869184u64, "disk_bytes": 107374182400u64, "allowed_submitters": ["me"],
+                "profiles": {"ci": {"argv": ["/bin/true"], "classes": ["ci"], "executor": ex}}});
+            if governed {
+                c["governor"] =
+                    serde_json::json!({"profile": "devserver", "disk_quota": "ext4-image"});
+            }
+            let f = dir.join(name);
+            std::fs::write(&f, c.to_string()).unwrap();
+            produce_profile_manifest(&crate::worker::load_config(&f).unwrap(), "ci").unwrap()
+        };
+        let m = variant(
+            "dev.json",
+            serde_json::json!({"devices": [{"path": "/dev/kvm", "access": "rw"}]}),
+            false,
+        );
+        assert_eq!(
+            (m.devices[0].path.as_str(), m.devices[0].access.as_str()),
+            ("/dev/kvm", "rw")
+        );
+        let m = variant(
+            "id.json",
+            serde_json::json!({"identity": {"size": 65536, "uid": 0, "gid": 0},
+            "capabilities": ["CHOWN"], "writable_rootfs": true}),
+            true,
+        );
+        let id = m.identity.unwrap();
+        assert_eq!((id.size, id.uid, id.gid), (65536, 0, 0));
+        assert!(m.writable_rootfs);
+        assert_eq!(m.capabilities, ["CHOWN"]);
+        // Docker preflight: custody alone, digest absent, never invented.
+        let dbin = dir.join("docker");
+        std::fs::write(&dbin, "#!/bin/sh\ncase \"$1\" in info) echo '{\"ServerVersion\":\"1\",\"SecurityOptions\":[\"name=rootless\"],\"DockerRootDir\":\"/x\",\"Driver\":\"overlay\",\"Architecture\":\"x86_64\",\"CgroupVersion\":\"2\"}';; image) cat \"$0.inspect\";; *) exit 9;; esac\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dbin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut dp = profile.clone();
+        dp.executor.kind = "docker".into();
+        dp.executor.binary = Some(dbin.to_string_lossy().into_owned());
+        for body in [
+            record.replace(&format!(r#""Digest":"sha256:{}","#, "b".repeat(64)), ""),
+            record.replace(&"b".repeat(64), "xyz"),
+        ] {
+            std::fs::write(dir.join("docker.inspect"), format!("[{body}]")).unwrap();
+            assert_eq!(
+                dp.executor.preflight(false, false).unwrap().image.digest,
+                None
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1798,6 +1798,33 @@ impl Executor {
     }
 }
 
+/// What one `image inspect` observed. Only the executor builds it:
+/// custody (the store names the configured reference, by Digest or
+/// RepoDigests) is judged here, while `digest` carries the observed
+/// Digest even where it differs from the configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImageInspection {
+    /// Configured digest-pinned reference.
+    pub configured: String,
+    /// Observed Digest, 64 hex without prefix, where the runtime
+    /// proved one; Docker may not, and then this stays absent.
+    pub digest: Option<String>,
+    /// Resolved platform, `linux/<normalised arch>`.
+    pub platform: String,
+    /// Normalised architecture.
+    pub arch: String,
+    /// Reported size, bytes.
+    pub size: u64,
+}
+/// One preflight snapshot: runtime facts beside the image judged
+/// against them, from one info and one inspect call.
+#[derive(Debug)]
+pub(crate) struct Preflight {
+    /// Runtime facts.
+    pub info: RuntimeInfo,
+    /// Inspected image.
+    pub image: ImageInspection,
+}
 /// What doctor and preflight learn from a runtime.
 #[derive(Debug, Default)]
 pub struct RuntimeInfo {
@@ -1956,7 +1983,7 @@ impl Executor {
             }
         })
     }
-    fn image_present(&self, info: &RuntimeInfo) -> Result<String, String> {
+    pub(crate) fn image_inspection(&self, info: &RuntimeInfo) -> Result<ImageInspection, String> {
         let image = self.image.clone().unwrap_or_default();
         let (ok, out) = self.call(&["image".into(), "inspect".into(), image.clone()])?;
         if !ok {
@@ -1967,7 +1994,13 @@ impl Executor {
             ));
         }
         let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
-        let d = if v.is_array() { &v[0] } else { &v };
+        let records = v.as_array().map_or(0, Vec::len);
+        if records != 1 {
+            return Err(format!(
+                "image-inspect-records: inspect answered {records} records for one reference, want one"
+            ));
+        }
+        let d = &v[0];
         let digest = image.split_once('@').map(|x| x.1).unwrap_or("");
         let named = d["Digest"].as_str() == Some(digest)
             || d["RepoDigests"]
@@ -2010,10 +2043,34 @@ impl Executor {
         if d["Os"].as_str() != Some("linux") {
             return Err(format!("image-os-mismatch: {:?}", d["Os"]));
         }
-        Ok(format!(
-            "image {image} present ({} bytes, {arch})",
-            d["Size"].as_u64().unwrap_or(0)
-        ))
+        // Docker is unproven live and no recorded record proves its
+        // Digest arm, so ordinary Docker jobs keep running on the
+        // custody check (record-count hardening aside); the manifest producer refuses Docker
+        // rather than fingerprinting that fallback. Podman must carry
+        // a well-shaped observed Digest.
+        let observed = match d["Digest"].as_str().and_then(|x| x.strip_prefix("sha256:")) {
+            Some(x)
+                if x.len() == 64
+                    && x.bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) =>
+            {
+                Some(x.to_string())
+            }
+            _ if self.kind == "docker" => None,
+            _ => {
+                return Err(
+                    "image-digest-absent: inspect record carries no well-shaped sha256 Digest"
+                        .into(),
+                )
+            }
+        };
+        Ok(ImageInspection {
+            configured: image,
+            digest: observed,
+            platform: format!("linux/{arch}"),
+            arch,
+            size: d["Size"].as_u64().unwrap_or(0),
+        })
     }
     /// Whether this Podman names `--cgroups=split` in `run --help`.
     /// Split is Podman/crun-version-dependent, and there is no silent
@@ -2040,7 +2097,7 @@ impl Executor {
     /// rootless, v2, and the pinned image still refuse by name.
     /// Failure is could-not-run by name,
     /// never a pull, a tag, or a host fallback.
-    pub fn preflight(&self, cpuset: bool, governed: bool) -> Result<RuntimeInfo, String> {
+    pub(crate) fn preflight(&self, cpuset: bool, governed: bool) -> Result<Preflight, String> {
         if self.kind == "oci-runner" {
             return Err("oci-runner-unenforced-limits: its memory setting does not enforce a bound, its CPU count is a presented shape, and it has no pids limit; jobs refuse until an outer cgroup enforces declared resources".into());
         }
@@ -2064,8 +2121,8 @@ impl Executor {
                 return Err(e);
             }
         }
-        self.image_present(&info)?;
-        Ok(info)
+        let image = self.image_inspection(&info)?;
+        Ok(Preflight { info, image })
     }
     /// Doctor lines for one executor, and whether jobs could run here
     /// (the CLI exits nonzero when any report is unhealthy). Runs no
@@ -2140,9 +2197,9 @@ impl Executor {
                         }
                         let image_ok = match &self.image {
                             None => true,
-                            Some(_) => match self.image_present(&info) {
+                            Some(_) => match self.image_inspection(&info) {
                                 Ok(t) => {
-                                    lines.push(format!("  {t}"));
+                                    lines.push(format!("  image {} present ({} bytes, {})", t.configured, t.size, t.arch));
                                     true
                                 }
                                 Err(e) => {
