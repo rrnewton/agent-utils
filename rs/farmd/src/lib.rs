@@ -996,10 +996,10 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             && v.pinned.gate_date.is_ascii()
             && v.pinned.gate_date[5..7]
                 .parse::<u32>()
-                .map_or(false, |m| (1..=12).contains(&m))
+                .is_ok_and(|m| (1..=12).contains(&m))
             && v.pinned.gate_date[8..10]
                 .parse::<u32>()
-                .map_or(false, |d| (1..=31).contains(&d))
+                .is_ok_and(|d| (1..=31).contains(&d))
             && v.pinned.gate_date.as_bytes()[4] == b'-'
             && v.pinned.gate_date.as_bytes()[7] == b'-'
             && v.pinned
