@@ -414,6 +414,7 @@ pub struct ValidateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescues_run_id: Option<String>,
     /// Structured plan, absent for reruns and some refusals.
+    #[serde(deserialize_with = "required_option")]
     pub plan: Option<ValidatePlan>,
     /// Rerun steps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -428,6 +429,7 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub preflight_failed_steps: Vec<String>,
     /// Pin-set hash.
+    #[serde(deserialize_with = "required_option")]
     pub pin_set_sha256: Option<String>,
     /// Expected fingerprint; seeded kind is owed by the lease slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,6 +442,7 @@ pub struct ValidateRequest {
     pub stop_after_preflight: bool,
 }
 
+/// Serde would otherwise treat a missing Option as None.
 fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -571,18 +574,24 @@ pub struct ValidateFreeText {
 #[serde(deny_unknown_fields)]
 pub struct ValidateAdmission {
     /// Class.
+    #[serde(deserialize_with = "required_option")]
     pub class: Option<String>,
     /// Priority.
     pub priority: String,
     /// Reason.
+    #[serde(deserialize_with = "required_option")]
     pub priority_reason: Option<ValidateFreeText>,
     /// Wait.
+    #[serde(deserialize_with = "required_option")]
     pub wait_timeout: Option<f64>,
     /// Memory class.
+    #[serde(deserialize_with = "required_option")]
     pub memory_class: Option<String>,
     /// Memory need.
+    #[serde(deserialize_with = "required_option")]
     pub memory_need_gib: Option<f64>,
     /// CPUs.
+    #[serde(deserialize_with = "required_option")]
     pub granted_cpus: Option<u64>,
 }
 /// Pinned facts.
@@ -592,12 +601,16 @@ pub struct ValidatePinned {
     /// Date.
     pub gate_date: String,
     /// Known red.
+    #[serde(deserialize_with = "required_option")]
     pub known_red_list_blob: Option<String>,
     /// Local preflight.
+    #[serde(deserialize_with = "required_option")]
     pub local_preflight: Option<String>,
     /// Skip reason.
+    #[serde(deserialize_with = "required_option")]
     pub local_preflight_skip: Option<ValidateFreeText>,
     /// Content preflight.
+    #[serde(deserialize_with = "required_option")]
     pub content_preflight: Option<String>,
     /// Modelled environment, enumerated keys judged below.
     pub environment: std::collections::BTreeMap<String, String>,
@@ -611,6 +624,7 @@ pub struct ValidateEnv {
     /// Keys.
     pub keys: Vec<String>,
     /// Values hash.
+    #[serde(deserialize_with = "required_option")]
     pub values_sha256: Option<String>,
 }
 /// Full spool identity.
@@ -624,6 +638,7 @@ pub struct ValidateIdentity {
     /// Base reference.
     pub base_ref_sha: String,
     /// Merge base.
+    #[serde(deserialize_with = "required_option")]
     pub merge_base_sha: Option<String>,
 }
 
@@ -2464,6 +2479,44 @@ mod tests {
                 .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
         }
         assert!(validate_spec(&main_phase, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        for path in [
+            ["plan"].as_slice(),
+            &["pin_set_sha256"],
+            &["admission", "class"],
+            &["admission", "priority_reason"],
+            &["admission", "wait_timeout"],
+            &["admission", "memory_class"],
+            &["admission", "memory_need_gib"],
+            &["admission", "granted_cpus"],
+            &["pinned", "known_red_list_blob"],
+            &["pinned", "local_preflight"],
+            &["pinned", "local_preflight_skip"],
+            &["pinned", "content_preflight"],
+            &["pinned", "validate_env", "values_sha256"],
+            &["identity", "merge_base_sha"],
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(gate).unwrap();
+            let mut cur = &mut value;
+            for key in &path[..path.len() - 1] {
+                cur = &mut cur[*key];
+            }
+            cur.as_object_mut().unwrap().remove(path[path.len() - 1]);
+            assert!(
+                serde_json::from_value::<ValidateRequest>(value).is_err(),
+                "{path:?}"
+            );
+        }
+        let mut env_only = clean_gate.clone();
+        env_only
+            .validate
+            .as_mut()
+            .unwrap()
+            .pinned
+            .environment
+            .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
+        assert!(!validate_spec(&env_only, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
