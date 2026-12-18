@@ -538,6 +538,10 @@ fn run_help(c: &Palette) -> String {
                 "OPT-IN: derive rss_baseline_bytes from the store's UNCENSORED peaks only",
             ),
             (
+                "--zero-test-memory-raises",
+                "OPT-IN, raise-only: a step proved OOM-killed at its own cap before one test gets a 1.5x installed-cap floor; never lowers a baseline",
+            ),
+            (
                 "--profile-sync BACKEND",
                 "download+upload the shared profile summary (for ephemeral CI)",
             ),
@@ -1301,6 +1305,7 @@ struct RunArgs {
     no_profile_feedback: bool,
     /// OPT-IN censoring-aware memory feedback (see [`crate::memory_feedback`]).
     profile_memory_feedback: bool,
+    zero_test_memory_raises: bool,
     profile_sync: Option<String>,
     profile_sync_direction: String,
     keep_going: bool,
@@ -1377,6 +1382,7 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
         show_plan: false,
         no_profile_feedback: false,
         profile_memory_feedback: false,
+        zero_test_memory_raises: false,
         slice: None,
         profile_sync: None,
         profile_sync_direction: "both".to_string(),
@@ -1478,6 +1484,7 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
             "--show-plan" => a.show_plan = true,
             "--no-profile-feedback" => a.no_profile_feedback = true,
             "--profile-memory-feedback" => a.profile_memory_feedback = true,
+            "--zero-test-memory-raises" => a.zero_test_memory_raises = true,
             "--profile-sync" => a.profile_sync = Some(take_value(inline, &mut i)?),
             "--profile-sync-direction" => {
                 let v = take_value(inline, &mut i)?;
@@ -2253,10 +2260,16 @@ fn apply_memory_feedback(
     feedback_dir: Option<&str>,
     enabled: bool,
     ceiling: Option<i64>,
+    raise_only: bool,
 ) -> DagConfig {
     if !enabled {
         return cfg.clone();
     }
+    let flag = if raise_only {
+        "--zero-test-memory-raises"
+    } else {
+        "--profile-memory-feedback"
+    };
     let baselines: BTreeMap<String, Option<i64>> = authored
         .steps
         .iter()
@@ -2265,7 +2278,7 @@ fn apply_memory_feedback(
     let Some(dir) = feedback_dir else {
         // Nothing to undo: with the reader off, the plan never learned a baseline either.
         eprintln!(
-            "{PROG}: --profile-memory-feedback: --no-profile-feedback disables the profile-store \
+            "{PROG}: {flag}: --no-profile-feedback disables the profile-store \
              reader, so no estimate is derived and every authored hint is used as written"
         );
         return cfg.clone();
@@ -2280,25 +2293,32 @@ fn apply_memory_feedback(
     );
     if admissions.is_empty() {
         eprintln!(
-            "{PROG}: --profile-memory-feedback: no profile store for this machine/container \
+            "{PROG}: {flag}: no profile store for this machine/container \
              identity under {dir}; every authored hint is retained"
         );
-        return apply_memory_admissions(cfg, &BTreeMap::new(), Some(&baselines));
+        return if raise_only {
+            cfg.clone()
+        } else {
+            apply_memory_admissions(cfg, &BTreeMap::new(), Some(&baselines))
+        };
     }
     let bound = match (cfg.learned_mem_cap_ceiling_bytes, ceiling) {
         (Some(configured), Some(run)) => Some(configured.min(run)),
         (configured, _) => configured,
     };
-    let result = apply_zero_test_raises(
-        &apply_memory_admissions(cfg, &admissions, Some(&baselines)),
-        &admissions,
-        bound,
-        Some(&baselines),
-    );
+    let base = if raise_only {
+        cfg.clone()
+    } else {
+        apply_memory_admissions(cfg, &admissions, Some(&baselines))
+    };
+    let result = apply_zero_test_raises(&base, &admissions, bound, Some(&baselines));
     let mut steps: Vec<_> = result.steps.iter().collect();
     steps.sort_by_key(|step| step.tag());
     for step in steps {
         if let Some(admission) = admissions.get(&step.tag()) {
+            if raise_only && admission.zero_test_oom_cap_bytes.is_none() {
+                continue;
+            }
             eprintln!(
                 "{}",
                 memory_admission_line_final(
@@ -2306,6 +2326,7 @@ fn apply_memory_feedback(
                     admission,
                     baselines.get(&step.tag()).copied().flatten(),
                     Some(step),
+                    flag,
                 )
             );
         }
@@ -4884,8 +4905,9 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         &applied,
         cfg,
         feedback_dir.as_deref(),
-        a.profile_memory_feedback,
+        a.profile_memory_feedback || a.zero_test_memory_raises,
         effective_max_mem_bytes,
+        !a.profile_memory_feedback,
     );
     // Compatibility flag: the SMALL forcing-function caps are already active by default. Reassert
     // the same values so older callers keep working and announce that the flag is now redundant.

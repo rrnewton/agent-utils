@@ -5,7 +5,7 @@
 # this outer run.
 
 description: Complete portable, current-toolchain agent-utils validation contract
-# Feedback may learn at most 64 GiB for one step (#2339); scripts/validate.py enables censor-aware feedback explicitly.
+# Feedback may learn at most 64 GiB for one step (#2339); scripts/validate.py enables raise-only zero-test raises explicitly.
 learned_mem_cap_ceiling_bytes: 68719476736
 
 include:

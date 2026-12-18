@@ -261,6 +261,9 @@ pub struct ResourceHint {
     /// Transient feedback ceiling, not authored DAG schema. Sizing applies it after width
     /// scaling to every non-hard cap for a step with qualifying zero-test OOM evidence.
     pub learned_cap_ceiling_bytes: Option<i64>,
+    /// Installed-cap floor from a zero-test kill (1.5x the killed cap). It is not a
+    /// baseline: the killed cap was already width-scaled, so sizing must not scale it again.
+    pub learned_cap_floor_bytes: Option<i64>,
     /// Explicit hard per-step memory cap (bytes); overrides the derived cap when set.
     pub hard_mem_max_bytes: Option<i64>,
     /// Scheduling classification for the step.

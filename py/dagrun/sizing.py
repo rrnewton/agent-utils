@@ -225,10 +225,14 @@ def _step_mem_cap_for_inner_jobs(
         mem_cap_factor=mem_cap_factor,
         default_cap_bytes=default_cap_bytes,
     )
-    if cap is None:
-        return None
     if step.hint.hard_mem_max_bytes is not None and step.hint.hard_mem_max_bytes > 0:
         return cap
+    if cap is None:
+        floor = step.hint.learned_cap_floor_bytes
+        ceiling = step.hint.learned_cap_ceiling_bytes
+        if floor is None or floor <= 0:
+            return None
+        return min(floor, ceiling) if ceiling is not None and ceiling > 0 else floor
     if inner_jobs is not None and step_classification(step) is StepClass.CPU_BOUND:
         measured_width = step.hint.rss_baseline_inner_jobs
         if measured_width is not None and measured_width > 0:
@@ -239,6 +243,9 @@ def _step_mem_cap_for_inner_jobs(
                 cap = max(cap, _scaled_between_widths_i64(cap, inner_jobs, measured_width))
         else:
             cap = max(cap, _scaled_for_width_i64(cap, inner_jobs))
+    floor = step.hint.learned_cap_floor_bytes
+    if floor is not None and floor > 0:
+        cap = max(cap, floor)
     ceiling = step.hint.learned_cap_ceiling_bytes
     return min(cap, ceiling) if ceiling is not None and ceiling > 0 else cap
 

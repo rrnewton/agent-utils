@@ -381,30 +381,21 @@ pub fn memory_admission_from_rows(
 
 /// Whether a row proves this step's own cap killed it before one test.
 ///
-/// `oom_kill` alone can belong to an ancestor or the host. This mirrors Python's
-/// `oom_reached_step_cap`: a local `max`, `oom`, or `oom_group_kill` counter owns the
-/// kill, and otherwise the peak must have reached 95% of the applied cap. Unknown
-/// counters or peak keep the scheduler's conservative answer. A group kill is a kill
-/// even when no individual task counter survived.
+/// Proof-grade, unlike a reporting predicate whose unknown answer is true. `oom_kill`
+/// can belong to an ancestor or the host, and the applied cap is the tightest in force,
+/// so a peak at that cap proves nothing about whose limit it was. A local `max`, `oom`,
+/// or `oom_group_kill` counter must have fired, a kill counter must be present, and the
+/// peak must be recorded.
 fn zero_test_step_oom(o: &PeakObservation) -> bool {
-    let Some(cap) = o.applied_cap_bytes.filter(|cap| *cap > 0) else {
-        return false;
-    };
-    if !o.cap_is_learned || o.tests_completed != Some(0) {
-        return false;
-    }
-    if !o.oom_kills.is_some_and(|n| n > 0) && !o.oom_group_kills.is_some_and(|n| n > 0) {
-        return false;
-    }
-    let counters = [o.reclaim_events, o.oom_events, o.oom_group_kills];
-    if counters.iter().all(Option::is_none) || o.peak_bytes.is_none() {
-        return true;
-    }
-    if counters.iter().flatten().any(|n| *n > 0) {
-        return true;
-    }
-    o.peak_bytes
-        .is_some_and(|peak| peak as f64 >= cap as f64 * 0.95)
+    o.cap_is_learned
+        && o.tests_completed == Some(0)
+        && o.applied_cap_bytes.is_some_and(|cap| cap > 0)
+        && o.peak_bytes.is_some()
+        && (o.oom_kills.is_some_and(|n| n > 0) || o.oom_group_kills.is_some_and(|n| n > 0))
+        && [o.reclaim_events, o.oom_events, o.oom_group_kills]
+            .iter()
+            .flatten()
+            .any(|n| *n > 0)
 }
 
 fn admission_for_step(
@@ -589,6 +580,11 @@ pub fn apply_memory_admissions(
             }
             let tag = step.tag();
             let admission = admissions.get(&tag);
+            if admission.is_some_and(|a| a.zero_test_oom_cap_bytes.is_some()) {
+                // The raise handles this step as an installed-cap floor; an estimate
+                // or decline floor would let sizing scale the killed cap again.
+                return step.clone();
+            }
             let learned = admission.and_then(|admission| {
                 if admission.source == "profile" {
                     admission.rss_baseline_bytes
@@ -625,41 +621,28 @@ pub fn apply_memory_admissions(
     cfg.with_steps(steps)
 }
 
-/// Floor `current` at the zero-test raise; sizing enforces `ceiling` at installation.
-///
-/// The baseline deliberately isn't clamped down to the ceiling. A later authored hint or
-/// uncensored estimate above an old kill must survive, while the transient ceiling on the
-/// step bounds the width-scaled cap the kernel actually receives.
-pub fn raised_learned_baseline(
-    current: Option<i64>,
-    killed: i64,
-    ceiling: i64,
-    factor: f64,
-) -> Option<i64> {
-    let target = ceiling.min(killed.saturating_mul(3) / 2);
-    if target <= killed {
-        return current;
-    }
-    let needed = if factor > 0.0 {
-        (target as f64 / factor) as i64
-    } else {
-        target
-    };
-    Some(current.unwrap_or(0).max(needed))
+/// Installed cap a zero-test kill earns: 1.5x the killed cap, bounded by the ceiling.
+pub fn zero_test_cap_floor(killed: i64, ceiling: i64) -> i64 {
+    ceiling.min(killed.saturating_mul(3) / 2)
 }
 
 /// Raise baseline-derived caps killed before one test; hard and skipped steps don't move.
 ///
+/// The baseline doesn't move at all. The killed cap was the installed, width-scaled
+/// number, so deriving a baseline from it would let sizing apply the width multiple
+/// again and one kill would claim the ceiling. Sizing instead installs
+/// `min(ceiling, max(current cap, 1.5x killed cap))`. `authored_baselines` is accepted
+/// for call-site symmetry and deliberately unused, since nothing rewrites a baseline.
+///
 /// The store's largest qualifying kill is a permanent floor while that store is retained.
 /// That's deliberate: a zero-test kill proved the step couldn't start its work at that cap,
 /// later comfortable runs happened under the raise, and resetting the profile store is the
-/// explicit way to forget it. It isn't a pin, because authored and current baselines above
-/// the raise survive.
+/// explicit way to forget it.
 pub fn apply_zero_test_raises(
     cfg: &DagConfig,
     admissions: &BTreeMap<String, MemoryAdmission>,
     ceiling: Option<i64>,
-    authored_baselines: Option<&BTreeMap<String, Option<i64>>>,
+    _authored_baselines: Option<&BTreeMap<String, Option<i64>>>,
 ) -> DagConfig {
     let Some(ceiling) = ceiling.filter(|n| *n > 0) else {
         return cfg.clone();
@@ -678,20 +661,8 @@ pub fn apply_zero_test_raises(
             if step.skip_reason.is_some() || step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0) {
                 return step.clone();
             }
-            let authored = authored_baselines
-                .and_then(|m| m.get(&step.tag()))
-                .copied()
-                .flatten();
-            let current = match (step.hint.rss_baseline_bytes, authored) {
-                (Some(current), Some(authored)) => Some(current.max(authored)),
-                (current, authored) => current.or(authored),
-            };
-            let baseline = raised_learned_baseline(current, killed, ceiling, cfg.mem_cap_factor);
             let mut out = step.clone();
-            if baseline != step.hint.rss_baseline_bytes {
-                out.hint.rss_baseline_inner_jobs = None;
-            }
-            out.hint.rss_baseline_bytes = baseline;
+            out.hint.learned_cap_floor_bytes = Some(zero_test_cap_floor(killed, ceiling));
             out.hint.learned_cap_ceiling_bytes = Some(ceiling);
             out
         })
@@ -714,7 +685,7 @@ pub fn memory_admission_line(
     admission: &MemoryAdmission,
     authored: Option<i64>,
 ) -> String {
-    memory_admission_line_final(prog, admission, authored, None)
+    memory_admission_line_final(prog, admission, authored, None, "--profile-memory-feedback")
 }
 
 /// [`memory_admission_line`] judged after raises, so a raised step can't read as untouched.
@@ -723,6 +694,7 @@ pub fn memory_admission_line_final(
     admission: &MemoryAdmission,
     authored: Option<i64>,
     final_step: Option<&Step>,
+    flag: &str,
 ) -> String {
     let floor = admission.proven_floor_bytes();
     let raised = final_step.and_then(|step| {
@@ -730,18 +702,10 @@ pub fn memory_admission_line_final(
             admission.zero_test_oom_cap_bytes,
             step.hint.learned_cap_ceiling_bytes,
         ) {
-            (Some(killed), Some(ceiling)) if killed > 0 && ceiling > 0 => {
-                Some(match step.hint.rss_baseline_bytes {
-                    Some(baseline) => format!(
-                        "rss_baseline_bytes={baseline}; zero-test OOM at {killed}, \
-                     installed cap bounded by ceiling {ceiling}"
-                    ),
-                    None => format!(
-                        "no baseline; zero-test OOM at {killed}, \
-                     installed cap bounded by ceiling {ceiling}"
-                    ),
-                })
-            }
+            (Some(killed), Some(ceiling)) if killed > 0 && ceiling > 0 => Some(format!(
+                "zero-test OOM at {killed}; installed cap floor {}, bounded by ceiling {ceiling}",
+                step.hint.learned_cap_floor_bytes.unwrap_or(0)
+            )),
             _ => None,
         }
     });
@@ -759,7 +723,7 @@ pub fn memory_admission_line_final(
         }
     };
     format!(
-        "{prog}: --profile-memory-feedback: {}: {verdict} [{} uncensored, {} censored, \
+        "{prog}: {flag}: {}: {verdict} [{} uncensored, {} censored, \
          {} unprovenanced of {}; {}]",
         admission.step,
         admission.uncensored_samples,
@@ -1577,60 +1541,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
-    fn zero_test_ceiling_binds_installed_width_and_keeps_current() {
-        assert_eq!(
-            raised_learned_baseline(Some(4000), 2000, 10000, 1.25),
-            Some(4000)
-        );
-        assert_eq!(raised_learned_baseline(None, 3000, 2500, 1.25), None);
+    fn zero_test_raise_honours_step_factor_at_width() {
         let killed = row(&[
             ("step", "g.x"),
-            ("peak_bytes", "2000"),
-            ("memory_max_bytes", "2000"),
+            ("peak_bytes", "17179869184"),
+            ("memory_max_bytes", "17179869184"),
             ("memory_events_oom_kill", "1"),
+            ("memory_events_max", "1"),
             ("tests_completed", "0"),
             ("cap_is_learned", "true"),
         ]);
         let admissions = memory_admission_from_rows(&[killed], 5, 25, None);
-        for baseline in [1600, 10000] {
-            let mut step = mk("x");
-            step.hint.rss_baseline_bytes = Some(baseline);
-            step.hint.classification = crate::model::StepClass::CpuBound;
-            let mut cfg = cfg_of(vec![step]);
-            cfg.mem_cap_factor = 1.25;
-            let out = apply_zero_test_raises(&cfg, &admissions, Some(2500), None);
-            let caps: Vec<i64> = [4, 8, 16, 32]
-                .iter()
-                .map(|width| {
-                    crate::sizing::step_mem_cap_for_inner_jobs(&out.steps[0], Some(*width), 1.25)
-                })
-                .collect();
-            assert_eq!(caps, vec![2500, 2500, 2500, 2500]);
-        }
-        // Ancestor kill doesn't qualify; a local group kill alone does.
-        for (peak, counter, wanted) in [
-            ("100", "memory_events_oom_kill", None),
-            ("100", "memory_events_oom_group_kill", Some(2000)),
-            ("2000", "memory_events_oom", None),
-        ] {
-            let r = row(&[
+        let mut step = mk("x");
+        step.hint.rss_baseline_bytes = Some(16 * GIB / 5 * 4 / 8);
+        step.hint.classification = crate::model::StepClass::CpuBound;
+        let mut cfg = cfg_of(vec![step.clone()]);
+        cfg.mem_cap_factor = 1.25;
+        let baselines = BTreeMap::from([("g.x".to_string(), step.hint.rss_baseline_bytes)]);
+        let out = apply_zero_test_raises(
+            &apply_memory_admissions(&cfg, &admissions, Some(&baselines)),
+            &admissions,
+            Some(64 * GIB),
+            None,
+        );
+        assert_eq!(
+            out.steps[0].hint.rss_baseline_bytes,
+            step.hint.rss_baseline_bytes
+        );
+        let caps: Vec<i64> = [4, 8, 16, 32]
+            .iter()
+            .map(|w| crate::sizing::step_mem_cap_for_inner_jobs(&out.steps[0], Some(*w), 1.25))
+            .collect();
+        assert_eq!(caps, vec![24 * GIB; 4]);
+        // Tighter ancestor and unknown rows don't prove the step's own cap.
+        for r in [
+            row(&[
                 ("step", "g.x"),
-                ("peak_bytes", peak),
+                ("peak_bytes", "2000"),
                 ("memory_max_bytes", "2000"),
-                (counter, "1"),
+                ("memory_events_oom_kill", "1"),
                 ("tests_completed", "0"),
                 ("cap_is_learned", "true"),
-            ]);
+            ]),
+            HashMap::from([
+                ("step".into(), "g.x".into()),
+                ("memory_max_bytes".into(), "2000".into()),
+                ("tests_completed".into(), "0".into()),
+                ("cap_is_learned".into(), "true".into()),
+                ("memory_events_oom_kill".into(), "1".into()),
+            ]),
+        ] {
             assert_eq!(
                 memory_admission_from_rows(&[r], 5, 25, None)["g.x"].zero_test_oom_cap_bytes,
-                wanted
+                None
             );
         }
         let mut skipped = mk("x");
         skipped.hint.rss_baseline_bytes = Some(100);
         skipped.skip_reason = Some(crate::model::IntentionalSkipReason::EmptyManifestBucket);
-        let out = apply_zero_test_raises(&cfg_of(vec![skipped]), &admissions, Some(2500), None);
-        assert_eq!(out.steps[0].hint.rss_baseline_bytes, Some(100));
-        assert_eq!(out.steps[0].hint.learned_cap_ceiling_bytes, None);
+        let out = apply_zero_test_raises(&cfg_of(vec![skipped]), &admissions, Some(64 * GIB), None);
+        assert_eq!(out.steps[0].hint.learned_cap_floor_bytes, None);
     }
 }

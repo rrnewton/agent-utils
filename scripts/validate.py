@@ -1265,9 +1265,9 @@ def run(
             "--planner",
             "critical-path",
             "--profile",
-            # #2339: censor-aware feedback is what raises a zero-test OOM cap; the graph's
-            # learned_mem_cap_ceiling_bytes bounds the installed, width-scaled cap.
-            "--profile-memory-feedback",
+            # #2339: raise-only, because validation didn't ask the shared store to
+            # lower caps. The graph's ceiling bounds the installed cap.
+            "--zero-test-memory-raises",
         ]
 
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))

@@ -47,7 +47,7 @@ from dagrun.estimates import (
     _RSS_PCTL_NUM,
     feedback_identity,
 )
-from dagrun.model import DagConfig, Step, oom_reached_step_cap
+from dagrun.model import DagConfig, Step
 
 __all__ = [
     "DEFAULT_MARGIN_PCT",
@@ -379,25 +379,22 @@ def memory_admission_from_rows(
 def _zero_test_step_oom(o: PeakObservation) -> bool:
     """Whether a row proves this step's own cap killed it before one test.
 
-    ``oom_kill`` alone can belong to an ancestor or the host, so the scheduler's
-    :func:`dagrun.model.oom_reached_step_cap` judges the local counters and peak. A group
-    kill is a kill even when no individual task counter survived.
+    Proof-grade, unlike the scheduler's reporting predicate whose unknown answer is
+    deliberately true. ``oom_kill`` can belong to an ancestor or the host, and the
+    applied cap is the tightest in force, so a peak at that cap proves nothing about
+    whose limit it was. A local ``max``, ``oom``, or ``oom_group_kill`` counter must
+    have fired, a kill counter must be present, and the peak must be recorded.
     """
     if not (o.cap_is_learned and o.tests_completed == 0 and o.applied_cap_bytes):
         return False
+    if o.peak_bytes is None:
+        return False
     if not ((o.oom_kills or 0) > 0 or (o.oom_group_kills or 0) > 0):
         return False
-    events = {
-        name: value
-        for name, value in (
-            ("max", o.reclaim_events),
-            ("oom", o.oom_events),
-            ("oom_group_kill", o.oom_group_kills),
-        )
-        if value is not None
-    }
-    return oom_reached_step_cap(events or None, o.peak_bytes, str(o.applied_cap_bytes))
-
+    return any(
+        (value or 0) > 0
+        for value in (o.reclaim_events, o.oom_events, o.oom_group_kills)
+    )
 
 def _admission_for_step(
     step: str,
@@ -568,6 +565,12 @@ def apply_memory_admissions(
             new_steps.append(step)
             continue
         admission = admissions.get(step.tag)
+        if admission is not None and admission.zero_test_oom_cap_bytes:
+            # The raise handles this step as an installed-cap floor. An estimate or
+            # decline floor here would turn the width-scaled killed cap back into a
+            # baseline and let sizing scale it a second time.
+            new_steps.append(step)
+            continue
         if (
             admission is not None
             and admission.source == "profile"
@@ -606,20 +609,10 @@ def apply_memory_admissions(
 
 
 
-def raised_learned_baseline(
-    current: int | None, killed_cap: int, ceiling: int, factor: float
-) -> int | None:
-    """Floor ``current`` at the zero-test raise; sizing enforces ``ceiling`` at installation.
 
-    The baseline deliberately isn't clamped down to the ceiling. A later authored hint or
-    uncensored estimate above an old kill must survive, while the transient ceiling on the
-    step bounds the width-scaled cap the kernel actually receives.
-    """
-    target = min(ceiling, killed_cap * 3 // 2)
-    if target <= killed_cap:
-        return current
-    needed = int(target / factor) if factor > 0 else target
-    return max(current or 0, needed)
+def zero_test_cap_floor(killed_cap: int, ceiling: int) -> int:
+    """Installed cap a zero-test kill earns: 1.5x the killed cap, bounded by the ceiling."""
+    return min(ceiling, killed_cap * 3 // 2)
 
 
 def apply_zero_test_raises(
@@ -630,12 +623,20 @@ def apply_zero_test_raises(
 ) -> DagConfig:
     """Raise baseline-derived caps killed before one test; hard and skipped steps don't move.
 
+    The baseline doesn't move at all. The killed cap was the installed, width-scaled
+    number, so deriving a baseline from it would let sizing apply the width multiple
+    again and one kill would claim the ceiling. Sizing instead installs
+    ``min(ceiling, max(current cap, 1.5x killed cap))``, which honours the step factor
+    at every width while a legitimately higher current cap survives.
+    ``authored_baselines`` is accepted for call-site symmetry and deliberately unused:
+    nothing here rewrites a baseline, so no authored value needs restoring.
+
     The store's largest qualifying kill is a permanent floor while that store is retained.
     That's deliberate: a zero-test kill proved the step couldn't start its work at that cap,
     later comfortable runs happened under the raise, and resetting the profile store is the
-    explicit way to forget it. It isn't a pin, because authored and current baselines above
-    the raise survive.
+    explicit way to forget it.
     """
+    del authored_baselines
     if not ceiling or ceiling <= 0:
         return cfg
     steps: list[Step] = []
@@ -649,19 +650,9 @@ def apply_zero_test_raises(
         ):
             steps.append(step)
             continue
-        authored = (authored_baselines or {}).get(step.tag)
-        current = step.hint.rss_baseline_bytes
-        if authored is not None:
-            current = max(current or 0, authored)
-        baseline = raised_learned_baseline(current, killed, ceiling, cfg.mem_cap_factor)
         hint = replace(
             step.hint,
-            rss_baseline_bytes=baseline,
-            rss_baseline_inner_jobs=(
-                step.hint.rss_baseline_inner_jobs
-                if baseline == step.hint.rss_baseline_bytes
-                else None
-            ),
+            learned_cap_floor_bytes=zero_test_cap_floor(killed, ceiling),
             learned_cap_ceiling_bytes=ceiling,
         )
         steps.append(replace(step, hint=hint, deps=list(step.deps), env=dict(step.env)))
