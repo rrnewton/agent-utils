@@ -58,7 +58,6 @@ export const MENTION_PICKS_MAX = 64;
 
 const LETTER = /\p{L}/u;
 const NAME_CHAR = /[\p{L}\p{N}._'-]/u;
-const NAME_CONTINUES = /[\p{L}\p{N}_-]/u;
 
 /** Whether `ch` directly before an `@` makes it part of a word, an address, a run, or a binding word. */
 function joinsPrevious(ch: string | undefined): boolean {

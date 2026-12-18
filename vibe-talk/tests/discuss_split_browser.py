@@ -286,7 +286,9 @@ class Walk:
         self.page.click("#discuss-send")
         self.page.wait_for_function(
             f"() => !document.getElementById('discuss-latest').hidden"
-            f" && document.getElementById('discuss-latest').textContent.includes({json.dumps(question)})")
+            f" && document.getElementById('discuss-latest').textContent.includes({json.dumps(question)})"
+            # `#3319`: the question stands at once, so wait for the answer too.
+            " && !document.getElementById('discuss-send').disabled")
 
     def drag_head(self, dy: float) -> None:
         """Drag the timeline's header row (the boundary) by `dy` px: a finger on the phone, the mouse on the desk."""
@@ -406,7 +408,8 @@ class Walk:
         page.wait_for_function(
             f"() => document.getElementById('discuss-latest').textContent.includes({json.dumps(question)})")
         page.wait_for_function(
-            f"() => document.getElementById('discuss-timeline').children.length > {rows_before}")
+            f"() => document.getElementById('discuss-timeline').children.length > {rows_before}"
+            " && !document.getElementById('discuss-send').disabled")
         grew_top = self.held_top(held)
         check(abs(grew_top - float(reading)) < 0.5,
               f"{self.tag}: the summary row moved when the timeline grew")

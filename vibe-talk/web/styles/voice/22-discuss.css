@@ -1708,8 +1708,8 @@ stay its owner's (#1524). The pane itself already ends above the
   /* `#3319`: entries pack from the top like normal text. The section may
      take its share while it has that much to show, and no more than its
      content, so a few collapsed follow-ups leave no blank before Latest. */
-  flex: 0 100 auto;
-  max-height: 35%;
+  flex: 35 100 var(--discuss-timeline-head-height);
+  max-height: max-content;
   min-height: var(--discuss-timeline-head-height);
   overflow: hidden;
   border-top: 1px solid var(--edge);
@@ -1723,6 +1723,7 @@ stay its owner's (#1524). The pane itself already ends above the
 
 #discuss-panel[data-timeline-size="kept"] > #discuss-timeline-section:not([data-collapsed="true"]) {
   flex: 0 1 calc(var(--discuss-timeline-height, 12rem) + var(--discuss-timeline-head-height));
+  max-height: none;
 }
 
 #discuss-panel > #discuss-timeline-section[data-collapsed="true"] {
