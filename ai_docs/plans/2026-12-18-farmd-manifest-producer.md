@@ -44,3 +44,17 @@ request field can influence them. The machine schema carries guest
 image and kernel digests, virtual CPUs, memory, delegation recipe,
 and bus-masking version, because a container-shaped record can't
 prove a machine.
+
+Warmth isn't identity. A persistent target may be reused only under
+the same pair identity and custody record, with its previous attempt,
+tree, and teardown proof named; a target whose custody is unknown is
+discarded rather than warmed. The fingerprint's source is always the
+wrapper's re-derivation from configuration and inspection, while the
+envelope and advertisement carry claims to compare with it. Drill
+eligibility keys on that fingerprint and shape in farmd's trusted
+state, so a producer change that moves either one needs a new drill.
+
+The remaining items stay explicit: image inspection has one owner and
+a timeout, configuration reload invalidates advertisements before
+new matches, and receipts record producer version, pair identity,
+custody outcome, and whether the target was warm or fresh.
