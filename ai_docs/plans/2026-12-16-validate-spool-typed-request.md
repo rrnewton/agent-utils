@@ -404,3 +404,21 @@ retention took says so by hash and reason rather than looking like a
 receipt that never built, and drops stay counted by stratum. No
 modelled or unsupported environment appeared, so an engine-override
 field hasn't earned itself yet.
+
+### The drill, prepared
+
+`scripts/live_scope_drill.py` is the exact driver, and it refuses
+without a coordinator release in its environment and with any skip
+allowance set. It runs the validation node's two commands unchanged,
+then requires one coverage record per tool, verdict `OK`, no skips,
+and the seven passed labels in order. An exit code alone doesn't pass
+the drill.
+
+The venue evidence beside those records has to show the guest kernel
+and systemd version, the delegated controllers and granted CPUs, the
+profile fingerprint, and custody after teardown: no transient scope,
+holder, core ledger, or attempt file survives the machine, and a
+second attempt can't see the first. The host side records that no
+host D-Bus socket, core ledger, or CPU beyond the declaration was
+reachable. Execution waits for a legal heavy window and the
+coordinator's release.
