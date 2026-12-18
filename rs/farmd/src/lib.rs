@@ -413,7 +413,7 @@ pub struct ValidateRequest {
     /// Rescued run, reruns only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescues_run_id: Option<String>,
-    /// Structured plan, absent for reruns and some refusals.
+    /// Structured plan, null for reruns and some refusals.
     #[serde(deserialize_with = "required_option")]
     pub plan: Option<ValidatePlan>,
     /// Rerun steps.
@@ -426,8 +426,8 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, bool>,
     /// Preflight failures.
-    #[serde(default)]
-    pub preflight_failed_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_failed_steps: Option<Vec<String>>,
     /// Pin-set hash.
     #[serde(deserialize_with = "required_option")]
     pub pin_set_sha256: Option<String>,
@@ -435,11 +435,11 @@ pub struct ValidateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_fingerprint: Option<String>,
     /// Keep-going, reruns only at top level.
-    #[serde(default)]
-    pub keep_going: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_going: Option<bool>,
     /// Refused preflight.
-    #[serde(default)]
-    pub stop_after_preflight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_after_preflight: Option<bool>,
 }
 
 /// Serde would otherwise treat a missing Option as None.
@@ -1042,7 +1042,7 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 _ => {
                     v.rescues_run_id.is_some()
                         || !v.selected_steps.is_empty()
-                        || (v.plan.is_none() && !v.stop_after_preflight)
+                        || (v.plan.is_none() && !v.stop_after_preflight.unwrap_or(false))
                 }
             }
             || ![
@@ -1078,11 +1078,18 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || (v.kind == "shadow-rerun"
                 && (!v.options.is_empty()
                     || v.selection.is_some()
-                    || v.stop_after_preflight
-                    || !v.preflight_failed_steps.is_empty()))
-            || v.preflight_failed_steps.len() > 64
-            || !unique(&v.preflight_failed_steps)
-            || v.preflight_failed_steps.iter().any(|x| !safe_id(x))
+                    || v.stop_after_preflight.unwrap_or(false)
+                    || !v
+                        .preflight_failed_steps
+                        .as_ref()
+                        .is_none_or(|x| x.is_empty())))
+            || v.preflight_failed_steps.as_ref().map_or(0, Vec::len) > 64
+            || v.preflight_failed_steps
+                .as_ref()
+                .is_some_and(|x| !unique(x))
+            || v.preflight_failed_steps
+                .as_ref()
+                .is_some_and(|x| x.iter().any(|x| !safe_id(x)))
             || spec.input.tree.as_deref() != Some(v.identity.tree_sha.as_str())
             || v.expected_fingerprint
                 .as_deref()
@@ -1125,8 +1132,11 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 .is_some_and(|x| !sha256_id(&x.sha256) || !bounded(&x.class, 64))
             || !bounded(&v.admission.priority, 64)
             || (v.kind == "shadow-gate"
-                && !v.stop_after_preflight
-                && !v.preflight_failed_steps.is_empty())
+                && !v.stop_after_preflight.unwrap_or(false)
+                && !v
+                    .preflight_failed_steps
+                    .as_ref()
+                    .is_none_or(|x| x.is_empty()))
             || v.plan
                 .as_ref()
                 .is_some_and(|p| p.mode != "path" || p.schema != "agent-utils-validate-plan/v1")
@@ -1162,7 +1172,10 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         .iter()
                         .any(|t| !safe_id(t) || t == "cross.dagrun.live-scope")
             })
-            || (v.stop_after_preflight && v.preflight_failed_steps.is_empty())
+            || (v.stop_after_preflight.unwrap_or(false)
+                && v.preflight_failed_steps
+                    .as_ref()
+                    .is_none_or(|x| x.is_empty()))
             || v.admission.wait_timeout.is_some_and(|n| n > 100000.0)
             || v.admission.memory_need_gib.is_some_and(|n| n > 100000.0)
             || v.plan.as_ref().is_some_and(|p| {
@@ -1209,6 +1222,18 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         .map(String::as_str)
                         == Some("1"))
             })
+            || match v.kind.as_str() {
+                "shadow-rerun" => {
+                    v.keep_going.is_none()
+                        || v.stop_after_preflight.is_some()
+                        || v.preflight_failed_steps.is_some()
+                }
+                _ => {
+                    v.keep_going.is_some()
+                        || v.stop_after_preflight.is_none()
+                        || v.preflight_failed_steps.is_none()
+                }
+            }
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
@@ -2426,6 +2451,7 @@ mod tests {
             |v| v.pinned.gate_date = "9999-99-99".into(),
             |v| v.pinned.gate_date = "2026é-123".into(),
             |v| v.plan.as_mut().unwrap().options.keep_going = false,
+            |v| v.keep_going = Some(true),
             |v| v.plan.as_mut().unwrap().options.cross_all = true,
             |v| v.plan.as_mut().unwrap().options.cross_in_main_phase = true,
         ] {
