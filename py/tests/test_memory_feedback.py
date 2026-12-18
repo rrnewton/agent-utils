@@ -838,6 +838,10 @@ def test_learned_ceiling_round_trips_and_bounds() -> None:
     assert cfg.learned_mem_cap_ceiling_bytes == 123
     assert dag_from_json(dag_to_json(cfg)).learned_mem_cap_ceiling_bytes == 123
     assert dag_from_json('{"steps":[]}').learned_mem_cap_ceiling_bytes is None
+    from dagrun.io import DagJsonError
+    for bad in ("0", "-1"):
+        with pytest.raises(DagJsonError, match="must be positive"):
+            dag_from_json('{"learned_mem_cap_ceiling_bytes":' + bad + ',"steps":[]}')
 
 
 def test_zero_test_raise_honours_step_factor_at_width() -> None:
@@ -954,7 +958,7 @@ def test_exemption_only_fires_when_a_raise_can(tmp_path: Path) -> None:
     env = {"DAGRUN_MACHINE_ID": machine, "DAGRUN_CONTAINER_CLASS": container}
     rc, _out, err = _run_cli([*common, "--zero-test-memory-raises"], env)
     assert rc == 0, err
-    assert "zero-test evidence inert: no learned_mem_cap_ceiling_bytes" in err
+    assert "zero-test evidence inert: no positive learned_mem_cap_ceiling_bytes" in err
     assert "rss_baseline_bytes=21474836480" not in err
     rc, _out, err = _run_cli([*common, "--profile-memory-feedback"], env)
     assert rc == 0, err

@@ -748,7 +748,7 @@ pub fn memory_admission_line_final(
         } else if step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0) {
             Some("the step has a hard cap")
         } else if raise_ceiling.is_none_or(|n| n <= 0) {
-            Some("no learned_mem_cap_ceiling_bytes is configured")
+            Some("no positive learned_mem_cap_ceiling_bytes is configured")
         } else {
             None
         }

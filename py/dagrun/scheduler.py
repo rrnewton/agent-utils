@@ -2762,9 +2762,15 @@ class Runner:
                 )
             )
 
-        cap_is_learned_value = not (
+        cap_from_baseline_value = not (
             step.hint.hard_mem_max_bytes is not None and step.hint.hard_mem_max_bytes > 0
         ) and (step.hint.rss_baseline_bytes is not None and step.hint.rss_baseline_bytes > 0)
+        # The journal field stays literal; the verdict also counts a cap history
+        # installed as a floor, since killing a step there isn't an authored failure.
+        cap_is_learned_value = cap_from_baseline_value or (
+            not (step.hint.hard_mem_max_bytes or 0) > 0
+            and (step.hint.learned_cap_floor_bytes or 0) > 0
+        )
         with self.lock:
             self._retire(step)
             self.step_profile_rows.append(row)
@@ -3012,7 +3018,7 @@ class Runner:
             # the same readings the profile row above used. Absent when unmeasured; the
             # requested cap never stands in for a readback that didn't happen.
             fields.extend(_memory_journal_fields(applied_memory_max, memory_events))
-            fields.append(("cap_from_baseline", str(cap_is_learned_value).lower()))
+            fields.append(("cap_from_baseline", str(cap_from_baseline_value).lower()))
             load_end = self._load_sample()
             _note_load1(load_end)
             load_snapshot = load_tracker.snapshot()
