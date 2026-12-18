@@ -31,3 +31,16 @@ both. Tests need golden fingerprints, each refusal, a replaced image
 between load and run, and proof that a bad profile doesn't break its
 neighbours. Farm compilation and the pool lane's word come before
 staffing any of it.
+
+The fingerprint is required in the envelope for validate work, not
+optional beside it, and the wrapper refuses an envelope whose
+fingerprint it can't re-derive. Pair identity is a hash of that
+fingerprint with checkout tree, target ceiling, and cache mode, so
+neither half can be swapped alone. The advertisement set is mode
+kind, leased eligibility, fingerprint, and image digest together or
+none of them, on both surfaces. Producer inputs are the configured
+profile, one image inspection, host controllers, and the shape; no
+request field can influence them. The machine schema carries guest
+image and kernel digests, virtual CPUs, memory, delegation recipe,
+and bus-masking version, because a container-shaped record can't
+prove a machine.
