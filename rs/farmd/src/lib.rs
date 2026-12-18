@@ -993,6 +993,12 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if let Some(v) = &spec.validate {
         let plan = serde_json::to_string(&v.plan).unwrap_or_default();
         let date_ok = v.pinned.gate_date.len() == 10
+            && v.pinned.gate_date[5..7]
+                .parse::<u32>()
+                .map_or(false, |m| (1..=12).contains(&m))
+            && v.pinned.gate_date[8..10]
+                .parse::<u32>()
+                .map_or(false, |d| (1..=31).contains(&d))
             && v.pinned.gate_date.as_bytes()[4] == b'-'
             && v.pinned.gate_date.as_bytes()[7] == b'-'
             && v.pinned
@@ -1160,6 +1166,14 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 .merge_base_sha
                 .as_deref()
                 .is_some_and(|x| !full_oid(x))
+            || v.admission
+                .class
+                .as_deref()
+                .is_some_and(|x| !bounded(x, 64))
+            || v.admission
+                .memory_class
+                .as_deref()
+                .is_some_and(|x| !["heavy", "light"].contains(&x))
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
@@ -2347,12 +2361,41 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
-        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": false}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"all_contract": false, "base": "github/main", "changed_paths": ["x.rs"], "components": [], "cross": {"components": [], "filtered": false, "note": null, "shared_trigger": false}, "dropped_steps": [{"reason": "cross-filtered", "step": "b.step"}], "expected_cross_nodes": [], "expected_timing_gates": [], "groups": [{"because": null, "name": "hygiene", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "docs", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "python", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "python-component-tests", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "pytest-shards", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "python-namespace-tests", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "rust", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "rust-workspace-tests", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "workspace", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "cross", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "packages", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "python-packages", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "rust-packages", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "timeline-browser", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "vibe-talk", "reason": "nothing changed that it can observe", "state": "skip"}, {"because": null, "name": "vibe-talk-page", "reason": "nothing changed that it can observe", "state": "skip"}], "mode": "path", "options": {"all": false, "cross_all": false, "cross_differentials": false, "cross_in_main_phase": false, "groups": null, "include_disabled": false, "keep_going": true}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "resources": [], "schema": "agent-utils-validate-plan/v1"}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
         spec.validate = Some(serde_json::from_str(gate).unwrap());
         assert!(validate_spec(&spec, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
+        // Each mutation fails alone, for its own reason.
+        let clean_gate = spec.clone();
+        for mutate in [
+            (|v: &mut ValidateRequest| v.plan.as_mut().unwrap().mode = "all".into())
+                as fn(&mut ValidateRequest),
+            |v| v.plan.as_mut().unwrap().schema = "x".into(),
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["../x".into()],
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["cross.dagrun.live-scope".into()],
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["a.step".into(), "a.step".into()],
+            |v| v.pinned.gate_date = "9999-99-99".into(),
+        ] {
+            let mut x = clean_gate.clone();
+            mutate(x.validate.as_mut().unwrap());
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
+        assert!(
+            serde_json::from_str::<ValidatePlan>(
+                &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
+            )
+            .is_err()
+                || serde_json::from_str::<ValidateRequest>(
+                    &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
+                )
+                .is_err()
+        );
         spec.validate.as_mut().unwrap().kind = "credited".into();
-        assert!(validate_spec(&spec, false).is_err());
+        assert!(!validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
     }
 }
