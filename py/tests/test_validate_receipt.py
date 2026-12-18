@@ -206,7 +206,9 @@ def test_the_red_split_needs_proof_the_command_ran(tmp_path: Path) -> None:
     named = _receipt(tmp_path, "named", "local", verdict="fail", exit_code=1,
                      failed_steps=["a.step"], passed_steps=[])
     empty = _mirror_copy.deepcopy(nameless)
-    empty["steps"] = {tag: {"outcome": "not_executed"} for tag in empty["steps"]}
+    steps = empty["steps"]
+    assert isinstance(steps, dict)
+    empty["steps"] = {tag: {"outcome": "not_executed"} for tag in steps}
     empty["cases"] = []
     empty["receipt_sha256"] = vr._canonical_hash(
         {k: v for k, v in empty.items() if k != "receipt_sha256"})
