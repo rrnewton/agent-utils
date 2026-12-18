@@ -27,7 +27,7 @@ frozen plan allowlist.
 The earlier gap was heuristic gap, not partitioning value, and the
 model now bounds fused by any split schedule at shared width. The one
 current run uses `validate.py --list --all --evidence-dir
-/home/newton/agent_scratch/mu-shadow/tmp/evidence-all`, zero exclusive
+<scratch>/evidence-all`, zero exclusive
 steps, then `candidates_from_plan` with jobs=2, transfer 10**8, setup
 30s and total width 24. The preserved plan and profile-cell copy sit in
 that directory at SHA-256
