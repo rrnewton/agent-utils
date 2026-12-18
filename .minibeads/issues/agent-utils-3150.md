@@ -24,3 +24,13 @@ updated_at: 2026-12-17T02:12:43.457362056+00:00
 
 - A lane can staff both editions from this document.
 - No code while the gate owns the heavy work.
+
+[galaxy mu-shadow] The journal field is `cap_from_baseline`, because the
+hint can't prove history raised it. Comparator sizing readings,
+memory_high_bytes and thread_peak remain owed, so this issue stays open.
+
+[galaxy mu-shadow] Receipt ceilings are exact ASCII decimal strings or
+"max", garbage counts name reasons, and the cross attribution step now
+carries a baseline hint so both editions must emit true. This slice takes
+dagrun 0.22.0 and lands before #2339's 0.23.0. Boxed counter keys in cross,
+comparator readings, memory_high_bytes and thread_peak stay open.

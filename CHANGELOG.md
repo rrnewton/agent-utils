@@ -66,6 +66,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
 **dagrun**
+- dagrun 0.22.0: journals and validate receipts say whether a hint derives its cap from a baseline, beside peak, ceiling and memory events (#3150; this takes 0.22.0, before #2339).
 - dagrun 0.21.1: `--version` reads its exact commit from the hash-bound stamp beside the binary, so an unrelated commit no longer recompiles it (#3199 head-provenance-stamping).
 - dagrun 0.21.0: journal `step_end` records carry the read-back memory ceiling and the kernel's memory counters beside the peak in both editions, with measured zeros kept and unmeasured cgroups contributing none of the fields rather than a requested cap or invented zeros.
 - dagrun 0.20.0: declared outputs are measured under one bounded, contained, byte-identical contract in both editions, with directory symlinks never followed and hashing timed (#3114 distributed-dag-partitioning).

@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.22.0] - 2026-12-18
+
+### Added
+
+- Journal step ends say whether the hint derives its cap from a baseline rather than a hard cap, in both editions, and validate receipts carry peak, ceiling, baseline flag and memory events per step (#3150; this takes 0.22.0, before #2339).
+
 ## [0.21.1] - 2026-12-16
 
 ### Changed
