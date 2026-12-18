@@ -5,9 +5,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import live_scope_drill as drill  # noqa: E402
 
 def _records() -> list[dict[str, object]]:
-    return [{"tool": t, "verdict": "OK", "skipped": [], "node": "cross.dagrun.live-scope",
-             "only_kind": "delegated-live-scope", "passed": list(labels)}
+    records: list[dict[str, object]] = [{"tool": t, "verdict": "OK", "skipped": [], "node": "cross.dagrun.live-scope",
+             "only_kind": "delegated-live-scope", "passed": sorted(labels)}
             for t, labels in drill.EXPECTED.items()]
+    records += [{"tool": t, "verdict": "PARTIAL", "node": drill.SIBLINGS[t],
+                 "skipped": [{"label": x, "kind": "delegated-live-scope"} for x in labels]}
+                for t, labels in drill.EXPECTED.items()]
+    return records
 
 def test_green_cases_alone_do_not_unlock() -> None:
     assert drill.judge_coverage(_records()) is None

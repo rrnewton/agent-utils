@@ -26,19 +26,32 @@ EXPECTED = {
         "run:wrapped-help-passthrough", "run:signal-status",
     ),
 }
-TIMEOUT_S = 9600
+TIMEOUT_S = 19200  # the differential sibling node timeout
+
+
+SIBLINGS = {"dagrun": "cross.dagrun.differential",
+            "cpuset-alloc": "cross.dagrun.cpuset-differential"}
 
 
 def judge_coverage(records: list[dict[str, object]]) -> str | None:
-    if {str(r.get("tool")) for r in records} != set(EXPECTED) or len(records) != 2:
-        return "coverage records aren't exactly the two tools"
+    if len(records) != 4 or {str(r.get("tool")) for r in records} != set(EXPECTED):
+        return "coverage isn't live-scope plus both delegated siblings"
     for tool, labels in EXPECTED.items():
-        r = next(x for x in records if x.get("tool") == tool)
+        live = [r for r in records if r.get("tool") == tool
+                and r.get("node") == "cross.dagrun.live-scope"]
+        sibling = [r for r in records if r.get("tool") == tool
+                   and r.get("node") == SIBLINGS[tool]]
+        if len(live) != 1 or len(sibling) != 1:
+            return f"{tool} placement records aren't exact"
+        r = live[0]
         if (r.get("verdict") != "OK" or r.get("skipped")
-                or r.get("node") != "cross.dagrun.live-scope"
                 or r.get("only_kind") != "delegated-live-scope"
-                or tuple(cast(list[str], r.get("passed") or [])) != labels):
+                or tuple(cast(list[str], r.get("passed") or [])) != tuple(sorted(labels))):
             return f"{tool} coverage isn't exact"
+        skipped = {str(x.get("label")) for x in cast(list[dict[str, object]], sibling[0].get("skipped") or [])
+                   if x.get("kind") == "delegated-live-scope"}
+        if skipped != set(labels):
+            return f"{tool} sibling didn't stay delegated"
     return None
 
 
@@ -82,7 +95,11 @@ def guest() -> int:
     coverage.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
     done = _run([str(root / "common/bin/dagrun"), "run", "--dag", "validation.dag.yaml",
-                 "--selected", "cross.dagrun.live-scope", "--keep-going"], cwd=root, env=env)
+                 "--max-steps", os.environ.get("VALIDATE_MAX_STEPS", "24"),
+                 "--max-cpus", os.environ.get("VALIDATE_MAX_CPUS", "32"),
+                 "--planner", "critical-path", "--profile", "--selected",
+                 "cross.dagrun.live-scope,cross.dagrun.differential,"
+                 "cross.dagrun.cpuset-differential", "--keep-going"], cwd=root, env=env)
     if done.returncode != 0:
         print(done.stdout + done.stderr, file=sys.stderr)
         return 1

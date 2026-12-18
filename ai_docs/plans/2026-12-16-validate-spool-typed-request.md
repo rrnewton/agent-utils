@@ -181,7 +181,7 @@ or "the translator is behind".
 
 Eligibility runs here and again on the worker. The tree must be clean and
 committed, the selection landing-shaped, the gate-exclusive phase empty, and
-no ineligible step present unless the request is pinned to a profile
+live-scope present only when the request is pinned to a profile
 fingerprint whose live-scope drill passed at that exact machine shape.
 A rerun selecting the node follows the same rule, and deleting it from
 a static list never unlocks it for other profiles. Checking twice matters
@@ -424,7 +424,15 @@ node through the validation graph with dependencies included, since
 placement is half the proof. One coverage record per tool must name
 the node, verdict `OK`, no skips, and the seven labels in order.
 
-The venue evidence beside those records has to show the guest kernel
+The machine executor owns the host collector and the per-step bus
+stripping, since dagrun steps inherit the outer environment today.
+Its evidence schema is the one `live_scope_drill.py verify` judges:
+guest coverage and facts beside host fingerprint, teardown,
+reachability, CPU bound, and concurrent-attempt facts. A pass lives
+in farmd's trusted state keyed by fingerprint and shape, where both
+translator and worker check it; a guest-written file unlocks nothing.
+Old spool entries without a timestamp field migrate by the ledger
+row's finish time. The venue evidence beside those records has to show the guest kernel
 and systemd version, the delegated controllers and granted CPUs, the
 profile fingerprint, and custody after teardown: no transient scope,
 holder, core ledger, or attempt file survives the machine, and a
