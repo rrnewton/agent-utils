@@ -1892,6 +1892,11 @@ def _structured_plan(
             "because": because.get(group),
         })
     chosen = set(phases[0]) | set(phases[1])
+
+    def deps(tag: str) -> list[str]:
+        raw = steps[tag].get("deps")
+        return [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
+
     return {
         "schema": EVIDENCE_PLAN_SCHEMA,
         "mode": mode,
@@ -1910,16 +1915,12 @@ def _structured_plan(
         # replay or partitioner doesn't reload a graph that may have moved.
         "graph": {
             tag: {
-                "after": sorted(dep for dep in (
-                    steps[tag].get("deps") if isinstance(steps[tag].get("deps"), list) else [])
-                    if isinstance(dep, str) and dep in chosen),
+                "after": sorted(dep for dep in deps(tag) if dep in chosen),
                 "resources": _step_resources(steps[tag]),
                 "publishes": steps[tag].get("publishes") or [],
                 "artifact_deps": steps[tag].get("artifact_deps") or [],
                 "write_domains": steps[tag].get("write_domains") or [],
-                "unchosen_after": sorted(dep for dep in (
-                    steps[tag].get("deps") if isinstance(steps[tag].get("deps"), list) else [])
-                    if isinstance(dep, str) and dep not in chosen),
+                "unchosen_after": sorted(dep for dep in deps(tag) if dep not in chosen),
             } for tag in sorted(chosen)},
         "dropped_steps": dropped,
         "expected_cross_nodes": expected_cross,

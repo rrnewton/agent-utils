@@ -15,13 +15,74 @@ import json
 import statistics
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 SCHEMA = "agent-utils-dag-partition/v1"
 
 
+class Node(TypedDict, total=False):
+    after: list[str]
+    unchosen_after: list[str]
+    write_domains: list[str]
+    publishes: list[dict[str, object]]
+    artifact_deps: list[dict[str, object]]
+    resources: dict[str, int]
+
+
+class Cost(TypedDict, total=False):
+    wall_s: float | None
+    cpu_s: float | None
+    peak_bytes: float | None
+    samples: float
+    walls: list[float]
+
+
+class _CandidateOptional(TypedDict, total=False):
+    heuristic_gap_s: float
+
+
+class Candidate(_CandidateOptional):
+    name: str
+    jobs: int
+    makespan_s: float
+    assignment: dict[str, int]
+
+
+class Result(TypedDict, total=False):
+    schema: str
+    candidates: list[Candidate]
+    missing: dict[str, object]
+    parameters: dict[str, object]
+    model: str
+
+
+class PlanCoverage(TypedDict):
+    run_id: object
+    mode: object
+    steps: int
+    exclusive_steps: int
+    edges: int
+    missing_steps: list[str]
+    complete: bool
+
+
+class Coverage(TypedDict):
+    schema: str
+    plans: list[PlanCoverage]
+    dropped_entries: int
+    plan_unavailable: int
+    torn_files: int
+    journal_steps: int
+    profile_cell: str | None
+    limits: list[str]
+
+
+def _wall(costs: Mapping[str, Cost], step: str) -> float:
+    return float(costs.get(step, {}).get("wall_s") or 0)
+
+
 def coverage(spool: Path, journals: Path, profiles: Path,
-             profile_cell: Path | None = None) -> dict[str, object]:
+             profile_cell: Path | None = None) -> Coverage:
     for path in (spool, journals, profiles):
         if not path.is_dir():
             raise FileNotFoundError(f"evidence directory absent: {path}")
@@ -36,7 +97,8 @@ def coverage(spool: Path, journals: Path, profiles: Path,
                     journal_steps.add(event.get("step"))
         except (OSError, json.JSONDecodeError):
             torn += 1
-    per_plan, dropped, unavailable = [], 0, 0
+    per_plan: list[PlanCoverage] = []
+    dropped = unavailable = 0
     for path in sorted(spool.glob("*.json")):
         try:
             entry = json.loads(path.read_text())
@@ -69,7 +131,7 @@ def coverage(spool: Path, journals: Path, profiles: Path,
                        "one profile cell only; shapes aren't comparable",
                        "older plans have no graph"]}
 
-def profile_costs(cell: Path | None) -> dict[str, dict[str, float | None]]:
+def profile_costs(cell: Path | None) -> dict[str, Cost]:
     """One machine/container cell, blanks left blank."""
     if cell is None:
         return {}
@@ -84,11 +146,11 @@ def profile_costs(cell: Path | None) -> dict[str, dict[str, float | None]]:
                    "cpu_s": med(found, "user_s", "sys_s"),
                    "peak_bytes": max((float(r["peak_bytes"]) for r in found if r.get("peak_bytes")), default=None),
                    "samples": float(len(found)),
-                   "walls": [float(r["elapsed_s"]) for r in found]}  # type: ignore[dict-item]
+                   "walls": [float(r["elapsed_s"]) for r in found]}
             for step, found in rows.items()}
 
-def _critical(graph: Mapping[str, Mapping[str, Any]],
-              costs: Mapping[str, Mapping[str, float]],
+def _critical(graph: Mapping[str, Node],
+              costs: Mapping[str, Cost],
               assignment: Mapping[str, int], rate: float, setup: float,
               order: list[str] | None = None, width: int = 1) -> dict[str, float]:
     """List-schedule under within-job parallelism and setup per job."""
@@ -109,24 +171,24 @@ def _critical(graph: Mapping[str, Mapping[str, Any]],
             if assignment[dep] != assignment[step]:
                 sizes = {str(x.get("name")): x.get("measured_bytes")
                          for x in graph[dep].get("publishes", [])}
-                moved += sum(float(sizes[str(d.get("artifact"))]) / rate
+                moved += sum(float(str(sizes[str(d.get("artifact"))])) / rate
                              for d in graph[step].get("artifact_deps", [])
                              if str(d.get("step")) == dep)
             start = max(start, moved)
-        done[step] = start + float(costs[step]["wall_s"] or 0)
+        done[step] = start + _wall(costs, step)
         slots[slots.index(min(slots))] = done[step]
     return done
 
-def candidates(graph: Mapping[str, Mapping[str, Any]],
-               costs: Mapping[str, Mapping[str, float]],
+def candidates(graph: Mapping[str, Node],
+               costs: Mapping[str, Cost],
                *, jobs: int, transfer_bytes_per_s: float,
                setup_s: float, total_width: int = 24,
-               exclusive: frozenset[str]) -> dict[str, object]:
+               exclusive: frozenset[str]) -> Result:
     """Same total parallelism either way; no best until rates are recorded."""
     undeclared = sorted({d for n in graph.values() for d in n.get("after", [])} - set(graph))
     unmeasured = sorted(s for s in graph if not costs.get(s, {}).get("wall_s")
-                        or not __import__("math").isfinite(float(costs[s]["wall_s"] or 0))
-                        or float(costs[s]["wall_s"] or 0) <= 0)
+                        or not __import__("math").isfinite(_wall(costs, s))
+                        or _wall(costs, s) <= 0)
     transfers = []
     for step, node in graph.items():
         for dep in node.get("artifact_deps", []):
@@ -134,7 +196,7 @@ def candidates(graph: Mapping[str, Mapping[str, Any]],
             sizes = {str(x.get("name")): x.get("measured_bytes") for x in producer.get("publishes", [])}
             if sizes.get(str(dep.get("artifact"))) is None:
                 transfers.append(f"{dep.get('step')}:{dep.get('artifact')}")
-    missing = {"unmeasured_steps": unmeasured, "unknown_transfers": sorted(transfers),
+    missing: dict[str, object] = {"unmeasured_steps": unmeasured, "unknown_transfers": sorted(transfers),
                "undeclared_steps": undeclared}
     import math
     constrained = sorted(s for s, n in graph.items() if n.get("unchosen_after"))
@@ -152,18 +214,18 @@ def candidates(graph: Mapping[str, Mapping[str, Any]],
             return {"schema": SCHEMA, "candidates": [],
                     "missing": {**missing, "cycle": sorted(remaining_rank)}}
         for step in ready:
-            rank[step] = float(costs[step]["wall_s"] or 0) + max(
+            rank[step] = _wall(costs, step) + max(
                 (rank[c] for c in children[step]), default=0.0)
             remaining_rank.remove(step)
     order = sorted(graph, key=lambda s: (-rank[s], s))
     fused = {step: 0 for step in graph}
-    scored: list[dict[str, object]] = [{
+    scored: list[Candidate] = [{
         "name": "fused", "jobs": 1,
         "makespan_s": (max(_critical({s: n for s, n in graph.items() if s not in exclusive},
             costs, {s: 0 for s in graph if s not in exclusive}, transfer_bytes_per_s,
             setup_s, [s for s in order if s not in exclusive], width=total_width).values(),
             default=setup_s)
-            + sum(float(costs[s]["wall_s"] or 0) for s in exclusive if s in graph)),
+            + sum(_wall(costs, s) for s in exclusive if s in graph)),
         "assignment": fused}]
     if jobs > 1 and not transfers and not exclusive:
         width = total_width // jobs
@@ -202,9 +264,9 @@ def candidates(graph: Mapping[str, Mapping[str, Any]],
     if len(scored) > 1:
         # A fused job can run any shared-width split schedule, so a worse
         # greedy fused score measures the heuristic, not partitioning.
-        best_split = min(float(str(c["makespan_s"])) for c in scored[1:])
-        if float(str(scored[0]["makespan_s"])) > best_split:
-            scored[0]["heuristic_gap_s"] = float(str(scored[0]["makespan_s"])) - best_split
+        best_split = min(c["makespan_s"] for c in scored[1:])
+        if scored[0]["makespan_s"] > best_split:
+            scored[0]["heuristic_gap_s"] = scored[0]["makespan_s"] - best_split
             scored[0]["makespan_s"] = best_split
     return {"schema": SCHEMA, "parameters": {"jobs": jobs, "total_width": total_width,
             "transfer_bytes_per_s": transfer_bytes_per_s, "setup_s": setup_s,
@@ -252,8 +314,9 @@ def backtest(series: list[float], *, confidence: float = 0.9) -> dict[str, float
     return {"n": float(total), "coverage": covered / total if total else None}
 
 
-def candidates_from_plan(plan: Mapping[str, Any], costs: Mapping[str, Mapping[str, float]],
-                         **kwargs: Any) -> dict[str, object]:
+def candidates_from_plan(plan: Mapping[str, object], costs: Mapping[str, Cost],
+                         *, jobs: int, transfer_bytes_per_s: float,
+                         setup_s: float, total_width: int = 24) -> Result:
     """The plan supplies exclusivity, so a caller can't forget it."""
     phases = plan.get("phases")
     graph = plan.get("graph")
@@ -262,10 +325,34 @@ def candidates_from_plan(plan: Mapping[str, Any], costs: Mapping[str, Mapping[st
             or not isinstance(phases.get("gate_exclusive"), list)):
         return {"schema": SCHEMA, "candidates": [],
                 "missing": {"plan": "graph, main or gate_exclusive absent"}}
-    main, exclusive = set(phases["main"]), frozenset(phases["gate_exclusive"])
+    main = {x for x in phases["main"] if isinstance(x, str)}
+    exclusive = frozenset(x for x in phases["gate_exclusive"] if isinstance(x, str))
+    if len(main) != len(phases["main"]) or len(exclusive) != len(phases["gate_exclusive"]):
+        return {"schema": SCHEMA, "candidates": [],
+                "missing": {"plan": "phase steps aren't strings"}}
     if main & exclusive or main | exclusive != set(graph):
         return {"schema": SCHEMA, "candidates": [],
                 "missing": {"phases_not_graph": sorted((main | exclusive) ^ set(graph)
                                                        or main & exclusive)}}
-    return candidates(plan.get("graph") or {}, costs,
-                      exclusive=exclusive, **kwargs)
+    nodes: dict[str, Node] = {}
+    for step, raw in graph.items():
+        if not isinstance(step, str) or not isinstance(raw, dict):
+            return {"schema": SCHEMA, "candidates": [],
+                    "missing": {"plan": "graph nodes aren't records"}}
+        node: Node = {}
+        for key in ("after", "unchosen_after", "write_domains"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                node[key] = [x for x in value if isinstance(x, str)]
+        for key in ("publishes", "artifact_deps"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                node[key] = [dict(x) for x in value if isinstance(x, dict)]  # type: ignore[literal-required]
+        resources = raw.get("resources")
+        if isinstance(resources, dict):
+            node["resources"] = {k: v for k, v in resources.items()
+                                 if isinstance(k, str) and isinstance(v, int)}
+        nodes[step] = node
+    return candidates(nodes, costs, jobs=jobs,
+                      transfer_bytes_per_s=transfer_bytes_per_s, setup_s=setup_s,
+                      total_width=total_width, exclusive=exclusive)
