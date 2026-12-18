@@ -426,7 +426,11 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, bool>,
     /// Preflight failures.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preflight_failed_steps: Option<Vec<String>>,
     /// Pin-set hash.
     #[serde(deserialize_with = "required_option")]
@@ -435,13 +439,29 @@ pub struct ValidateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_fingerprint: Option<String>,
     /// Keep-going, reruns only at top level.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub keep_going: Option<bool>,
     /// Refused preflight.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop_after_preflight: Option<bool>,
 }
 
+/// Serde would otherwise treat a missing Option as None.
+fn present_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
 /// Serde would otherwise treat a missing Option as None.
 fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
@@ -2452,6 +2472,9 @@ mod tests {
             |v| v.pinned.gate_date = "2026é-123".into(),
             |v| v.plan.as_mut().unwrap().options.keep_going = false,
             |v| v.keep_going = Some(true),
+            |v| v.keep_going = Some(false),
+            |v| v.stop_after_preflight = None,
+            |v| v.preflight_failed_steps = None,
             |v| v.plan.as_mut().unwrap().options.cross_all = true,
             |v| v.plan.as_mut().unwrap().options.cross_in_main_phase = true,
         ] {
@@ -2545,6 +2568,22 @@ mod tests {
         assert!(!validate_spec(&env_only, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
+        for mutate in [
+            (|v: &mut ValidateRequest| v.keep_going = None) as fn(&mut ValidateRequest),
+            |v| v.stop_after_preflight = Some(false),
+            |v| v.preflight_failed_steps = Some(vec![]),
+        ] {
+            let mut x = clean.clone();
+            mutate(x.validate.as_mut().unwrap());
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"kind\":", "\"keep_going\": null, \"kind\":")
+        )
+        .is_err());
+        // options: the empty map is the canonical stored form on reruns.
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(!validate_spec(&spec, false)
             .unwrap_err()
