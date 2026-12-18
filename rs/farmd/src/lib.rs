@@ -457,10 +457,10 @@ pub struct ValidatePlan {
     pub changed_paths: Option<Vec<String>>,
     /// Contract.
     #[serde(default)]
-    pub all_contract: Option<serde_json::Value>,
+    pub all_contract: Option<bool>,
     /// Options.
     #[serde(default)]
-    pub options: std::collections::BTreeMap<String, bool>,
+    pub options: Option<ValidatePlanOptions>,
     /// Groups.
     #[serde(default)]
     pub groups: Vec<ValidateNamed>,
@@ -469,12 +469,12 @@ pub struct ValidatePlan {
     pub components: Vec<ValidateNamed>,
     /// Cross.
     #[serde(default)]
-    pub cross: Option<serde_json::Value>,
+    pub cross: Option<ValidateCross>,
     /// Phases.
     pub phases: ValidatePhases,
     /// Dropped.
     #[serde(default)]
-    pub dropped_steps: Vec<String>,
+    pub dropped_steps: Vec<ValidateDropped>,
     /// Expected cross.
     #[serde(default)]
     pub expected_cross_nodes: Vec<String>,
@@ -500,6 +500,58 @@ pub struct ValidateNamed {
     /// Because.
     #[serde(default)]
     pub because: Option<String>,
+}
+/// Producer options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePlanOptions {
+    /// All.
+    #[serde(default)]
+    pub all: bool,
+    /// Groups.
+    #[serde(default)]
+    pub groups: Option<Vec<String>>,
+    /// Keep going.
+    #[serde(default)]
+    pub keep_going: bool,
+    /// Cross all.
+    #[serde(default)]
+    pub cross_all: bool,
+    /// Differentials.
+    #[serde(default)]
+    pub cross_differentials: bool,
+    /// Disabled.
+    #[serde(default)]
+    pub include_disabled: bool,
+    /// Main phase.
+    #[serde(default)]
+    pub cross_in_main_phase: bool,
+}
+/// Dropped step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateDropped {
+    /// Step.
+    pub step: String,
+    /// Reason.
+    pub reason: String,
+}
+/// Cross facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateCross {
+    /// Filtered.
+    #[serde(default)]
+    pub filtered: bool,
+    /// Note.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Components.
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// Shared trigger.
+    #[serde(default)]
+    pub shared_trigger: Option<String>,
 }
 /// Plan phases.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1058,7 +1110,12 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || (v.kind == "shadow-gate"
                 && !v.stop_after_preflight
                 && !v.preflight_failed_steps.is_empty())
-            || v.plan.as_ref().is_some_and(|p| p.mode != "path")
+            || v.plan.as_ref().is_some_and(|p| {
+                p.mode != "path"
+                    || p.schema
+                        .as_deref()
+                        .is_some_and(|x| x != "agent-utils-validate-plan/v1")
+            })
             || v.pinned.validate_env.keys.iter().any(|k| {
                 ![
                     "AGENT_UTILS_NPM",
@@ -2281,7 +2338,7 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
-        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"mode": "path", "options": {"keep_going": true}, "phases": {"gate_exclusive": [], "main": ["a.step"]}}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": null}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
         spec.validate = Some(serde_json::from_str(gate).unwrap());
         assert!(validate_spec(&spec, false)
             .unwrap_err()
