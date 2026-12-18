@@ -2588,8 +2588,14 @@ anything under `_by-commit/`. One bundle there can serve many receipts in many s
 records, so before you remove one by hand, make sure that no receipt still names it. Bundles written
 before this change stay where they are and remain valid.
 
-When an allowed remote cannot accept a salvage ref, an operator may explicitly choose durable
-local custody by adding `--salvage-archive-root ABSOLUTE_PATH` to `remove`. The
+When an allowed remote cannot accept a salvage ref, a transport outage doesn't need an
+operator decision at all: once the failure repeats without redirects, `remove`,
+`remove-agent-batch`, `retire-pending` all keep each checkout in a verified bundle, and the pre-lock pregather may
+bundle one early, under the default root beside the registry. The three removals run the full
+guards under a coordinator; the pregather may only bundle early on the same terms, for a gone
+owner and a top-level checkout without submodules, and the locked removal still runs every guard. An operator may still explicitly choose durable
+local custody for a push that refuses for any other reason, by adding
+`--salvage-archive-root ABSOLUTE_PATH` to `remove`. The
 directory must already exist, must be owned by the current user, must not be group/world writable,
 must have no symlink component, and must be separate from the managed project tree (the control
 directory, which is the default root, is the one exception). Wrkslots still
@@ -2638,11 +2644,16 @@ earlier, refused removal already made is restored and checked again before the l
 An interrupted removal can be resumed with ordinary `wrkslots recover`; its finish journal carries
 the verified local receipt. If interruption occurred just before the finish journal was created,
 repeat the original `remove` command with the same archive root. The deterministic archive path is
-reused only when its receipt and bundle still exactly verify. A missing, changed, partial, or
-wrongly-bound archive refuses and leaves the checkout intact. Local archive custody after a refused
-push is intentionally not available through `retire-pending`, because selecting that durability
-boundary must be an explicit per-slot operator action; a remote outside `salvage_push_remotes` always
-uses the default root there.
+reused only when its receipt and bundle still exactly verify. Work added after salvage refuses and leaves the checkout
+intact, because no bundle covers it. A shared bundle that's missing, or that no longer matches
+its record, is replaced with a verified complete bundle of the slot's own before anything is
+deleted, and the replacement keeps the transport failure that put the work in local custody.
+Local custody for a push that refuses for a reason other than a transport outage still isn't
+available through `retire-pending`, because selecting that durability boundary must be an
+explicit per-slot operator action. A transport outage is different: there's no remote answer to
+publish to or trust, so `retire-pending` archives under the default root there, as it already
+did for a remote outside `salvage_push_remotes`. Ownerless worktree recovery hasn't gained this
+route and still refuses offline.
 
 ```sh
 mkdir -p "$HOME/temp/agent_checkouts"
@@ -2671,9 +2682,10 @@ evidence.
 
 Initialized Git submodules are checked separately against the corresponding source repository's
 remote URL. Each nested repository gets its own salvage commit and remote readback, so an
-uncommitted file inside a submodule cannot disappear behind an outer gitlink that did not move. If
-explicit local custody is enabled, a nested repository whose own remote refuses gets its own bundle
-and receipt; a successful parent remote publication does not weaken that nested check.
+uncommitted file inside a submodule cannot disappear behind an outer gitlink that did not move. A nested repository
+whose own remote can't be reached gets its own bundle and receipt under the supplied root, or
+the default root when none was supplied, and an explicit root does the same for a push that
+refuses for any other reason; a successful parent remote publication does not weaken that nested check.
 The source checkout is allowed to switch between the recognized GitHub HTTPS, SCP-style SSH, and
 `ssh://git@github.com/` spellings only when the lowercase owner and repository components remain
 identical. Salvage continues to use and recheck the managed slot's own URL. A different host, owner,

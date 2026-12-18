@@ -1850,7 +1850,9 @@ const QUICKSTART: &str = r##"wrkslots manages durable agent and validation workt
        --coordinator-pid "$CURRENT_COORDINATOR_PID" --expected-generation 1
 
    Add `--salvage-archive-root "$HOME/temp/agent_checkouts"` to that remove command to enable
-   this fallback for a refused push.
+   this fallback for a refused push. A proxy or connection failure doesn't need the flag in
+   the Python edition: once the outage repeats without redirects, each checkout is bundled
+   under the control directory and deletion re-verifies that exact bundle.
 
 If a create or removal is interrupted, preserve all paths and run:
 

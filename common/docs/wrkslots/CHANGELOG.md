@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.3] - 2026-12-18
+
+### Fixed
+
+- An ordinary remove finishes when a proxy refuses the network, as long as every checkout's exact salvage commit is in a verified local bundle under the default archive root beside the registry. The outage has to repeat without redirects, deletion re-verifies the bundle against the current checkout, and a changed checkout, authentication, host-identity and inventory failures still refuse; an explicit root still archives a push that refuses for any reason, and retire-pending and the batch routes take the same offline path (#3323 wrkslots-offline-removal; Python edition, since submodule salvage stays there).
+
 ## [0.17.2] - 2026-12-17
 
 ### Fixed

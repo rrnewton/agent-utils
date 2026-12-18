@@ -134,7 +134,12 @@ that Git reports as a transport failure and whose retry without redirects is aga
 a transport failure, is recorded as `archived-local`, never as remote `salvaged`. A fetch failure
 that carries a relayed `remote:` line, a `remote error:` packet, an HTTP error, a proxy
 authentication demand, a missing repository, or an authentication, host-key, or certificate
-problem still refuses, and omission of the option leaves the slot untouched. Over SSH, Git passes
+problem still refuses either way, because only transport failures leave the fetch branch and
+the explicit root's any-reason cover starts at the push. Omitting the option no longer leaves a slot
+untouched when the network simply can't be reached: `remove`, `remove-agent-batch`,
+`retire-pending` and the pre-lock pregather archive under the control directory once the outage
+repeats without redirects, while the explicit root still covers a push that refuses for any
+reason, authentication included. Over SSH, Git passes
 the server's own error text through without marking it, so a server message that reports a
 connection failure and names no refusal wrkslots recognises can still be read as a transport
 failure; the result is verified local custody, never publication.
