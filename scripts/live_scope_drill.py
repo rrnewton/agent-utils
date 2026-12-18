@@ -205,6 +205,11 @@ def guest() -> int:
             or os.environ.get("AGENTCTL_LAYOUT_AUTO_MIGRATE") != "0"):
         print("live-scope drill: executor scratch environment is incomplete", file=sys.stderr)
         return 2
+    root_scratch = os.environ.get("LIVE_SCOPE_DRILL_SCRATCH_ROOT", "")
+    if not root_scratch or any(not os.environ[k].startswith(root_scratch + "/")
+                               for k in scratch if k not in ("GIT_CONFIG_NOSYSTEM", "AGENTCTL_LAYOUT_AUTO_MIGRATE")):
+        print("live-scope drill: scratch paths escape the executor root", file=sys.stderr)
+        return 2
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
     if extra:
         print("live-scope drill: arbitrary flags aren't part of the drill", file=sys.stderr); return 2

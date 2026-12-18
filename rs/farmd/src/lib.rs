@@ -460,13 +460,13 @@ pub struct ValidateAdmission {
     /// Reason.
     pub priority_reason: Option<ValidateFreeText>,
     /// Wait.
-    pub wait_timeout: Option<serde_json::Value>,
+    pub wait_timeout: Option<f64>,
     /// Memory class.
     pub memory_class: Option<String>,
     /// Memory need.
-    pub memory_need_gib: Option<serde_json::Value>,
+    pub memory_need_gib: Option<f64>,
     /// CPUs.
-    pub granted_cpus: Option<serde_json::Value>,
+    pub granted_cpus: Option<u64>,
 }
 /// Pinned facts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -485,7 +485,16 @@ pub struct ValidatePinned {
     /// Modelled environment, enumerated keys judged below.
     pub environment: std::collections::BTreeMap<String, String>,
     /// Validate env keys and hash.
-    pub validate_env: serde_json::Value,
+    pub validate_env: ValidateEnv,
+}
+/// Validate env keys plus hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateEnv {
+    /// Keys.
+    pub keys: Vec<String>,
+    /// Values hash.
+    pub values_sha256: Option<String>,
 }
 /// Full spool identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -878,9 +887,8 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
         let date_ok = v.pinned.gate_date.as_str().len() == 10
             && v.pinned.gate_date.as_str().as_bytes()[4] == b'-'
             && v.pinned.gate_date.as_str().as_bytes()[7] == b'-'
-            && v.pinned["gate_date"]
-                .as_str()
-                .unwrap_or("")
+            && v.pinned
+                .gate_date
                 .bytes()
                 .enumerate()
                 .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
@@ -909,8 +917,38 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || plan.len() > 1024 * 1024
             || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
             || v.schema != "agent-utils-validate-request/v1"
-            || !v.admission.is_object()
-            || !v.pinned.is_object()
+            || v.pinned.environment.keys().any(|k| {
+                ![
+                    "AGENT_UTILS_INCLUDE_DISABLED",
+                    "AGENT_UTILS_CROSS_IN_MAIN_PHASE",
+                    "AGENT_UTILS_CROSS_DIFFERENTIALS",
+                    "GATE_CPU_QUOTA_CPUS",
+                    "VALIDATE_MAX_STEPS",
+                    "VALIDATE_MAX_CPUS",
+                    "GATE_MEMORY_CLASS",
+                    "GATE_MEMORY_NEED_GIB",
+                ]
+                .contains(&k.as_str())
+            })
+            || [
+                "AGENT_UTILS_INCLUDE_DISABLED",
+                "AGENT_UTILS_CROSS_DIFFERENTIALS",
+            ]
+            .iter()
+            .any(|k| v.pinned.environment.get(*k).is_some_and(|x| x == "1"))
+            || v.pinned.environment.values().any(|x| x.len() > 32)
+            || (v.kind == "shadow-rerun"
+                && (!v.options.is_empty()
+                    || v.selection.is_some()
+                    || v.stop_after_preflight
+                    || !v.preflight_failed_steps.is_empty()))
+            || v.preflight_failed_steps.len() > 64
+            || !unique(&v.preflight_failed_steps)
+            || v.preflight_failed_steps.iter().any(|x| !safe_id(x))
+            || spec.input.tree.as_deref() != Some(v.identity.tree_sha.as_str())
+            || v.expected_fingerprint
+                .as_deref()
+                .is_some_and(|x| !sha256_id(x))
             || !date_ok
             || v.selected_steps.len() > 4
             || v.selected_steps
