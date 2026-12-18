@@ -205,3 +205,21 @@ watcher retry that picks prompts by filename and typed an agent
 report ahead of three owner requests, and delivery proof when stray
 typing adjoins a pasted prompt. Each wants its own issue, since
 neither needs a draft to go wrong.
+
+## The manual verb's contract
+
+The operator names the exact staged text or its hash, and the command
+clears only that. It pauses the agent first, proves the pane idle or
+done with no running turn, reads the composer through the harness's own
+reader, and refuses with no key sent when the draft is a person's,
+can't be attributed, was typed by agentctl, sits behind a dialog, or
+doesn't match the named text exactly. A changed draft between the read
+and the locked re-read refuses the same way.
+
+Only then does it back the draft up at 0600, send the proven editing
+keys, and prove the composer empty through the same reader. Resume and
+drain are explicit options rather than side effects, because clearing a
+box and releasing a queue are different decisions. Every outcome writes
+an audit record naming the agent, the hash, the proof of idleness, the
+backup, and what happened to the queue; refusals record why no key went
+out. The draft text itself stays in the private backup, not the audit.
