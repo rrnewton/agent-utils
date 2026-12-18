@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import os
+import math
 import platform
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +58,8 @@ def judge_coverage(records: object) -> str | None:
         if len(live) != 1 or len(sibling) != 1:
             return f"{tool} placement records aren't exact"
         r = live[0]
+        if not isinstance(r.get("passed"), list) or not all(isinstance(x, str) for x in cast(list[object], r["passed"])):
+            return f"{tool} coverage is malformed"
         if (r.get("verdict") != "OK" or r.get("skipped") != []
                 or r.get("only_kind") != "delegated-live-scope"
                 or tuple(cast(list[str], r.get("passed") or [])) != tuple(sorted(labels))):
@@ -82,7 +86,7 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     if (not shape.get("host_cpu_bound") or not isinstance(shape.get("guest_topology"), dict)
             or cast(dict[str, object], shape["guest_topology"]).get("vcpus") != shape.get("cpus")):
         return "trusted shape isn't complete or consistent"
-    if any(not isinstance(shape.get(f), list) for f in ("controllers", "delegated_controllers")):
+    if any(not isinstance(shape.get(f), list) or not all(isinstance(x, str) for x in cast(list[object], shape.get(f) or [])) for f in ("controllers", "delegated_controllers")):
         return "controllers aren't lists"
     for field in ("kernel", "systemd", "controllers", "delegated_controllers"):
         if not shape.get(field) or guest.get(field) != shape[field]:
@@ -99,9 +103,11 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     times = [host.get(f) for f in ("started_at", "concurrent_started_at",
              "graph_finished_at", "concurrent_finished_at", "teardown_at")]
     canaries = guest.get("canaries_checked")
-    if (not isinstance(canaries, list) or not isinstance(hashes, dict)
-            or set(hashes) != set(canaries) or not all(hashes.values())
-            or any(type(t) not in (int, float) for t in times)
+    if (not isinstance(canaries, list) or not all(isinstance(x, str) for x in canaries)
+            or not isinstance(hashes, dict) or set(hashes) != set(canaries)
+            or not all(isinstance(v, str) and v for v in hashes.values())
+            or any(type(t) not in (int, float) or not math.isfinite(cast(float, t)) for t in times)
+            or cast(list[float], times)[1] >= cast(list[float], times)[3]
             or not (cast(list[float], times)[1] < cast(list[float], times)[2]
                     and cast(list[float], times)[0] < cast(list[float], times)[3]
                     and cast(list[float], times)[0] < cast(list[float], times)[2]
@@ -109,8 +115,14 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
             or host.get("attempt_id") == host.get("second_attempt_id")):
         return "canary hashes, times, or attempt identities don't tie the drill together"
     invocation = guest.get("invocation")
-    if invocation != shape.get("invocation") or not isinstance(invocation, dict):
-        return "the invocation doesn't match the trusted shape"
+    cpus = shape.get("cpus")
+    if (invocation != shape.get("invocation") or not isinstance(invocation, dict)
+            or set(invocation) != {"max_steps", "max_cpus", "extra_flags"}
+            or not isinstance(invocation.get("extra_flags"), str)
+            or any(type(invocation.get(f)) is not int for f in ("max_steps", "max_cpus"))
+            or not (1 <= cast(int, invocation["max_steps"]) <= 24)
+            or not (8 <= cast(int, invocation["max_cpus"]) <= cast(int, cpus or 0))):
+        return "the invocation isn't sane or doesn't match the trusted shape"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
     # checked, or either side could describe a drill nobody planted.
@@ -191,6 +203,11 @@ def guest() -> int:
     except ValueError:
         print("live-scope drill: width isn't an integer", file=sys.stderr); return 2
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
+    try: extra_args = shlex.split(extra)
+    except ValueError:
+        print("live-scope drill: extra flags don't parse", file=sys.stderr); return 2
+    if max_steps <= 0 or max_cpus <= 0:
+        print("live-scope drill: width isn't positive", file=sys.stderr); return 2
     coverage.mkdir(parents=True)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
     # No driver timeout and no capture: dependencies precede the nodes,
@@ -201,7 +218,7 @@ def guest() -> int:
          "--max-steps", str(max_steps), "--max-cpus", str(max_cpus),
          "--planner", "critical-path", "--profile", "--selected",
          "cross.dagrun.live-scope,cross.dagrun.differential,"
-         "cross.dagrun.cpuset-differential", "--keep-going", *extra.split()],
+         "cross.dagrun.cpuset-differential", "--keep-going", *extra_args],
         cwd=root, env=env, check=False)
     if done.returncode != 0:
         print(f"live-scope drill: graph exited {done.returncode}", file=sys.stderr)

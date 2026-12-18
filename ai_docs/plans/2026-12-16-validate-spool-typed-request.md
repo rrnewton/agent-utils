@@ -432,9 +432,9 @@ every step except live-scope in production too, since ordinary steps
 could otherwise escape their caps and a drill-only namespace would
 prove a venue nobody runs. The executor owns the collector and probes that run as dagrun steps in ordinary and delegated placements in the same graph; no window opens before they exist. Farmd accepts
 only evidence its collector created and is the one calling verify.
-Production scratch and host settings can change paths and widths, so
-the executor invocation mirrors the wrapper rather than this driver
-claiming placement equivalence on its own. Its evidence schema is the one `live_scope_drill.py
+The executor presets the wrapper's scratch, host, width, and flag
+variables, the driver parses flags with shlex as production does, and
+farmd's trusted shape carries the exact invocation the judge requires. Its evidence schema is the one `live_scope_drill.py
 verify` judges: guest coverage and facts beside host fingerprint,
 teardown, reachability, CPU bound, and concurrent-attempt facts.
 The judge compares both sides with a trusted production shape supplied by farmd, rather than letting them echo each other. The guest refuses to

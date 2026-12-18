@@ -64,3 +64,8 @@ def test_green_cases_alone_do_not_unlock() -> None:
     for k in saved: del os.environ[k]
     try: assert drill.main(["guest"]) == 2
     finally: os.environ.update(saved)
+
+def test_malformed_and_insane_evidence_refuses() -> None:
+    bad = _records(); bad[0]["passed"] = 5
+    assert drill.judge_coverage(bad)
+    assert drill.judge_coverage(5)
