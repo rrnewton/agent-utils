@@ -414,6 +414,7 @@
         "scripts/check_site.py",
         "scripts/check_standalone.py",
         "scripts/check_tool_versions.py",
+        "scripts/dag_partition.py",
         "scripts/embed_userguides.py",
         "scripts/gate.py",
         "scripts/gate_stats.py",
@@ -431,7 +432,6 @@
         "scripts/slot_root.py",
         "scripts/sweep_test_mounts.py",
         "scripts/validate.py",
-        "scripts/dag_partition.py",
         "scripts/validate_receipt.py",
         "scripts/validate_request.py",
         "scripts/with-private-tmp",
@@ -446,6 +446,7 @@
       "test_files": [
         "py/tests/test_agent_log_archive_fetcher.py",
         "py/tests/test_case_timings.py",
+        "py/tests/test_dag_partition.py",
         "py/tests/test_editions.py",
         "py/tests/test_engine_resolver_default.py",
         "py/tests/test_engine_resolver_local_ci_hub_optin.py",
@@ -470,7 +471,6 @@
         "py/tests/test_rebase_delta_guard.py",
         "py/tests/test_resource_sampler.py",
         "py/tests/test_rust_only.py",
-        "py/tests/test_dag_partition.py",
         "py/tests/test_validate_receipt.py",
         "py/tests/test_validate_request.py",
         "py/tests/test_workstream_check.py"
