@@ -210,7 +210,9 @@ def guest() -> int:
     # mustn't choose a route the evidence can't name.
     env = {k: os.environ[k] for k in
            ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-            "USER", "LOGNAME", "LANG", "LC_ALL") if k in os.environ}
+            "USER", "LOGNAME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY", "AGENTCTL_LAYOUT_AUTO_MIGRATE",
+            "PYTEST_DEBUG_TEMPROOT", "DAGRUN_NO_RESULT_FILE") if k in os.environ}
     env["AGENT_UTILS_CROSS_COVERAGE_DIR"] = str(coverage)
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the

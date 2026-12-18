@@ -394,7 +394,7 @@ pub struct SubmitBody {
     pub validate: Option<ValidateRequest>,
 }
 
-/// Shadow-only validate request. Credit isn't representable, and no
+/// Provisional shadow-only validate request; the lease slice owes the full translator schema. Credit isn't representable, and no
 /// argv, environment, image, snapshot, or worker field exists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -411,8 +411,17 @@ pub struct ValidateRequest {
     pub merge_base_sha: String,
     /// Full head id, checked against the bundle.
     pub head_sha: String,
-    /// Structured plan, at most 64 KiB serialized.
-    pub plan: serde_json::Value,
+    /// Structured plan, absent for reruns and some preflight refusals.
+    pub plan: Option<serde_json::Value>,
+    /// Rerun steps, empty otherwise.
+    #[serde(default)]
+    pub selected_steps: Vec<String>,
+    /// Preflight failures, when the local gate refused there.
+    #[serde(default)]
+    pub preflight_failed_steps: Vec<String>,
+    /// Enumerated validate options by name.
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, bool>,
     /// Pin-set SHA-256, when the bundle tree proved one.
     pub pin_set_sha256: Option<String>,
     /// Optional expected profile fingerprint.
@@ -801,9 +810,23 @@ pub(crate) fn unique(v: &[String]) -> bool {
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if let Some(v) = &spec.validate {
         let plan = serde_json::to_string(&v.plan).unwrap_or_default();
+        let date_ok = v.gate_date.len() == 10
+            && v.gate_date.as_bytes()[4] == b'-'
+            && v.gate_date.as_bytes()[7] == b'-'
+            && v.gate_date
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
         if !["shadow-gate", "shadow-rerun", "seeded"].contains(&v.kind.as_str())
             || !safe_id(&v.run_id)
-            || (v.kind == "shadow-rerun") != v.rescues_run_id.as_deref().is_some_and(safe_id)
+            || match v.kind.as_str() {
+                "shadow-rerun" => {
+                    !v.rescues_run_id.as_deref().is_some_and(safe_id)
+                        || v.selected_steps.is_empty()
+                        || v.plan.is_some()
+                }
+                _ => v.rescues_run_id.is_some() || !v.selected_steps.is_empty(),
+            }
             || ![&v.base_ref_sha, &v.merge_base_sha, &v.head_sha]
                 .iter()
                 .all(|x| full_oid(x))
@@ -813,7 +836,7 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || v.expected_fingerprint
                 .as_deref()
                 .is_some_and(|x| !sha256_id(x))
-            || v.gate_date.len() != 10
+            || !date_ok
             || !["passed", "not-required", "skipped"].contains(&v.local_preflight.as_str())
             || spec.input.commit.as_deref() != Some(v.head_sha.as_str())
         {
@@ -1932,7 +1955,10 @@ mod tests {
             base_ref_sha: "a".repeat(40),
             merge_base_sha: "a".repeat(40),
             head_sha: "a".repeat(40),
-            plan: serde_json::json!({"steps": []}),
+            plan: Some(serde_json::json!({"steps": []})),
+            selected_steps: vec![],
+            preflight_failed_steps: vec![],
+            options: Default::default(),
             pin_set_sha256: None,
             expected_fingerprint: None,
             keep_going: true,
