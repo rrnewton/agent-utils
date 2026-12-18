@@ -21,5 +21,5 @@ hashes submitter, repository, fingerprint, target ceiling, and cache mode, not c
 tree, because a warm pair should survive ordinary tree movement.
 Custody records the tree and previous attempt separately, and unknown
 custody discards the target. Drill eligibility keys on fingerprint
-and shape, receipts name warm or fresh. Remaining work is executor configuration, the collector, probe nodes, and lease wiring; tests need golden
+and shape, receipts name warm or fresh. The journal key is pair identity plus attempt id, written only by the wrapper after custody settles; advertisements never write journal records. Remaining work is executor configuration, the collector, probe nodes, and lease wiring; tests need golden
 fingerprints, refusals, replaced images, and broken custody.
