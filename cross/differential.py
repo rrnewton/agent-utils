@@ -9936,7 +9936,11 @@ def compare_cpuset_alloc(
         _cpuset_wrapped_help_case(rep, py, rs)
 
     missing_exec = ("run", "--cores", "1", "--", "/definitely/missing/command")
-    po, ro = run(py, missing_exec), run(rs, missing_exec)
+    # Both engines reserve before exec, so this case needs a scratch
+    # ledger even though the command can't run (#2394).
+    with tempfile.TemporaryDirectory(prefix="cpuset-cross-missing-") as tmp:
+        ledger = _scratch_core_ledger(tmp)
+        po, ro = run(py, missing_exec, ledger), run(rs, missing_exec, ledger)
     if (
         po.returncode == ro.returncode == 3
         and "Traceback" not in po.stderr

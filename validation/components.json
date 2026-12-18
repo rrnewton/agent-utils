@@ -216,6 +216,7 @@
         "py/tests/test_cli.py",
         "py/tests/test_cmdtype.py",
         "py/tests/test_config_carry.py",
+        "py/tests/test_cpu_stat_parser.py",
         "py/tests/test_cpu_timeout_multiplier.py",
         "py/tests/test_cpuset_allocator.py",
         "py/tests/test_dag_include.py",
