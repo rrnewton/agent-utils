@@ -830,8 +830,8 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || ![&v.base_ref_sha, &v.merge_base_sha, &v.head_sha]
                 .iter()
                 .all(|x| full_oid(x))
-            || !v.plan.is_object()
-            || plan.len() > 64 * 1024
+            || v.plan.as_ref().is_some_and(|p| !p.is_object())
+            || plan.len() > 1024 * 1024
             || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
             || v.expected_fingerprint
                 .as_deref()
