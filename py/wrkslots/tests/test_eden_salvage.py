@@ -1414,6 +1414,15 @@ def test_eden_salvage_gate_variants() -> None:
     assert wrkslots_cli._eden_salvage_gate(
         admission(owner_release=release, owner_state="live"),
         coordinator_authorized=False, coordinator=coordinator) is None
+    # The owner later dies and its lane restarts, so registered
+    # liveness reads alive again. The release still decides, because
+    # admission only records that answer for a released slot.
+    gate = wrkslots_cli._eden_salvage_gate(
+        admission(owner_release=release, owner_state="dead",
+                  dead_liveness_detail=None,
+                  consent_liveness=("alive", "lane running again")),
+        coordinator_authorized=True, coordinator=coordinator)
+    assert gate is not None and gate.basis == "owner-released"
 
 
 def test_salvage_commands_are_scoped() -> None:
@@ -1499,6 +1508,11 @@ def test_released_live_owner_salvages_and_removes_only_when_authorized(
     ):
         args = _cli_args(fixture.root, *argv)
         assert args.handler(args) == 0, argv  # type: ignore[attr-defined]
+    # The checkout then moves past the handoff, as a sync to the draft
+    # head leaves it: slot-blockers calls that heads-changed-since-
+    # handoff, and no one can re-record an immutable, released handoff.
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
 
@@ -1512,4 +1526,6 @@ def test_released_live_owner_salvages_and_removes_only_when_authorized(
     assert wrkslots_cli._load_active(fixture.config).slots == ()
     receipt_path, receipt = _receipt(fixture)
     assert receipt["basis"] == "owner-released"
+    assert receipt["source_revision"] == draft
+    assert draft in [_text(item, "node") for item in _rows(receipt, "drafts")]
     assert (receipt_path.parent / "files" / "notes.txt").read_text() == "work\n"
