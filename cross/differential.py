@@ -7118,6 +7118,42 @@ def _memory_feedback_floor_survives_a_decline(
         rep.ok("memory-feedback/a-decline-keeps-the-proven-floor")
 
 
+def _memory_feedback_zero_test_ceiling_binds_width(
+    py: list[str], rs: list[str], rep: Report, tmp: str, extra: dict[str, str]
+) -> None:
+    """A wide CPU-bound zero-test kill models the ceiling, not a width multiple of it."""
+    store = os.path.join(tmp, "zero-test-store")
+    os.makedirs(store, exist_ok=True)
+    csv_name = f"step_profiles_{SYNTH_MACHINE}_{SYNTH_CONTAINER}.csv"
+    with open(os.path.join(store, csv_name), "w", encoding="utf-8") as fh:
+        fh.write(
+            "step,peak_bytes,memory_max_bytes,memory_events_high,memory_events_max,"
+            "memory_events_oom,memory_events_oom_kill,memory_events_oom_group_kill,"
+            "tests_completed,cap_is_learned\n"
+            "g.wide,17179869184,17179869184,0,0,0,1,0,0,true\n"
+        )
+    dag_path = os.path.join(tmp, "zero-test-dag.json")
+    with open(dag_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "learned_mem_cap_ceiling_bytes": 21474836480,
+            "mem_cap_floor_bytes": 1,
+            "steps": [{"group": "g", "job": "wide", "cmd": "true", "hint": {
+                "rss_baseline_bytes": 13743895347, "classification": "cpu-bound",
+                "preferred_inner_jobs": 32}}],
+        }))
+    args = ("run", "--dag", dag_path, "--perf-dir", store, "--no-profile",
+            "--unsafe-no-cgroups", "-q", "--max-mem", "400G", "--profile-memory-feedback")
+    outcomes = {name: run(engine, args, extra) for name, engine in (("py", py), ("rs", rs))}
+    wanted = ("zero-test OOM at 17179869184, installed cap bounded by ceiling 21474836480",
+              "worst-case 21474836480 bytes")
+    if any(o.returncode != 0 or any(w not in o.stderr for w in wanted)
+           for o in outcomes.values()):
+        rep.bad("memory-feedback/zero-test-ceiling-binds-width",
+                repr({k: (o.returncode, o.stderr) for k, o in outcomes.items()}))
+    else:
+        rep.ok("memory-feedback/zero-test-ceiling-binds-width")
+
+
 def compare_memory_feedback(py: list[str], rs: list[str], rep: Report) -> None:
     """Prove the OPT-IN censoring-aware memory feedback agrees across builds, and is really off.
 
@@ -7248,6 +7284,7 @@ def compare_memory_feedback(py: list[str], rs: list[str], rep: Report) -> None:
         _memory_feedback_reaches_admission(py, rs, rep, tmp, extra)
         _memory_feedback_decline_keeps_authored_floor_at_admission(py, rs, rep, tmp, extra)
         _memory_feedback_floor_survives_a_decline(py, rs, rep, tmp, extra)
+        _memory_feedback_zero_test_ceiling_binds_width(py, rs, rep, tmp, extra)
 
         inert = (*base, "--profile-memory-feedback", "--no-profile-feedback")
         pi, ri = run(py, inert, extra), run(rs, inert, extra)

@@ -50,8 +50,8 @@ use crate::estimates::{
 };
 use crate::io::{dag_from_json, dag_from_path, dag_to_json, dag_to_yaml, DagJsonError};
 use crate::memory_feedback::{
-    apply_memory_admissions, apply_zero_test_raises, load_memory_admissions, memory_admission_line,
-    DEFAULT_MARGIN_PCT, DEFAULT_MIN_UNCENSORED_SAMPLES,
+    apply_memory_admissions, apply_zero_test_raises, load_memory_admissions,
+    memory_admission_line_final, DEFAULT_MARGIN_PCT, DEFAULT_MIN_UNCENSORED_SAMPLES,
 };
 pub use dagrun_model::select::{
     apply_passthrough_args, select_steps_by_labels, select_steps_by_tags, ARGS_PLACEHOLDER,
@@ -292,7 +292,8 @@ dagrun --help\n\n\
 {schema}  {schema_note}\n  \
 step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, pid_namespace_opt_out_reason, hint{{}}\n  \
 hint:   resources{{name:int}}, est_duration_s, rss_baseline_bytes, hard_mem_max_bytes,\n          classification(\"cpu-bound\"|\"latency-bound\"|\"light\"), preferred_inner_jobs\n  \
-top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,\n          outer_mem_safety_factor, default_step_timeout, default_jobs_flag, default_jobs_env\n  \
+top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,\n          outer_mem_safety_factor, learned_mem_cap_ceiling_bytes, default_step_timeout,\n  \
+default_jobs_flag, default_jobs_env\n  \
 desc = short label; description = long-form docs (often multi-line, great in YAML)\n  \
 cmdtype: unknown (default) | make | cargo-build | cargo-test | cargo-nextest |\n          generic-dash-j-command | generic-with-flag; known types append width arguments or set\n          DAGRUN_EXTRA_ARGS for an unquoted placement in a compound command\n  \
 jobs_flag: appended with a step preferred_inner_jobs; \"-j\"->\"-j 4\", \"-j%d\"->\"-j4\", \"--jobs=\"->\"--jobs=4\"\n  \
@@ -2284,24 +2285,32 @@ fn apply_memory_feedback(
         );
         return apply_memory_admissions(cfg, &BTreeMap::new(), Some(&baselines));
     }
-    let tags: std::collections::BTreeSet<String> = cfg.steps.iter().map(|s| s.tag()).collect();
-    for tag in &tags {
-        if let Some(admission) = admissions.get(tag) {
-            eprintln!(
-                "{}",
-                memory_admission_line(PROG, admission, baselines.get(tag).copied().flatten())
-            );
-        }
-    }
     let bound = match (cfg.learned_mem_cap_ceiling_bytes, ceiling) {
         (Some(configured), Some(run)) => Some(configured.min(run)),
         (configured, _) => configured,
     };
-    apply_zero_test_raises(
+    let result = apply_zero_test_raises(
         &apply_memory_admissions(cfg, &admissions, Some(&baselines)),
         &admissions,
         bound,
-    )
+        Some(&baselines),
+    );
+    let mut steps: Vec<_> = result.steps.iter().collect();
+    steps.sort_by_key(|step| step.tag());
+    for step in steps {
+        if let Some(admission) = admissions.get(&step.tag()) {
+            eprintln!(
+                "{}",
+                memory_admission_line_final(
+                    PROG,
+                    admission,
+                    baselines.get(&step.tag()).copied().flatten(),
+                    Some(step),
+                )
+            );
+        }
+    }
+    result
 }
 
 // The directory the plan-time FEEDBACK reader loads the profile store from, or `None` when

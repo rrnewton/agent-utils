@@ -227,25 +227,20 @@ def _step_mem_cap_for_inner_jobs(
     )
     if cap is None:
         return None
-    if (
-        (
-            step.hint.hard_mem_max_bytes is not None
-            and step.hint.hard_mem_max_bytes > 0
-        )
-        or inner_jobs is None
-        or step_classification(step) is not StepClass.CPU_BOUND
-    ):
+    if step.hint.hard_mem_max_bytes is not None and step.hint.hard_mem_max_bytes > 0:
         return cap
-    measured_width = step.hint.rss_baseline_inner_jobs
-    if measured_width is not None and measured_width > 0:
-        # An empirical M(p) already describes the complete step at ``measured_width``. Keep that
-        # cap unchanged at the measured (or a narrower) width; only extrapolate if a caller later
-        # widens the step beyond the point the planner installed.
-        if inner_jobs <= measured_width:
-            return cap
-        return max(cap, _scaled_between_widths_i64(cap, inner_jobs, measured_width))
-    return max(cap, _scaled_for_width_i64(cap, inner_jobs))
-
+    if inner_jobs is not None and step_classification(step) is StepClass.CPU_BOUND:
+        measured_width = step.hint.rss_baseline_inner_jobs
+        if measured_width is not None and measured_width > 0:
+            # An empirical M(p) already describes the complete step at ``measured_width``. Keep that
+            # cap unchanged at the measured (or a narrower) width; only extrapolate if a caller later
+            # widens the step beyond the point the planner installed.
+            if inner_jobs > measured_width:
+                cap = max(cap, _scaled_between_widths_i64(cap, inner_jobs, measured_width))
+        else:
+            cap = max(cap, _scaled_for_width_i64(cap, inner_jobs))
+    ceiling = step.hint.learned_cap_ceiling_bytes
+    return min(cap, ceiling) if ceiling is not None and ceiling > 0 else cap
 
 def _modeled_step_mem_cap_bytes(
     cfg: DagConfig, step: Step, inner_jobs: int | None

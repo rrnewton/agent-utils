@@ -258,6 +258,9 @@ pub struct ResourceHint {
     /// provenance only: DAG readers/writers deliberately do not expose it. When present, sizing
     /// must not apply the fallback width heuristic a second time at the same width.
     pub rss_baseline_inner_jobs: Option<i64>,
+    /// Transient feedback ceiling, not authored DAG schema. Sizing applies it after width
+    /// scaling to every non-hard cap for a step with qualifying zero-test OOM evidence.
+    pub learned_cap_ceiling_bytes: Option<i64>,
     /// Explicit hard per-step memory cap (bytes); overrides the derived cap when set.
     pub hard_mem_max_bytes: Option<i64>,
     /// Scheduling classification for the step.
