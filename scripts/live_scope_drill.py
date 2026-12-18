@@ -27,26 +27,28 @@ def main() -> int:
     if os.environ.get("LIVE_SCOPE_DRILL_RELEASED") != "coordinator":
         print("live-scope drill: no coordinator release; nothing ran", file=sys.stderr)
         return 2
-    if os.environ.get("AGENT_UTILS_CROSS_ALLOW_SKIP"):
-        print("live-scope drill: AGENT_UTILS_CROSS_ALLOW_SKIP must be unset", file=sys.stderr)
-        return 2
+    for name in ("AGENT_UTILS_CROSS_ALLOW_SKIP", "DAGRUN_DELEGATED_CGROUP",
+                 "DAGRUN_DELEGATED_UNBOXED"):
+        if os.environ.get(name):
+            print(f"live-scope drill: {name} must be unset", file=sys.stderr)
+            return 2
     root = Path(__file__).resolve().parents[1]
     coverage = Path(os.environ["LIVE_SCOPE_DRILL_COVERAGE"])
     coverage.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
-    for tool in EXPECTED:
-        done = subprocess.run(
-            [sys.executable, "cross/differential.py", "--tool", tool,
-             "--only-kind", "delegated-live-scope"],
-            cwd=root, env=env, check=False)
-        if done.returncode != 0:
-            print(f"live-scope drill: {tool} exited {done.returncode}", file=sys.stderr)
-            return 1
+    # Through the graph, dependencies included: placement is half the proof.
+    done = subprocess.run(
+        [str(root / "common/bin/dagrun"), "run", "--dag", "validation.dag.yaml",
+         "--selected", "cross.dagrun.live-scope", "--keep-going"],
+        cwd=root, env=env, check=False)
+    if done.returncode != 0:
+        print(f"live-scope drill: graph exited {done.returncode}", file=sys.stderr)
+        return 1
     records = [json.loads(p.read_text()) for p in sorted(coverage.glob("*.json"))]
     for tool, labels in EXPECTED.items():
         mine = [r for r in records if r.get("tool") == tool]
         passed = tuple((mine[0].get("passed") or [])) if len(mine) == 1 else ()
-        if len(mine) != 1 or mine[0].get("verdict") != "OK" or mine[0].get("skipped") or passed != labels:
+        if len(mine) != 1 or mine[0].get("verdict") != "OK" or mine[0].get("skipped") or mine[0].get("node") != "cross.dagrun.live-scope" or passed != labels:
             print(f"live-scope drill: {tool} coverage isn't exact: {mine!r}", file=sys.stderr)
             return 1
     print("live-scope drill: seven checks passed, no skips")

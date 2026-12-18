@@ -181,7 +181,10 @@ or "the translator is behind".
 
 Eligibility runs here and again on the worker. The tree must be clean and
 committed, the selection landing-shaped, the gate-exclusive phase empty, and
-no step on the frozen ineligible list present. Checking twice matters
+no ineligible step present unless the request is pinned to a profile
+fingerprint whose live-scope drill passed at that exact machine shape.
+A rerun selecting the node follows the same rule, and deleting it from
+a static list never unlocks it for other profiles. Checking twice matters
 because a stale or edited request shouldn't be able to talk its way in, and
 the worker checks the plan it recomputed rather than the one it was sent.
 
@@ -341,11 +344,12 @@ put the evidence slices first.
 2. The translator as a library with fixture tests, run against that spool in
    a report-only mode. Unsupported reasons get counted before anything can
    submit.
-3. The advertisement fields in farmd, since the manifest already computes
-   the fingerprint and nothing consumes it.
-4. `SubmitBody.validate` with validation at submit, envelope, and wrapper,
-   refused for every profile mode that exists today. It can land dark: no
-   mode accepts it until the leased checkout does.
+3. `SubmitBody.validate` dark under universal refusal, then the manifest
+   producer and advertisement fields with wrapper agreement. The manifest
+   schema gains a virtual-machine executor, since guest image, kernel, and
+   machine shape don't fit podman or docker.
+4. The leased checkout and disposable-machine executor, gated by the
+   no-skip live-scope drill at the production shape before sampling.
 5. The sampler last, because it's the first piece that can spend somebody
    else's CPU.
 
@@ -368,8 +372,7 @@ A report over 41 real entries translated eleven: nine preflight
 refusals and two reruns. No ordinary gate translated, because all
 fourteen path-shaped gates included `cross.dagrun.live-scope`. That
 step runs seven cases outside the delegated cgroup and needs a live
-user scope with a hard CPU pin, so a venue that could run it would
-have to weaken the containment the shadow is supposed to prove.
+user scope with a hard CPU pin.
 
 The venue has to run it. Naming the step unmeasured would sample a
 shape nobody lands, so the profile needs a real user manager, a
@@ -377,7 +380,12 @@ delegated cgroup root, and CPUs it may hard-pin, all inside a
 boundary farmd owns. The cleanest boundary is a disposable virtual
 machine per attempt: the guest boots its own systemd, the job gets
 a delegated root under the guest's user manager, and the seven
-cases start their transient scopes exactly as they do locally.
+cases start their transient scopes exactly as they do locally. The
+outer run reproduces the local split: delegated nodes carry the
+delegation markers, live-scope carries neither, and only that node
+receives the guest user-bus socket, so siblings can't escape their
+per-step caps into its scopes. All writable state dies with the
+machine; only read-only content-addressed snapshots may mount back.
 Containment comes from the machine rather than from trusting job
 code beside the host's scope machinery, and the profile fingerprint
 carries the guest image, kernel, machine shape, and delegation
@@ -390,18 +398,22 @@ died with the machine, and show a job can't see the host's core
 ledger, other attempts, or CPUs beyond its declaration. The receipt
 records the guest kernel, systemd version, delegated controllers,
 granted CPUs, and the live-scope record itself. Until that drill
-passes, the translator keeps refusing ordinary gates by name; it
+passes, the translator keeps refusing gates carrying live-scope, and reruns selecting it, by name; it
 doesn't trim the plan to make the count look better.
 
 Plans weren't the size problem. Fourteen real plans ran 9.6 to
 26.8 KiB, with at most 82 changed paths. Receipts carried about
 63 of the spool's 63.5 MB, and retention had already dropped five
 entries under a 64 MiB bound that was supposed to keep 500. The
-spool should store each receipt compressed beside its entry, named
-by hash, with entries keeping the 500 and 64 MiB bounds and receipts
-getting their own stated bound of 512 MiB. An entry whose receipt
-retention took says so by hash and reason rather than looking like a
-receipt that never built, and drops stay counted by stratum. No
+spool should store receipts as gzip in a `receipts/` subdirectory,
+named by the existing canonical `receipt_sha256` and verified on
+read. Entries keep 500 and 64 MiB; receipts get 512 MiB of compressed
+bytes, which is evidence rather than a guess, since 32 real receipts
+measured 62.9 MB inline and 7.5 MB compressed. Pruning sorts by an
+entry timestamp field, never modification time, entry eviction takes
+unreferenced receipts, and receipt drops get their own stratum
+counters. An evicted receipt is a named translator refusal, while
+existing inline entries remain readable during migration. No
 modelled or unsupported environment appeared, so an engine-override
 field hasn't earned itself yet.
 
@@ -409,16 +421,20 @@ field hasn't earned itself yet.
 
 `scripts/live_scope_drill.py` is the exact driver, and it refuses
 without a coordinator release in its environment and with any skip
-allowance set. It runs the validation node's two commands unchanged,
-then requires one coverage record per tool, verdict `OK`, no skips,
-and the seven passed labels in order. An exit code alone doesn't pass
-the drill.
+allowance set. It pins the skip and delegation environment unset, then runs the
+node through the validation graph with dependencies included, since
+placement is half the proof. One coverage record per tool must name
+the node, verdict `OK`, no skips, and the seven labels in order.
 
 The venue evidence beside those records has to show the guest kernel
 and systemd version, the delegated controllers and granted CPUs, the
 profile fingerprint, and custody after teardown: no transient scope,
 holder, core ledger, or attempt file survives the machine, and a
-second attempt can't see the first. The host side records that no
+second attempt can't see the first. An adversarial lingering scope
+that only teardown can kill, host-ledger canaries, and a concurrent
+second attempt keep those claims from passing vacuously, and the
+host side shows its pin or quota on the machine threads beside the
+guest topology at the production shape. The host side records that no
 host D-Bus socket, core ledger, or CPU beyond the declaration was
 reachable. Execution waits for a legal heavy window and the
 coordinator's release.
