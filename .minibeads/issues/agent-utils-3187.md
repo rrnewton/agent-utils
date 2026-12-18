@@ -7,7 +7,7 @@ labels:
 - wrkslots
 - eden
 created_at: 2026-12-18T23:18:13+00:00
-updated_at: 2026-12-18T23:18:13+00:00
+updated_at: 2026-12-18T23:25:31+00:00
 ---
 
 # Description
@@ -58,3 +58,5 @@ Validation runs only on scratch Eden fixtures and scratch registries, never on a
 P1. #2824 wrkslots-eden-dead-owner-salvage and #2827 wrkslots-eden-remove-salvage-holds-global-locks both still read open although their code landed, so neither should be cited as verified in a running wrkslots; closing or restating them is worth doing beside this work, with the aggregate and daemon bounds named as what moved here.
 
 Until this lands and is verified in the running wrkslots, the interim rule stands: don't remove or retire real Eden slots on a host where Sapling or the daemon can be slow, don't raise the caller timeout and retry blind, and keep the slots exactly as they are. Hand removal, `eden remove` by hand, and editing journals or registry state aren't supported substitutes.
+
+This issue first landed as #3328 (`6ca1d97dcf`, corrected in `85f4d24ada`), inside the 3300-3349 block #3300 au030-directive-bookkeeping-block reserves, so it moved here in a follow-up rename rather than a history rewrite. I surveyed below 3200 first: issue and comment files at every one of 1,306 ref tips (745 distinct trees) and in all reachable history, 253 registered worktrees plus the slots and their nested worktrees, ref names, every commit body, the contents of those issue trees and worktree heads, and coordinator scratch prose. #3174 is reserved in prose for single-disk-steward and #3193 is taken in flight, while #3187 appeared nowhere.
