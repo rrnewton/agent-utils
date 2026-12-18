@@ -52,7 +52,7 @@ def test_green_cases_alone_do_not_unlock() -> None:
     assert drill.judge_evidence({**guest, "online_cpus": 8}, host, shape)
     assert drill.judge_evidence({**guest, "cgroup": "/sys/fs/cgroup"}, host, shape)
     assert drill.judge_evidence(guest, {**host, "ordinary_step_bus_reachable": True}, shape)
-    assert drill.judge_evidence(guest, host, {**shape, "cpus": "16"})
+    assert drill.judge_evidence(guest, host, {**shape, "cpus": "16", "guest_topology": {"vcpus": "16"}})
     for flags in ("--allow-cgroup-failure", "--unsafe-no-cgroups", "--dag x", "--cores 1"):
         bad_inv = {"max_steps": 16, "max_cpus": 16, "extra_flags": flags}
         assert drill.judge_evidence({**guest, "invocation": bad_inv}, host,

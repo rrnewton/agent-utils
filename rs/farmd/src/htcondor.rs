@@ -2143,6 +2143,7 @@ impl HtCondorScheduler {
     /// placeholder, and the submit file. One fallible step, so submit
     /// can record why it failed instead of leaving a blank reason.
     fn write_spool(&self, rec: &Record, input_blob: &[u8]) -> Result<PathBuf, String> {
+        validate_job(&rec.job)?;
         let spool = self.spool(&rec.job.id);
         std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
         atomic_write(

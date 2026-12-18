@@ -388,6 +388,43 @@ pub struct SubmitBody {
     /// decision the submitter claimed, and nothing more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<String>,
+    /// Dark typed validate request (#3146). Every boundary refuses it
+    /// until the leased-checkout mode exists; absence skips serializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<ValidateRequest>,
+}
+
+/// Shadow-only validate request. Credit isn't representable, and no
+/// argv, environment, image, snapshot, or worker field exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateRequest {
+    /// `shadow-gate`, `shadow-rerun`, or `seeded`.
+    pub kind: String,
+    /// Gate run id.
+    pub run_id: String,
+    /// Rescued run, exactly for reruns.
+    pub rescues_run_id: Option<String>,
+    /// Full base reference id.
+    pub base_ref_sha: String,
+    /// Full merge-base id.
+    pub merge_base_sha: String,
+    /// Full head id, checked against the bundle.
+    pub head_sha: String,
+    /// Structured plan, at most 64 KiB serialized.
+    pub plan: serde_json::Value,
+    /// Pin-set SHA-256, when the bundle tree proved one.
+    pub pin_set_sha256: Option<String>,
+    /// Optional expected profile fingerprint.
+    pub expected_fingerprint: Option<String>,
+    /// Whether validate keeps going.
+    pub keep_going: bool,
+    /// Gate date, `YYYY-MM-DD`.
+    pub gate_date: String,
+    /// `passed`, `not-required`, or `skipped`.
+    pub local_preflight: String,
+    /// Whether the job stops after preflight.
+    pub stop_after_preflight: bool,
 }
 
 /// What a governed attempt that spawned cost, for sizing: memory and
@@ -762,6 +799,28 @@ pub(crate) fn unique(v: &[String]) -> bool {
 /// Semantic spec validation shared by submit, state load, worker, and client.
 /// `stored` requires a bundle hash; a fresh submit has not been assigned one.
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
+    if let Some(v) = &spec.validate {
+        let plan = serde_json::to_string(&v.plan).unwrap_or_default();
+        if !["shadow-gate", "shadow-rerun", "seeded"].contains(&v.kind.as_str())
+            || !safe_id(&v.run_id)
+            || (v.kind == "shadow-rerun") != v.rescues_run_id.as_deref().is_some_and(safe_id)
+            || ![&v.base_ref_sha, &v.merge_base_sha, &v.head_sha]
+                .iter()
+                .all(|x| full_oid(x))
+            || !v.plan.is_object()
+            || plan.len() > 64 * 1024
+            || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
+            || v.expected_fingerprint
+                .as_deref()
+                .is_some_and(|x| !sha256_id(x))
+            || v.gate_date.len() != 10
+            || !["passed", "not-required", "skipped"].contains(&v.local_preflight.as_str())
+            || spec.input.commit.as_deref() != Some(v.head_sha.as_str())
+        {
+            return Err(bad("validate request fields"));
+        }
+        return Err("validate-not-enabled: leased-checkout mode doesn't exist".into());
+    }
     let r = &spec.resources;
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
@@ -1860,5 +1919,31 @@ mod tests {
         });
         let back: Attempt = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back.timings.unwrap().artifact_bytes, Some(11));
+    }
+    #[test]
+    fn validate_request_is_dark_and_absent_by_default() {
+        let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"git-bundle","blob_sha256":null,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
+        let mut spec: SubmitBody = serde_json::from_str(v1).unwrap();
+        assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
+        spec.validate = Some(ValidateRequest {
+            kind: "shadow-gate".into(),
+            run_id: "r1".into(),
+            rescues_run_id: None,
+            base_ref_sha: "a".repeat(40),
+            merge_base_sha: "a".repeat(40),
+            head_sha: "a".repeat(40),
+            plan: serde_json::json!({"steps": []}),
+            pin_set_sha256: None,
+            expected_fingerprint: None,
+            keep_going: true,
+            gate_date: "2026-12-18".into(),
+            local_preflight: "passed".into(),
+            stop_after_preflight: false,
+        });
+        assert!(validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        spec.validate.as_mut().unwrap().kind = "credited".into();
+        assert!(validate_spec(&spec, false).is_err());
     }
 }

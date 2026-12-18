@@ -119,8 +119,8 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
             or set(invocation) != {"max_steps", "max_cpus", "extra_flags"}
             or invocation.get("extra_flags") != "" or type(cpus) is not int
             or any(type(invocation.get(f)) is not int for f in ("max_steps", "max_cpus"))
-            or not (1 <= cast(int, invocation["max_steps"]) <= 24)
-            or not (8 <= cast(int, invocation["max_cpus"]) <= cpus)):
+            or invocation["max_steps"] != min(24, cpus)
+            or invocation["max_cpus"] != min(32, cpus) or cpus < 8):
         return "the invocation isn't sane or doesn't match the trusted shape"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
@@ -197,17 +197,21 @@ def guest() -> int:
         return 2
     try:
         cpus = os.cpu_count() or 1
-        max_steps = int(os.environ.get("VALIDATE_MAX_STEPS", min(24, cpus)))
-        max_cpus = int(os.environ.get("VALIDATE_MAX_CPUS", min(32, cpus)))
+        max_steps, max_cpus = min(24, cpus), min(32, cpus)
     except ValueError:
         print("live-scope drill: width isn't an integer", file=sys.stderr); return 2
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
     if extra:
         print("live-scope drill: arbitrary flags aren't part of the drill", file=sys.stderr); return 2
-    if not (1 <= max_steps <= 24) or not (8 <= max_cpus <= cpus):
-        print("live-scope drill: width isn't positive", file=sys.stderr); return 2
+    if cpus < 8:
+        print("live-scope drill: guest needs eight CPUs", file=sys.stderr); return 2
     coverage.mkdir(parents=True)
-    env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
+    # Constructed, not inherited: ambient containment or engine switches
+    # mustn't choose a route the evidence can't name.
+    env = {k: os.environ[k] for k in
+           ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+            "USER", "LOGNAME", "LANG", "LC_ALL") if k in os.environ}
+    env["AGENT_UTILS_CROSS_COVERAGE_DIR"] = str(coverage)
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the
     # operator should watch a run this long. dagrun bounds every step.

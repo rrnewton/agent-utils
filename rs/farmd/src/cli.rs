@@ -632,6 +632,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
         network: o.get("network").unwrap_or("none").into(),
         classification: o.get("classification").unwrap_or("undecided").into(),
         approval_ref: o.get("approval-ref").map(String::from),
+        validate: None,
     };
     print(&backend(&o)?.submit(&spec, &blob)?);
     Ok(())
