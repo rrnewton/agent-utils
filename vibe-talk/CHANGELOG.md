@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.15 — 2026-12-18
+
+Autoplay marks the owner's erroneously unread messages read and skips them forwards, backwards and in its banner. Unknown actors still read, because only identity mapping can prove ownership (#3327).
+
 ## 0.11.14 — 2026-12-18
 
 Fold read shows a dotted mixed state when some read runs are open. One tap folds them all, the toggle is two-way after that, and the hamburger menu stays open (#3326).

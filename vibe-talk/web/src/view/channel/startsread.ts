@@ -33,6 +33,8 @@ export interface StartsReadDependencies {
 /** Whether messages start read, noting it, and whether one is still to do. */
 export interface StartsRead {
   startsRead(message: Message | null | undefined): boolean;
+  /** `#3327`: ownership proof alone, without the own-read switch. */
+  ownsMessage(message: Message | null | undefined): boolean;
   noteStartsRead(messages: Message[]): void;
   stillToDo(message: Message, done?: ReadonlySet<string>): boolean;
 }
@@ -47,14 +49,17 @@ export function createStartsRead(deps: StartsReadDependencies): StartsRead {
    * is drawn (`bucketFor` draws the bridge's account as "me" regardless), because a guess wider than the
    * server's would draw an agent's message read that the server leaves unread. `#549 own-read-stored`.
    */
-  function startsRead(message: Message | null | undefined): boolean {
-    if (!deps.ownReadSwitch.on() || !message || isNoise(message)) return false;
+  function ownsMessage(message: Message | null | undefined): boolean {
+    if (!message || isNoise(message)) return false;
     const id = String(message.author_id || "");
     if (!id) return false;
     const chosen = deps.whoIsWho().choiceOf(id);
     if (chosen) return chosen === "me";
     if (deps.whoIsWho().isOwnerId(id)) return true;
     return deps.whoIsWho().isSelfId(id) && !deps.whoIsWho().codingAgentsOf(deps.messageChannel(message)).ids.has(id);
+  }
+  function startsRead(message: Message | null | undefined): boolean {
+    return deps.ownReadSwitch.on() && ownsMessage(message);
   }
 
   /**
@@ -97,5 +102,5 @@ export function createStartsRead(deps: StartsReadDependencies): StartsRead {
     return !done.has(String(message.id)) && !isNoise(message) && !deps.hiddenEmpty(message);
   }
 
-  return { startsRead, noteStartsRead, stillToDo };
+  return { startsRead, ownsMessage, noteStartsRead, stillToDo };
 }

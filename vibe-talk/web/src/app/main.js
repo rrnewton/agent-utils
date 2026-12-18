@@ -107,7 +107,7 @@ import {PULL_WAIT_MS, REPLY_LANDING_GAP_PX, anchorOfRow, authorPasses, createCar
   createSearchDates,
   createServiceWords,
   createOpenInView,
-  createFreshness,} from "../view/channel/index.ts";
+  createFreshness, cardRootOf,} from "../view/channel/index.ts";
 import {createAutoplay, createReadAloud, createReadingJump, createVoiceCall, createVoiceTranscript, createWatchFrame, firstMeaningfulVisible, mountCallComposer, mountCallControls, mountPageButtons, mountReadControls, createReadingModeActs} from "../view/voice/index.ts";
 import {CANNED_PROMPTS,
   mountAgentPrefix,
@@ -4459,10 +4459,22 @@ const autoplay = createAutoplay({
   paneRows: (pane) => paneRows(pane),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   rowIsRead: (row) => rowIsRead(row),
+  autoplayRow: (row) => {
+    const messages = row.hasAttribute("data-card")
+      ? [cardRootOf(row)].filter(Boolean) : rowMessages(row);
+    const unread = messages.filter((m) => stillToDo(m));
+    return {
+      own: unread.filter((m) => ownsMessage(m)).map((m) => String(m.id)),
+      readable: unread.length > 0 ? unread.some((m) => !ownsMessage(m))
+        : messages.some((m) => !ownsMessage(m)),
+    };
+  },
+  markOwnRead: (ids) => guardQuietly(() => dismissMessages({ messages: ids }))(),
   paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
   read: (row, advance) => (row.hasAttribute("data-card")
     ? guardQuietly(() => readAloudOwner().readCardAloud(row, advance === true))()
-    : guardQuietly(() => readAloudOwner().readAloud(idsOf(row), null, "autoplay"))()),
+    : guardQuietly(() => readAloudOwner().readAloud(
+      rowMessages(row).filter((m) => !ownsMessage(m)).map((m) => String(m.id)), null, "autoplay"))()),
   setStatus: (text) => setStatus(text),
 });
 
@@ -6299,7 +6311,7 @@ const startsReadOwner = createStartsRead({
   selectedChannelId: () => selectedChannelId(), channelStore,
   doneState: () => doneState(), hiddenEmpty: (message) => hiddenEmpty(message),
 });
-const { startsRead, noteStartsRead, stillToDo } = startsReadOwner;
+const { startsRead, ownsMessage, noteStartsRead, stillToDo } = startsReadOwner;
 
 
 

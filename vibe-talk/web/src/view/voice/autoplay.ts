@@ -83,6 +83,9 @@ export interface AutoplayDependencies<Pane> {
   idsOf(row: HTMLElement): string[];
   /** Whether the message `row` stands for is read, by the rule both read modes share. */
   rowIsRead(row: HTMLElement): boolean;
+  /** `#3327`: own unread ids in a row, and whether anything else can be read. */
+  autoplayRow?(row: HTMLElement): { own: string[]; readable: boolean };
+  markOwnRead?(ids: string[]): void;
   /** The row of `pane` for the message or card `id` as the list is now, or null. */
   paneRowFor(pane: Pane, id: string, card: boolean): HTMLElement | null;
   /**
@@ -251,7 +254,8 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
    * it and reverse runs up it into older messages.
    */
   const stillUnread = (row: HTMLElement, parts: readonly string[]): boolean => !holds(row, parts) &&
-    (row.hasAttribute("data-card") ? !row.hasAttribute("data-thread-read") : !deps.rowIsRead(row));
+    (row.hasAttribute("data-card") ? !row.hasAttribute("data-thread-read") : !deps.rowIsRead(row)) &&
+    (deps.autoplayRow ? deps.autoplayRow(row).readable : true);
   const sweepFrom = (rows: readonly HTMLElement[], at: number, way: Sweep, parts: readonly string[]): HTMLElement[] =>
     (way === "forward" ? rows.slice(at + 1) : rows.slice(0, at).reverse()).filter((row) => stillUnread(row, parts));
 
@@ -279,6 +283,9 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
         const rows = deps.paneRows(pane);
         const at = rows.findIndex((row) => holds(row, parts));
         if (at < 0) continue;
+        const own = deps.autoplayRow
+          ? [...new Set(rows.flatMap((row) => holds(row, parts) ? [] : deps.autoplayRow!(row).own))] : [];
+        const markOwn = () => { if (own.length > 0) deps.markOwnRead?.(own); };
         const next = sweepFrom(rows, at, way, parts)[0];
         if (!next) {
           // `#3220`. The sweep has run out, and the same question the other way is the whole feature:
@@ -295,6 +302,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
               id: nearest.getAttribute("data-id") || "", card: nearest.hasAttribute("data-card"),
             };
             return () => {
+              markOwn();
               offer = standing;
               // The banner stands where the status pill stands, and it's the news: the archive's
               // routine line gives way rather than cover the one click for its six seconds.
@@ -305,6 +313,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
           }
           // After the archive's own lines ("1 message marked as dealt with"), or they would say over it at once.
           return (archived) => {
+            markOwn();
             void archived.then(() => deps.setStatus(
               way === "forward" ? "Autoplay: nothing unread below." : "Autoplay: nothing unread above."));
             return false;
@@ -314,6 +323,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
         const card = next.hasAttribute("data-card");
         // Found again when it is read: marking the last one read may have drawn the list again.
         return () => {
+          markOwn();
           clearTurn();
           const row = deps.paneRowFor(pane, id, card) || (next.isConnected ? next : null);
           if (row) deps.read(row, true);

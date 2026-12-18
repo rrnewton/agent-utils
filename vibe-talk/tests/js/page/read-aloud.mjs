@@ -1776,6 +1776,44 @@ test("`#3325 vibe-talk-reader-direction`: one chunk keeps Back and Next, and rev
     "reverse reverted to a stale forward redo");
 });
 
+test("`#3327 vibe-talk-autoplay-skips-owner`: own unread is marked and skipped both ways, unknowns still read", async () => {
+  const sweep = async (mode, start) => {
+    const page = newPage(new Map([["vibe-talk.voice.autoplay", mode]]));
+    page.ownerAuthorIds = ["U0OWNER"];
+    const ids = [1,2,3,4].map((n) => `100000000000000003${n}`);
+    page.ownDecided.add(ids[1]);
+    await signIn(page);
+    const authors = [{author_id:"1000000000000000041"}, {author:"owner",author_id:"U0OWNER",author_is_bot:false},
+      {author:"mystery",author_id:"1000000000000000043",author_is_bot:false}, {author_id:"1000000000000000044"}];
+    const rows = await inReadingMode(page, ids.map((id, at) => message({ id, ...authors[at],
+      content:`message ${at+1}`, timestamp:`2026-08-19T05:3${at}:00.000Z` })));
+    await rows[start].dispatch("click", {}); await page.settle();
+    await page.players.at(-1).end(); await page.settle();
+    return {page, ids};
+  };
+  const forward = await sweep("1", 0);
+  assert.deepEqual(readAloudMessages(forward.page), [forward.ids[0], forward.ids[2]], "forward read the owner or skipped the unknown");
+  assert.ok(forward.page.dismissCalls.some((c) => c.messages.includes(forward.ids[1])), "own unread wasn't marked read");
+  const reverse = await sweep("reverse", 3);
+  assert.deepEqual(readAloudMessages(reverse.page), [reverse.ids[3], reverse.ids[2]]);
+  await reverse.page.players.at(-1).end(); await reverse.page.settle();
+  assert.deepEqual(readAloudMessages(reverse.page), [reverse.ids[3], reverse.ids[2], reverse.ids[0]], "reverse read the owner");
+
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "1"]]));
+  page.ownerAuthorIds = ["U0OWNER"];
+  const ids = [1,2,3].map((n) => `100000000000000005${n}`);
+  page.ownDecided.add(ids[0]); page.ownDecided.add(ids[2]);
+  await signIn(page);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({ id,
+    ...(at === 1 ? {author_id:"1000000000000000061"} : {author:"owner",author_id:"U0OWNER",author_is_bot:false}),
+    content:`message ${at+1}`, timestamp:`2026-08-19T05:3${at}:00.000Z` })));
+  await rows[1].dispatch("click", {}); await page.settle();
+  await page.players.at(-1).end(); await page.settle();
+  assert.deepEqual(readAloudMessages(page), [ids[1]]);
+  assert.equal(page.el("autoplay-turn").hidden, true, "the banner offered the owner's own messages");
+  assert.ok([ids[0],ids[2]].every((id) => page.dismissCalls.some((c) => c.messages.includes(id))));
+});
+
 test("`#2624 vibe-talk-nested-chunk-navigator`: four arrows, each a 44px target with its own name, the fat pair jumping groups and the thin pair stepping chunks", () => {
   for (const [id, label, weight] of [["read-section-prev", "Previous group", "fat"], ["read-section-next", "Next group", "fat"],
     ["read-prev", "Previous chunk", "thin"], ["read-next", "Next chunk", "thin"]]) {
