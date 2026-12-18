@@ -484,7 +484,6 @@ pub struct ValidateGroup {
     /// Reason.
     pub reason: String,
     /// Because.
-    #[serde(default)]
     pub because: Option<String>,
 }
 /// Component row.
@@ -2421,6 +2420,23 @@ mod tests {
             &gate.replace("\"resources\": [\"cargo-target\"], ", "")
         )
         .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(&gate.replacen(
+            "\"because\": \"always\", ",
+            "",
+            1
+        ))
+        .is_err());
+        let mut main_phase = clean_gate.clone();
+        {
+            let v = main_phase.validate.as_mut().unwrap();
+            v.plan.as_mut().unwrap().options.cross_in_main_phase = true;
+            v.pinned
+                .environment
+                .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
+        }
+        assert!(validate_spec(&main_phase, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(!validate_spec(&spec, false)
             .unwrap_err()
