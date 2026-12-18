@@ -99,6 +99,12 @@ pub struct WorkerConfig {
     /// pool templates all refuse without it.
     #[serde(default)]
     pub data_tier: Option<String>,
+    /// Trust mode for arbitrary jobs (#3325 farmd-trusted-jobs).
+    /// Absent keeps today's profile-only behaviour exactly, since an
+    /// upgrade shouldn't widen a box nobody re-consented; new
+    /// onboarding writes trusted mode.
+    #[serde(default)]
+    pub jobs: Option<grants::JobsConfig>,
 }
 
 impl WorkerConfig {

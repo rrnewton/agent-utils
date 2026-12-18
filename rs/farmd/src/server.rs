@@ -457,8 +457,16 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
     tier_admits(&spec.classification, ad.data_tier.as_deref())
         && (ad.allowed_submitters.is_empty()
             || ad.allowed_submitters.iter().any(|s| s == submitter))
-        && ad.profiles.iter().any(|p| {
-            p.name == spec.profile && p.classes.contains(&spec.class) && p.network == spec.network
+        // Arbitrary work fits nowhere through the live path yet:
+        // submit refuses it, and a hand-written queued record must
+        // not claim a worker on capability alone while the
+        // authorization isn't in the spec this judges. The pure
+        // ceiling fit is grants::trusted_static_fit, for the wiring
+        // slice that carries the verified authority here.
+        && spec.profile.as_deref().is_some_and(|profile| {
+            ad.profiles.iter().any(|p| {
+                p.name == profile && p.classes.contains(&spec.class) && p.network == spec.network
+            })
         })
         && spec.requirements.iter().all(|l| ad.labels.contains(l))
         && r.millicores() <= ad.millicores()
@@ -528,7 +536,7 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
     if fitting.is_empty() {
         return format!(
             "no eligible worker: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}",
-            j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
+            j.spec.profile_label(), j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
         );
     }
     if fitting.iter().all(|w| w.ad.vetoed) {
@@ -755,11 +763,15 @@ pub(crate) fn validate_submit_blob(
     blob_len: u64,
     blob_sha256: &str,
 ) -> Result<(), String> {
-    if !safe_id(&spec.idempotency_key) || !safe_id(&spec.profile) {
+    if !safe_id(&spec.idempotency_key) || spec.profile.as_deref().is_some_and(|p| !safe_id(p)) {
         return Err("bad-id: idempotency_key and profile must be safe ids".into());
     }
-    if !CLASSES.contains(&spec.class.as_str()) {
-        return Err(format!("bad-class: {} (one of {CLASSES:?})", spec.class));
+    if !grants::SCHEMA_CLASSES.contains(&spec.class.as_str()) {
+        return Err(format!(
+            "bad-class: {} (one of {:?})",
+            spec.class,
+            grants::SCHEMA_CLASSES
+        ));
     }
     if spec.timeout_secs == 0 || spec.max_attempts == 0 || spec.max_attempts > 20 {
         return Err(format!(
@@ -791,7 +803,17 @@ pub(crate) fn validate_submit_blob(
         }
         k => return Err(format!("bad-input: kind {k} (none|git-bundle)")),
     }
-    validate_spec(spec, true).map_err(|e| e.replacen("corrupt-record", "bad-spec", 1))
+    validate_spec(spec, true).map_err(|e| e.replacen("corrupt-record", "bad-spec", 1))?;
+    // After the schema, so its names stay reachable. Both backends
+    // share this validation, and neither runs arbitrary work or
+    // soak yet; a job that passed every real rule hears exactly that.
+    if spec.arbitrary.is_some() {
+        return Err(grants::TRUSTED_UNPROVEN.into());
+    }
+    if spec.class == "soak" {
+        return Err("soak-scheduler-unproven: soak is in the schema (#3325 farmd-trusted-jobs), but its slot shape and accounting are the politeness lane's".into());
+    }
+    Ok(())
 }
 
 /// Incoming blob bytes. A submit/upload blob is written and fsynced to
@@ -1089,7 +1111,7 @@ fn handle(
                     .collect();
                 return Err(format!(
                     "no-worker-can-fit: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}; registered {caps:?}",
-                    spec.profile, spec.class, r.cpus, r.millicores(), spec.network, r.memory_bytes, r.disk_bytes, spec.requirements
+                    spec.profile_label(), spec.class, r.cpus, r.millicores(), spec.network, r.memory_bytes, r.disk_bytes, spec.requirements
                 ));
             }
             let sequence = all
@@ -1113,6 +1135,7 @@ fn handle(
                 submitter: who.id.clone(),
                 body_sha256,
                 spec,
+                authorization: None,
                 state: "queued".into(),
                 submitted_ms: now,
                 updated_ms: now,

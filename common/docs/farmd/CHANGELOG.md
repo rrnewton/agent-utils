@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.33.0] - 2026-12-18
+
+### Added
+
+- The trusted arbitrary-job contract, with nothing running it yet
+  (#3325 farmd-trusted-jobs, first slice). A job may name a
+  digest-pinned image, an exact argv or the image's own entrypoint,
+  and a bounded environment instead of a worker profile, beside an
+  authority-signed grant certificate and the submitter's own signature
+  over the finished spec. Both execute surfaces verify trust mode,
+  signatures, tier, and this box's consent in that order — a tampered
+  command reports `authorization-signature-invalid` on any box — and
+  then refuse as `trusted-scheduler-unproven`, as submit does after
+  schema validation. An old config with no `jobs` block keeps running
+  profiles only, a trusted block refuses host and egress networking,
+  uncapped limits, and every container widening at load, and soak
+  enters the schema vocabulary while its accounting stays with the
+  politeness lane. `WIRE` doesn't move until one v5 parses both
+  lanes' fields, profile bodies and records serialize
+  byte-identically, and the CLI spellings, capability matching,
+  bounded image pull, and the disposable proof are still ahead.
+
 ## [0.32.0] - 2026-12-17
 
 ### Added

@@ -200,6 +200,16 @@ fn storage_tier_error(cfg: &WorkerConfig) -> Result<(), String> {
             roots.push((name, root, resolved_tier(root)?));
         }
     }
+    // The trusted image store is an image store on the same terms:
+    // a pull must not land inside the trees retention owns.
+    let jobs_name = "jobs".to_string();
+    if let Some(root) = cfg
+        .jobs
+        .as_ref()
+        .and_then(|j| j.executor.storage_root.as_ref())
+    {
+        roots.push((&jobs_name, root, resolved_tier(root)?));
+    }
     let attempts_path = cfg.state_dir.join("attempts");
     let bundles_path = cfg.state_dir.join("bundles");
     // Only a proven overlap is new at load. With no configured store
@@ -261,7 +271,6 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
     )
     .map_err(|e| format!("worker config {}: {e}", path.display()))?;
     if !(1..=256).contains(&cfg.slots)
-        || cfg.profiles.is_empty()
         || cfg.profiles.len() > 64
         || cfg.cpus > 100_000
         || cfg.memory_bytes > 1 << 55
@@ -518,6 +527,13 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         {
             return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
+    }
+    // Trust mode after the profiles, whose refusals keep their own
+    // names: a trusted box with no profiles
+    // at all is the normal onboarding shape rather than a bad config.
+    grants::validate_jobs(&cfg)?;
+    if cfg.profiles.is_empty() && !cfg.jobs.as_ref().is_some_and(|j| j.mode == "trusted") {
+        return Err("bad-config: worker configures no profiles and no trusted jobs block".into());
     }
     if let Some(g) = &cfg.governor {
         let resolved = g.resolve()?;
@@ -855,10 +871,23 @@ fn admit(
     if running.iter().any(|j| j.key.0 == job.id) {
         return Admission::Duplicate;
     }
+    // Arbitrary work meets the real judgement in the real order --
+    // trust mode, signatures, tier, this box's consent -- and then
+    // the honest refusal, until the reference wiring runs it. No
+    // accounting is inserted, so nothing here can leak a slot.
+    if job.spec.arbitrary.is_some() {
+        return Admission::Refused(
+            grants::vet_execute(cfg, job, now_ms())
+                .err()
+                .unwrap_or_else(|| grants::TRUSTED_UNPROVEN.into()),
+        );
+    }
     let r = &job.spec.resources;
-    let profile = cfg
-        .profiles
-        .get(&job.spec.profile)
+    let profile = job
+        .spec
+        .profile
+        .as_deref()
+        .and_then(|name| cfg.profiles.get(name))
         .filter(|p| p.classes.contains(&job.spec.class));
     let used = |f: &dyn Fn(&Resources) -> u64| {
         running
@@ -885,7 +914,7 @@ fn admit(
     let generated = generated_labels(cfg, &probes.devices);
     let device = profile.and_then(|p| {
         device_refusal(
-            &job.spec.profile,
+            job.spec.profile_label(),
             p,
             &job.spec.requirements,
             &probes.devices,
@@ -994,7 +1023,8 @@ fn admit(
     } else if profile.is_none() {
         Some(format!(
             "profile {} not configured for class {}",
-            job.spec.profile, job.spec.class
+            job.spec.profile_label(),
+            job.spec.class
         ))
     } else if !(cfg.allowed_submitters.is_empty()
         || cfg.allowed_submitters.contains(&job.submitter))
@@ -1022,7 +1052,7 @@ fn admit(
         Some(format!(
             "network-{}-not-configured: profile {} provides {}",
             job.spec.network,
-            job.spec.profile,
+            job.spec.profile_label(),
             profile.map(|p| p.network.as_str()).unwrap_or("-")
         ))
     } else if gov.is_some() && (r.memory_bytes == 0 || r.disk_bytes == 0) {
@@ -1375,6 +1405,12 @@ fn advertise(
         free_cpu_millicores: free_milli.min(total_milli),
         governor,
         data_tier: cfg.data_tier.clone(),
+        // No digest list yet: listing a Podman store belongs on a
+        // slow cadence of its own, never on every claim poll, and
+        // that refresh rides with the pull slice. An empty list
+        // makes a never box match nothing arbitrary meanwhile,
+        // which is the closed direction.
+        trusted: grants::trusted_ad(cfg, &[], 0),
     }
 }
 
@@ -2916,7 +2952,10 @@ fn execute(
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
-            return fail_setup(&mut log, format!("spawn profile {}: {e}", job.spec.profile));
+            return fail_setup(
+                &mut log,
+                format!("spawn profile {}: {e}", job.spec.profile_label()),
+            );
         }
     };
     let pid = child.id() as i32;

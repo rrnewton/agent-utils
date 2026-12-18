@@ -3,7 +3,8 @@
 //! The reference server holds durable file-per-record state; workers dial
 //! out, claim only when local admission allows (config, veto file, current
 //! accounting, and, for governed profiles, foreground presence), run
-//! worker-configured profiles (a job record never carries a command),
+//! worker-configured profiles (the trusted arbitrary-job schema in
+//! [`grants`] isn't run by any backend yet),
 //! renew a fenced lease, and return logs and declared artifacts. The same
 //! client verbs also run on HTCondor (see `htcondor`). No wide-area safety
 //! is claimed for the reference transport: there is no TLS and no public
@@ -38,6 +39,8 @@ pub mod cpuset;
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 pub mod governor;
+/// Trusted arbitrary jobs: schema, grants, and refusals core.
+pub mod grants;
 /// Recorded successor custody for an ungoverned host group.
 pub(crate) mod host_custody;
 /// Host object-store trait and process plugin; credentials stay on the host.
@@ -338,7 +341,10 @@ pub struct Input {
     pub tree: Option<String>,
 }
 
-/// What a submitter sends. No command, environment, or secret, ever.
+/// What a submitter sends: exactly one of a worker-configured
+/// profile or a trusted arbitrary container command (#3325
+/// farmd-trusted-jobs), and never a secret. No backend runs the
+/// arbitrary shape yet; submit refuses it by name after validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitBody {
@@ -346,10 +352,21 @@ pub struct SubmitBody {
     pub idempotency_key: String,
     /// Human label.
     pub label: String,
-    /// One of [`CLASSES`].
+    /// One of [`grants::SCHEMA_CLASSES`]; soak is schema-only until
+    /// the politeness lane lands its accounting.
     pub class: String,
-    /// Worker-configured profile name.
-    pub profile: String,
+    /// Worker-configured profile name. Optional beside `arbitrary`,
+    /// and skipped when absent, so a profile body serializes
+    /// byte-identically and a retained idempotency key still hashes
+    /// the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// A trusted arbitrary container command, present exactly where
+    /// `profile` isn't. Its authorization rides beside the spec in
+    /// [`Job`], never inside it, so a resubmit signing at a new time
+    /// can't turn an honest retry into an idempotency conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbitrary: Option<grants::ArbitraryJob>,
     /// Input (blob hash filled by the server).
     pub input: Input,
     /// Declared resources.
@@ -388,6 +405,14 @@ pub struct SubmitBody {
     /// decision the submitter claimed, and nothing more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<String>,
+}
+
+impl SubmitBody {
+    /// The profile name for a message, or the shape that stands
+    /// where one would have been.
+    pub(crate) fn profile_label(&self) -> &str {
+        self.profile.as_deref().unwrap_or("<arbitrary>")
+    }
 }
 
 /// What a governed attempt that spawned cost, for sizing: memory and
@@ -543,6 +568,13 @@ pub struct Job {
     pub body_sha256: String,
     /// The submitted specification.
     pub spec: SubmitBody,
+    /// The submitter-signed authorization, present exactly for
+    /// arbitrary jobs and skipped otherwise, so old and profile
+    /// records don't move. An old binary meeting one fails closed on
+    /// `deny_unknown_fields` rather than running something it can't
+    /// judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<grants::JobAuthorization>,
     /// queued|running|succeeded|failed|could_not_run|cancelled|aborted.
     pub state: String,
     /// Submission time, server-clock milliseconds.
@@ -689,6 +721,10 @@ pub struct Advertisement {
     /// undecided work (see [`tier_admits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_tier: Option<String>,
+    /// What a trusted box can do, absent on old records and
+    /// profile-only boxes (#3325 farmd-trusted-jobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<grants::TrustedAd>,
 }
 
 impl Advertisement {
@@ -762,12 +798,27 @@ pub(crate) fn unique(v: &[String]) -> bool {
 /// Semantic spec validation shared by submit, state load, worker, and client.
 /// `stored` requires a bundle hash; a fresh submit has not been assigned one.
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
+    // The shape speaks first and by name: a job with both a profile
+    // and a command, or neither, isn't a corrupt record an operator
+    // should have to guess at.
+    match (&spec.profile, &spec.arbitrary) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "job-shape-ambiguous: a job names a profile or an arbitrary command, never both"
+                    .into(),
+            )
+        }
+        (None, None) => {
+            return Err("job-shape-missing: a job names a profile or an arbitrary command".into())
+        }
+        _ => {}
+    }
     let r = &spec.resources;
     if !safe_id(&spec.idempotency_key)
-        || !safe_id(&spec.profile)
+        || spec.profile.as_deref().is_some_and(|p| !safe_id(p))
         || spec.label.is_empty()
         || !bounded(&spec.label, 256)
-        || !CLASSES.contains(&spec.class.as_str())
+        || !grants::SCHEMA_CLASSES.contains(&spec.class.as_str())
         || !(1..=7 * 86_400).contains(&spec.timeout_secs)
         || !(1..=20).contains(&spec.max_attempts)
         || r.millicores() == 0
@@ -800,6 +851,9 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             "job spec ids/class/limits/resources/requirements/outputs",
         ));
     }
+    if let Some(a) = &spec.arbitrary {
+        grants::validate_arbitrary(spec, a)?;
+    }
     match spec.input.kind.as_str() {
         "none"
             if spec.input.commit.is_none()
@@ -823,6 +877,21 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
 /// path, spawn, or unwrap: state load, worker claim, client collect.
 pub fn validate_job(j: &Job) -> Result<(), String> {
     validate_spec(&j.spec, true)?;
+    // Present exactly for arbitrary jobs. Shape only here: a stored
+    // record doesn't need this box's authority key to be
+    // well-formed, and the execute box verifies signatures where
+    // the pinned key lives.
+    match (&j.spec.arbitrary, &j.authorization) {
+        (Some(_), Some(a)) => grants::validate_authorization(a)?,
+        (Some(_), None) => {
+            return Err(
+                "authorization-absent: arbitrary work carries a submitter-signed authorization"
+                    .into(),
+            )
+        }
+        (None, Some(_)) => return Err(bad("a profile job carries an authorization")),
+        (None, None) => {}
+    }
     let states = [
         "queued",
         "running",
@@ -991,7 +1060,11 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || !unique(&ad.labels)
         || ad.allowed_submitters.len() > 256
         || ad.allowed_submitters.iter().any(|s| !safe_id(s))
-        || ad.profiles.is_empty()
+        || (ad.profiles.is_empty() && ad.trusted.is_none())
+        || ad
+            .trusted
+            .as_ref()
+            .is_some_and(|t| !grants::validate_trusted_ad(t))
         || ad.profiles.len() > 64
         || !unique(
             &ad.profiles

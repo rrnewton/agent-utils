@@ -801,6 +801,10 @@ impl HtCondorScheduler {
                     free_cpu_millicores: 0,
                     governor: None,
                     data_tier: tier.map(String::from),
+                    // Capability attributes are the HTCondor slice;
+                    // until they land a Condor ad claims no trusted
+                    // capability it can't prove.
+                    trusted: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.
@@ -933,7 +937,7 @@ impl HtCondorScheduler {
         let (s, r) = (&job.spec, &job.spec.resources);
         let mut reqs = vec![format!(
             "member(\"{}\", split(FarmProfiles, \",\"))",
-            profile_token(&s.profile, &s.class, &s.network)
+            profile_token(s.profile_label(), &s.class, &s.network)
         )];
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels, \",\"))"));
@@ -2311,7 +2315,7 @@ impl Scheduler for HtCondorScheduler {
             let r = &spec.resources;
             return Err(format!(
                 "no-worker-can-fit: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}; registered {:?}",
-                spec.profile, spec.class, r.cpus, r.millicores(), spec.network,
+                spec.profile_label(), spec.class, r.cpus, r.millicores(), spec.network,
                 r.memory_bytes, r.disk_bytes, spec.requirements,
                 workers.iter().map(|w| &w.id).collect::<Vec<_>>()
             ));
@@ -2342,6 +2346,7 @@ impl Scheduler for HtCondorScheduler {
                 submitter: self.cfg.submitter.clone(),
                 body_sha256,
                 spec,
+                authorization: None,
                 state: "queued".into(),
                 submitted_ms: now,
                 updated_ms: now,
@@ -2844,6 +2849,17 @@ fn wrapper_run(
         ));
     }
     let cfg = worker::load_config(worker_config)?;
+    // Arbitrary work first, and its signature before the tier or the
+    // veto below: a hand-edited envelope with a changed command
+    // reports authorization-signature-invalid on any box, which is
+    // the case that proves WRITE alone isn't authority. A job that
+    // passes still runs nothing here until feature-versioned
+    // transfer, capability matching, and the launcher's own
+    // judgement land in the HTCondor slice.
+    if job.spec.arbitrary.is_some() {
+        grants::vet_execute(&cfg, job, now_ms())?;
+        return Err(grants::TRUSTED_UNPROVEN.into());
+    }
     if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref())
         || job.spec.classification == "undecided"
     {
@@ -2861,45 +2877,50 @@ fn wrapper_run(
     }
     // Ads are claims and config changes after matching: every term is
     // rechecked here, against this box's own config.
-    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
-        format!(
-            "profile-absent: {} is not configured here",
-            job.spec.profile
-        )
-    })?;
+    let profile = job
+        .spec
+        .profile
+        .as_deref()
+        .and_then(|name| cfg.profiles.get(name))
+        .ok_or_else(|| {
+            format!(
+                "profile-absent: {} is not configured here",
+                job.spec.profile_label()
+            )
+        })?;
     if !profile.executor.devices.is_empty() {
         return Err(format!(
             "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
-            job.spec.profile
+            job.spec.profile_label()
         ));
     }
     if profile.executor.identity.is_some() || profile.executor.build_mount {
         return Err(format!(
             "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper",
-            job.spec.profile
+            job.spec.profile_label()
         ));
     }
     if !profile.executor.empty_mounts.is_empty() {
         return Err(format!(
             "empty-mount-scheduler-unproven: profile {} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in this wrapper",
-            job.spec.profile
+            job.spec.profile_label()
         ));
     }
     // Before seccomp, as in the attributes: delegation requires it.
     if profile.executor.delegated_cgroup {
-        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile_label()));
     }
     if profile.executor.seccomp == "unconfined" {
-        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
+        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven in this wrapper", job.spec.profile_label()));
     }
     if profile.executor.unmask_proc {
-        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven in this wrapper", job.spec.profile));
+        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven in this wrapper", job.spec.profile_label()));
     }
     if profile.executor.systempaths_unconfined {
-        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile));
+        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile_label()));
     }
     if profile.executor.wall_timeout_only() {
-        return Err(format!("limits-scheduler-unproven: profile {} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, and an uncapped container isn't proven in this wrapper", job.spec.profile));
+        return Err(format!("limits-scheduler-unproven: profile {} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, and an uncapped container isn't proven in this wrapper", job.spec.profile_label()));
     }
     // After the profile's own refusals, deliberately: an identity
     // requires a governor, so checking the governor first would make
@@ -2919,7 +2940,7 @@ fn wrapper_run(
     {
         return Err(format!(
             "admission-refused: profile {} class {} network {} needs {} millicores {} memory_bytes {} disk_bytes labels {:?}; this box configures classes {:?} network {} {} millicores",
-            job.spec.profile, job.spec.class, job.spec.network, r.millicores(),
+            job.spec.profile_label(), job.spec.class, job.spec.network, r.millicores(),
             r.memory_bytes, r.disk_bytes, job.spec.requirements, profile.classes,
             profile.network, cfg.millicores()
         ));
@@ -3068,7 +3089,7 @@ fn wrapper_run(
         }
         clear_risk(true);
         log_stop.store(true, Ordering::SeqCst);
-        format!("spawn profile {}: {e}", job.spec.profile)
+        format!("spawn profile {}: {e}", job.spec.profile_label())
     })?;
     let pid = child.id() as i32;
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {

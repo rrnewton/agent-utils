@@ -1062,10 +1062,16 @@ fn declared(scratch: &Path, cfg: &WorkerConfig) -> (String, Declared, u64, Optio
     let r = &spec["resources"];
     let get = |v: &Value| v.as_u64().unwrap_or(0);
     let profile = spec["profile"].as_str().unwrap_or_default();
-    let container = cfg
-        .profiles
-        .get(profile)
-        .is_some_and(|p| p.executor.kind == "podman");
+    // Arbitrary work is container work by its shape, never by a
+    // local profile lookup it doesn't have. The envelope isn't
+    // authenticated here -- the wrapper verifies the signature --
+    // so this only decides which door the attempt takes, and the
+    // wrapper refuses the shape until the HTCondor slice runs it.
+    let container = spec["arbitrary"].is_object()
+        || cfg
+            .profiles
+            .get(profile)
+            .is_some_and(|p| p.executor.kind == "podman");
     (
         job["id"].as_str().unwrap_or_default().into(),
         Declared {
