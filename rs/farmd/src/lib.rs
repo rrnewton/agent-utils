@@ -825,7 +825,11 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         || v.selected_steps.is_empty()
                         || v.plan.is_some()
                 }
-                _ => v.rescues_run_id.is_some() || !v.selected_steps.is_empty(),
+                _ => {
+                    v.rescues_run_id.is_some()
+                        || !v.selected_steps.is_empty()
+                        || (v.plan.is_none() && !v.stop_after_preflight)
+                }
             }
             || ![&v.base_ref_sha, &v.merge_base_sha, &v.head_sha]
                 .iter()
@@ -838,6 +842,17 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 .is_some_and(|x| !sha256_id(x))
             || !date_ok
             || !["passed", "not-required", "skipped"].contains(&v.local_preflight.as_str())
+            || v.selected_steps.len() > 4
+            || v.selected_steps
+                .iter()
+                .any(|x| !safe_id(x) || x == "cross.dagrun.live-scope")
+            || !unique(&v.selected_steps)
+            || v.options
+                .keys()
+                .any(|k| !["keep_going", "cross_all"].contains(&k.as_str()))
+            || v.options
+                .get("keep_going")
+                .is_some_and(|x| *x != v.keep_going)
             || spec.input.commit.as_deref() != Some(v.head_sha.as_str())
         {
             return Err(bad("validate request fields"));

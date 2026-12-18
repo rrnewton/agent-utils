@@ -212,8 +212,14 @@ def guest() -> int:
            ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
             "USER", "LOGNAME", "LANG", "LC_ALL", "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY", "AGENTCTL_LAYOUT_AUTO_MIGRATE",
-            "PYTEST_DEBUG_TEMPROOT", "DAGRUN_NO_RESULT_FILE") if k in os.environ}
+            "PYTEST_DEBUG_TEMPROOT", "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR") if k in os.environ}
     env["AGENT_UTILS_CROSS_COVERAGE_DIR"] = str(coverage)
+    scratch = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "AGENTCTL_REGISTRY",
+               "AGENTCTL_LAYOUT_AUTO_MIGRATE", "PYTEST_DEBUG_TEMPROOT",
+               "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR")
+    if any(not env.get(k) for k in scratch) or env["GIT_CONFIG_NOSYSTEM"] != "1":
+        print("live-scope drill: executor scratch environment is incomplete", file=sys.stderr)
+        return 2
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the
     # operator should watch a run this long. dagrun bounds every step.
