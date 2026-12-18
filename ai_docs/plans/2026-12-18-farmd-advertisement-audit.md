@@ -18,9 +18,11 @@ produces one.
    takes no configuration, the server knows profiles only through
    advertisements, and both backends queue work with no worker view.
    Dark refusal is therefore universal and simple. Once a leased
-   mode exists, the ad has to carry the mode, matching has to refuse
-   a validate job nowhere eligible, and the worker has to recheck
-   its own configuration before running.
+   mode exists, a known unambiguous view with no fit may refuse at
+   submit, while an empty or ambiguous view still queues and simply
+   never matches an ineligible worker. Deliberate queueing stays,
+   since an inserted ad mustn't buy a denial of service, and the
+   worker's recheck remains the real gate.
 2. **No manifest producer, and cached needs configuration first.**
    No production code constructs `ProfileManifest`; the lease core
    takes one from its caller. Worker profiles carry no run mode,
@@ -54,8 +56,9 @@ produces one.
 6. **Caps are a chain, not a number.** The translator allows a
    1 MiB plan, the reference server caps request bodies at 256 KiB,
    HTCondor pretty-prints an envelope under a 1 MiB read cap, and
-   health has its own 1 MiB record bound. Real plans measured under
-   27 KiB, but encoding and the smallest cap decide the schema.
+   health has its own 1 MiB record bound. Fourteen spool plans later
+   measured 9.6 to 26.8 KiB with at most 82 changed paths, beside
+   the earlier 27 KB broad plan, so paths still aren't settled.
 
 ## A separable sequence
 
@@ -67,9 +70,15 @@ produces one.
   producer first if a consumer appears. Reuse the executor's image
   inspection, and decide when it runs, since poll, load, and print
   time each go stale differently.
-- Advertise mode, fingerprint, and image digest together on both
-  surfaces, server first, and have the wrapper re-derive and agree
-  before running. Toolchain and host facts join only with producers.
+- Advertise a payload-free run-mode kind, a leased-eligibility fact,
+  fingerprint, and image digest together on both surfaces. Cached
+  alone doesn't prove a lease, and neither do the hashes, so
+  `validate_ad` checks the set's consistency while the wrapper
+  re-derives and agrees before running. Host profiles and a container
+  whose image won't resolve advertise none of the set and keep their
+  ordinary work. Server-only acceptance earlier would only store
+  claims nobody can produce or check, so server first means deployment
+  order within this slice. Toolchain and host facts need producers.
 - Leave snapshot channel and held digests out until provisioning
   exists.
 

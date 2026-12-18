@@ -256,12 +256,10 @@ also why they can't carry a validate job.
 
 The design therefore adds four things, in this order:
 
-1. **The advertisement carries the fingerprint.** A profile ad gains its
-   profile fingerprint, image digest, snapshot channel, and the snapshot
-   digests that worker holds, beside toolchain versions and the cgroup and
-   namespace facts requirements match on. A held digest is a preference
-   rather than a requirement, because a pin set nobody holds yet has to match
-   somewhere before anything can trigger its provisioning.
+1. **The advertisement carries the fingerprint.** The audit governs
+   the order here: mode kind, leased eligibility, fingerprint, and image
+   digest arrive together once a producer exists, while snapshot channel,
+   held digests, toolchains, and host facts wait for their own producers.
 2. **The request may pin a fingerprint.** A cohort that froze on one profile
    shouldn't drift onto another because an operator edited worker
    configuration, so the typed request carries an optional expected
