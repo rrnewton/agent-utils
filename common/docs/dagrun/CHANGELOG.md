@@ -9,7 +9,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Added
 
-- Zero-test OOM raises are raise-only and honour the step factor (#2339, landing after #3150's 0.22.0). `--zero-test-memory-raises` gives a step proved killed at its own cap before one test an installed-cap floor of 1.5x that cap, bounded by the configured ceiling, without moving its baseline or lowering any other step; ancestor and unknown kills don't qualify. Rust callers see `zero_test_cap_floor` and `PeakObservation.oom_group_kills`. The cross scenario is written but still needs its heavy-window run.
+- Zero-test OOM raises are raise-only and honour the step factor (#2339, landing after #3150's 0.22.0). `--zero-test-memory-raises` gives a step proved killed at its own cap before one test an installed-cap floor of 1.5x that cap, bounded by the configured ceiling, without moving its baseline or lowering any other step; ancestor and unknown kills don't qualify. Rust callers see `zero_test_cap_floor` and `PeakObservation.oom_group_kills`. A cross scenario covers the wide kill in both editions.
 
 ## [0.22.0] - 2026-12-18
 
