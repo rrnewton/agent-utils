@@ -407,9 +407,9 @@ pub struct ValidateRequest {
     /// Nested identity from the spool.
     pub identity: ValidateIdentity,
     /// Admission facts; free text is class plus hash.
-    pub admission: serde_json::Value,
+    pub admission: ValidateAdmission,
     /// Pinned date, preflight, and modelled environment.
-    pub pinned: serde_json::Value,
+    pub pinned: ValidatePinned,
     /// Rescued run, reruns only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescues_run_id: Option<String>,
@@ -429,6 +429,9 @@ pub struct ValidateRequest {
     pub preflight_failed_steps: Vec<String>,
     /// Pin-set hash.
     pub pin_set_sha256: Option<String>,
+    /// Expected fingerprint; seeded kind is owed by the lease slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fingerprint: Option<String>,
     /// Keep-going, reruns only at top level.
     #[serde(default)]
     pub keep_going: bool,
@@ -437,6 +440,53 @@ pub struct ValidateRequest {
     pub stop_after_preflight: bool,
 }
 
+/// Free text as class plus hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateFreeText {
+    /// Class.
+    pub class: String,
+    /// Hash.
+    pub sha256: String,
+}
+/// Admission facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateAdmission {
+    /// Class.
+    pub class: Option<String>,
+    /// Priority.
+    pub priority: String,
+    /// Reason.
+    pub priority_reason: Option<ValidateFreeText>,
+    /// Wait.
+    pub wait_timeout: Option<serde_json::Value>,
+    /// Memory class.
+    pub memory_class: Option<String>,
+    /// Memory need.
+    pub memory_need_gib: Option<serde_json::Value>,
+    /// CPUs.
+    pub granted_cpus: Option<serde_json::Value>,
+}
+/// Pinned facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePinned {
+    /// Date.
+    pub gate_date: String,
+    /// Known red.
+    pub known_red_list_blob: Option<String>,
+    /// Local preflight.
+    pub local_preflight: Option<String>,
+    /// Skip reason.
+    pub local_preflight_skip: Option<ValidateFreeText>,
+    /// Content preflight.
+    pub content_preflight: Option<String>,
+    /// Modelled environment, enumerated keys judged below.
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Validate env keys and hash.
+    pub validate_env: serde_json::Value,
+}
 /// Full spool identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -825,9 +875,9 @@ pub(crate) fn unique(v: &[String]) -> bool {
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if let Some(v) = &spec.validate {
         let plan = serde_json::to_string(&v.plan).unwrap_or_default();
-        let date_ok = v.pinned["gate_date"].as_str().unwrap_or("").len() == 10
-            && v.pinned["gate_date"].as_str().unwrap_or("").as_bytes()[4] == b'-'
-            && v.pinned["gate_date"].as_str().unwrap_or("").as_bytes()[7] == b'-'
+        let date_ok = v.pinned.gate_date.as_str().len() == 10
+            && v.pinned.gate_date.as_str().as_bytes()[4] == b'-'
+            && v.pinned.gate_date.as_str().as_bytes()[7] == b'-'
             && v.pinned["gate_date"]
                 .as_str()
                 .unwrap_or("")
