@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.2] - 2026-12-17
+
+### Fixed
+
+- A coordinator-authorized removal now salvages Eden work from a slot its exact owner released, even while that owner keeps running, because the release already stood in for its death and the heartbeat TTL everywhere except the salvage gate. An unreleased live owner and an unauthorized caller still get no salvage (#3181 wrkslots-released-live-owner; Python edition, since the Rust edition refuses Eden removal by name).
+
 ## [0.17.1] - 2026-12-16
 
 ### Changed

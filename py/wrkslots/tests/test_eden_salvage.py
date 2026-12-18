@@ -1398,6 +1398,22 @@ def test_eden_salvage_gate_variants() -> None:
         coordinator_authorized=True, coordinator=coordinator,
     )
     assert gate is not None and gate.basis == "dead-liveness"
+    release = wrkslots_cli._OwnerRelease(
+        sequence=3, recorded_at="2026-11-15T00:00:00Z", slot="eden-a",
+        generation=1, agent="agent-eden-a", owner=coordinator,
+        heartbeat_at="2026-11-15T00:00:00Z", handoff_path=Path("/handoff"),
+        sha256="a" * 64, intent_sequence=2)
+    # A release in effect stands in for death and the TTL, but never
+    # for coordinator authorization.
+    gate = wrkslots_cli._eden_salvage_gate(
+        admission(owner_release=release, owner_state="live", expired=False,
+                  dead_liveness_detail=None,
+                  consent_liveness=("alive", "running")),
+        coordinator_authorized=True, coordinator=coordinator)
+    assert gate is not None and gate.basis == "owner-released"
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(owner_release=release, owner_state="live"),
+        coordinator_authorized=False, coordinator=coordinator) is None
 
 
 def test_salvage_commands_are_scoped() -> None:
@@ -1447,3 +1463,53 @@ def test_detached_helper_wait_outlives_no_helper_and_kills_no_holder(
     finally:
         holder.terminate()
         holder.wait(timeout=30)
+
+
+def test_released_live_owner_salvages_and_removes_only_when_authorized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    """#3181 wrkslots-released-live-owner: a release stands in for death.
+
+    Admission already honoured the release, but the Eden salvage gate
+    didn't, so a finished slot whose checkout needed salvage couldn't
+    be removed while its owner kept running and still counted as
+    owned. The unreleased live owner stays refused in
+    test_gate_cases_refuse_without_archiving, and the dead owner keeps
+    its own path in test_untracked_file_salvaged_and_slot_removed.
+    """
+
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    live = dataclasses.replace(
+        fixture.record, owner=wrkslots_cli._read_process_identity(os.getpid()),
+        handoff=None)
+    state = wrkslots_cli._load_active(fixture.config)
+    wrkslots_cli._write_active_state(
+        fixture.config, wrkslots_cli._replace_record(state, live),
+        action="slot-created", slot="eden-a", evidence={})
+    notes = tmp_path / "handoff.md"
+    notes.write_text("done; notes.txt is left in the checkout\n")
+    for argv in (
+        ("write-handoff", "eden-a", "--agent", "agent-eden-a",
+         "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+         "--from-file", str(notes)),
+        ("release", "eden-a", "--agent", "agent-eden-a",
+         "--owner-pid", str(os.getpid()), "--expected-generation", "1"),
+        ("read-handoff", "eden-a", "--coordinator-pid", str(os.getpid())),
+    ):
+        args = _cli_args(fixture.root, *argv)
+        assert args.handler(args) == 0, argv  # type: ignore[attr-defined]
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+
+    # A stranger archives nothing: the release doesn't waive authorization.
+    with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
+        fixture.remove_args().handler(fixture.remove_args())  # type: ignore[attr-defined]
+    assert fixture.receipts() == [] and fixture.mount.is_dir()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    receipt_path, receipt = _receipt(fixture)
+    assert receipt["basis"] == "owner-released"
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == "work\n"

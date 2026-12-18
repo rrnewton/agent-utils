@@ -4040,10 +4040,14 @@ off it, or let its own slot land it.
 Retirement is `wrkslots remove <slot> --coordinator-pid <pid>
 --expected-generation N` (there is no `retire` verb;
 `retire-pending` only batches `remove`). Eden salvage runs on
-one path only: a coordinator-authorized dead-owner removal
-(`--coordinator-authorized` with the exact owner generation
+one path only: a coordinator-authorized removal whose owner is
+proven dead or released the slot. The dead-owner form needs
+`--coordinator-authorized` with the exact owner generation
 proven dead, its heartbeat TTL expired, and registered liveness
-dead or an attested-stop / never-started substitution). On that
+dead or an attested-stop / never-started substitution. A release
+in effect from that exact generation stands in for its death and
+the TTL, as it does for removal itself, though the authorization
+flag is still required before anything is archived. On that
 path, remove first salvages Sapling work lock-free — working-copy
 files copied byte for byte (symlinks by target, removed and
 missing files recorded with their parent version's hash), a
@@ -4081,8 +4085,9 @@ journal; an agent checkout in that state finishes only under the
 journaled intent. A listed, not-mounted or unanswerable checkout
 keeps its ordinary refusal.
 
-Every other removal gets no Eden salvage: a live owner
-(including an owner-consented one), a validate slot and the
+Every other removal gets no Eden salvage: an unreleased live owner
+(including an owner-consented one; a read handoff isn't a
+release), a validate slot and the
 owner's own `finish` refuse a dirty or unaccounted Eden
 checkout by name and archive nothing, so the work is finished
 or preserved by hand first. Use an agent slot when the salvage

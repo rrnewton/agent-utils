@@ -41349,15 +41349,26 @@ def _eden_salvage_gate(
 ) -> _EdenSalvageGate | None:
     """The gated dead-owner basis for Eden salvage, or None (#2824).
 
-    Only a coordinator-authorized removal whose admission proves the
-    exact owner generation dead (or no owner ever recorded), the
-    heartbeat TTL expired, and registered liveness dead or an
-    attested-stop / never-started substitution may salvage Eden
-    work. A live owner, owner-consented included, gets none.
+    Two coordinator-authorized admissions may salvage Eden work
+    (#3181 wrkslots-released-live-owner). The first proves the exact
+    owner generation dead (or no owner ever recorded), the heartbeat
+    TTL expired, and registered liveness dead or an attested-stop /
+    never-started substitution. The second carries a release in
+    effect from the exact owner generation, which admission already
+    accepts in place of the owner's death and the TTL: the owner gave
+    this generation back, so refusing salvage while its process kept
+    running stranded a finished slot that still counted as owned.
+    A live owner who hasn't released gets none, an owner-consented
+    handoff included, because a read handoff says the work is
+    described rather than given back. Coordination authorization is
+    still required either way, so an unauthorized caller archives
+    nothing.
     """
 
     if not coordinator_authorized:
         return None
+    if admission.owner_release is not None:
+        return _EdenSalvageGate("owner-released", None, coordinator)
     if admission.owner_consent is not None:
         return None
     if admission.owner_state != "dead" and not admission.owner_unrecorded:
@@ -41375,13 +41386,6 @@ def _eden_salvage_gate(
             coordinator,
         )
     if admission.dead_liveness_detail is not None:
-        return _EdenSalvageGate("dead-liveness", None, coordinator)
-    if (
-        admission.owner_release is not None
-        and admission.owner_state == "dead"
-        and admission.consent_liveness is not None
-        and admission.consent_liveness[0] == "dead"
-    ):
         return _EdenSalvageGate("dead-liveness", None, coordinator)
     return None
 
@@ -41406,7 +41410,7 @@ def _eden_salvage_gate_denial(
     if admission.owner_state != "dead" and not admission.owner_unrecorded:
         return (
             f"the recorded owner is {admission.owner_state}, "
-            "not proven dead"
+            "neither proven dead nor released"
         )
     if not admission.expired:
         return "the heartbeat TTL has not expired"
@@ -53960,7 +53964,7 @@ def _reclaim_preconditions(
                         f"Eden salvage needed for checkout {checkout.name}; "
                         "the slot is unchanged and nothing was removed. "
                         "remedy: rerun remove with --coordinator-authorized "
-                        "on the dead-owner path so Eden salvage preserves "
+                        "on the gated path so Eden salvage preserves "
                         "it, or return the checkout to a clean tree at "
                         "its recorded revision"
                     )
@@ -58883,13 +58887,13 @@ def _eden_salvage_before_locks(
         raise Refusal(
             f"Eden salvage needed for {', '.join(paths)}; slot "
             "unchanged; Eden salvage runs only on the "
-            "coordinator-authorized dead-owner removal path "
+            "coordinator-authorized removal whose owner is proven dead or released the slot "
             "(--coordinator-authorized with the exact owner generation "
             "proven dead, its heartbeat TTL expired, and registered "
-            "liveness dead or an attested stop); live-owner, "
-            "owner-consented and validate removals get no Eden "
-            "salvage. remedy: finish the slot, or rerun remove on "
-            "the gated path once the owner is dead"
+            "liveness dead or an attested stop); an unreleased live owner, "
+            "owner-consented included, and validate removals get no Eden "
+            "salvage. remedy: finish and release the slot, or rerun remove on "
+            "the gated path"
         )
     proofs: list[_EdenSalvageProof] = []
     for checkout, manifest in needed:
@@ -88616,7 +88620,7 @@ def _finish_remove_paths_in_policy(
                         raise Refusal(
                             f"Eden salvage needed for {', '.join(paths)}; "
                             "slot unchanged; rerun remove with "
-                            "--coordinator-authorized on the dead-owner "
+                            "--coordinator-authorized on the gated "
                             "path so Eden salvage preserves it, or "
                             "return the checkout to a clean tree at "
                             "its recorded revision, "
@@ -88632,7 +88636,7 @@ def _finish_remove_paths_in_policy(
                             f"Eden salvage needed for checkout "
                             f"{checkout.name}; slot unchanged; rerun "
                             "remove with --coordinator-authorized on "
-                            "the dead-owner path so Eden salvage "
+                            "the gated path so Eden salvage "
                             "preserves it, then rerun remove"
                         )
             elif record.slot_type == "agent" and (not_mounted or gone):
@@ -91524,13 +91528,12 @@ def _removal_salvage(
                         f"Eden salvage needed for checkout {item.name} "
                         f"({subjects}); slot unchanged; Eden salvage "
                         f"gate denied: {denial}; Eden salvage runs only "
-                        "on the coordinator-authorized dead-owner "
-                        "removal path (--coordinator-authorized with "
+                        "on a coordinator-authorized removal whose owner is "
+                        "proven dead or released the slot (--coordinator-authorized with "
                         "the exact owner generation proven dead, its "
                         "heartbeat TTL expired, and registered liveness "
-                        "dead or an attested stop). remedy: finish the "
-                        "slot, or rerun remove on the gated path once "
-                        "the owner is dead"
+                        "dead or an attested stop, or a release in effect). remedy: finish and "
+                        "release the slot, or rerun remove on the gated path"
                     )
                 proof = _salvage_eden_checkout(
                     config, record, item, gate=gate,
@@ -101124,12 +101127,17 @@ def _recorded_eden_salvage_basis(
     roots.append(_default_salvage_archive_root(config))
     gate: _EdenSalvageGate | None = None
     if (
-        not owner_waived
-        and reclaim_started is not None
+        reclaim_started is not None
         and reclaim_started.get("coordinator_authorized") is True
     ):
+        released = _owner_release_in_effect(config, record, events)
         attested_stop = _recorded_attested_stop(record, events)
-        if attested_stop is not None:
+        if released is not None and _owner_release_was_recorded(record, released, events):
+            gate = _EdenSalvageGate("owner-released", None, coordinator)
+        elif owner_waived:
+            # A consented handoff isn't a release, so it still gets no salvage.
+            gate = None
+        elif attested_stop is not None:
             gate = _EdenSalvageGate("attested-stop", attested_stop.note, coordinator)
         elif _recorded_never_started(record, events) is not None:
             never_started = _recorded_never_started(record, events)
@@ -129406,7 +129414,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "only (open and landed drafts get no bundle or patch) against those drafts' maximal "
             "public ancestors, and a working-copy patch are archived with a receipt under "
             "<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/ and read back before "
-            "eden remove. A live owner (owner-consented included), a validate slot and finish "
+            "eden remove. An unreleased live owner (owner-consented included), a validate slot and finish "
             "get no Eden salvage: a dirty or unaccounted Eden checkout refuses there and "
             "archives nothing. Ambiguity refuses. One narrow "
             "exception covers an agent slot whose recorded owner is still alive: removal proceeds "
@@ -129450,9 +129458,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "record that this cleanup was coordinator-authorized. Optional provenance when the "
             "recorded owner is dead; required, together with an expired heartbeat and a read, "
             "owner-written current-generation handoff, to release an agent slot whose recorded "
-            "owner is still alive. Required for Eden salvage: only this flag on the proven "
-            "dead-owner path (owner generation absent, heartbeat TTL expired, registered "
-            "liveness dead or attested stop) salvages a dirty or unaccounted Eden checkout"
+            "owner is still alive. Required for Eden salvage: only this flag, with a release "
+            "in effect or on the proven dead-owner path (owner generation absent, heartbeat "
+            "TTL expired, registered liveness dead or attested stop), salvages a dirty or "
+            "unaccounted Eden checkout"
         ),
     )
     remove.add_argument(
