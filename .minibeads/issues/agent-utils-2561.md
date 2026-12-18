@@ -38,3 +38,5 @@ Unassigned.
 Filed 2026-11-29 at the lead coordinator's request, from two gate failures that morning (about 9:19 AM and 9:42 AM ET). Related: #1765 (the same rule applied to other load-sensitive gate tests).
 
 [spacecraft-preview] 2026-12-12: condition-based fix prepared in both editions (producer waits for the dependent's end marker; ordering only) and the nested clock readings are judged independently against the limit. Python artifact 5/5 at CPUQuota=25%, nested test passes, Rust mirror formatted but not built while the sole broad gate owns disk/load. Host load was about 27 of 316 threads, so the repeated-above-75% clause remains for a coordinator-sequenced gate; this issue stays open.
+
+[galaxy mu-shadow] 2026-12-18 audit: Same state as #2517: ordering fixes landed, load evidence remains.

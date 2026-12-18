@@ -38,3 +38,5 @@ The #2536 known-red migration drops this step's entry, so these reds are no long
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Evidence: the two gates' `rust.dagrun.test` step logs. Related: #2170, #1595, #2536.
+
+[galaxy mu-shadow] 2026-12-18 audit: Both Rust tests still need load reproduction before a cause can be named; no light code slice is honest here.

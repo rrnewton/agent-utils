@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -2908,13 +2909,21 @@ class Cgroups:
         if not self.enabled or self.root is None or tag not in self._made:
             return None
         try:
-            lines = (self.root / _sanitize(tag) / "cpu.stat").read_text().splitlines()
-            return {
-                key: int(value)
-                for key, value in (line.split(maxsplit=1) for line in lines)
-            }
-        except (OSError, ValueError):
+            lines = (self.root / _sanitize(tag) / "cpu.stat").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
             return None
+        # One malformed line doesn't erase the rest, and digit
+        # separators aren't numbers here, exactly as in Rust (#2516).
+        out: dict[str, int] = {}
+        for line in lines:
+            parts = line.split()
+            if (len(parts) >= 2 and len(parts[1].lstrip("+-").lstrip("0")) <= 19
+                    and re.fullmatch(r"[+-]?[0-9]+", parts[1])):
+                digits = parts[1].lstrip("+-").lstrip("0") or "0"
+                value = int(digits) * (-1 if parts[1].startswith("-") else 1)
+                if -(2**63) <= value < 2**63:
+                    out[parts[0]] = value
+        return out
 
     def cpu_pressure(self, tag: str) -> Mapping[str, float] | None:
         """Per-step CPU pressure-stall averages (``cpu.pressure`` ``some`` line)."""

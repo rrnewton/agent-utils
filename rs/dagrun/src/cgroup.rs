@@ -3229,6 +3229,29 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn malformed_cpu_stat_keeps_the_rest() {
+        let base = std::env::temp_dir().join(format!("dagrun-cpu-stat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(sanitize("a"))).unwrap();
+        fs::write(
+            base.join(sanitize("a")).join("cpu.stat"),
+            format!(
+                "usage_usec {}5\nbroken\n\nuser_usec 1_000\nsystem_usec 20\n",
+                "0".repeat(5000)
+            ),
+        )
+        .unwrap();
+        let mut manager = Cgroups::disabled(Containment::Full);
+        manager.enabled = true;
+        manager.root = Some(base.clone());
+        let got = manager.cpu_stats("a").unwrap();
+        assert_eq!(got.get("usage_usec"), Some(&5));
+        assert_eq!(got.get("system_usec"), Some(&20));
+        assert!(!got.contains_key("user_usec"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn delegated_root_requires_exact_supervisor_membership_and_kill_boundary() {
         let base =
             std::env::temp_dir().join(format!("dagrun-delegated-root-test-{}", std::process::id()));

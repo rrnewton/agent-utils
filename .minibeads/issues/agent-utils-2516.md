@@ -39,3 +39,5 @@ Found by the cold code review of #2514. Both points predate #2514, and they appl
 
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator, unassigned).
 Related: #2514 (the review that found these).
+
+[galaxy mu-shadow] 2026-12-18 audit: Malformed-line parity is fixed. Waiting for populated 0 in both engines remains separate because it changes teardown timing.
