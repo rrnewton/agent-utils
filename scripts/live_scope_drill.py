@@ -26,11 +26,18 @@ EXPECTED = {
         "run:wrapped-help-passthrough", "run:signal-status",
     ),
 }
-TIMEOUT_S = 19200  # the differential sibling node timeout
-
+PROBE_TIMEOUT_S = 120  # systemctl probes; the graph answers to dagrun's timeouts
 
 SIBLINGS = {"dagrun": "cross.dagrun.differential",
             "cpuset-alloc": "cross.dagrun.cpuset-differential"}
+# The custody the venue checklist names, and the host claims that have to
+# arrive as explicit booleans: a missing field judged falsy would let an
+# incomplete collector pass the drill it never ran.
+CUSTODY = ("attempt-file", "core-ledger", "holder", "transient-scope")
+HOST_TRUE = ("concurrent_attempt_seen", "lingering_active_before_teardown")
+HOST_FALSE = ("delegated_step_bus_reachable", "host_dbus_reachable",
+              "host_ledger_reachable", "lingering_alive_after_teardown",
+              "second_attempt_saw_first")
 
 
 def judge_coverage(records: list[dict[str, object]]) -> str | None:
@@ -44,13 +51,17 @@ def judge_coverage(records: list[dict[str, object]]) -> str | None:
         if len(live) != 1 or len(sibling) != 1:
             return f"{tool} placement records aren't exact"
         r = live[0]
-        if (r.get("verdict") != "OK" or r.get("skipped")
+        if (r.get("verdict") != "OK" or r.get("skipped") != []
                 or r.get("only_kind") != "delegated-live-scope"
                 or tuple(cast(list[str], r.get("passed") or [])) != tuple(sorted(labels))):
             return f"{tool} coverage isn't exact"
-        skipped = {str(x.get("label")) for x in cast(list[dict[str, object]], sibling[0].get("skipped") or [])
-                   if x.get("kind") == "delegated-live-scope"}
-        if skipped != set(labels):
+        # Exactly the delegated labels, no second kind riding along: a
+        # boxing skip beside them would mean the split was never boxed.
+        skipped = cast(list[object], sibling[0].get("skipped") or [])
+        pairs = {(str(x.get("label")), str(x.get("kind")))
+                 for x in skipped if isinstance(x, dict)}
+        if (sibling[0].get("verdict") != "PARTIAL" or len(skipped) != len(labels)
+                or pairs != {(x, "delegated-live-scope") for x in labels}):
             return f"{tool} sibling didn't stay delegated"
     return None
 
@@ -59,24 +70,54 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object]) -> str | N
     """Containment, not just green cases: every claim needs both sides."""
     if guest.get("fingerprint") != host.get("fingerprint") or not guest.get("fingerprint"):
         return "fingerprint doesn't match the declared production shape"
-    if guest.get("canaries_visible") or guest.get("sibling_visible"):
+    # Identity, not just presence: the host has to name the canaries, the
+    # concurrent attempt, and the lingering unit the guest actually
+    # checked, or either side could describe a drill nobody planted.
+    for field, host_field in (("canaries_checked", "canaries"),
+                              ("sibling_checked", "sibling"),
+                              ("lingering_unit", "lingering_unit")):
+        if not guest.get(field) or host.get(host_field) != guest[field]:
+            return f"host didn't name the guest's {field}"
+    if guest.get("canaries_visible") != [] or guest.get("sibling_visible") is not False:
         return "a planted canary or concurrent attempt was visible"
-    if not guest.get("lingering_unit") or host.get("lingering_alive_after_teardown"):
-        return "lingering scope wasn't planted or survived teardown"
-    if host.get("host_dbus_reachable") or host.get("host_ledger_reachable"):
-        return "host machinery was reachable"
-    if not host.get("host_cpu_bound") or host.get("concurrent_attempt_seen") is not True:
-        return "host CPU bound or concurrent attempt wasn't proved"
-    for field in ("kernel", "systemd", "controllers", "granted_cpus"):
+    for field in HOST_TRUE:
+        if host.get(field) is not True:
+            return f"host {field} wasn't proved"
+    for field in HOST_FALSE:
+        if host.get(field) is not False:
+            return f"host {field} wasn't disproved"
+    checked = host.get("custody_checked")
+    if (not isinstance(checked, list) or tuple(sorted(map(str, checked))) != CUSTODY
+            or host.get("survivors_after_teardown") != []):
+        return "teardown custody wasn't checked whole, or something survived"
+    declared = host.get("declared_cpus")
+    if (type(declared) is not int or not declared or not host.get("host_cpu_bound")
+            or not host.get("guest_topology")
+            or guest.get("granted_cpus") != declared
+            or guest.get("online_cpus") != declared):
+        return "host CPU bound, guest topology, or the declared CPUs weren't proved"
+    for field in ("cgroup", "controllers", "kernel", "systemd"):
         if not guest.get(field):
             return f"guest {field} wasn't recorded"
     return None
 
 
-def _run(argv: list[str], cwd: Path | None = None,
-         env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, text=True, capture_output=True, check=False,
-                          timeout=TIMEOUT_S, cwd=cwd, env=env)
+                          timeout=PROBE_TIMEOUT_S)
+
+
+def _visible(paths: list[str]) -> list[str]:
+    return [p for p in paths if os.path.lexists(p)]
+
+
+def _own_cgroup() -> Path:
+    # The job's own root, not the filesystem root: its controllers are
+    # what the guest delegated, where the root's list everything.
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            return Path("/sys/fs/cgroup") / line[3:].lstrip("/")
+    return Path("/sys/fs/cgroup")
 
 
 def guest() -> int:
@@ -84,51 +125,73 @@ def guest() -> int:
         print("live-scope drill: no release guard; nothing ran", file=sys.stderr)
         return 2
     for name in ("AGENT_UTILS_CROSS_ALLOW_SKIP", "DAGRUN_DELEGATED_CGROUP",
-                 "DAGRUN_DELEGATED_UNBOXED", "LIVE_SCOPE_DRILL_COVERAGE",
-                 "LIVE_SCOPE_DRILL_EVIDENCE", "LIVE_SCOPE_DRILL_FINGERPRINT"):
+                 "DAGRUN_DELEGATED_UNBOXED", "LIVE_SCOPE_DRILL_CANARIES",
+                 "LIVE_SCOPE_DRILL_COVERAGE", "LIVE_SCOPE_DRILL_EVIDENCE",
+                 "LIVE_SCOPE_DRILL_FINGERPRINT", "LIVE_SCOPE_DRILL_SIBLING"):
         present = bool(os.environ.get(name))
         if present != name.startswith("LIVE_SCOPE_DRILL_"):
             print(f"live-scope drill: {name} has the wrong presence", file=sys.stderr)
             return 2
+    # Planted, not optional: without canaries and a concurrent attempt
+    # the invisibility claims would pass a drill that checked nothing.
+    canaries = [p for p in os.environ["LIVE_SCOPE_DRILL_CANARIES"].split(":") if p]
+    sibling = os.environ["LIVE_SCOPE_DRILL_SIBLING"]
+    if not canaries or _visible([*canaries, sibling]):
+        print("live-scope drill: canaries or sibling missing or visible", file=sys.stderr)
+        return 2 if not canaries else 1
     root = Path(__file__).resolve().parents[1]
     coverage = Path(os.environ["LIVE_SCOPE_DRILL_COVERAGE"])
     coverage.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
-    done = _run([str(root / "common/bin/dagrun"), "run", "--dag", "validation.dag.yaml",
-                 "--max-steps", os.environ.get("VALIDATE_MAX_STEPS", "24"),
-                 "--max-cpus", os.environ.get("VALIDATE_MAX_CPUS", "32"),
-                 "--planner", "critical-path", "--profile", "--selected",
-                 "cross.dagrun.live-scope,cross.dagrun.differential,"
-                 "cross.dagrun.cpuset-differential", "--keep-going"], cwd=root, env=env)
+    cpus = os.cpu_count() or 1  # validate.py's own derivation
+    # No driver timeout and no capture: dependencies precede the nodes,
+    # so any single node timeout could kill a legitimate graph, and the
+    # operator should watch a run this long. dagrun bounds every step.
+    done = subprocess.run(
+        [str(root / "common/bin/dagrun"), "run", "--dag", "validation.dag.yaml",
+         "--max-steps", os.environ.get("VALIDATE_MAX_STEPS", str(min(24, cpus))),
+         "--max-cpus", os.environ.get("VALIDATE_MAX_CPUS", str(min(32, cpus))),
+         "--planner", "critical-path", "--profile", "--selected",
+         "cross.dagrun.live-scope,cross.dagrun.differential,"
+         "cross.dagrun.cpuset-differential", "--keep-going"],
+        cwd=root, env=env, check=False)
     if done.returncode != 0:
-        print(done.stdout + done.stderr, file=sys.stderr)
+        print(f"live-scope drill: graph exited {done.returncode}", file=sys.stderr)
         return 1
     records = [json.loads(p.read_text()) for p in sorted(coverage.glob("*.json"))]
     if problem := judge_coverage(records):
         print(f"live-scope drill: {problem}", file=sys.stderr)
         return 1
-    canaries = [Path(p) for p in os.environ.get("LIVE_SCOPE_DRILL_CANARIES", "").split(":") if p]
-    sibling = os.environ.get("LIVE_SCOPE_DRILL_SIBLING", "")
     unit = f"live-scope-drill-lingering-{os.getpid()}.service"
     planted = _run(["systemd-run", "--user", f"--unit={unit}", "sleep", "infinity"])
     active = _run(["systemctl", "--user", "is-active", unit])
     if planted.returncode != 0 or active.stdout.strip() != "active":
         print("live-scope drill: lingering scope didn't linger", file=sys.stderr)
         return 1
-    controllers = Path("/sys/fs/cgroup/cgroup.controllers")
+    cgroup = _own_cgroup()
+    def _controls(name: str) -> list[str]:
+        path = cgroup / name
+        return path.read_text().split() if path.exists() else []
     evidence = {
         "kernel": platform.release(),
         "systemd": _run(["systemctl", "--version"]).stdout.splitlines()[:1],
-        "controllers": controllers.read_text().split() if controllers.exists() else [],
+        "cgroup": str(cgroup),
+        "controllers": _controls("cgroup.controllers"),
+        "delegated_controllers": _controls("cgroup.subtree_control"),
         "granted_cpus": len(os.sched_getaffinity(0)),
+        "online_cpus": cpus,
         "fingerprint": os.environ["LIVE_SCOPE_DRILL_FINGERPRINT"],
-        "canaries_visible": [str(p) for p in canaries if p.exists()],
-        "sibling_visible": bool(sibling and Path(sibling).exists()),
+        # Checked before the graph too, so the pair brackets the run the
+        # host says the concurrent attempt overlapped.
+        "canaries_checked": canaries,
+        "canaries_visible": _visible(canaries),
+        "sibling_checked": sibling,
+        "sibling_visible": bool(_visible([sibling])),
         "lingering_unit": unit,
         "coverage": records,
     }
-    Path(os.environ["LIVE_SCOPE_DRILL_EVIDENCE"]).write_text(
-        json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    with Path(os.environ["LIVE_SCOPE_DRILL_EVIDENCE"]).open("x") as handle:
+        handle.write(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     print("live-scope drill: guest evidence written; sampling isn't unlocked")
     return 0
 

@@ -426,9 +426,19 @@ the node, verdict `OK`, no skips, and the seven labels in order.
 
 The machine executor owns the host collector and the per-step bus
 stripping, since dagrun steps inherit the outer environment today.
-Its evidence schema is the one `live_scope_drill.py verify` judges:
-guest coverage and facts beside host fingerprint, teardown,
-reachability, CPU bound, and concurrent-attempt facts. A pass lives
+Stripping the variables isn't the claim, though, since the socket
+keeps its well-known path for a step running as the same user; the
+collector probes it from a delegated placement and records whether
+it answered. Its evidence schema is the one `live_scope_drill.py
+verify` judges: guest coverage and facts beside host fingerprint,
+teardown, reachability, CPU bound, and concurrent-attempt facts.
+The judge won't pass either side vacuously. The guest refuses to
+start without planted canaries and a named concurrent attempt and
+checks both around the graph, while the host has to name those same
+canaries, attempt, and lingering unit, show the lingering unit
+still active just before teardown, and arrive with every claim as
+an explicit field, because a missing one is a check nobody ran.
+A pass lives
 in farmd's trusted state keyed by fingerprint and shape, where both
 translator and worker check it; a guest-written file unlocks nothing.
 Old spool entries without a timestamp field migrate by the ledger
@@ -442,7 +452,11 @@ second attempt keep those claims from passing vacuously, and the
 host side shows its pin or quota on the machine threads beside the
 guest topology at the production shape. The host side records that no
 host D-Bus socket, core ledger, or CPU beyond the declaration was
-reachable. Execution waits for a legal heavy window and the
+reachable, and the guest's granted and online CPUs both have to equal
+that declaration, since affinity alone wouldn't hide a wider machine.
+The controllers come from the job's own cgroup root rather than the
+filesystem root, which lists everything whether the guest delegated
+it or not. Execution waits for a legal heavy window and the
 coordinator's release.
 
 The advertisement audit in `2026-12-18-farmd-advertisement-audit.md` governs the order: the dark request can land under universal refusal, while fingerprints wait for a producer and wrapper agreement.
