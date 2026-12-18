@@ -1172,6 +1172,10 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 .memory_class
                 .as_deref()
                 .is_some_and(|x| !["heavy", "light"].contains(&x))
+            || v.plan.as_ref().is_some_and(|p| {
+                v.options.get("keep_going") != Some(&p.options.keep_going)
+                    || v.options.get("cross_all") != Some(&p.options.cross_all)
+            })
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
@@ -2387,6 +2391,8 @@ mod tests {
             |v| v.plan.as_mut().unwrap().phases.main = vec!["cross.dagrun.live-scope".into()],
             |v| v.plan.as_mut().unwrap().phases.main = vec!["a.step".into(), "a.step".into()],
             |v| v.pinned.gate_date = "9999-99-99".into(),
+            |v| v.pinned.gate_date = "2026-1é-16".into(),
+            |v| v.plan.as_mut().unwrap().options.keep_going = false,
         ] {
             let mut x = clean_gate.clone();
             mutate(x.validate.as_mut().unwrap());
@@ -2394,16 +2400,18 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
-        assert!(
-            serde_json::from_str::<ValidatePlan>(
-                &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
-            )
-            .is_err()
-                || serde_json::from_str::<ValidateRequest>(
-                    &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
-                )
-                .is_err()
-        );
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"resources\": [\"cargo-target\"], ", "")
+        )
+        .is_err());
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(!validate_spec(&spec, false)
             .unwrap_err()
