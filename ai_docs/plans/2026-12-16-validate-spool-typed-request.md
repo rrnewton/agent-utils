@@ -371,22 +371,36 @@ step runs seven cases outside the delegated cgroup and needs a live
 user scope with a hard CPU pin, so a venue that could run it would
 have to weaken the containment the shadow is supposed to prove.
 
-The recommendation is therefore a shape decision, not a venue
-search. A shadow gate should name live-scope as an explicitly
-unmeasured step in its typed request and receipt, while the local
-gate remains the authority that measured it. The comparator must
-keep that coverage gap visible and must never read the pair as full
-agreement; credit, if it ever exists, needs its own owner decision
-about whether a local live-scope pass can join a remote remainder.
-Quietly dropping the step from the plan would be worse than refusing
-it, because the recomputed plan would no longer be the plan that ran.
+The venue has to run it. Naming the step unmeasured would sample a
+shape nobody lands, so the profile needs a real user manager, a
+delegated cgroup root, and CPUs it may hard-pin, all inside a
+boundary farmd owns. The cleanest boundary is a disposable virtual
+machine per attempt: the guest boots its own systemd, the job gets
+a delegated root under the guest's user manager, and the seven
+cases start their transient scopes exactly as they do locally.
+Containment comes from the machine rather than from trusting job
+code beside the host's scope machinery, and the profile fingerprint
+carries the guest image, kernel, machine shape, and delegation
+recipe. A container with a host D-Bus socket doesn't qualify,
+because that socket is the host.
+
+Proving the venue comes before sampling it. A disposable drill must
+run the exact live-scope node with no skip allowed, show the scopes
+died with the machine, and show a job can't see the host's core
+ledger, other attempts, or CPUs beyond its declaration. The receipt
+records the guest kernel, systemd version, delegated controllers,
+granted CPUs, and the live-scope record itself. Until that drill
+passes, the translator keeps refusing ordinary gates by name; it
+doesn't trim the plan to make the count look better.
 
 Plans weren't the size problem. Fourteen real plans ran 9.6 to
 26.8 KiB, with at most 82 changed paths. Receipts carried about
 63 of the spool's 63.5 MB, and retention had already dropped five
 entries under a 64 MiB bound that was supposed to keep 500. The
 spool should store each receipt compressed beside its entry, named
-by hash, and bound the two stores separately; raising the byte cap
-would only postpone the same silent shortening of history. No
+by hash, with entries keeping the 500 and 64 MiB bounds and receipts
+getting their own stated bound of 512 MiB. An entry whose receipt
+retention took says so by hash and reason rather than looking like a
+receipt that never built, and drops stay counted by stratum. No
 modelled or unsupported environment appeared, so an engine-override
 field hasn't earned itself yet.

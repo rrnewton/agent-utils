@@ -34,10 +34,11 @@ Gate.py spools what it ran on the lane host, a translator turns that into enumer
 
 [galaxy mu-shadow] Design committed on the evidence stack, not landed. Document checks only; no broad validation ran.
 
+
 [galaxy mu-shadow] Real spool evidence is in the design now. All
-fourteen ordinary gates carried the ineligible live-scope step, so I
-recommend naming it explicitly unmeasured in the shadow shape and
-receipt rather than weakening worker containment to run it. Credit
-keeps needing its own decision. Receipts also need compressed,
-hash-named retention beside the spool, because they consumed nearly
-the whole 64 MiB bound while plans stayed under 27 KiB.
+fourteen ordinary gates carried live-scope, and the coordinator's
+direction is a venue that runs it: a disposable machine per attempt
+with its own systemd and delegated root, proved by a no-skip drill
+before sampling. The translator keeps refusing until then. Receipts
+need compressed, hash-named retention under their own 512 MiB bound,
+because they consumed nearly the whole spool bound.
