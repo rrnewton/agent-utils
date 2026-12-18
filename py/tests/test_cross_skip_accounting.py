@@ -2723,14 +2723,17 @@ def test_a_stamp_with_a_duplicate_or_missing_field_is_no_stamp(tmp_path: Path) -
 
 
 def test_missing_executable_gets_a_scratch_ledger(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """#2394: every reserving call carries a scratch ledger, sentinel intact."""
     differential = _differential()
     sentinel = tmp_path / "runtime"
     sentinel.mkdir()
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(sentinel))
-    seen: list[object] = []
+    seen: list[tuple[tuple[str, ...], object]] = []
     engine = _cpuset_engine(differential, hard_refusal=True)
+    assert callable(engine)
+
     def recording(cmd: object, args: tuple[str, ...], *rest: object, **kw: object) -> object:
         env = rest[0] if rest else kw.get("extra_env")
         refused = args in {
@@ -2739,25 +2742,40 @@ def test_missing_executable_gets_a_scratch_ledger(
             ("run", "--cores", "1", "--sample-s", "nan", "--", "true"),
             ("run", "--cores", "1", "--sample-s", "0", "--max-irq-rate", "1", "--", "true"),
             ("selftest", "--sample-s", "0", "--max-irq-rate", "1"),
-            ("selftest", "--tag", "x"), ("selftest", "--help"), ("run", "--help")}
+            ("selftest", "--tag", "x"),
+            ("selftest", "--help"),
+            ("run", "--help"),
+        }
         if ((args[:1] == ("run",) and "--" in args) or args[:1] == ("selftest",)) and not refused:
             seen.append((args, env))
         return engine(cmd, args, *rest, **kw)
+
     monkeypatch.setattr(differential, "run", recording)
     monkeypatch.setattr(differential, "py_command_for", lambda _t: ["python-engine"])
     monkeypatch.setattr(differential, "rs_command", lambda _t: ["rust-engine"])
-    popens = []
+    popens: list[object] = []
+
     class RecordingPopen(_HardRefusingPopen):
-        def __init__(self, argv, **kw):
-            popens.append(kw.get("env")); super().__init__(argv, **kw)
-    monkeypatch.setattr(differential, "subprocess", SimpleNamespace(
-        Popen=RecordingPopen, PIPE=subprocess.PIPE,
-        TimeoutExpired=subprocess.TimeoutExpired))
+        def __init__(self, argv: object, **kw: object) -> None:
+            popens.append(kw.get("env"))
+            super().__init__(argv, **kw)
+
+    monkeypatch.setattr(
+        differential,
+        "subprocess",
+        SimpleNamespace(
+            Popen=RecordingPopen, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired
+        ),
+    )
     _set_delegation(monkeypatch, {})
     monkeypatch.setattr(os, "sched_getaffinity", lambda _p: set(range(4)))
     status = differential.compare_cpuset_alloc(allowed_skips=frozenset())
     assert status == 1 and seen and popens
-    assert all(isinstance(env, dict) and "cpuset-cross-" in str(env.get("DAGRUN_CORE_LEDGER"))
-               for _args, env in seen), seen
-    assert all(isinstance(env, dict) and "cpuset-cross-" in str(
-        env.get("DAGRUN_CORE_LEDGER")) for env in popens), popens
+    assert all(
+        isinstance(env, dict) and "cpuset-cross-" in str(env.get("DAGRUN_CORE_LEDGER"))
+        for _args, env in seen
+    ), seen
+    assert all(
+        isinstance(env, dict) and "cpuset-cross-" in str(env.get("DAGRUN_CORE_LEDGER"))
+        for env in popens
+    ), popens
