@@ -5063,6 +5063,17 @@ fn run_step(ctx: StepCtx) {
         "memory_max_bytes".into(),
         applied_memory_max.clone().unwrap_or_default(),
     );
+    row.insert(
+        "tests_completed".into(),
+        sink.counts().completed.to_string(),
+    );
+    row.insert(
+        "cap_is_learned".into(),
+        (!matches!(step.hint.hard_mem_max_bytes, Some(n) if n > 0)
+            && (matches!(step.hint.rss_baseline_bytes, Some(n) if n > 0)
+                || matches!(step.hint.learned_cap_floor_bytes, Some(n) if n > 0)))
+        .to_string(),
+    );
     // memory.events counters, which need no subtraction to be per-step deltas (the child cgroup
     // lives exactly as long as the step). Left blank wholesale when the file could not be read, so
     // "the step had no such event" and "we never looked" stay distinct.
@@ -5113,8 +5124,12 @@ fn run_step(ctx: StepCtx) {
             .filter(|result| result.is_diagnostic_failure())
             .count()
     });
-    let cap_is_learned = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
+    let cap_from_baseline = !matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
         && matches!(step.hint.rss_baseline_bytes, Some(base) if base > 0);
+    // The journal field stays literal; the verdict also counts a floor history installed.
+    let cap_is_learned = cap_from_baseline
+        || (!matches!(step.hint.hard_mem_max_bytes, Some(hard) if hard > 0)
+            && matches!(step.hint.learned_cap_floor_bytes, Some(n) if n > 0));
     let (abort_cause, reason, outcome_ok, outcome_no_result) = {
         let mut sh = lock_shared(&shared);
         retire(&mut sh, &step);
@@ -5463,7 +5478,7 @@ fn run_step(ctx: StepCtx) {
         );
         fields.push((
             "cap_from_baseline",
-            JournalValue::Text(cap_is_learned.to_string()),
+            JournalValue::Text(cap_from_baseline.to_string()),
         ));
         // WHY this step ended as it did. Without it the record says a step was not ok, or was
         // cancelled, and never what happened -- so a cancelled step could be COUNTED and never

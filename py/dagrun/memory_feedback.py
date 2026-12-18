@@ -21,6 +21,9 @@ The rules here are the ones a caller can rely on:
   have reached still applies as a floor, so a declined step is modelled at the LARGER of its
   authored hint and that floor. "We do not know the peak" and "we know the peak is at least X"
   are different states and must not collapse into "we know nothing".
+* The profile column ``cap_is_learned`` means a baseline-derived cap or a floor a
+  zero-test raise installed. The journal's ``cap_from_baseline`` stays literal and
+  means the baseline alone, so the two predicates differ deliberately.
 * ``hard_mem_max_bytes`` is never touched. An explicit hard cap is an instruction, not a guess.
 
 Every estimate carries its own provenance — the sample counts by verdict, the percentile, the
@@ -113,6 +116,9 @@ class PeakObservation:
     #: ``returncode``. Such a peak is where the step got to before it died, not where it was
     #: going, so it is censored rather than an observation of demand.
     run_failed: bool = False
+    tests_completed: int | None = None
+    cap_is_learned: bool = False
+    oom_group_kills: int | None = None
 
 
 def _blank(value: str | None) -> bool:
@@ -169,6 +175,8 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         if parsed is not None and parsed >= 0
     ]
     oom_events = max(oom_candidates) if oom_candidates else None
+    group = _parse_int(row.get("memory_events_oom_group_kill"))
+    oom_group_kills = group if (group is not None and group >= 0) else None
     run_failed = _row_records_failure(row)
 
     verdict = _verdict(
@@ -195,6 +203,9 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         throttle_events=throttle_events,
         oom_events=oom_events,
         run_failed=run_failed,
+        tests_completed=_parse_int(row.get("tests_completed")),
+        cap_is_learned=_truthy(row.get("cap_is_learned")),
+        oom_group_kills=oom_group_kills,
     )
 
 
@@ -296,6 +307,7 @@ class MemoryAdmission:
     censored_floor_bytes: int | None
     #: The largest UNCENSORED peak, which the estimate may also not go below.
     observed_peak_bytes: int | None
+    zero_test_oom_cap_bytes: int | None = None
 
     def censoring_excluded_samples(self) -> bool:
         """Whether any sample was withheld from the central estimate because of censoring."""
@@ -365,6 +377,26 @@ def memory_admission_from_rows(
     return result
 
 
+def _zero_test_step_oom(o: PeakObservation) -> bool:
+    """Whether a row proves this step's own cap killed it before one test.
+
+    Local-counter evidence, unlike the scheduler's reporting predicate whose unknown answer is
+    deliberately true. ``oom_kill`` can belong to an ancestor or the host, and the
+    applied cap is the tightest in force, so a peak at that cap proves nothing about
+    whose limit it was. A local ``max``, ``oom``, or ``oom_group_kill`` counter must
+    have fired, a kill counter must be present, and the peak must be recorded.
+    """
+    if not (o.cap_is_learned and o.tests_completed == 0 and o.applied_cap_bytes):
+        return False
+    if o.peak_bytes is None:
+        return False
+    if not ((o.oom_kills or 0) > 0 or (o.oom_group_kills or 0) > 0):
+        return False
+    return any(
+        (value or 0) > 0
+        for value in (o.reclaim_events, o.oom_events, o.oom_group_kills)
+    )
+
 def _admission_for_step(
     step: str,
     observations: Sequence[PeakObservation],
@@ -408,6 +440,9 @@ def _admission_for_step(
         margin_pct=margin_pct,
         censored_floor_bytes=floor,
         observed_peak_bytes=observed,
+        zero_test_oom_cap_bytes=max(
+            (o.applied_cap_bytes or 0 for o in observations if _zero_test_step_oom(o)), default=None
+        ),
     )
     if not uncensored:
         if censored and not unknown and failed:
@@ -494,10 +529,25 @@ def load_memory_admissions(
     )
 
 
+def _raise_eligible(
+    step: Step, admission: MemoryAdmission | None, ceiling: int | None
+) -> bool:
+    """The one eligibility the raise, the estimate exemption, and the report share."""
+    return bool(
+        ceiling
+        and ceiling > 0
+        and admission is not None
+        and admission.zero_test_oom_cap_bytes
+        and step.skip_reason is None
+        and not (step.hint.hard_mem_max_bytes or 0) > 0
+    )
+
+
 def apply_memory_admissions(
     cfg: DagConfig,
     admissions: Mapping[str, MemoryAdmission],
     authored_baselines: Mapping[str, int | None] | None = None,
+    raise_ceiling: int | None = None,
 ) -> DagConfig:
     """Return a copy of ``cfg`` whose steps carry the profile-derived ``rss_baseline_bytes``.
 
@@ -531,6 +581,13 @@ def apply_memory_admissions(
             new_steps.append(step)
             continue
         admission = admissions.get(step.tag)
+        if _raise_eligible(step, admission, raise_ceiling):
+            # The raise will handle this step as an installed-cap floor. An estimate
+            # or decline floor here would turn the width-scaled killed cap back into
+            # a baseline and let sizing scale it a second time. When no raise can
+            # fire, the step keeps its ordinary censor-aware treatment.
+            new_steps.append(step)
+            continue
         if (
             admission is not None
             and admission.source == "profile"
@@ -566,3 +623,50 @@ def apply_memory_admissions(
             replace(step, hint=new_hint, deps=list(step.deps), env=dict(step.env))
         )
     return cfg.with_steps(new_steps)
+
+
+
+
+def zero_test_cap_floor(killed_cap: int, ceiling: int) -> int:
+    """Installed cap a zero-test kill earns: 1.5x the killed cap, bounded by the ceiling."""
+    return min(ceiling, killed_cap * 3 // 2)
+
+
+def apply_zero_test_raises(
+    cfg: DagConfig,
+    admissions: Mapping[str, MemoryAdmission],
+    ceiling: int | None,
+    authored_baselines: Mapping[str, int | None] | None = None,
+) -> DagConfig:
+    """Raise baseline-derived caps killed before one test; hard and skipped steps don't move.
+
+    The baseline doesn't move at all. The killed cap was the installed, width-scaled
+    number, so deriving a baseline from it would let sizing apply the width multiple
+    again and one kill would claim the ceiling. Sizing instead installs
+    ``min(ceiling, max(current cap, 1.5x killed cap))``, which honours the step factor
+    at every width while a legitimately higher current cap survives below it. The ceiling bounds the whole installed cap, not only the learned part.
+    ``authored_baselines`` is accepted for call-site symmetry and deliberately unused:
+    nothing here rewrites a baseline, so no authored value needs restoring.
+
+    The store's largest qualifying kill is a permanent floor while that store is retained.
+    That's deliberate: a zero-test kill proved the step couldn't start its work at that cap,
+    later comfortable runs happened under the raise, and resetting the profile store is the
+    explicit way to forget it.
+    """
+    del authored_baselines
+    if not ceiling or ceiling <= 0:
+        return cfg
+    steps: list[Step] = []
+    for step in cfg.steps:
+        admission = admissions.get(step.tag)
+        killed = admission.zero_test_oom_cap_bytes if admission is not None else None
+        if not killed or not _raise_eligible(step, admission, ceiling):
+            steps.append(step)
+            continue
+        hint = replace(
+            step.hint,
+            learned_cap_floor_bytes=zero_test_cap_floor(killed, ceiling),
+            learned_cap_ceiling_bytes=ceiling,
+        )
+        steps.append(replace(step, hint=hint, deps=list(step.deps), env=dict(step.env)))
+    return cfg.with_steps(steps)

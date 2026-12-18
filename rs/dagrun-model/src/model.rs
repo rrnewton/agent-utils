@@ -258,6 +258,12 @@ pub struct ResourceHint {
     /// provenance only: DAG readers/writers deliberately do not expose it. When present, sizing
     /// must not apply the fallback width heuristic a second time at the same width.
     pub rss_baseline_inner_jobs: Option<i64>,
+    /// Transient feedback ceiling, not authored DAG schema. Sizing applies it after width
+    /// scaling to every non-hard cap for a step with qualifying zero-test OOM evidence.
+    pub learned_cap_ceiling_bytes: Option<i64>,
+    /// Installed-cap floor from a zero-test kill (1.5x the killed cap). It is not a
+    /// baseline: the killed cap was already width-scaled, so sizing must not scale it again.
+    pub learned_cap_floor_bytes: Option<i64>,
     /// Explicit hard per-step memory cap (bytes); overrides the derived cap when set.
     pub hard_mem_max_bytes: Option<i64>,
     /// Scheduling classification for the step.
@@ -1347,6 +1353,8 @@ pub struct DagConfig {
     /// Lower bound (bytes) on the modeled footprint, so planning and in-run packing never
     /// conclude "0 fits". Default 8 GiB.
     pub mem_cap_floor_bytes: i64,
+    /// Highest cap feedback may learn; None authorizes no learned raise.
+    pub learned_mem_cap_ceiling_bytes: Option<i64>,
     /// Multiplier applied to the modeled peak to leave headroom. 1.0 = no inflation.
     pub outer_mem_safety_factor: f64,
     /// Document-wide wall budget for steps that omit their own. `0` means the document declared
@@ -1384,6 +1392,7 @@ impl Default for DagConfig {
             resource_caps: BTreeMap::new(),
             mem_cap_factor: 1.25,
             mem_cap_floor_bytes: 8 * 1024i64.pow(3),
+            learned_mem_cap_ceiling_bytes: None,
             outer_mem_safety_factor: 1.0,
             default_step_timeout: 0,
             default_jobs_flag: DEFAULT_JOBS_FLAG.to_string(),
@@ -1428,12 +1437,13 @@ impl DagConfig {
 /// Written down so a reader can see the whole surface at once; the compiler holds it honest,
 /// because [`dag_config_carry_diff`] destructures `DagConfig` exhaustively (no `..`) and a new
 /// field therefore fails to build until it is given a comparison here too.
-pub const DAG_CONFIG_FIELDS: [&str; 15] = [
+pub const DAG_CONFIG_FIELDS: [&str; 16] = [
     "steps",
     "description",
     "resource_caps",
     "mem_cap_factor",
     "mem_cap_floor_bytes",
+    "learned_mem_cap_ceiling_bytes",
     "outer_mem_safety_factor",
     "default_step_timeout",
     "default_jobs_flag",
@@ -1471,6 +1481,7 @@ pub fn dag_config_carry_diff(from: &DagConfig, to: &DagConfig) -> Vec<String> {
         resource_caps: from_resource_caps,
         mem_cap_factor: from_mem_cap_factor,
         mem_cap_floor_bytes: from_mem_cap_floor_bytes,
+        learned_mem_cap_ceiling_bytes: from_learned,
         outer_mem_safety_factor: from_outer_mem_safety_factor,
         default_step_timeout: from_default_step_timeout,
         default_jobs_flag: from_default_jobs_flag,
@@ -1488,6 +1499,7 @@ pub fn dag_config_carry_diff(from: &DagConfig, to: &DagConfig) -> Vec<String> {
         resource_caps: to_resource_caps,
         mem_cap_factor: to_mem_cap_factor,
         mem_cap_floor_bytes: to_mem_cap_floor_bytes,
+        learned_mem_cap_ceiling_bytes: to_learned,
         outer_mem_safety_factor: to_outer_mem_safety_factor,
         default_step_timeout: to_default_step_timeout,
         default_jobs_flag: to_default_jobs_flag,
@@ -1529,6 +1541,11 @@ pub fn dag_config_carry_diff(from: &DagConfig, to: &DagConfig) -> Vec<String> {
         "mem_cap_floor_bytes",
         from_mem_cap_floor_bytes.to_string(),
         to_mem_cap_floor_bytes.to_string(),
+    );
+    note(
+        "learned_mem_cap_ceiling_bytes",
+        render_opt_int(*from_learned),
+        render_opt_int(*to_learned),
     );
     note(
         "outer_mem_safety_factor",
@@ -2964,6 +2981,7 @@ mod carry_tests {
             resource_caps: caps,
             mem_cap_factor: 1.5,
             mem_cap_floor_bytes: 4 * 1024i64.pow(3),
+            learned_mem_cap_ceiling_bytes: Some(64 * 1024i64.pow(3)),
             outer_mem_safety_factor: 1.2,
             default_step_timeout: 600,
             default_jobs_flag: "--jobs {n}".to_string(),

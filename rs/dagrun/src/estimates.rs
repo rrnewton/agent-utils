@@ -2303,6 +2303,8 @@ pub fn apply_plan_to_config(cfg: &DagConfig, plan: &Plan) -> DagConfig {
                     } else {
                         None
                     },
+                    learned_cap_ceiling_bytes: step.hint.learned_cap_ceiling_bytes,
+                    learned_cap_floor_bytes: step.hint.learned_cap_floor_bytes,
                     hard_mem_max_bytes: step.hint.hard_mem_max_bytes,
                     classification: step.hint.classification,
                     preferred_inner_jobs: inner,
@@ -3044,6 +3046,7 @@ mod tests {
             cpu_timeout_multiplier: 2.0,
             cpu_timeout_platform: "github-hosted".to_string(),
             write_domain_policy: Default::default(),
+            learned_mem_cap_ceiling_bytes: Some(64 * 1024i64.pow(3)),
         };
         let empty: HashMap<String, StepSamples> = HashMap::new();
         let no_speedups: HashMap<String, StepSpeedup> = HashMap::new();

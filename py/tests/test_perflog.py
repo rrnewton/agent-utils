@@ -177,12 +177,13 @@ def _rust_columns(constant: str) -> list[str]:
 
 def test_step_profile_columns_match_the_rust_writer_in_order() -> None:
     """Both writers emit one schema, column for column: a reader of either build's store, by
-    name or by position, sees the same standard block. The memory-sample columns are the last
-    three, after every column that existed before them (append-only)."""
+    name or by position, sees the same standard block. Every widening appends, so the
+    memory-sample columns keep their places and the zero-test columns come last (#2339)."""
     assert _rust_columns("STEP_PROFILE_COLUMNS") == list(perflog.STEP_PROFILE_COLUMNS)
     columns = list(perflog.STEP_PROFILE_COLUMNS)
-    assert columns[-4:-1] == _MEMORY_SAMPLE_COLUMNS and columns[-1] == "data_outputs"
-    assert columns[-5] == "memory_events_oom_group_kill"
+    assert columns[-6:-3] == _MEMORY_SAMPLE_COLUMNS and columns[-3] == "data_outputs"
+    assert columns[-2:] == ["tests_completed", "cap_is_learned"]
+    assert columns[-7] == "memory_events_oom_group_kill"
 
 
 def test_step_timeseries_columns_match_the_rust_writer_in_order() -> None:

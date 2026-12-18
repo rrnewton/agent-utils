@@ -463,6 +463,15 @@ recorded before they existed reads as unprovenanced, which keeps every authored
 hint. Combining the flag with `--no-profile-feedback` (which turns the store
 reader off) derives nothing, and says so.
 
+`run --zero-test-memory-raises` is the raise-only sibling. A step the store
+proves was OOM-killed at its own baseline-derived cap before completing one
+test — a local reclaim or OOM counter must have fired, since an ancestor's
+kill looks like a peak at the tightest cap in force — gets an installed-cap
+floor of 1.5× the killed cap, bounded by the graph's
+`learned_mem_cap_ceiling_bytes`. The baseline doesn't move, because the killed
+cap was already width-scaled, and this flag never lowers or estimates a
+baseline for any step, though the ceiling bounds the whole installed cap of a step with qualifying evidence, not only the learned part.
+
 The journal carries the same provenance, because a hard kill destroys the
 profile flush and leaves the journal as the only record of the step. A boxed
 step's `step_end` record puts `memory_max_bytes` and the `memory_events_*`

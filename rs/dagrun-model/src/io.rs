@@ -816,6 +816,8 @@ fn hint_from(value: Option<&Value>, where_: &str) -> Result<ResourceHint, DagJso
         rss_baseline_bytes: opt_int_or_none(obj, "rss_baseline_bytes")?,
         // Planner-only provenance. It is intentionally not part of the authored DAG schema.
         rss_baseline_inner_jobs: None,
+        learned_cap_ceiling_bytes: None,
+        learned_cap_floor_bytes: None,
         hard_mem_max_bytes: opt_int_or_none(obj, "hard_mem_max_bytes")?,
         classification,
         preferred_inner_jobs: opt_int_or_none(obj, "preferred_inner_jobs")?,
@@ -1089,6 +1091,12 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
         None => resolve_jobs_env(None),
     }
     .map_err(|error| err(format!("<root>.default_jobs_env: {error}")))?;
+    let ceiling = opt_int_or_none(doc, "learned_mem_cap_ceiling_bytes")?;
+    if ceiling.is_some_and(|n| n <= 0) {
+        return Err(err(
+            "field 'learned_mem_cap_ceiling_bytes' must be positive or null".to_string(),
+        ));
+    }
     let cfg = DagConfig {
         steps,
         description: opt_str(doc, "description", "")?,
@@ -1096,6 +1104,7 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
         mem_cap_factor: opt_float(doc, "mem_cap_factor", 1.25)?,
         mem_cap_floor_bytes: opt_int(doc, "mem_cap_floor_bytes", DEFAULT_MEM_CAP_FLOOR)?,
         outer_mem_safety_factor: opt_float(doc, "outer_mem_safety_factor", 1.0)?,
+        learned_mem_cap_ceiling_bytes: ceiling,
         default_step_timeout,
         default_jobs_flag: opt_str(doc, "default_jobs_flag", DEFAULT_JOBS_FLAG)?,
         default_jobs_env,
@@ -1775,6 +1784,11 @@ pub fn dag_to_json(cfg: &DagConfig) -> String {
         "  \"outer_mem_safety_factor\": {},\n",
         json_float(cfg.outer_mem_safety_factor)
     ));
+    if let Some(ceiling) = cfg.learned_mem_cap_ceiling_bytes {
+        s.push_str(&format!(
+            "  \"learned_mem_cap_ceiling_bytes\": {ceiling},\n"
+        ));
+    }
     if cfg.default_step_timeout != 0 {
         s.push_str(&format!(
             "  \"default_step_timeout\": {},\n",

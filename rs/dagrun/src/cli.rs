@@ -50,7 +50,8 @@ use crate::estimates::{
 };
 use crate::io::{dag_from_json, dag_from_path, dag_to_json, dag_to_yaml, DagJsonError};
 use crate::memory_feedback::{
-    apply_memory_admissions, load_memory_admissions, memory_admission_line, DEFAULT_MARGIN_PCT,
+    apply_memory_admissions, apply_memory_admissions_with_raise, apply_zero_test_raises,
+    load_memory_admissions, memory_admission_line_final, DEFAULT_MARGIN_PCT,
     DEFAULT_MIN_UNCENSORED_SAMPLES,
 };
 pub use dagrun_model::select::{
@@ -292,7 +293,8 @@ dagrun --help\n\n\
 {schema}  {schema_note}\n  \
 step:   group, job, desc, description, labels[], cmd, cmdtype, manifest{{lane,category,test?,mode?,backend?}}, result_manifests[], deps[], env{{}}, timeout, priority, jobs_flag, jobs_env, networkonly, engine_only, delegated_children, pid_namespace_opt_out_reason, hint{{}}\n  \
 hint:   resources{{name:int}}, est_duration_s, rss_baseline_bytes, hard_mem_max_bytes,\n          classification(\"cpu-bound\"|\"latency-bound\"|\"light\"), preferred_inner_jobs\n  \
-top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,\n          outer_mem_safety_factor, default_step_timeout, default_jobs_flag, default_jobs_env\n  \
+top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,\n          outer_mem_safety_factor, learned_mem_cap_ceiling_bytes, default_step_timeout,\n  \
+default_jobs_flag, default_jobs_env\n  \
 desc = short label; description = long-form docs (often multi-line, great in YAML)\n  \
 cmdtype: unknown (default) | make | cargo-build | cargo-test | cargo-nextest |\n          generic-dash-j-command | generic-with-flag; known types append width arguments or set\n          DAGRUN_EXTRA_ARGS for an unquoted placement in a compound command\n  \
 jobs_flag: appended with a step preferred_inner_jobs; \"-j\"->\"-j 4\", \"-j%d\"->\"-j4\", \"--jobs=\"->\"--jobs=4\"\n  \
@@ -535,6 +537,10 @@ fn run_help(c: &Palette) -> String {
             (
                 "--profile-memory-feedback",
                 "OPT-IN: derive rss_baseline_bytes from the store's UNCENSORED peaks only",
+            ),
+            (
+                "--zero-test-memory-raises",
+                "OPT-IN, raise-only: a step proved OOM-killed at its own cap before one test gets a 1.5x installed-cap floor; never lowers a baseline",
             ),
             (
                 "--profile-sync BACKEND",
@@ -1300,6 +1306,7 @@ struct RunArgs {
     no_profile_feedback: bool,
     /// OPT-IN censoring-aware memory feedback (see [`crate::memory_feedback`]).
     profile_memory_feedback: bool,
+    zero_test_memory_raises: bool,
     profile_sync: Option<String>,
     profile_sync_direction: String,
     keep_going: bool,
@@ -1376,6 +1383,7 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
         show_plan: false,
         no_profile_feedback: false,
         profile_memory_feedback: false,
+        zero_test_memory_raises: false,
         slice: None,
         profile_sync: None,
         profile_sync_direction: "both".to_string(),
@@ -1477,6 +1485,7 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
             "--show-plan" => a.show_plan = true,
             "--no-profile-feedback" => a.no_profile_feedback = true,
             "--profile-memory-feedback" => a.profile_memory_feedback = true,
+            "--zero-test-memory-raises" => a.zero_test_memory_raises = true,
             "--profile-sync" => a.profile_sync = Some(take_value(inline, &mut i)?),
             "--profile-sync-direction" => {
                 let v = take_value(inline, &mut i)?;
@@ -2251,10 +2260,17 @@ fn apply_memory_feedback(
     authored: &DagConfig,
     feedback_dir: Option<&str>,
     enabled: bool,
+    ceiling: Option<i64>,
+    raise_only: bool,
 ) -> DagConfig {
     if !enabled {
         return cfg.clone();
     }
+    let flag = if raise_only {
+        "--zero-test-memory-raises"
+    } else {
+        "--profile-memory-feedback"
+    };
     let baselines: BTreeMap<String, Option<i64>> = authored
         .steps
         .iter()
@@ -2263,7 +2279,7 @@ fn apply_memory_feedback(
     let Some(dir) = feedback_dir else {
         // Nothing to undo: with the reader off, the plan never learned a baseline either.
         eprintln!(
-            "{PROG}: --profile-memory-feedback: --no-profile-feedback disables the profile-store \
+            "{PROG}: {flag}: --no-profile-feedback disables the profile-store \
              reader, so no estimate is derived and every authored hint is used as written"
         );
         return cfg.clone();
@@ -2278,21 +2294,47 @@ fn apply_memory_feedback(
     );
     if admissions.is_empty() {
         eprintln!(
-            "{PROG}: --profile-memory-feedback: no profile store for this machine/container \
+            "{PROG}: {flag}: no profile store for this machine/container \
              identity under {dir}; every authored hint is retained"
         );
-        return apply_memory_admissions(cfg, &BTreeMap::new(), Some(&baselines));
+        return if raise_only {
+            cfg.clone()
+        } else {
+            apply_memory_admissions(cfg, &BTreeMap::new(), Some(&baselines))
+        };
     }
-    let tags: std::collections::BTreeSet<String> = cfg.steps.iter().map(|s| s.tag()).collect();
-    for tag in &tags {
-        if let Some(admission) = admissions.get(tag) {
+    let bound = match (cfg.learned_mem_cap_ceiling_bytes, ceiling) {
+        (Some(configured), Some(run)) => Some(configured.min(run)),
+        (configured, _) => configured,
+    };
+    let base = if raise_only {
+        cfg.clone()
+    } else {
+        apply_memory_admissions_with_raise(cfg, &admissions, Some(&baselines), bound)
+    };
+    let result = apply_zero_test_raises(&base, &admissions, bound, Some(&baselines));
+    let mut steps: Vec<_> = result.steps.iter().collect();
+    steps.sort_by_key(|step| step.tag());
+    for step in steps {
+        if let Some(admission) = admissions.get(&step.tag()) {
+            if raise_only && admission.zero_test_oom_cap_bytes.is_none() {
+                continue;
+            }
             eprintln!(
                 "{}",
-                memory_admission_line(PROG, admission, baselines.get(tag).copied().flatten())
+                memory_admission_line_final(
+                    PROG,
+                    admission,
+                    baselines.get(&step.tag()).copied().flatten(),
+                    Some(step),
+                    flag,
+                    bound,
+                    raise_only,
+                )
             );
         }
     }
-    apply_memory_admissions(cfg, &admissions, Some(&baselines))
+    result
 }
 
 // The directory the plan-time FEEDBACK reader loads the profile store from, or `None` when
@@ -4866,7 +4908,9 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         &applied,
         cfg,
         feedback_dir.as_deref(),
-        a.profile_memory_feedback,
+        a.profile_memory_feedback || a.zero_test_memory_raises,
+        effective_max_mem_bytes,
+        !a.profile_memory_feedback,
     );
     // Compatibility flag: the SMALL forcing-function caps are already active by default. Reassert
     // the same values so older callers keep working and announce that the flag is now redundant.
