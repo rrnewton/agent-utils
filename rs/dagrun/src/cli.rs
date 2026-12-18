@@ -2293,10 +2293,14 @@ fn apply_memory_feedback(
             );
         }
     }
+    let bound = match (cfg.learned_mem_cap_ceiling_bytes, ceiling) {
+        (Some(configured), Some(run)) => Some(configured.min(run)),
+        (configured, _) => configured,
+    };
     apply_zero_test_raises(
         &apply_memory_admissions(cfg, &admissions, Some(&baselines)),
         &admissions,
-        ceiling,
+        bound,
     )
 }
 

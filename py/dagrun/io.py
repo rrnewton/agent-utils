@@ -529,6 +529,7 @@ _GLOBAL_POLICY_KEYS = (
     "mem_cap_factor",
     "mem_cap_floor_bytes",
     "outer_mem_safety_factor",
+    "learned_mem_cap_ceiling_bytes",
     "default_step_timeout",
     "default_jobs_flag",
     "default_jobs_env",
@@ -1415,6 +1416,7 @@ def _dag_from_obj(raw: object) -> DagConfig:
         mem_cap_factor=_opt_float(doc, "mem_cap_factor", 1.25),
         mem_cap_floor_bytes=_opt_int(doc, "mem_cap_floor_bytes", _DEFAULT_MEM_CAP_FLOOR),
         outer_mem_safety_factor=_opt_float(doc, "outer_mem_safety_factor", 1.0),
+        learned_mem_cap_ceiling_bytes=_opt_int_or_none(doc, "learned_mem_cap_ceiling_bytes"),
         default_step_timeout=default_step_timeout,
         default_jobs_flag=_opt_str(doc, "default_jobs_flag", DEFAULT_JOBS_FLAG),
         # The host-level default comes from $DAGRUN_JOBS_ENV when the document does
@@ -1609,6 +1611,7 @@ def _dag_to_obj(cfg: DagConfig) -> dict[str, object]:
         "mem_cap_factor": cfg.mem_cap_factor,
         "mem_cap_floor_bytes": cfg.mem_cap_floor_bytes,
         "outer_mem_safety_factor": cfg.outer_mem_safety_factor,
+        **({"learned_mem_cap_ceiling_bytes": cfg.learned_mem_cap_ceiling_bytes} if cfg.learned_mem_cap_ceiling_bytes is not None else {}),
         "default_step_timeout": cfg.default_step_timeout,
         "default_jobs_flag": cfg.default_jobs_flag,
         "default_jobs_env": cfg.default_jobs_env,

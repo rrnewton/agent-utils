@@ -1422,7 +1422,9 @@ def _apply_memory_feedback(
     tags = {step.tag for step in cfg.steps}
     for tag in sorted(tags & admissions.keys()):
         print(_memory_admission_line(admissions[tag], baselines.get(tag)), file=sys.stderr)
-    return apply_zero_test_raises(apply_memory_admissions(cfg, admissions, baselines), admissions, ceiling)
+    configured = cfg.learned_mem_cap_ceiling_bytes
+    bound = min(configured, ceiling) if configured is not None and ceiling is not None else configured
+    return apply_zero_test_raises(apply_memory_admissions(cfg, admissions, baselines), admissions, bound)
 
 
 def _memory_admission_line(admission: MemoryAdmission, authored: int | None) -> str:
