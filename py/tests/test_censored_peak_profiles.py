@@ -353,11 +353,11 @@ def test_an_oom_kill_cannot_be_a_false_exit_zero_pass(tmp_path: Path) -> None:
         assert row["oom_kills"] == row["memory_events_oom_kill"] == str(kills)
 
 
-def _learned_cap_oom_run(cmd: str):  # type: ignore[no-untyped-def]
+def _learned_cap_oom_run(cmd: str, hint: ResourceHint | None = None):  # type: ignore[no-untyped-def]
     """#2207: a learned-cap step plus a dependent, with planted OOM counters."""
     fail = Step(
         "g", "fail", "", cmd,
-        hint=ResourceHint(rss_baseline_bytes=64 * 1024 * 1024),
+        hint=hint or ResourceHint(rss_baseline_bytes=64 * 1024 * 1024),
     )
     after = _step("after", "true", deps=["g.fail"])
     cfg = DagConfig(steps=(fail, after))
@@ -389,6 +389,11 @@ def test_learned_cap_oom_without_a_failure_signal_stays_no_result() -> None:
         assert outcome.no_result, (cmd, outcome)
         assert "g.after" in result.skipped, (cmd, result.skipped)
         assert result.ok, (cmd, result)
+    # A floor history installed is a learned cap even with no baseline.
+    outcome = _learned_cap_oom_run(
+        "true", ResourceHint(learned_cap_floor_bytes=4096, learned_cap_ceiling_bytes=8192)
+    ).outcomes[0]
+    assert outcome.no_result, outcome
 
 
 def test_an_oom_kill_below_the_cap_with_no_local_limit_event_names_an_outer_or_host_oom(

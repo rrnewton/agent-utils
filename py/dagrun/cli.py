@@ -1472,8 +1472,8 @@ def _memory_admission_line(
             inert = "the step is skipped"
         elif (final.hint.hard_mem_max_bytes or 0) > 0:
             inert = "the step has a hard cap"
-        elif not raise_ceiling:
-            inert = "no learned_mem_cap_ceiling_bytes is configured"
+        elif raise_ceiling is None or raise_ceiling <= 0:
+            inert = "no positive learned_mem_cap_ceiling_bytes is configured"
     if inert is not None and (raise_only or (final is not None and final.skip_reason is not None)):
         verdict = f"zero-test evidence inert: {inert}"
     elif (
