@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.35.0] - 2026-12-18
+
+### Added
+
+- A dark hermetic profile-manifest producer (#3146). One typed
+  preflight carries the runtime's observed image digest, static
+  shapes refuse before anything spawns, and Docker, background and
+  cpuset profiles have no producer yet. Nothing calls it, leases
+  with it, or grants credit.
+
 ## [0.34.0] - 2026-12-18
 
 ### Added
