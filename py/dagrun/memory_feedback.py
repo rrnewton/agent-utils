@@ -379,7 +379,7 @@ def memory_admission_from_rows(
 def _zero_test_step_oom(o: PeakObservation) -> bool:
     """Whether a row proves this step's own cap killed it before one test.
 
-    Proof-grade, unlike the scheduler's reporting predicate whose unknown answer is
+    Local-counter evidence, unlike the scheduler's reporting predicate whose unknown answer is
     deliberately true. ``oom_kill`` can belong to an ancestor or the host, and the
     applied cap is the tightest in force, so a peak at that cap proves nothing about
     whose limit it was. A local ``max``, ``oom``, or ``oom_group_kill`` counter must
@@ -528,10 +528,25 @@ def load_memory_admissions(
     )
 
 
+def _raise_eligible(
+    step: Step, admission: MemoryAdmission | None, ceiling: int | None
+) -> bool:
+    """The one eligibility the raise, the estimate exemption, and the report share."""
+    return bool(
+        ceiling
+        and ceiling > 0
+        and admission is not None
+        and admission.zero_test_oom_cap_bytes
+        and step.skip_reason is None
+        and not (step.hint.hard_mem_max_bytes or 0) > 0
+    )
+
+
 def apply_memory_admissions(
     cfg: DagConfig,
     admissions: Mapping[str, MemoryAdmission],
     authored_baselines: Mapping[str, int | None] | None = None,
+    raise_ceiling: int | None = None,
 ) -> DagConfig:
     """Return a copy of ``cfg`` whose steps carry the profile-derived ``rss_baseline_bytes``.
 
@@ -565,10 +580,11 @@ def apply_memory_admissions(
             new_steps.append(step)
             continue
         admission = admissions.get(step.tag)
-        if admission is not None and admission.zero_test_oom_cap_bytes:
-            # The raise handles this step as an installed-cap floor. An estimate or
-            # decline floor here would turn the width-scaled killed cap back into a
-            # baseline and let sizing scale it a second time.
+        if _raise_eligible(step, admission, raise_ceiling):
+            # The raise will handle this step as an installed-cap floor. An estimate
+            # or decline floor here would turn the width-scaled killed cap back into
+            # a baseline and let sizing scale it a second time. When no raise can
+            # fire, the step keeps its ordinary censor-aware treatment.
             new_steps.append(step)
             continue
         if (
@@ -627,7 +643,7 @@ def apply_zero_test_raises(
     number, so deriving a baseline from it would let sizing apply the width multiple
     again and one kill would claim the ceiling. Sizing instead installs
     ``min(ceiling, max(current cap, 1.5x killed cap))``, which honours the step factor
-    at every width while a legitimately higher current cap survives.
+    at every width while a legitimately higher current cap survives below it. The ceiling bounds the whole installed cap, not only the learned part.
     ``authored_baselines`` is accepted for call-site symmetry and deliberately unused:
     nothing here rewrites a baseline, so no authored value needs restoring.
 
@@ -643,11 +659,7 @@ def apply_zero_test_raises(
     for step in cfg.steps:
         admission = admissions.get(step.tag)
         killed = admission.zero_test_oom_cap_bytes if admission is not None else None
-        if (
-            not killed
-            or step.skip_reason is not None
-            or (step.hint.hard_mem_max_bytes or 0) > 0
-        ):
+        if not killed or not _raise_eligible(step, admission, ceiling):
             steps.append(step)
             continue
         hint = replace(

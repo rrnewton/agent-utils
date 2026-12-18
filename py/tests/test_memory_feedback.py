@@ -854,7 +854,7 @@ def test_zero_test_raise_honours_step_factor_at_width() -> None:
     cfg = DagConfig(steps=(step,), mem_cap_factor=1.25)
     # Full feedback first: its decline floor must not inflate the baseline.
     out = apply_zero_test_raises(
-        apply_memory_admissions(cfg, admissions, {"g.x": step.hint.rss_baseline_bytes}),
+        apply_memory_admissions(cfg, admissions, {"g.x": step.hint.rss_baseline_bytes}, 64 * GIB),
         admissions, 64 * GIB).steps[0]
     assert out.hint.rss_baseline_bytes == step.hint.rss_baseline_bytes
     assert [step_mem_cap_for_inner_jobs(out, w, mem_cap_factor=1.25)
@@ -929,3 +929,33 @@ def test_raise_only_never_lowers_and_reaches_admission(tmp_path: Path) -> None:
         {"DAGRUN_MACHINE_ID": machine, "DAGRUN_CONTAINER_CLASS": container})
     assert rc == 0, err
     assert "worst-case 10737418240 bytes" in err, err  # authored 8 GiB x 1.25, not lowered
+
+
+def test_exemption_only_fires_when_a_raise_can(tmp_path: Path) -> None:
+    """No ceiling keeps the estimate; the report never claims an estimate that didn't land."""
+    rows = [_kill_row(cap=16 * GIB)]
+    rows += [_row("g.x", peak=str(2 * GIB), cap=str(32 * GIB)) for _ in range(5)]
+    admissions = memory_admission_from_rows(rows)
+    cfg = DagConfig(steps=(_step("g.x", rss=8 * GIB),), mem_cap_factor=1.25)
+    # Estimate is floored at the 16 GiB censored peak plus margin: 20 GiB.
+    assert apply_memory_admissions(cfg, admissions, {"g.x": 8 * GIB}).steps[0].hint.rss_baseline_bytes == 20 * GIB
+    hard = DagConfig(steps=(_step("g.x", rss=8 * GIB, hard=4 * GIB),))
+    assert apply_memory_admissions(hard, admissions, {"g.x": 8 * GIB}, 64 * GIB).steps[0].hint.rss_baseline_bytes == 20 * GIB
+
+    machine, container = "synthhost", "affinity4_cpu-max-max"
+    store = tmp_path / "store"; store.mkdir()
+    _write_store(store, machine, container, rows)
+    dag = tmp_path / "dag.json"
+    dag.write_text(
+        '{"mem_cap_floor_bytes": 1, "steps": [{"group": "g", "job": "x", "cmd": "true",'
+        ' "deps": [], "hint": {"rss_baseline_bytes": 8589934592}}]}', encoding="utf-8")
+    common = ["run", "--dag", str(dag), "--perf-dir", str(store), "--no-profile",
+              "--unsafe-no-cgroups", "-q", "--max-mem", "400G"]
+    env = {"DAGRUN_MACHINE_ID": machine, "DAGRUN_CONTAINER_CLASS": container}
+    rc, _out, err = _run_cli([*common, "--zero-test-memory-raises"], env)
+    assert rc == 0, err
+    assert "zero-test evidence inert: no learned_mem_cap_ceiling_bytes" in err
+    assert "rss_baseline_bytes=21474836480" not in err
+    rc, _out, err = _run_cli([*common, "--profile-memory-feedback"], env)
+    assert rc == 0, err
+    assert "rss_baseline_bytes=21474836480; zero-test raise inert" in err, err
