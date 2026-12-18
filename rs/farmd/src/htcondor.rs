@@ -750,6 +750,10 @@ impl HtCondorScheduler {
                         name: parts[0].into(),
                         classes: vec![parts[1].into()],
                         network: parts[2].into(),
+                        // Startd tokens carry no limits policy, and
+                        // this backend refuses wall-timeout-only at
+                        // both its surfaces, so cgroup is what it runs.
+                        limits: executor::LIMITS_CGROUP.into(),
                     }),
                 }
             }
@@ -1128,6 +1132,13 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
         .find(|(_, p)| p.executor.systempaths_unconfined)
     {
         return Err(format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; cooperation is assumed, but that isn't proven there"));
+    }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.wall_timeout_only())
+    {
+        return Err(format!("limits-scheduler-unproven: profile {name} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, startd tokens carry no limits policy, and an uncapped wrapper isn't proven there"));
     }
     // After the profile refusals, as in the wrapper: an identity
     // requires a governor, so the governor speaking first would
@@ -2886,6 +2897,9 @@ fn wrapper_run(
     }
     if profile.executor.systempaths_unconfined {
         return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.wall_timeout_only() {
+        return Err(format!("limits-scheduler-unproven: profile {} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, and an uncapped container isn't proven in this wrapper", job.spec.profile));
     }
     // After the profile's own refusals, deliberately: an identity
     // requires a governor, so checking the governor first would make

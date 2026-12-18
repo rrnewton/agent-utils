@@ -20,7 +20,13 @@
 //! under `/work`. A profile may also name explicit
 //! allowlisted devices (default empty; today `/dev/kvm` `rw`,
 //! ungoverned rootless Podman at network none only, host-probed per
-//! attempt) — never a privileged flag. Ungoverned container disk has no
+//! attempt) — never a privileged flag. Declared CPU, memory, and pids
+//! need controllers an administrator delegated, and doctor names that
+//! repair where they're missing; the one alternative is a profile that
+//! names `limits: "wall-timeout-only"` in config (#3172), which runs
+//! uncapped for trusted submitters on a one-slot worker rather than
+//! farmd discovering an undelegated box and quietly dropping the caps.
+//! Ungoverned container disk has no
 //! hard quota; a governed Podman job (`network="none"` only) runs
 //! with `--cgroups=split` inside its job cgroup, over the ext4-image
 //! `/work`. Only the ID the runtime recorded for the attempt farmd
@@ -653,6 +659,87 @@ pub fn delegated_cgroup_shape_error(
     None
 }
 
+/// Declared limits a cgroup enforces, and the default everywhere.
+pub const LIMITS_CGROUP: &str = "cgroup";
+/// No cgroup limits at all, named by the operator (#3172
+/// farmd-controllers-missing). For a host whose administrator hasn't
+/// delegated the controllers to the user session, where an ordinary
+/// container profile rightly refuses every job: the worker still
+/// enforces the job's wall timeout, the declarations still decide
+/// admission, thread caps, and tmpfs sizes, and nothing bounds CPU,
+/// memory, or processes inside the attempt.
+pub const LIMITS_WALL_TIMEOUT_ONLY: &str = "wall-timeout-only";
+fn limits_default() -> String {
+    LIMITS_CGROUP.into()
+}
+fn limits_is_default(v: &String) -> bool {
+    v == LIMITS_CGROUP
+}
+
+/// The administrator's fix for missing controllers, in words doctor
+/// prints beside the finding. farmd can't do any of it itself: it
+/// runs as the normal user, a controller the parent cgroup doesn't
+/// carry can't be enabled below it however the writes are spelled,
+/// and `systemd-run -p Delegate=yes` only passes down what the user
+/// manager already holds. Delegation is therefore the preferred
+/// repair and `limits: "wall-timeout-only"` the named choice for a
+/// box where nobody will make it, rather than a fallback farmd
+/// reaches for on its own.
+pub fn delegation_remedy(missing: &[&str]) -> String {
+    format!(
+        "an administrator can delegate them with a drop-in such as /etc/systemd/system/user@.service.d/50-farmd-delegate.conf carrying [Service] and Delegate={} (or Delegate on the unit this worker actually runs in, where that isn't the user manager), then systemctl daemon-reload and a fresh login or user-manager restart, since a running session keeps the cgroup it started with; farmd can't grant itself controllers its parent never delegated, so until then an ungoverned podman profile at network none may instead name \"limits\": \"wall-timeout-only\" for trusted submitters on a one-slot worker, which runs with no cgroup CPU, memory, or pids limits and says so in doctor, the advertisement, and every attempt reason",
+        missing.join(" ")
+    )
+}
+
+/// Why a limits policy refuses in this shape (#3172
+/// farmd-controllers-missing). `cgroup` is the ordinary contract and
+/// refuses nothing here. `wall-timeout-only` is deliberately the
+/// narrowest container farmd runs: ungoverned rootless Podman at
+/// network none, no service, and no grant that widens what job code
+/// can reach, because the caps those grants were probed under are
+/// exactly what's missing. An identity and a delegated cgroup need a
+/// governor anyway, so the governed refusal covers them; `widened`
+/// carries the rest of that family (unconfined seccomp or system
+/// paths, unmasked /proc, an identity, delegation) as one answer,
+/// since no combination of them has been probed without a pids or
+/// memory bound. Trusted submitters, one slot, and no cpuset live
+/// where the config can see them; a tmpfs keeps its own size cap
+/// either way, so `/build` and the empty mounts may stay.
+#[allow(clippy::too_many_arguments)]
+pub fn limits_shape_error(
+    value: &str,
+    devices: &[DeviceGrant],
+    widened: bool,
+    kind: &str,
+    network: &str,
+    governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    match value {
+        LIMITS_CGROUP => None,
+        LIMITS_WALL_TIMEOUT_ONLY => {
+            if kind != "podman" {
+                return Some(format!("limits-executor-unproven: {kind} (wall-timeout-only is ungoverned rootless podman only; a host profile already enforces no quota, docker reports no controllers to judge, and the oci-runner refuses whole)"));
+            }
+            if network != "none" {
+                return Some(format!("limits-network-unproven: network {network:?} (a container with no CPU, memory, or pids bound may not also reach a network)"));
+            }
+            if governed {
+                return Some("limits-governed-refused: a governor is its delegated scope, so a governed worker whose controllers are missing refuses as governor-scope-unavailable rather than running unboxed inside a scope that can't cap anything".into());
+            }
+            if !devices.is_empty() {
+                return Some("limits-device-unproven: a device grant was probed under declared CPU, memory, and pids limits, not without them".into());
+            }
+            if widened {
+                return Some("limits-widening-unproven: unconfined seccomp or system paths, unmasked /proc, an identity, or a delegated cgroup hasn't been probed in a container with no pids or memory bound".into());
+            }
+            container_host.then(|| "limits-runtime-service-unproven: CONTAINER_HOST names a podman service in its own cgroup, whose controllers aren't the ones preflight judged and whose settled config could add limits back or take them away; unset it".to_string())
+        }
+        _ => Some(format!("limits-not-allowlisted: {value:?} (cgroup or wall-timeout-only; there's no partial policy, because a profile that kept whichever controllers a box happened to carry would mean something different on every host)")),
+    }
+}
+
 /// Why an empty mount refuses in this shape, if so. Podman only: a
 /// host grant would mean mounting over the host's own `/test`, and
 /// Docker and the OCI runner haven't proven the shape. Network, the
@@ -1004,6 +1091,16 @@ pub struct Executor {
     /// Prestart hook delegates Podman's payload cgroup to the job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated_cgroup: bool,
+    /// Limits policy (#3172 farmd-controllers-missing): `cgroup`
+    /// (declared CPU, memory, and pids a controller enforces, the
+    /// default) or `wall-timeout-only` (no cgroup limits at all on a
+    /// host that never delegated the controllers, for trusted
+    /// submitters on a one-slot worker). Skipped at the default, so a
+    /// default record is byte-identical and an old farmd retains a
+    /// wall-timeout record as unparsable rather than reaping it under
+    /// assumptions it hasn't got.
+    #[serde(default = "limits_default", skip_serializing_if = "limits_is_default")]
+    pub limits: String,
 }
 
 impl Default for Executor {
@@ -1024,6 +1121,7 @@ impl Default for Executor {
             unmask_proc: false,
             systempaths_unconfined: false,
             delegated_cgroup: false,
+            limits: limits_default(),
         }
     }
 }
@@ -1309,6 +1407,51 @@ impl Executor {
             devices: &self.devices,
         }
     }
+    /// Whether this profile named no cgroup limits at all.
+    pub fn wall_timeout_only(&self) -> bool {
+        self.limits == LIMITS_WALL_TIMEOUT_ONLY
+    }
+    /// This executor's limits refusal in one shape, so config load,
+    /// admission, plan, doctor, and reaping can't each assemble the
+    /// widening family differently. The manifest has no executor and
+    /// calls [`limits_shape_error`] with its own fields.
+    pub fn limits_refusal(
+        &self,
+        network: &str,
+        governed: bool,
+        container_host: bool,
+    ) -> Option<String> {
+        limits_shape_error(
+            &self.limits,
+            &self.devices,
+            self.seccomp == "unconfined"
+                || self.unmask_proc
+                || self.systempaths_unconfined
+                || self.identity.is_some()
+                || self.delegated_cgroup,
+            &self.kind,
+            network,
+            governed,
+            container_host,
+        )
+    }
+    /// One attempt reason with this policy named in front of it. The
+    /// reason is the receipt a submitter and a coordinator actually
+    /// read, so a wall-timeout-only attempt says so first, where the
+    /// report's own truncation can't take it off the end, and an
+    /// ordinary attempt's reason doesn't move at all. A typed attempt
+    /// field would say it more neatly and break the wire for every
+    /// mixed pair; the advertisement carries the typed half, where an
+    /// old server refuses the claim before granting anything.
+    pub fn named_reason(&self, timeout_secs: u64, reason: &str) -> String {
+        if self.wall_timeout_only() {
+            format!(
+                "limits=wall-timeout-only (no cgroup CPU, memory, or pids limits; the {timeout_secs}s wall timeout is the bound, and the declarations decided admission only): {reason}"
+            )
+        } else {
+            reason.to_string()
+        }
+    }
     /// Validate one profile's executor at config load.
     pub fn validate(&self, profile: &str, argv: &[String]) -> Result<(), String> {
         let bad = |why: String| Err(format!("bad-config: profile {profile}: {why}"));
@@ -1418,6 +1561,11 @@ impl Executor {
             &self.seccomp,
             self.systempaths_unconfined,
         ) {
+            return bad(e);
+        }
+        // The policy and the kind here; the network, the governor,
+        // the slot count, and the submitters are the config's.
+        if let Some(e) = self.limits_refusal("none", false, false) {
             return bad(e);
         }
         Ok(())
@@ -1684,25 +1832,62 @@ impl RuntimeInfo {
                 self.cgroup_version
             ));
         }
-        if kind == "podman" {
-            let want: &[&str] = if cpuset {
-                &["cpuset", "cpu", "memory", "pids"]
-            } else {
-                &["cpu", "memory", "pids"]
-            };
-            let missing: Vec<&str> = want
-                .iter()
-                .copied()
-                .filter(|c| !self.cgroup_controllers.iter().any(|x| x == c))
-                .collect();
-            if !missing.is_empty() {
-                return Some(format!(
-                    "runtime-controllers-missing: podman cgroup controllers {:?} lack {missing:?}",
-                    self.cgroup_controllers
-                ));
-            }
+        let missing = self.missing_controllers(kind, cpuset);
+        (!missing.is_empty()).then(|| {
+            format!(
+                "runtime-controllers-missing: podman cgroup controllers {:?} lack {missing:?}",
+                self.cgroup_controllers
+            )
+        })
+    }
+    /// The controllers a cgroup-limited profile wants and this
+    /// runtime doesn't carry. Docker info lists none, so it answers
+    /// empty here and doctor says unreported rather than assumed.
+    fn missing_controllers(&self, kind: &str, cpuset: bool) -> Vec<&'static str> {
+        if kind != "podman" {
+            return vec![];
         }
-        None
+        let want: &[&'static str] = if cpuset {
+            &["cpuset", "cpu", "memory", "pids"]
+        } else {
+            &["cpu", "memory", "pids"]
+        };
+        want.iter()
+            .copied()
+            .filter(|c| !self.cgroup_controllers.iter().any(|x| x == c))
+            .collect()
+    }
+    /// Why this profile's limits policy can't run on this runtime,
+    /// if so, beside the controllers it lacks. A wall-timeout-only
+    /// profile needs the finding itself: the policy exists for a box
+    /// that can't enforce a declaration, so a box that can refuses
+    /// it by name instead of leaving a stale opt-in uncapped for
+    /// years after an administrator fixed the delegation. Cgroup v1
+    /// refuses either way, since `--cgroups=disabled` hasn't been
+    /// probed there and the reported box is v2.
+    fn policy_error(
+        &self,
+        kind: &str,
+        cpuset: bool,
+        wall_timeout_only: bool,
+    ) -> (Option<String>, Vec<&'static str>) {
+        let missing = self.missing_controllers(kind, cpuset);
+        if !matches!(self.cgroup_version.as_str(), "v2" | "2") {
+            return (self.limits_error(kind, cpuset), missing);
+        }
+        if wall_timeout_only && missing.is_empty() {
+            return (
+                Some(format!(
+                    "limits-wall-timeout-unneeded: podman cgroup controllers {:?} can enforce the declared CPU, memory, and pids, so this profile's \"limits\": \"wall-timeout-only\" would only give those bounds up; remove it (or set \"cgroup\") and let the declaration bind",
+                    self.cgroup_controllers
+                )),
+                missing,
+            );
+        }
+        if wall_timeout_only {
+            return (None, missing);
+        }
+        (self.limits_error(kind, cpuset), missing)
     }
 }
 
@@ -1850,7 +2035,10 @@ impl Executor {
     /// Preflight one container attempt: present, rootless, pinned image
     /// present for this architecture, the `cpuset` controller too
     /// where the profile opted in, and `--cgroups=split` where
-    /// governed. Failure is could-not-run by name,
+    /// governed. A wall-timeout-only profile inverts the controllers
+    /// half, and only that half: it needs a controller missing, while
+    /// rootless, v2, and the pinned image still refuse by name.
+    /// Failure is could-not-run by name,
     /// never a pull, a tag, or a host fallback.
     pub fn preflight(&self, cpuset: bool, governed: bool) -> Result<RuntimeInfo, String> {
         if self.kind == "oci-runner" {
@@ -1863,7 +2051,12 @@ impl Executor {
                 self.kind
             ));
         }
-        if let Some(e) = info.limits_error(&self.kind, cpuset) {
+        if self.wall_timeout_only() && cpuset {
+            return Err(
+                "cpuset-unenforceable: a wall-timeout-only profile has no cgroup to pin".into(),
+            );
+        }
+        if let (Some(e), _) = info.policy_error(&self.kind, cpuset, self.wall_timeout_only()) {
             return Err(e);
         }
         if governed {
@@ -1960,9 +2153,31 @@ impl Executor {
                         };
                         // Limits are claimed only where the cgroup
                         // carries them; Docker info lists no
-                        // controllers, said rather than assumed.
-                        match info.limits_error(&self.kind, cpuset) {
-                            Some(e) => lines.push(format!("  {e}: jobs refuse")),
+                        // controllers, said rather than assumed. A
+                        // missing controller names the administrator's
+                        // repair beside the finding, because "jobs
+                        // refuse" on its own left an operator with a
+                        // healthy image, a rootless runtime, and no
+                        // next step (#3172).
+                        let (policy, missing) =
+                            info.policy_error(&self.kind, cpuset, self.wall_timeout_only());
+                        let policy = if self.wall_timeout_only() && cpuset {
+                            Some("cpuset-unenforceable: a wall-timeout-only profile has no cgroup to pin".to_string())
+                        } else {
+                            policy
+                        };
+                        match &policy {
+                            Some(e) => {
+                                lines.push(format!("  {e}: jobs refuse"));
+                                if !missing.is_empty() && e.starts_with("runtime-controllers-missing") {
+                                    lines.push(format!("  {}", delegation_remedy(&missing)));
+                                }
+                            }
+                            None if self.wall_timeout_only() => lines.push(format!(
+                                "  limits wall-timeout-only: podman cgroup controllers {:?} lack {missing:?}, so this profile runs with --cgroups=disabled and no cgroup CPU, memory, or pids limits -- a runaway can take the whole box's CPU and memory, fork without a pids bound, and meet the host OOM killer or a wedged stop instead of a declaration, which is why config wants named trusted submitters, one slot, and network none. What still binds is the job's wall timeout, which the worker enforces by stopping the recorded container (stop, kill, the CLI's own group, removal proved by inspect, the slot held where that can't be proven), beside the read-only root, cap-drop ALL, no network, the two binds, and tmpfs size caps that don't need a controller; declared CPU and memory decide admission, the advisory thread-cap env, and tmpfs sizes only, nproc reports the host, there's no disk quota and no peaks, and the advertisement and every attempt reason name the policy. {}; doctor starts no container, so a disposable job on this box is still the proof",
+                                info.cgroup_controllers,
+                                delegation_remedy(&missing)
+                            )),
                             None => lines.push(format!(
                                 "  capabilities: {}, {} root, cap-drop ALL{}{}, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
                                 network_capability(network),
@@ -2007,9 +2222,7 @@ impl Executor {
                                 }
                             )),
                         }
-                        healthy = info.rootless
-                            && image_ok
-                            && info.limits_error(&self.kind, cpuset).is_none();
+                        healthy = info.rootless && image_ok && policy.is_none();
                     }
                 }
             }
@@ -2071,7 +2284,7 @@ impl Executor {
             // a usable tree past the reserve is admission's and
             // plan's named refusal, not a health finding here.
             lines.push(format!(
-                "  /build is a fresh kernel tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at the payload memory minus a heap-and-init reserve of a third of the payload, at least {BUILD_MOUNT_MIN_RESERVE_BYTES} bytes), so a full tree is a clean ENOSPC where the rest of the payload stays in the reserve rather than an OOM that takes init too; podman won't carry an inode count, so a runaway of empty files still spends slab until the cgroup stops it; a payload leaving under {BUILD_MOUNT_MIN_TMPFS_BYTES} bytes of build refuses as build-mount-memory-under-reserve, the bytes spend declared memory, not declared disk, and they're gone with the container, so evidence has to reach /work before exit; doctor starts no container"
+                "  /build is a fresh kernel tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at the payload memory minus a heap-and-init reserve of a third of the payload, at least {BUILD_MOUNT_MIN_RESERVE_BYTES} bytes), so a full tree is a clean ENOSPC where the rest of the payload stays in the reserve rather than an OOM that takes init too; podman won't carry an inode count, so a runaway of empty files still spends slab until the cgroup stops it, or the host does where the profile named wall-timeout-only; a payload leaving under {BUILD_MOUNT_MIN_TMPFS_BYTES} bytes of build refuses as build-mount-memory-under-reserve, the bytes spend declared memory where a cgroup enforces it and host memory up to the tmpfs cap where none does, not declared disk, and they're gone with the container, so evidence has to reach /work before exit; doctor starts no container"
             ));
         }
         // What the profile names, not what a container saw: doctor
@@ -2108,6 +2321,13 @@ impl Executor {
             Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             None if self.delegated_cgroup => lines.push("  delegated cgroup: a prestart hook delegates Podman's payload before job code, only where it sits strictly inside this attempt's leaf, beside unconfined seccomp and system paths; trusted code can raise the payload caps to the job root declaration, and doctor starts no container".into()),
             None => {}
+        }
+        // The shape beside the runtime finding above: a service or a
+        // widening grant refuses this policy whatever the controllers
+        // said, and doctor is where an operator would look for it.
+        if let Some(e) = self.limits_refusal(network, governed, container_host) {
+            lines.push(format!("  {e}: jobs refuse"));
+            healthy = false;
         }
         // The host probe admission and each attempt share, ranges and
         // temp directory ancestry alike: doctor starts no container,
@@ -2448,6 +2668,10 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 && unmask_shape_error(r.executor.unmask_proc, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && systempaths_shape_error(r.executor.systempaths_unconfined, r.executor.identity.is_some(), &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && delegated_cgroup_shape_error(r.executor.delegated_cgroup, r.executor.identity.is_some(), &r.executor.devices, &r.executor.kind, "none", true, false, &r.executor.seccomp, r.executor.systempaths_unconfined).is_none()
+                // A recorded name is governed-only, so it also says
+                // a wall-timeout-only record carrying one isn't a
+                // shape farmd wrote.
+                && r.executor.limits_refusal("none", r.name.is_some(), false).is_none()
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -2532,10 +2756,12 @@ fn network_capability(network: &str) -> &'static str {
 /// tighter than Podman's shareable default, since no farmd container
 /// has a neighbour to share with, and preflight already wants cgroup
 /// v2, where a private cgroup namespace is the ordinary shape.
-/// `--cgroups` is named in both shapes for the same reason: split
-/// inside the governed leaf, enabled elsewhere, where a settled
-/// `disabled` would leave the declared limits with nothing to
-/// enforce them. `--env-host=false` rides only on a local call,
+/// `--cgroups` is named in every shape for the same reason: split
+/// inside the governed leaf, enabled on an ordinary profile, where a
+/// settled `disabled` would leave the declared limits with nothing
+/// to enforce them, and disabled only where the operator named
+/// wall-timeout-only in config (#3172), never where settled config
+/// said so. `--env-host=false` rides only on a local call,
 /// because the remote client hasn't got the flag at all — checked
 /// against Podman 5.8.5, which answers "unknown flag" — and the
 /// shapes that matter here, identity, devices, egress, and governed,
@@ -2557,6 +2783,7 @@ fn podman_isolation_args(
     network: &str,
     governed: bool,
     container_host: bool,
+    wall_timeout_only: bool,
 ) -> Vec<String> {
     if kind != "podman" {
         return vec![];
@@ -2565,20 +2792,35 @@ fn podman_isolation_args(
     if !container_host {
         args.push("--env-host=false".into());
     }
+    // Wall-timeout-only is the one shape that names `disabled`, and
+    // it drops `--cgroupns` with it because Podman refuses the pair
+    // outright: disabled creates no cgroup, so there's no namespace
+    // over one to make private, and the job sees the cgroup shape
+    // the runtime settles for a container it isn't accounting. That
+    // loss is part of the named policy, beside the limits
+    // themselves, and it's why the policy wants trusted code. Every
+    // other namespace stays private by name.
     args.extend(
         [
             "--privileged=false",
             "--pid=private",
             "--ipc=private",
             "--uts=private",
-            "--cgroupns=private",
-            if governed {
-                "--cgroups=split"
-            } else {
-                "--cgroups=enabled"
-            },
         ]
         .map(String::from),
+    );
+    if !wall_timeout_only {
+        args.push("--cgroupns=private".into());
+    }
+    args.push(
+        if wall_timeout_only {
+            "--cgroups=disabled"
+        } else if governed {
+            "--cgroups=split"
+        } else {
+            "--cgroups=enabled"
+        }
+        .into(),
     );
     if network == "none" {
         args.push("--no-hosts".into());
@@ -2695,6 +2937,9 @@ pub fn plan(
     ) {
         return Err(e);
     }
+    if let Some(e) = ex.limits_refusal(network, governed.is_some(), container_host_set()) {
+        return Err(e);
+    }
     if ex.kind == "host" {
         let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
         let mut c = Command::new(&argv[0]);
@@ -2706,9 +2951,18 @@ pub fn plan(
         });
     }
     let r = &job.spec.resources;
+    if ex.wall_timeout_only() && cpus.is_some() {
+        return Err(
+            "cpuset-unenforceable: a wall-timeout-only profile has no cgroup to pin".into(),
+        );
+    }
     if cpus.is_some_and(<[u32]>::is_empty) {
         return Err("cpuset-unavailable: container job allocated no CPUs".into());
     }
+    // Declarations stay required in either policy: wall-timeout-only,
+    // they're what admission accounts, what the thread caps derive
+    // from, and what sizes every tmpfs, even though no controller
+    // stops a job at them.
     if r.millicores() == 0 || r.memory_bytes < 8 * 1024 * 1024 {
         return Err(format!(
             "container-limits-undeclared: cpu_millicores {} memory_bytes {} (want millicores >= 1, memory >= 8 MiB)",
@@ -2870,6 +3124,7 @@ pub fn plan(
         network,
         governed.is_some(),
         container_host,
+        ex.wall_timeout_only(),
     ));
     // Exactly one flag per grant, sorted, and nothing else changed:
     // `--cap-drop=ALL` above stands unamended, no capability,
@@ -2903,18 +3158,30 @@ pub fn plan(
             ]);
         }
     }
+    // The cgroup limits themselves, absent whole where the operator
+    // named wall-timeout-only: passing them under
+    // `--cgroups=disabled` would either refuse the run or, worse,
+    // leave an argv that reads as though a declaration binds when
+    // nothing does. There's no partial set for a box that carries
+    // some controllers, since preflight already judged the policy
+    // and a profile must mean one thing. The tmpfs caps below stay,
+    // because a tmpfs size needs no controller.
+    if !ex.wall_timeout_only() {
+        args.extend([
+            format!(
+                "--cpus={}.{:03}",
+                r.millicores() / 1000,
+                r.millicores() % 1000
+            ),
+            format!("--memory={memory}"),
+            // Memory plus swap equals payload memory: no swap on top.
+            // Governed, the root carries the whole declaration (swap 0)
+            // and this leaves the runtime reserve beside the payload.
+            format!("--memory-swap={memory}"),
+            format!("--pids-limit={}", ex.pids),
+        ]);
+    }
     args.extend([
-        format!(
-            "--cpus={}.{:03}",
-            r.millicores() / 1000,
-            r.millicores() % 1000
-        ),
-        format!("--memory={memory}"),
-        // Memory plus swap equals payload memory: no swap on top.
-        // Governed, the root carries the whole declaration (swap 0)
-        // and this leaves the runtime reserve beside the payload.
-        format!("--memory-swap={memory}"),
-        format!("--pids-limit={}", ex.pids),
         format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={tmpfs}"),
         "--cidfile".into(),
         cidfile.to_string_lossy().into_owned(),
@@ -3560,7 +3827,7 @@ mod tests {
         // The whole vector, because each flag is one settled
         // containers.conf key farmd names itself.
         assert_eq!(
-            podman_isolation_args("podman", "none", false, false),
+            podman_isolation_args("podman", "none", false, false, false),
             [
                 "--http-proxy=false",
                 "--env-host=false",
@@ -3575,7 +3842,7 @@ mod tests {
         );
         for network in ["none", "egress", "host"] {
             for governed in [false, true] {
-                let a = podman_isolation_args("podman", network, governed, false);
+                let a = podman_isolation_args("podman", network, governed, false, false);
                 for want in [
                     "--http-proxy=false",
                     "--env-host=false",
@@ -3615,13 +3882,217 @@ mod tests {
         // The remote client hasn't got --env-host at all, and a flag
         // it answers "unknown flag" to would break every plain
         // profile under a local service. The rest still arrives.
-        let a = podman_isolation_args("podman", "none", false, true);
+        let a = podman_isolation_args("podman", "none", false, true, false);
         assert!(!a.contains(&"--env-host=false".to_string()), "{a:?}");
         assert!(a.contains(&"--pid=private".to_string()), "{a:?}");
         assert!(a.contains(&"--cgroups=enabled".to_string()), "{a:?}");
         // Docker has no such run flags; nothing is invented for it.
         for network in ["none", "host"] {
-            assert!(podman_isolation_args("docker", network, false, false).is_empty());
+            assert!(podman_isolation_args("docker", network, false, false, false).is_empty());
+        }
+        // Wall-timeout-only (#3172), whole: disabled named rather than
+        // settled, no --cgroupns for Podman to refuse the pair over,
+        // and every other namespace exactly where it was.
+        assert_eq!(
+            podman_isolation_args("podman", "none", false, false, true),
+            [
+                "--http-proxy=false",
+                "--env-host=false",
+                "--privileged=false",
+                "--pid=private",
+                "--ipc=private",
+                "--uts=private",
+                "--cgroups=disabled",
+                "--no-hosts"
+            ]
+        );
+    }
+
+    #[test]
+    fn wall_timeout_only_is_one_named_shape() {
+        // The default refuses nothing anywhere, which is what keeps
+        // an ordinary profile's argv, record, and reason unmoved.
+        for kind in ["host", "podman", "docker", "oci-runner"] {
+            assert_eq!(
+                limits_shape_error("cgroup", &[], true, kind, "host", true, true),
+                None,
+                "{kind}"
+            );
+        }
+        let wall = |devices: &[DeviceGrant], widened, kind, network, governed, host| {
+            limits_shape_error(
+                "wall-timeout-only",
+                devices,
+                widened,
+                kind,
+                network,
+                governed,
+                host,
+            )
+        };
+        assert_eq!(wall(&[], false, "podman", "none", false, false), None);
+        let device = [DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        for (got, want) in [
+            (
+                wall(&[], false, "host", "none", false, false),
+                "limits-executor-unproven",
+            ),
+            (
+                wall(&[], false, "docker", "none", false, false),
+                "limits-executor-unproven",
+            ),
+            (
+                wall(&[], false, "oci-runner", "none", false, false),
+                "limits-executor-unproven",
+            ),
+            (
+                wall(&[], false, "podman", "egress", false, false),
+                "limits-network-unproven",
+            ),
+            (
+                wall(&[], false, "podman", "host", false, false),
+                "limits-network-unproven",
+            ),
+            (
+                wall(&[], false, "podman", "none", true, false),
+                "limits-governed-refused",
+            ),
+            (
+                wall(&device, false, "podman", "none", false, false),
+                "limits-device-unproven",
+            ),
+            (
+                wall(&[], true, "podman", "none", false, false),
+                "limits-widening-unproven",
+            ),
+            (
+                wall(&[], false, "podman", "none", false, true),
+                "limits-runtime-service-unproven",
+            ),
+            (
+                limits_shape_error("partial", &[], false, "podman", "none", false, false),
+                "limits-not-allowlisted",
+            ),
+            (
+                limits_shape_error("", &[], false, "podman", "none", false, false),
+                "limits-not-allowlisted",
+            ),
+        ] {
+            let e = got.unwrap_or_else(|| panic!("{want} ran"));
+            assert!(e.starts_with(want), "{want}: {e}");
+        }
+        // The executor assembles the widening family itself, so no
+        // surface can forget a grant the others refuse.
+        let base = Executor {
+            kind: "podman".into(),
+            limits: "wall-timeout-only".into(),
+            ..Default::default()
+        };
+        assert_eq!(base.limits_refusal("none", false, false), None);
+        for ex in [
+            Executor {
+                seccomp: "unconfined".into(),
+                ..base.clone()
+            },
+            Executor {
+                unmask_proc: true,
+                ..base.clone()
+            },
+            Executor {
+                systempaths_unconfined: true,
+                ..base.clone()
+            },
+            Executor {
+                delegated_cgroup: true,
+                ..base.clone()
+            },
+        ] {
+            let e = ex.limits_refusal("none", false, false).unwrap();
+            assert!(e.starts_with("limits-widening-unproven"), "{e}");
+        }
+        // A tmpfs keeps its own cap, so those mounts may stay.
+        let tmpfs = Executor {
+            build_mount: true,
+            empty_mounts: vec!["/test".into()],
+            ..base.clone()
+        };
+        assert_eq!(tmpfs.limits_refusal("none", false, false), None);
+        // The record: default byte-identical, wall named, and an old
+        // farmd's deny_unknown_fields retains the new one unparsable.
+        let plain = Executor {
+            kind: "podman".into(),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("limits"));
+        assert!(serde_json::to_string(&base)
+            .unwrap()
+            .contains(r#""limits":"wall-timeout-only""#));
+        // The reason names it first, where truncation can't reach it;
+        // an ordinary reason doesn't move.
+        let r = base.named_reason(60, "exit Some(0)");
+        assert!(r.starts_with("limits=wall-timeout-only ("), "{r}");
+        assert!(
+            r.contains("60s wall timeout") && r.ends_with("exit Some(0)"),
+            "{r}"
+        );
+        assert_eq!(plain.named_reason(60, "exit Some(0)"), "exit Some(0)");
+    }
+
+    #[test]
+    fn a_wall_timeout_profile_needs_the_missing_controller() {
+        let info = |version: &str, controllers: &[&str]| RuntimeInfo {
+            cgroup_version: version.into(),
+            cgroup_controllers: controllers.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        // The reported box: v2, nothing delegated.
+        let bare = info("v2", &[]);
+        let (e, missing) = bare.policy_error("podman", false, false);
+        assert_eq!(missing, ["cpu", "memory", "pids"]);
+        assert!(e.unwrap().starts_with("runtime-controllers-missing"));
+        assert_eq!(bare.policy_error("podman", false, true), (None, missing));
+        // Partial is still missing, and the policy stays whole: no
+        // keeping whichever controllers a box happened to carry.
+        let (e, missing) = info("v2", &["cpu"]).policy_error("podman", false, true);
+        assert_eq!((e, missing.as_slice()), (None, &["memory", "pids"][..]));
+        // Delegated since: the stale opt-in refuses instead of running
+        // uncapped for years, cpuset opted in included.
+        let full = info("v2", &["cpuset", "cpu", "io", "memory", "pids"]);
+        for cpuset in [false, true] {
+            let (e, missing) = full.policy_error("podman", cpuset, true);
+            assert!(missing.is_empty());
+            let e = e.unwrap();
+            assert!(e.starts_with("limits-wall-timeout-unneeded"), "{e}");
+            assert_eq!(full.policy_error("podman", cpuset, false).0, None);
+        }
+        // v1 refuses either way, and docker's unreported controllers
+        // never read as a box that needs the policy.
+        for wall in [false, true] {
+            let e = info("v1", &[])
+                .policy_error("podman", false, wall)
+                .0
+                .unwrap();
+            assert!(e.starts_with("runtime-cgroup-unsupported"), "{e}");
+        }
+        assert!(info("2", &[])
+            .policy_error("docker", false, true)
+            .0
+            .unwrap()
+            .starts_with("limits-wall-timeout-unneeded"));
+        // The remedy names the file, the controllers, and the fresh
+        // session, because a drop-in alone changes no running cgroup.
+        let remedy = delegation_remedy(&["cpu", "memory", "pids"]);
+        for want in [
+            "user@.service.d",
+            "Delegate=cpu memory pids",
+            "daemon-reload",
+            "fresh login",
+            "wall-timeout-only",
+        ] {
+            assert!(remedy.contains(want), "{want}: {remedy}");
         }
     }
 

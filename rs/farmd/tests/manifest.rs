@@ -38,6 +38,7 @@ fn profile() -> ProfileManifest {
         unmask_proc: false,
         systempaths_unconfined: false,
         delegated_cgroup: false,
+        limits: "cgroup".into(),
         mode: RunMode::hermetic(),
     }
 }
@@ -122,7 +123,7 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v6 / sandbox 9 (#3113 delegated cgroup over unconfined system paths; earlier vectors reproduced exactly first), recomputed by the independent encoder (checked
+    // v7 / sandbox 10 (#3172 limits policy; the encoder reproduced every v6/sandbox-9 vector and the job hash exactly before the limits string went in, and v6 was #3113 delegated cgroup over unconfined system paths), recomputed by the independent encoder (checked
     // against the v2 vectors, the v3 vectors the empty mounts
     // superseded before v3 landed, and the sandbox 3 and 4 vectors,
     // each reproduced exactly before the next was taken): `/build`
@@ -133,10 +134,10 @@ fn golden_vectors_match_independent_encoder() {
     // /build, the writable root, the governor and every #3113 grant,
     // and a zero empty-mount count, and its argv didn't move for 4 or
     // 5, but the version is in the encoding, so its fingerprint did.
-    assert_eq!(SANDBOX_VERSION, 9);
+    assert_eq!(SANDBOX_VERSION, 10);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "8d3dc081211ccd5dce3cbc20d2ae494c9cfd2d804ea9c2a379a8187bbe981b45"
+        "c07c9b3726e4f6bbed7ea5a6cd47457664455057b2bb59718a7be55a89ffbf12"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -145,7 +146,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "15a546263486192c048ea9384b5b8425d3ce6a84f385df0a1368fa76b87fb1bd",
+        "f1ce5496a25c10767232397c17db415a584d07611d1480776384842a11352c43",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -160,14 +161,14 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "4182cf42f5fe09614761e69ced44884f72fed9d1f1fa9a0df7a6c5f8d288e8e4",
+        "f2eedf6e5a4f6b57dc44180c98281b88cf3343e745f26068be0d10ea0c9a14fa",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "bacb802109c76dfdf98b7a79a37bc1eb1cd12d2e748022e01fe997e5e1a89e5a",
+        "2446f08cce449dbeaffe8c4bf22082065760b9282813eaad6739c822493d25f6",
         "a job with /test can never inherit a result run without it"
     );
     let mut p = profile();
@@ -177,20 +178,20 @@ fn golden_vectors_match_independent_encoder() {
     };
     assert_eq!(
         p.fingerprint().unwrap(),
-        "a4b3339c52fbbd425ee5c3c7d7583b20f875f9b5588be7ea07a67a111c2ab948",
+        "731ee4954970c9f2172f66ecdecd99ae4b1f20a240dea2d34f9bb1a403d775a6",
         "an unconfined job can never inherit a filtered result"
     );
     let mut p = profile();
     p.unmask_proc = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "42f0a32b2b668a8362a73fc511608ce2a18462a0cc2a1e18987bb896e305dc9a"
+        "bf3b2c088d27b20d22e889bfbf4dcd1f459a81a689366c6492585a4df985a100"
     );
     let mut p = profile();
     p.systempaths_unconfined = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "fa6be2e775a44c54078f4b2cfd7e08dae08494a7edbb95686e9c07f70ab86c46"
+        "c1e79453b8e5f904e46e85e3176e41fb7ddb73e0f6553425099b10fe61ff1033"
     );
     let mut p = profile();
     p.delegated_cgroup = true;
@@ -204,11 +205,18 @@ fn golden_vectors_match_independent_encoder() {
     p.systempaths_unconfined = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "0d19fac6ed02622fc1df6d507a2fa2b0959b07896601a4cf50d0a7abb60d1c4e"
+        "4c51f2e93f29f4f21588eac352a9fcc982455496e75077dcbf0f42c7f4038e41"
+    );
+    let mut p = profile();
+    p.limits = "wall-timeout-only".into();
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "ace902205018f87d46f2077b10b53b6244a30e4f8189430ff949dc61714d4fea",
+        "an uncapped job can never inherit a cgroup-limited result"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "0f2c4efabdeb1e50b6cea780bdc3e72bd3f491e251f1e129294a607762140059"
+        "b4e66938e3493e60526cddb748c5f61131f1b9cc602d99de0fcc73d8561bf5dd"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -582,12 +590,61 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             },
             "delegated-cgroup-ungoverned-unproven",
         ),
+        // The limits policy keeps the executor's names here too: a
+        // manifest mustn't hash an uncapped shape plan refuses.
+        (|p| p.limits = "partial".into(), "limits-not-allowlisted"),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.executor = "docker".into();
+            },
+            "limits-executor-unproven",
+        ),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.network = "egress".into();
+            },
+            "limits-network-unproven",
+        ),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.network = "re-gateway".into();
+            },
+            "limits-network-unproven",
+        ),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.governed = true;
+            },
+            "limits-governed-refused",
+        ),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                }];
+            },
+            "limits-device-unproven",
+        ),
+        (
+            |p| {
+                p.limits = "wall-timeout-only".into();
+                p.seccomp.kind = "unconfined".into();
+            },
+            "limits-widening-unproven",
+        ),
         (|p| p.sandbox_version = 6, "bad-manifest"),
         (|p| p.sandbox_version = 7, "bad-manifest"),
         (|p| p.sandbox_version = 8, "bad-manifest"),
-        (|p| p.sandbox_version = 10, "bad-manifest"),
+        (|p| p.sandbox_version = 9, "bad-manifest"),
+        (|p| p.sandbox_version = 11, "bad-manifest"),
         (
-            |p| p.schema = "farmd/profile-manifest/v5".into(),
+            |p| p.schema = "farmd/profile-manifest/v6".into(),
             "bad-manifest",
         ),
     ] {

@@ -31,7 +31,8 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-/// Profile manifest schema, and its hash domain. v6 adds a
+/// Profile manifest schema, and its hash domain. v7 adds the limits
+/// policy (#3172 farmd-controllers-missing) over v6, which adds a
 /// delegated cgroup over v5, which adds unconfined system paths
 /// over v4, which adds unmasking
 /// /proc (#3113) over v3, which adds the
@@ -41,8 +42,12 @@ use std::collections::BTreeSet;
 /// shapes is a collision argument nobody should have to make. The
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
-pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v6";
-/// The one containment recipe this farmd runs. 9 is 8 with a
+pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v7";
+/// The one containment recipe this farmd runs. 10 is 9 with a limits
+/// policy a profile can name (schema v7 carries it): a job can
+/// observe the absence of a cap by outrunning it, and an uncapped
+/// result must never inherit a cgroup-limited one's fingerprint, or
+/// the other way round. 9 is 8 with a
 /// delegated payload cgroup a governed profile can name (schema
 /// v6 carries the bool). 8 is 7 with system paths a profile can
 /// unconfine. 7 is 6 with unmasked
@@ -84,7 +89,7 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v6";
 /// for 4 or 5, but validation requires the version exactly, so its
 /// fingerprint did both times. Nothing is wired to a cache yet, so
 /// no live result was invalidated by any of these bumps.
-pub const SANDBOX_VERSION: u64 = 9;
+pub const SANDBOX_VERSION: u64 = 10;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -865,6 +870,15 @@ pub struct ProfileManifest {
     pub systempaths_unconfined: bool,
     /// Delegated payload cgroup, required.
     pub delegated_cgroup: bool,
+    /// Limits policy, required: `cgroup` or `wall-timeout-only`.
+    /// Keyed unconditionally, because a job observes a missing cap as
+    /// plainly as a present one -- it can allocate past the
+    /// declaration, fork past the pids figure above, and read the
+    /// host's width -- so the two policies can't share a fingerprint
+    /// however identical everything else looks. `pids` stays keyed
+    /// beside it, since the profile still carries the figure and
+    /// dropping it under one policy would be a second scheme.
+    pub limits: String,
     /// Hermetic, cached, or buck-re, with the worker-only payload.
     pub mode: RunMode,
 }
@@ -1018,6 +1032,21 @@ impl ProfileManifest {
         ) {
             return Err(e);
         }
+        if let Some(e) = executor::limits_shape_error(
+            &self.limits,
+            &self.devices,
+            self.seccomp.kind == "unconfined"
+                || self.unmask_proc
+                || self.systempaths_unconfined
+                || self.identity.is_some()
+                || self.delegated_cgroup,
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+        ) {
+            return Err(e);
+        }
         // Thread caps are the landed executor's, derived per job
         // from keyed millicores (`cpuset::thread_env`, set over the
         // image); a profile pinning one would fingerprint an
@@ -1103,7 +1132,8 @@ impl ProfileManifest {
         }
         e.bool(self.unmask_proc)
             .bool(self.systempaths_unconfined)
-            .bool(self.delegated_cgroup);
+            .bool(self.delegated_cgroup)
+            .str(&self.limits);
         self.mode.encode(&mut e);
         Ok(sha256_hex(&e.0))
     }

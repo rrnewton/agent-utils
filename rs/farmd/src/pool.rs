@@ -1696,7 +1696,18 @@ mod tests {
                 },
                 "capacity cron",
             ),
-        ] as [(fn(&mut Value), &str); 5]
+            (
+                // #3172 beside the pool: an uncapped profile that
+                // loads cleanly on its own still gets no template,
+                // by the same name the startd attrs would use.
+                |w: &mut Value| {
+                    w["slots"] = json!(1);
+                    w["allowed_submitters"] = json!(["me"]);
+                    w["profiles"]["check"]["executor"]["limits"] = json!("wall-timeout-only");
+                },
+                "limits-scheduler-unproven",
+            ),
+        ] as [(fn(&mut Value), &str); 6]
         {
             let mut w = worker_json(&d, "ep1", "internal", true);
             mutate(&mut w);

@@ -283,7 +283,9 @@ runtime socket, token, state directory, or host home. The user is pinned
 so work stays worker-owned (Podman keep-id; rootless Docker container
 root, capabilities dropped). Preflight refuses by name
 (`runtime-absent`, `runtime-rootful`, `runtime-cgroup-unsupported`,
-`runtime-controllers-missing`, `image-absent`, `image-arch-mismatch`,
+`runtime-controllers-missing` — or `limits-wall-timeout-unneeded`
+where a profile that gave the caps up meets a box that can enforce
+them after all, below — `image-absent`, `image-arch-mismatch`,
 `image-volumes` — an image `VOLUME` would be a writable mount no profile named,
 `runtime-remote-refused` — an inherited `DOCKER_HOST`/`CONTAINER_HOST`
 that is not a local `unix://` socket, or a named `DOCKER_CONTEXT` /
@@ -311,6 +313,104 @@ crash between the unlinks cannot brick a successor with an ID-less
 record. Ungoverned disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
+
+### When the box never delegated the controllers
+
+Declared CPU, memory, and pids need controllers the worker's own cgroup
+carries, and plenty of boxes don't delegate them to the user session.
+Doctor then says `runtime-controllers-missing: podman cgroup controllers
+[] lack ["cpu", "memory", "pids"]: jobs refuse`, with a rootless runtime
+and the pinned image present, which makes it look like a farmd setting.
+It isn't one. farmd runs as the normal user, a controller the parent
+cgroup doesn't carry can't be enabled below it however the writes are
+spelled, and `systemd-run -p Delegate=yes` only passes down what the
+user manager already holds.
+
+Delegation is the repair to ask for first, and doctor prints it beside
+the finding. An administrator adds a drop-in such as
+`/etc/systemd/system/user@.service.d/50-farmd-delegate.conf` carrying
+`[Service]` and `Delegate=cpu memory pids` (plus `cpuset` where a
+profile pinned itself, or `Delegate` on the unit the worker actually
+runs in where that isn't the user manager), then runs
+`systemctl daemon-reload`. A fresh login or a user-manager restart has
+to follow, because a running session keeps the cgroup it started with
+and the drop-in on its own changes no live tree. `podman info` should
+then list the controllers, and an ordinary profile runs capped. A
+governed worker has no second answer here: its scope is the product, so
+doctor names the same repair under `governor-scope-unavailable` and the
+worker refuses rather than running unboxed inside a scope that can't
+cap anything.
+
+Where nobody will make that change, an operator may name the loss in
+config instead of having farmd discover it:
+
+```json
+{"slots": 1, "allowed_submitters": ["me"],
+ "profiles": {"check": {"argv": ["/usr/bin/check"], "classes": ["ci"],
+   "executor": {"kind": "podman", "image": "name@sha256:<64 hex>",
+                "limits": "wall-timeout-only"}}}}
+```
+
+`"limits"` is `"cgroup"` by default and refuses any other spelling
+(`limits-not-allowlisted`), including a partial policy that kept
+whichever controllers a box happened to carry, since a profile would
+then mean something different on every host. Wall-timeout-only runs the
+narrowest container farmd has: ungoverned rootless Podman at network
+none, named trusted submitters (`limits-trusted-submitters-required`),
+one slot (`limits-wall-timeout-slots`), and no cpuset, device, identity,
+delegated cgroup, unconfined seccomp or system paths, unmasked `/proc`,
+Podman service, or HTCondor, each refusing by its own name at config
+load and again where admission, plan, doctor, the manifest, or reaping
+can see it. Docker reports no controllers to judge and a host profile
+already enforces no quota, so neither takes the field. There's no
+environment variable beside it and no detection that turns it on.
+
+Be clear about what that profile gives up, because it isn't a weaker
+form of the declaration. The run carries `--cgroups=disabled` and no
+`--cpus`, `--memory`, `--memory-swap`, `--pids-limit`, or
+`--cpuset-cpus`, and it drops the private cgroup namespace with them,
+since Podman refuses `--cgroupns` beside `disabled` outright. Job code
+can therefore take the whole box's CPU and memory, fork without a
+process bound, and meet the host OOM killer, a wedged stop, or a
+neighbour's outage instead of its declaration. `nproc` reports the
+host, disk still has no quota, and there are no peaks to size the next
+declaration from. One slot and trusted submitters are what keep that a
+choice about one job the operator knows, rather than a farm anyone can
+fill; a box that wants more width wants its controllers delegated.
+
+What still binds is real, and it's why this isn't a host fallback. The
+worker enforces the job's wall timeout by stopping the recorded
+container — grace, kill, the runtime CLI's own proven group where the
+CLI itself is wedged, then removal that only an inspect saying "no such
+container" proves, with the slot and records held where custody can't be
+proven and a successor refusing to claim over them. The server's wall
+timeout and attempt grace bound a worker that dies with the job. The
+read-only root, dropped capabilities, no new privileges, no network,
+private PID, IPC and UTS namespaces, the two binds, and the digest pin
+don't move, and a tmpfs size needs no controller, so `/tmp`, `/build`,
+and the empty mounts keep their caps — though those bytes then come out
+of host memory up to the cap rather than out of a declaration, and a
+runaway of empty files spends slab until the host stops it. Declarations
+stay required, because admission still accounts them and the advisory
+thread-cap environment and every tmpfs size still derive from them;
+they just don't stop anything.
+
+Nothing about the result can be mistaken for a capped one. The
+advertisement carries `"limits": "wall-timeout-only"` on that profile
+before a job lands there, every attempt reason opens with
+`limits=wall-timeout-only (` and the timeout that bound it, setup
+failures and a cancellation before spawn included, doctor prints the
+policy instead of a capabilities line claiming a quota, and the profile
+manifest keys it under schema v7 and sandbox 10. An older server refuses
+this worker's claim on the new advertisement field before granting it
+anything, while an ordinary advertisement and `container.json` don't
+move a byte, so the wire stays v4. Preflight needs a controller actually
+missing, too: once an administrator delegates them, the stale opt-in
+refuses as `limits-wall-timeout-unneeded` rather than running uncapped
+for years, and cgroup v1 refuses either way. A disposable job on a
+genuinely undelegated box still owes the live proof — the shipped tests
+judge the argv, the timeout, custody, and every refusal against a fake
+runtime that reports the reported shape, and doctor starts no container.
 
 ### Device profiles
 
@@ -390,13 +490,14 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v6, `SANDBOX_VERSION` 9) carries
+field. The profile manifest (schema v7, `SANDBOX_VERSION` 10) carries
 devices, capabilities, the identity, the writable root and `/build`, the
 empty mounts, whether the profile is governed, the seccomp policy,
 whether `/proc` is unmasked, whether system paths are unconfined,
-and whether the payload cgroup is delegated, all unconditionally,
+whether the payload cgroup is delegated, and the limits policy, all
+unconditionally,
 so a device profile fingerprints apart from a non-device one;
-sandbox 3 through 9 each changed every default fingerprint,
+sandbox 3 through 10 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
@@ -803,8 +904,8 @@ included, and schema v3 absorbed it in sandbox 3 because it folded in
 before that landed. `/build` moving to kernel tmpfs came after, and its
 reserve after that, and a named seccomp policy after that, none of
 which moved the encoding; unmasking `/proc`, unconfining system
-paths, and delegating the cgroup each did, which is why the schema
-is v6 and the recipe is sandbox 9 now.
+paths, delegating the cgroup, and the limits policy each did, which
+is why the schema is v7 and the recipe is sandbox 10 now.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a

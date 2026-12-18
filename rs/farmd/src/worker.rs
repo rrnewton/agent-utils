@@ -309,8 +309,6 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             reserved.len()
         ));
     }
-    // The advertisement this config will send must satisfy the server.
-    validate_ad(&advertise(&cfg, &[], None, &reserved)).map_err(|e| format!("bad-config: {e}"))?;
     for (name, p) in &cfg.profiles {
         if p.argv.is_empty()
             || p.argv.len() > 64
@@ -412,17 +410,44 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = p
+            .executor
+            .limits_refusal(&p.network, cfg.governor.is_some(), false)
+        {
+            return Err(format!("{e} (profile {name})"));
+        }
         // An opt-in nothing can honour refuses the config, never a
         // silently unpinned job: an ungoverned host profile has no
-        // cgroup to pin, and an oci-runner's limits are unenforced.
+        // cgroup to pin, an oci-runner's limits are unenforced, and a
+        // wall-timeout-only container creates no cgroup at all.
         if p.cpuset
             && (p.executor.kind == "oci-runner"
+                || p.executor.wall_timeout_only()
                 || (p.executor.kind == "host" && cfg.governor.is_none()))
         {
             return Err(format!(
-                "cpuset-unenforceable: profile {name} executor {} {} (cpuset needs a container or a governed host profile)",
+                "cpuset-unenforceable: profile {name} executor {} {} (cpuset needs a cgroup-limited container or a governed host profile)",
                 p.executor.kind,
-                if cfg.governor.is_some() { "governed" } else { "ungoverned" }
+                if p.executor.wall_timeout_only() {
+                    "wall-timeout-only"
+                } else if cfg.governor.is_some() {
+                    "governed"
+                } else {
+                    "ungoverned"
+                }
+            ));
+        }
+        // One slot, because admission accounting is the only thing
+        // still pretending a declaration is a bound: two uncapped
+        // jobs each entitled to the box would meet in the host OOM
+        // killer, and neither reason could say which declaration
+        // broke. A box that wants more width wants its controllers
+        // delegated, or a second worker the operator sizes knowing
+        // they share a host nothing divides.
+        if p.executor.wall_timeout_only() && cfg.slots != 1 {
+            return Err(format!(
+                "limits-wall-timeout-slots: profile {name} names wall-timeout-only on a {}-slot worker (want slots 1; declared CPU and memory decide admission only, so concurrent attempts would share a host nothing divides)",
+                cfg.slots
             ));
         }
     }
@@ -485,6 +510,14 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         {
             return Err(format!("systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| p.executor.wall_timeout_only())
+            .map(|(name, _)| name)
+        {
+            return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+        }
     }
     if let Some(g) = &cfg.governor {
         let resolved = g.resolve()?;
@@ -527,6 +560,19 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             return Err("disk-quota-unenforceable: a governed worker needs disk_bytes and governor disk_quota \"ext4-image\"".into());
         }
     }
+    // The advertisement this config will send must satisfy the server.
+    // It runs after the profile loop, whose refusals name the rule a
+    // shape broke, because the advertisement check covers several of
+    // the same shapes generically and a bad-advertisement speaking
+    // first would leave the operator guessing. A named limits refusal
+    // keeps its name; only the generic shape needs config context.
+    validate_ad(&advertise(&cfg, &[], None, &reserved)).map_err(|e| {
+        if e.starts_with("limits-") {
+            e
+        } else {
+            format!("bad-config: {e}")
+        }
+    })?;
     // Last, so a profile that refuses for its own shape keeps that name.
     storage_tier_error(&cfg)?;
     Ok(cfg)
@@ -897,6 +943,10 @@ fn admit(
                 p.executor.systempaths_unconfined,
             )
         })
+        .or_else(|| {
+            p.executor
+                .limits_refusal(&p.network, gov.is_some(), probes.container_host)
+        })
     });
     // A payload the heap-and-init reserve would swallow is known
     // before the claim too, from the profile and the declaration
@@ -1020,6 +1070,11 @@ fn admit(
             // requested set silently.
             if profile.cpuset && gov.is_none() && profile.executor.kind == "host" {
                 return Admission::Refused("cpuset-unenforceable: ungoverned host profile".into());
+            }
+            if profile.cpuset && profile.executor.wall_timeout_only() {
+                return Admission::Refused(
+                    "cpuset-unenforceable: a wall-timeout-only profile has no cgroup to pin".into(),
+                );
             }
             let cpus = if profile.cpuset {
                 let pool = match cpuset::allowed() {
@@ -1299,6 +1354,7 @@ fn advertise(
                 name: n.clone(),
                 classes: p.classes.clone(),
                 network: p.network.clone(),
+                limits: p.executor.limits.clone(),
             })
             .collect(),
         allowed_submitters: cfg.allowed_submitters.clone(),
@@ -2552,9 +2608,23 @@ fn execute(
     unproven: &AtomicBool,
 ) {
     let generation = grant.generation;
+    // Every terminal reason this attempt can report names a
+    // wall-timeout-only policy in front of it, setup failures and a
+    // cancellation before spawn included: the profile was chosen
+    // before any of them, and a reason that dropped the policy would
+    // read exactly like a cgroup-limited attempt's.
+    let named = |r: &str| profile.executor.named_reason(job.spec.timeout_secs, r);
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
-        return report(ctx, &lease, "could_not_run", &e, None, vec![], (None, None));
+        return report(
+            ctx,
+            &lease,
+            "could_not_run",
+            &named(&e),
+            None,
+            vec![],
+            (None, None),
+        );
     }
     let attempt = ctx
         .cfg
@@ -2575,7 +2645,7 @@ fn execute(
             ctx,
             &lease,
             "could_not_run",
-            "cannot create attempt directory",
+            &named("cannot create attempt directory"),
             None,
             vec![],
             (None, None),
@@ -2585,7 +2655,7 @@ fn execute(
     // after it carries the bounded setup suffix.
     let setup: std::cell::RefCell<Option<SetupTimings>> = std::cell::RefCell::new(None);
     let fail_setup = |log: &mut LogSync, e: String| {
-        let e = reason_with_setup(&e, &setup.borrow());
+        let e = named(&reason_with_setup(&e, &setup.borrow()));
         let _ = std::fs::write(
             &log.path,
             format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
@@ -2654,7 +2724,10 @@ fn execute(
                 ctx,
                 &lease,
                 "aborted",
-                &reason_with_setup("cancelled before spawn", &setup.borrow()),
+                &named(&reason_with_setup(
+                    "cancelled before spawn",
+                    &setup.borrow(),
+                )),
                 None,
                 vec![],
                 (None, setup.borrow().as_ref().map(|t| t.typed())),
@@ -2754,7 +2827,10 @@ fn execute(
             ctx,
             &lease,
             "aborted",
-            &reason_with_setup("cancelled before spawn", &setup.borrow()),
+            &named(&reason_with_setup(
+                "cancelled before spawn",
+                &setup.borrow(),
+            )),
             None,
             vec![],
             (None, setup.borrow().as_ref().map(|t| t.typed())),
@@ -3057,7 +3133,7 @@ fn execute(
         t.collect_ms = Some(elapsed_ms(collect_start));
         t.artifact_bytes = artifact_bytes;
     }
-    let reason = reason_with_setup(&reason, &setup.borrow());
+    let reason = named(&reason_with_setup(&reason, &setup.borrow()));
     report(
         ctx,
         &lease,

@@ -923,7 +923,7 @@ if mode == "daemon-down" and a[:1] in (["rm"], ["container"], ["stop"], ["kill"]
 if a[:1] == ["info"] and mode.startswith("podman"):
     print(json.dumps({{"version": {{"Version": "0-fake"}},
         "host": {{"arch": "amd64", "cgroupVersion": "v2",
-                 "cgroupControllers": ([] if mode == "podman-no-cpuset" else ["cpuset"]) + ["cpu", "memory"] + ([] if mode == "podman-no-pids" else ["pids"]),
+                 "cgroupControllers": [] if "no-controllers" in mode else ([] if mode == "podman-no-cpuset" else ["cpuset"]) + ["cpu", "memory"] + ([] if mode == "podman-no-pids" else ["pids"]),
                  "security": {{"rootless": True}}}},
         "store": {{"graphRoot": "/fake", "graphDriverName": "overlay"}}}}))
 elif a[:1] == ["info"]:
@@ -945,7 +945,9 @@ elif a[:1] == ["run"]:
     open(cid, "w").write("c" * 64)
     work = [x for x in a if x.endswith(":/work:rw")][0][:-len(":/work:rw")]
     open(work + "/out.txt", "w").write("fake docker\n")
-    print("fake-log")
+    print("fake-log", flush=True)
+    if "slow" in mode:
+        import time; time.sleep(120)
 elif a[:2] == ["container", "inspect"]:
     print('Error: No such container: ' + a[2], file=sys.stderr); sys.exit(1)
 "#,
@@ -1596,6 +1598,378 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
             && run.contains("--no-hosts"),
         "{run}"
     );
+}
+
+#[test]
+fn wall_timeout_only_runs_only_where_controllers_are_missing() {
+    if !amd64() {
+        return;
+    }
+    // The reported box (#3172 farmd-controllers-missing), as a fake
+    // CLI: rootless Podman, cgroup v2, overlay, the pinned image
+    // present, and cgroupControllers []. An ordinary profile still
+    // refuses every job, doctor names the administrator's delegation,
+    // and only the profile whose operator named wall-timeout-only
+    // runs -- uncapped, trusted, one slot, and saying so everywhere.
+    let mut farm = Farm::new("wall");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bare, bare_log) = fake_cli(&farm.dir, "podman-bare", "podman-no-controllers", &image);
+    let (slow, slow_log) = fake_cli(
+        &farm.dir,
+        "podman-slow",
+        "podman-no-controllers-slow",
+        &image,
+    );
+    let (full, full_log) = fake_cli(&farm.dir, "podman-full", "podman", &image);
+    let ex = |bin: &Path, limits: &str| {
+        json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
+               "pids": 64, "limits": limits})
+    };
+    let one_slot = |farm: &Farm, profiles: Value| {
+        let cfg = farm.config(profiles);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        v["slots"] = json!(1);
+        v["allowed_submitters"] = json!(["me"]);
+        std::fs::write(&cfg, v.to_string()).unwrap();
+        cfg
+    };
+    let mut wall = ex(&bare, "wall-timeout-only");
+    wall["empty_mounts"] = json!(["/test"]);
+    let profiles = json!({
+        "plain": profile(vec!["/guest".into()], ex(&bare, "cgroup")),
+        "wall": profile(vec!["/guest".into()], wall),
+        "slow": profile(vec!["/guest".into()], ex(&slow, "wall-timeout-only")),
+        "stale": profile(vec!["/guest".into()], ex(&full, "wall-timeout-only")),
+    });
+    let cfg = one_slot(&farm, profiles.clone());
+    let mut c = Command::new(BIN);
+    c.args(["doctor", "--config"]).arg(&cfg);
+    let out = clean_env(&mut c).output().unwrap();
+    let text = text_of(&out);
+    assert!(
+        !out.status.success(),
+        "a refused profile read healthy:\n{text}"
+    );
+    for want in [
+        "runtime-controllers-missing: podman cgroup controllers [] lack [\"cpu\", \"memory\", \"pids\"]: jobs refuse",
+        "user@.service.d",
+        "Delegate=cpu memory pids",
+        "daemon-reload",
+        "limits wall-timeout-only:",
+        "no cgroup CPU, memory, or pids limits",
+        "limits-wall-timeout-unneeded",
+    ] {
+        assert!(text.contains(want), "doctor missing {want:?}:\n{text}");
+    }
+    assert!(
+        !text.contains("CPU quota"),
+        "doctor claimed a quota nobody enforces:\n{text}"
+    );
+    // Alone, the wall profile is healthy: jobs really can run there,
+    // and doctor's exit shouldn't pretend otherwise.
+    let cfg_wall = one_slot(&farm, json!({"wall": profiles["wall"].clone()}));
+    let mut c = Command::new(BIN);
+    c.args(["doctor", "--config"]).arg(&cfg_wall);
+    let out = clean_env(&mut c).output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    // A service sits in its own cgroup, so the controllers preflight
+    // judged aren't the ones that would run the job.
+    let mut c = Command::new(BIN);
+    c.args(["doctor", "--config"]).arg(&cfg_wall);
+    clean_env(&mut c);
+    c.env("CONTAINER_HOST", "unix:///run/user/1000/podman.sock");
+    let out = c.output().unwrap();
+    assert!(
+        !out.status.success() && text_of(&out).contains("limits-runtime-service-unproven"),
+        "{}",
+        text_of(&out)
+    );
+
+    let cfg = one_slot(&farm, profiles);
+    let c = farm.spawn_worker(&cfg, None);
+    farm.workers.push(c);
+    // The advertisement carries the policy before any job lands.
+    let q = wait_until("wall profile advertised", || {
+        let q = farm.call("queue", json!({}));
+        q.to_string().contains("wall-timeout-only").then_some(q)
+    });
+    let ads = q["workers"][0]["ad"]["profiles"].as_array().unwrap();
+    let policy = |name: &str| {
+        ads.iter()
+            .find(|p| p["name"] == name)
+            .map(|p| p.get("limits").cloned())
+    };
+    assert_eq!(
+        policy("wall"),
+        Some(Some(json!("wall-timeout-only"))),
+        "{q}"
+    );
+    assert_eq!(policy("plain"), Some(None), "the default moved: {q}");
+
+    // Default first: nothing about the new field lets an ordinary
+    // profile onto an undelegated box.
+    let id = farm.submit("plain", "plain", 60);
+    let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "could_not_run", "{s}");
+    assert!(s.to_string().contains("runtime-controllers-missing"), "{s}");
+    assert!(
+        calls(&bare_log).iter().all(|c| c[0] != "run"),
+        "refused runtime ran"
+    );
+
+    let id = farm.submit_milli("wall", "wall", 60, 1500);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let reason = s["job"]["result_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("limits=wall-timeout-only (") && reason.contains("60s wall timeout"),
+        "{reason}"
+    );
+    assert!(
+        s["job"]["attempts"][0].get("peaks").is_none(),
+        "peaks invented: {s}"
+    );
+    let run = calls(&bare_log)
+        .into_iter()
+        .find(|c| c[0] == "run")
+        .expect("wall job never ran");
+    let joined = run.join(" ");
+    for want in [
+        "--cgroups=disabled",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--pid=private",
+        "--no-hosts",
+        "--privileged=false",
+        // Declarations still size the tmpfs caps and the thread caps.
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16777216",
+        "--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=33554432",
+        "--env MAKEFLAGS=-j2",
+        ":/work:rw",
+        ":/checkout:ro",
+    ] {
+        assert!(joined.contains(want), "run argv missing {want:?}: {joined}");
+    }
+    for banned in [
+        "--cpus=",
+        "--memory=",
+        "--memory-swap=",
+        "--pids-limit=",
+        "--cpuset-cpus=",
+        "--cgroupns",
+        "--cgroups=enabled",
+        "--privileged=true",
+        "sock",
+    ] {
+        assert!(
+            !joined.contains(banned),
+            "run argv carries {banned:?}: {joined}"
+        );
+    }
+    assert!(
+        !run.iter().any(|a| a == "--privileged"),
+        "run argv carries bare --privileged: {joined}"
+    );
+    assert_eq!(
+        run.iter().filter(|a| a.as_str() == "-v").count(),
+        2,
+        "a third bind appeared: {joined}"
+    );
+
+    // The one bound that's left, enforced: the worker stops the
+    // recorded container at the wall timeout and proves removal,
+    // even where the runtime's stop and kill don't end the CLI.
+    let id = farm.submit("slow", "slow", 1);
+    let s = farm.wait_state(&id, &["failed", "succeeded", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "failed", "{s}");
+    let reason = s["job"]["result_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("limits=wall-timeout-only (")
+            && reason.contains("timeout: 1s exceeded")
+            && reason.contains("gone: true"),
+        "{reason}"
+    );
+    let seen = calls(&slow_log);
+    for verb in ["run", "stop", "kill", "rm"] {
+        assert!(
+            seen.iter().any(|c| c[0] == verb),
+            "timeout never {verb}: {seen:?}"
+        );
+    }
+    // The slot came back, so the next job isn't queued behind a
+    // container custody already proved gone.
+    let id = farm.submit("wall-again", "wall", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+
+    // Delegated since: the stale opt-in refuses by name and runs
+    // nothing, rather than staying uncapped after the repair.
+    let id = farm.submit("stale", "stale", 60);
+    let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "could_not_run", "{s}");
+    let reason = s["job"]["result_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("limits=wall-timeout-only (")
+            && reason.contains("limits-wall-timeout-unneeded"),
+        "{reason}"
+    );
+    assert!(
+        calls(&full_log).iter().all(|c| c[0] != "run"),
+        "stale opt-in ran"
+    );
+}
+
+#[test]
+fn wall_timeout_only_config_refusals() {
+    let farm = Farm::new("wall-config");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let edit = |f: &Path, g: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        g(&mut v);
+        std::fs::write(f, v.to_string()).unwrap();
+    };
+    let wall = |extra: Value| {
+        let mut ex = json!({"kind": "podman", "image": image, "binary": "/bin/true",
+                            "limits": "wall-timeout-only"});
+        for (k, v) in extra.as_object().unwrap() {
+            ex[k] = v.clone();
+        }
+        profile(vec!["/g".into()], ex)
+    };
+    // Two slots is the test config's own shape, so it speaks first;
+    // one slot then wants the trusted submitters, and only both load.
+    let f = farm.config(json!({"p": wall(json!({}))}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.starts_with("limits-wall-timeout-slots: profile p"), "{e}");
+    edit(&f, &|v| v["slots"] = json!(1));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(
+        e.starts_with("limits-trusted-submitters-required: profile p"),
+        "{e}"
+    );
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    assert!(farmd::worker::load_config(&f).unwrap().profiles["p"]
+        .executor
+        .wall_timeout_only());
+    for (name, p, why) in [
+        (
+            "partial",
+            wall(json!({"limits": "cpu-only"})),
+            "limits-not-allowlisted",
+        ),
+        (
+            "docker",
+            wall(json!({"kind": "docker"})),
+            "limits-executor-unproven",
+        ),
+        (
+            "oci",
+            wall(json!({"kind": "oci-runner"})),
+            "limits-executor-unproven",
+        ),
+        (
+            "host",
+            profile(
+                vec!["/bin/true".into()],
+                json!({"kind": "host", "limits": "wall-timeout-only"}),
+            ),
+            "limits-executor-unproven",
+        ),
+        (
+            "device",
+            wall(json!({"devices": [{"path": "/dev/kvm", "access": "rw"}]})),
+            "limits-device-unproven",
+        ),
+        (
+            "seccomp",
+            wall(json!({"seccomp": "unconfined"})),
+            "limits-widening-unproven",
+        ),
+        (
+            "unmask",
+            wall(json!({"unmask_proc": true})),
+            "limits-widening-unproven",
+        ),
+        ("cpuset", pinned(wall(json!({}))), "cpuset-unenforceable"),
+    ] {
+        let f = farm.config(json!({"p": p}));
+        edit(&f, &|v| {
+            v["slots"] = json!(1);
+            v["allowed_submitters"] = json!(["me"]);
+        });
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains(why), "{name}: {e} want {why}");
+    }
+    // Network and governor live outside the executor, so each keeps
+    // its own name at load rather than the generic policy one.
+    let f = farm.config(json!({"p": wall(json!({}))}));
+    edit(&f, &|v| {
+        v["slots"] = json!(1);
+        v["allowed_submitters"] = json!(["me"]);
+        v["profiles"]["p"]["network"] = json!("egress");
+    });
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.starts_with("limits-network-unproven"), "{e}");
+    edit(&f, &|v| {
+        v["profiles"]["p"]["network"] = json!("none");
+        v["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"});
+    });
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.starts_with("limits-governed-refused"), "{e}");
+    // An ordinary two-slot worker with any submitter still loads
+    // exactly as it did, cgroup named or not.
+    let f = farm.config(json!({"p": wall(json!({"limits": "cgroup"}))}));
+    assert!(!farmd::worker::load_config(&f).unwrap().profiles["p"]
+        .executor
+        .wall_timeout_only());
+    // Reaping: an uncapped record with a cidfile is one farmd wrote
+    // and a successor removes it, while the same record carrying a
+    // governed name, a device, or a policy nobody allowlisted is
+    // corrupt and stays.
+    if amd64() {
+        let (bin, _) = fake_cli(&farm.dir, "podman-reap", "podman-no-controllers", &image);
+        for (dir, extra, name, ok) in [
+            ("reap-wall", json!({}), None, true),
+            (
+                "reap-wall-named",
+                json!({}),
+                Some("farmd-j1-g1-0123456789abcdef"),
+                false,
+            ),
+            (
+                "reap-wall-device",
+                json!({"devices": [{"path": "/dev/kvm", "access": "rw"}]}),
+                None,
+                false,
+            ),
+            (
+                "reap-wall-partial",
+                json!({"limits": "cpu-only"}),
+                None,
+                false,
+            ),
+        ] {
+            let state = farm.dir.join(dir);
+            let attempt = state.join("attempts/j1-g1");
+            std::fs::create_dir_all(&attempt).unwrap();
+            let mut ex = json!({"kind": "podman", "image": image,
+                "binary": bin.to_string_lossy(), "pids": 64,
+                "limits": "wall-timeout-only"});
+            for (k, v) in extra.as_object().unwrap() {
+                ex[k] = v.clone();
+            }
+            let mut record = json!({"executor": ex});
+            if let Some(name) = name {
+                record["name"] = json!(name);
+            }
+            std::fs::write(attempt.join("container.json"), record.to_string()).unwrap();
+            std::fs::write(attempt.join("container.id"), "c".repeat(64)).unwrap();
+            let r = farmd::executor::reap_recorded(&state);
+            assert_eq!(r.is_ok(), ok, "{dir}: {r:?}");
+            assert_eq!(attempt.join("container.json").exists(), !ok, "{dir}");
+        }
+    }
 }
 
 #[test]

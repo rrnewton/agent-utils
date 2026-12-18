@@ -278,6 +278,12 @@ fn network_none() -> String {
 fn is_network_none(s: &String) -> bool {
     s == "none"
 }
+fn limits_cgroup() -> String {
+    executor::LIMITS_CGROUP.into()
+}
+fn is_limits_cgroup(s: &String) -> bool {
+    s == executor::LIMITS_CGROUP
+}
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -594,6 +600,15 @@ pub struct ProfileAd {
     /// Administrator-configured network mode (`none` on old records).
     #[serde(default = "network_none", skip_serializing_if = "is_network_none")]
     pub network: String,
+    /// Limits policy (`cgroup` on old records, and skipped there so
+    /// an ordinary advertisement doesn't move). A wall-timeout-only
+    /// profile is visible before a job lands on it rather than only
+    /// in the reason afterwards; its worker against an older server
+    /// fails the claim parse on this field, before anything is
+    /// granted, which is the closed direction (#3172
+    /// farmd-controllers-missing).
+    #[serde(default = "limits_cgroup", skip_serializing_if = "is_limits_cgroup")]
+    pub limits: String,
 }
 
 /// A governed worker's live level, as advertised. Totals in the enclosing
@@ -929,6 +944,20 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
 /// Internal consistency of a worker advertisement (a worker can still lie
 /// about what it has, but not contradict itself or claim while vetoed).
 pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
+    // The slots refusal keeps its name here as well as in the worker's
+    // own profile loop, which runs after this check when a config
+    // loads: a generic bad-advertisement would otherwise speak first
+    // and leave the operator guessing which rule the profile broke.
+    if let Some(p) = ad
+        .profiles
+        .iter()
+        .find(|p| p.limits == executor::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
+    {
+        return Err(format!(
+            "limits-wall-timeout-slots: profile {} names wall-timeout-only on a {}-slot worker (want slots 1; declared CPU and memory decide admission only, so concurrent attempts would share a host nothing divides)",
+            p.name, ad.slots
+        ));
+    }
     if !(1..=256).contains(&ad.slots)
         || ad.running > ad.slots
         || ad.cpus > 100_000
@@ -974,6 +1003,12 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             !safe_id(&p.name)
                 || p.classes.is_empty()
                 || !NETWORKS.contains(&p.network.as_str())
+                || !matches!(
+                    p.limits.as_str(),
+                    executor::LIMITS_CGROUP | executor::LIMITS_WALL_TIMEOUT_ONLY
+                )
+                || (p.limits == executor::LIMITS_WALL_TIMEOUT_ONLY
+                    && (p.network != "none" || ad.slots != 1 || ad.governor.is_some()))
                 || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
                 || !unique(&p.classes)
         })
@@ -1739,6 +1774,35 @@ mod tests {
         assert!(!at(Some((1 << 55) + 1), None, None).valid());
         assert!(!at(None, Some(1_000_001), None).valid());
         assert!(!at(None, None, Some(u64::MAX)).valid());
+    }
+    #[test]
+    fn a_wall_timeout_profile_is_visible_and_bounded_in_the_ad() {
+        // An old advertisement has no policy and means cgroup, byte
+        // for byte; only the uncapped profile carries the field, so an
+        // older server refuses that worker's claim before granting it
+        // anything rather than scheduling it as though caps stood.
+        let old = r#"{"labels":[],"profiles":[{"name":"p","classes":["ci"]}],"allowed_submitters":[],"slots":2,"cpus":2,"memory_bytes":10,"disk_bytes":20,"free_cpus":2,"free_memory_bytes":10,"free_disk_bytes":20,"running":0,"vetoed":false,"can_claim":true}"#;
+        let mut ad: Advertisement = serde_json::from_str(old).unwrap();
+        assert_eq!(ad.profiles[0].limits, "cgroup");
+        assert_eq!(serde_json::to_string(&ad).unwrap(), old);
+        validate_ad(&ad).unwrap();
+        ad.profiles[0].limits = "wall-timeout-only".into();
+        assert!(serde_json::to_string(&ad)
+            .unwrap()
+            .contains(r#""limits":"wall-timeout-only""#));
+        // The server judges the shape too, since a relayed or buggy
+        // worker shouldn't advertise an uncapped profile the config
+        // rules refuse: two slots, a network, and an unlisted policy
+        // each fail, and the one-slot network-none shape passes.
+        let e = validate_ad(&ad).unwrap_err();
+        assert!(e.starts_with("limits-wall-timeout-slots: profile p"), "{e}");
+        ad.slots = 1;
+        validate_ad(&ad).unwrap();
+        ad.profiles[0].network = "egress".into();
+        assert!(validate_ad(&ad).is_err());
+        ad.profiles[0].network = "none".into();
+        ad.profiles[0].limits = "cpu-only".into();
+        assert!(validate_ad(&ad).is_err());
     }
     #[test]
     fn peaks_parser_keeps_what_it_can_read() {

@@ -5,6 +5,51 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.0] - 2026-12-17
+
+### Added
+
+- `"limits": "wall-timeout-only"` for a box whose administrator hasn't
+  delegated the cgroup controllers to the user session, where doctor
+  reported `cgroupControllers []` and every job refused (#3172
+  farmd-controllers-missing). Doctor now names the repair first, since
+  farmd can't grant itself controllers its parent never delegated: the
+  `user@.service.d` drop-in with the controllers actually missing,
+  `daemon-reload`, and the fresh session a running one needs, under
+  `governor-scope-unavailable` as well as
+  `runtime-controllers-missing`. A governed worker gets no second
+  answer, because its scope is the product.
+
+  The policy itself is the operator's named choice and never a
+  fallback. It's ungoverned rootless Podman at network none for named
+  trusted submitters on a one-slot worker, and config load, admission,
+  plan, doctor, the manifest, reaping, both HTCondor surfaces, and the
+  server's advertisement check each refuse a cpuset, device, identity,
+  widening grant, service, network, governor, or unlisted spelling by
+  name. Job code then runs with no CPU, memory, or pids bound at all
+  (`--cgroups=disabled`, no private cgroup namespace), so a runaway
+  meets the host rather than its declaration; the wall timeout still
+  binds with custody proved by inspect, declarations still decide
+  admission, thread caps, and tmpfs sizes, and the advertisement, every
+  attempt reason, and doctor name the policy. A box that can enforce
+  limits refuses the stale opt-in as `limits-wall-timeout-unneeded`, and
+  a disposable job on a genuinely undelegated box still owes the live
+  proof. The advertisement check names `limits-wall-timeout-slots`
+  itself, since it runs before the worker's profile loop when a config
+  loads and a generic bad-advertisement mustn't speak first.
+
+### Changed
+
+- The profile manifest is schema v7 with `SANDBOX_VERSION` 10, because
+  a job observes a missing cap as plainly as a present one and the two
+  policies can't share a fingerprint. Every default fingerprint moved
+  with the version, as sandbox 3 through 9 moved them before, and
+  nothing is wired to a cache yet. The wire stays v4: only an uncapped
+  profile carries the new advertisement field, so an older server
+  refuses that worker's claim before granting it anything, while an
+  ordinary advertisement, record, argv, and reason don't move a byte.
+  0.31.0 stays the pool custody slice's, which lands first.
+
 ## [0.31.0] - 2026-12-16
 
 ### Added

@@ -849,12 +849,22 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
             json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"pids":128,"delegated_cgroup":true,"seccomp":"unconfined","systempaths_unconfined":true}),
             "delegated-cgroup-scheduler-unproven",
         ),
+        (
+            // #3172: the scheduler's cgroup is this backend's bound,
+            // so a profile that gave cgroup limits up has nothing
+            // proven to stand on here.
+            "wall-timeout-only",
+            false,
+            json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"limits":"wall-timeout-only"}),
+            "limits-scheduler-unproven",
+        ),
     ] {
         let f = Farm::new(name);
         f.submit(name);
         let mut cfg: Value =
             serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
         cfg["allowed_submitters"] = json!(["me"]);
+        cfg["slots"] = json!(1);
         if governor {
             cfg["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"});
         }

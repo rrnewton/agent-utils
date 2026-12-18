@@ -182,6 +182,7 @@ fn profile(max_bytes: u64, kache: bool) -> ProfileManifest {
         unmask_proc: false,
         systempaths_unconfined: false,
         delegated_cgroup: false,
+        limits: "cgroup".into(),
         mode: RunMode {
             kind: "cached".into(),
             kache: kache.then(|| KacheStore {

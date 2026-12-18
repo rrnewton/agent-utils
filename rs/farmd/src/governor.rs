@@ -2109,14 +2109,21 @@ pub fn doctor_lines(
     if r.disk_quota != "none" {
         lines.push(fuse2fs_doctor_line(r.fuse2fs_path.as_deref()));
     }
-    (
-        lines,
-        scope_ok
-            && quota_ok
-            && controllers(cpuset)
-                .iter()
-                .all(|c| carried.split_whitespace().any(|x| x == *c)),
-    )
+    // The same remedy the container finding names (#3172): a governor
+    // has no uncapped policy to offer, since its scope is the product,
+    // so delegation isn't the preferred repair here but the only one.
+    let missing: Vec<&str> = controllers(cpuset)
+        .iter()
+        .copied()
+        .filter(|c| !carried.split_whitespace().any(|x| x == *c))
+        .collect();
+    if !missing.is_empty() {
+        lines.push(format!(
+            "  governor-scope-unavailable: cgroup controllers {carried:?} lack {missing:?}: jobs refuse; {}",
+            executor::delegation_remedy(&missing)
+        ));
+    }
+    (lines, scope_ok && quota_ok && missing.is_empty())
 }
 
 /// The first of `names` that exists, as the path that will run: an

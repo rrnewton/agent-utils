@@ -1061,6 +1061,7 @@ mod tests {
                     name: "p".into(),
                     classes: vec!["ci".into()],
                     network: "none".into(),
+                    limits: executor::LIMITS_CGROUP.into(),
                 }],
                 allowed_submitters: vec![],
                 slots: 1,
