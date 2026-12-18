@@ -2795,13 +2795,22 @@ pub fn plan(
     // no cidfile, so custody needs an exact name known before spawn.
     // The attempt hash keeps two state directories on one store
     // apart; the job and generation keep attempts apart.
-    let name = governed.map(|g| {
-        format!(
+    // Every attempt now, not only governed ones: an evicted
+    // HTCondor wrapper watched its container run for 23 seconds and
+    // still found no cidfile, which left custody unproven over a
+    // container the runtime could have named.
+    let name = (ex.kind == "podman").then(|| match governed {
+        Some(g) => format!(
             "farmd-{}-g{}-{}",
             job.id,
             g.generation,
             &sha256_hex(attempt.display().to_string().as_bytes())[..16]
-        )
+        ),
+        None => format!(
+            "farmd-{}-{}",
+            job.id,
+            &sha256_hex(attempt.display().to_string().as_bytes())[..16]
+        ),
     });
     // Recorded before spawn, so a dead worker's successor can remove
     // exactly this attempt's container and nothing else.
@@ -2880,18 +2889,19 @@ pub fn plan(
         // the CLI to report 137. The other writable tmpfs a read-only
         // root still offers are pinned small and bounded, charged to
         // the same payload memory.
-        args.extend([
-            "--name".into(),
-            name.clone(),
-            format!(
-                "--tmpfs=/run:rw,noexec,nosuid,nodev,size={}",
-                (memory / 16).clamp(1024 * 1024, 16 * 1024 * 1024)
-            ),
-            format!(
-                "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size={}",
-                (memory / 8).clamp(4 * 1024 * 1024, 64 * 1024 * 1024)
-            ),
-        ]);
+        args.extend(["--name".into(), name.clone()]);
+        if governed.is_some() {
+            args.extend([
+                format!(
+                    "--tmpfs=/run:rw,noexec,nosuid,nodev,size={}",
+                    (memory / 16).clamp(1024 * 1024, 16 * 1024 * 1024)
+                ),
+                format!(
+                    "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size={}",
+                    (memory / 8).clamp(4 * 1024 * 1024, 64 * 1024 * 1024)
+                ),
+            ]);
+        }
     }
     args.extend([
         format!(

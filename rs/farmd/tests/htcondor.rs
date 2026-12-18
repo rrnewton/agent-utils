@@ -38,6 +38,7 @@ elif name == "condor_submit":
         m = re.findall(pat, sub, re.M)
         assert len(m) == 1, (pat, sub)
         return int(m[0])
+    assert "job_max_vacate_time = 300" in sub or "backfill" not in sub, sub
     assert "periodic_release" not in sub and "on_exit_remove" not in sub, sub
     if d.get("submit_mode") == "refuse":
         d["next"] -= 1; save()
@@ -57,7 +58,11 @@ elif name == "condor_rm":
     if j and j.get("proc", 0) != int(p): j = None
     # NumJobStarts counts only starts already ended: removing a
     # live start is what counts it (live pool, 26.1.0 and 25.0.15).
-    if j: j["starts"] += j["status"] in (2, 6, 7); j["status"] = 3
+    if d.pop("fail_rm", None): save(); print("rm refused", file=sys.stderr); sys.exit(1)
+    hook = d.pop("on_rm", None)
+    if d.pop("fail_after_rm", None): d["fail_q"] = True
+    if hook and j: j.update(hook)
+    elif j: j["starts"] += j["status"] in (2, 6, 7); j["status"] = 3
     save(); print(f"Job {jid} marked for removal")
 elif name == "condor_q":
     if d.get("fail_q"):
@@ -122,15 +127,16 @@ impl Farm {
             json!({"next": 41, "jobs": {}, "ads": [
                 {"Name": "slot1@ep", "FarmNode": "ep1",
                  "FarmProfiles": "check:ci:none,check:batch:none",
-                 "FarmLabels": "linux", "Cpus": 4, "TotalCpus": 4,
+                 "FarmLabels": "linux", "FarmDataTier": "internal", "PartitionableSlot": true, "SlotTypeId": 1,
+                 "MyAddress": "<[2001:db8::1]:19620?CCBID=[2001:db8::2]:19618&PrivNet=ep1-private>", "Cpus": 4, "TotalCpus": 4,
                  "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
                  "TotalDisk": 20000000, "State": "Unclaimed",
-                 "LastHeardFrom": 1760000000},
+                 "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()},
                 // A claim outside the inventory: never shown, never matched.
                 {"Name": "slot1@fake", "FarmNode": "fake9",
                  "FarmProfiles": "check:ci:none", "FarmLabels": "linux",
                  "Cpus": 999, "Memory": 8192, "Disk": 20000000,
-                 "State": "Unclaimed", "LastHeardFrom": 1760000000}
+                 "State": "Unclaimed", "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()}
             ]})
             .to_string(),
         )
@@ -145,7 +151,7 @@ impl Farm {
             &worker,
             json!({"state_dir": dir.join("w-state"), "slots": 2, "cpus": 4,
                    "memory_bytes": 8000000000u64, "disk_bytes": 20000000000u64,
-                   "labels": ["linux"],
+                   "labels": ["linux"], "data_tier": "internal",
                    "profiles": {"check": {
                        "argv": ["/bin/sh", dir.join("work.sh"), "{work}", "{job_id}"],
                        "classes": ["ci", "batch"]}}})
@@ -158,7 +164,7 @@ impl Farm {
             json!({"backend": "htcondor", "state_dir": dir.join("state"),
                    "submitter": "me", "condor_config": dir.join("condor_config"),
                    "condor_bin_dir": bin, "inventory": ["ep1"],
-                   "upload_quota_bytes": 1048576, "upload_quota_files": 8})
+                   "upload_quota_bytes": 1048576, "upload_quota_files": 8, "capacity_staleness_secs": 120})
             .to_string(),
         )
         .unwrap();
@@ -169,6 +175,16 @@ impl Farm {
         }
     }
     fn cli(&self, args: &[&str]) -> (bool, String, String) {
+        // The harness pool is internal, so a submit that doesn't name
+        // a classification declares internal-only. Cases about the
+        // classification itself call `cli_raw` or name one.
+        let mut owned: Vec<&str> = args.to_vec();
+        if args.first() == Some(&"submit") && !args.contains(&"--classification") {
+            owned.extend(["--classification", "internal-only"]);
+        }
+        self.cli_raw(&owned)
+    }
+    fn cli_raw(&self, args: &[&str]) -> (bool, String, String) {
         let out = Command::new(BIN)
             .args(args)
             .args(["--backend-config", self.backend.to_str().unwrap()])
@@ -417,15 +433,24 @@ impl Farm {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
 /// One startd ad claiming `node`, the harness box's shape; callers
 /// mutate the fields their case is about.
 fn startd_ad(name: Option<&str>, node: &str) -> Value {
     let mut ad = json!({"FarmNode": node,
         "FarmProfiles": "check:ci:none,check:batch:none",
-        "FarmLabels": "linux", "Cpus": 4, "TotalCpus": 4,
+        "FarmLabels": "linux", "FarmDataTier": "internal", "PartitionableSlot": true,
+        "SlotTypeId": 1, "MyAddress": "<[2001:db8::1]:19620?CCBID=[2001:db8::2]:19618&PrivNet=ep-private>",
+        "Cpus": 4, "TotalCpus": 4,
         "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
         "TotalDisk": 20000000, "State": "Unclaimed",
-        "LastHeardFrom": 1760000000});
+        "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()});
     if let Some(name) = name {
         ad["Name"] = json!(name);
     }
@@ -663,7 +688,7 @@ fn tampered_upload_rejects_whole_and_cancels_map() {
         "running"
     );
     let c = f.ok(&["cancel", "--job", "job-000003"]);
-    assert_eq!(c["job"]["state"], "running");
+    assert_eq!(c["job"]["state"], "aborted");
     assert_eq!(c["job"]["cancel_requested"], true);
     let st = f.ok(&["status", "--job", "job-000003"]);
     assert_eq!(st["job"]["state"], "aborted", "{st}");
@@ -2353,4 +2378,653 @@ fn wrapper_timings_reach_the_attempt_record() {
             "{key}: {st}"
         );
     }
+}
+
+#[test]
+fn classification_is_bilateral_and_readiness_needs_an_address() {
+    let f = Farm::new("tiers");
+    // Undecided refuses before the record and before the schedd, and
+    // an approval beside the wrong classification is a bad body.
+    let (ok, _, err) = f.cli_raw(&[
+        "submit",
+        "--idempotency-key",
+        "undecided",
+        "--profile",
+        "check",
+    ]);
+    assert!(!ok && err.contains("classification-undecided"), "{err}");
+    assert!(
+        !f.dir.join("state/records").exists()
+            || std::fs::read_dir(f.dir.join("state/records"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    assert_eq!(f.fake()["jobs"].as_object().unwrap().len(), 0);
+    for args in [
+        vec![
+            "submit",
+            "--idempotency-key",
+            "a",
+            "--profile",
+            "check",
+            "--classification",
+            "external-approved",
+        ],
+        vec![
+            "submit",
+            "--idempotency-key",
+            "b",
+            "--profile",
+            "check",
+            "--classification",
+            "internal-only",
+            "--approval-ref",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        vec![
+            "submit",
+            "--idempotency-key",
+            "c",
+            "--profile",
+            "check",
+            "--classification",
+            "external-approved",
+            "--approval-ref",
+            "ticket-123",
+        ],
+    ] {
+        let (ok, _, err) = f.cli_raw(&args);
+        assert!(!ok && err.contains("bad-spec"), "{args:?}: {err}");
+    }
+
+    // An approved-only ad can't fit internal work, and the same pool
+    // takes approved work with its reference on the record.
+    let mut ad = startd_ad(Some("slot1@ep"), "ep1");
+    ad["FarmDataTier"] = json!("approved-only");
+    f.set_ads(json!([ad]));
+    let (ok, _, err) = f.submit_raw("internal");
+    assert!(!ok && err.contains("no-worker-can-fit"), "{err}");
+    let approved = f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "approved",
+        "--profile",
+        "check",
+        "--classification",
+        "external-approved",
+        "--approval-ref",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--output",
+        "out.txt",
+        "--output",
+        "empty.txt",
+    ]);
+    assert_eq!(
+        approved["job"]["spec"]["classification"],
+        "external-approved"
+    );
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    for want in [
+        "member(FarmDataTier, {\"internal\", \"approved-only\"})",
+        "+FarmClassification = \"external-approved\"",
+        "+FailureFiles = \"farmd-result.json,farmd-job.log\"",
+        "+FarmClass = \"ci\"",
+    ] {
+        assert!(sub.contains(want), "{want} not in:\n{sub}");
+    }
+    assert!(
+        !sub.contains("aaaa"),
+        "the approval reference reached the schedd:\n{sub}"
+    );
+
+    // The wrapper is the drift backstop: this box turned approved-only
+    // after matching, so internal work runs nothing there.
+    let mut ad = startd_ad(Some("slot1@ep"), "ep1");
+    ad["FarmDataTier"] = json!("internal");
+    f.set_ads(json!([ad]));
+    f.submit("drift");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    cfg["data_tier"] = json!("approved-only");
+    std::fs::write(&f.worker, cfg.to_string()).unwrap();
+    f.run_wrapper("job-000002", 0);
+    f.schedd("job-000002", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("data-tier-refused"),
+        "{st}"
+    );
+
+    // Readiness: a public ad without a CCB address, a static slot,
+    // or no tier is named and never claimable, and pool-check says
+    // which. A backfill shadow doesn't promise the host twice.
+    let check = |f: &Farm| {
+        let out = Command::new(BIN)
+            .args(["htcondor", "pool-check", "--backend-config"])
+            .arg(&f.backend)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            serde_json::from_str::<Value>(&String::from_utf8(out.stdout).unwrap()).unwrap(),
+        )
+    };
+    let mut bare = startd_ad(Some("slot1@ep"), "ep1");
+    bare.as_object_mut().unwrap().remove("MyAddress");
+    f.set_ads(json!([bare]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], false, "{q}");
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["no-ccb-address"]),
+        "{c}"
+    );
+    let mut shadow = startd_ad(Some("slot2@ep"), "ep1");
+    shadow["SlotTypeId"] = json!(2);
+    let mut primary = startd_ad(Some("slot1@ep"), "ep1");
+    primary["Cpus"] = json!(1);
+    f.set_ads(json!([primary, shadow]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["not_ready_nodes"], json!([]), "{q}");
+    assert_eq!(q["workers"][0]["ad"]["free_cpus"], 1, "the shadow won: {q}");
+    let (ok, c) = check(&f);
+    assert!(ok && c["nodes"][0]["state"] == "ready", "{c}");
+    assert_eq!(c["nodes"][0]["data_tier"], "internal");
+    f.set_ads(json!([]));
+    let (ok, c) = check(&f);
+    assert!(!ok && c["nodes"][0]["state"] == "missing", "{c}");
+    // The negotiator's bound, not a kinder one: three minutes dead
+    // at a 120s staleness reads stale, and a static slot is named.
+    let mut stale = startd_ad(Some("slot1@ep"), "ep1");
+    stale["FarmCapacityObserved"] = json!(now_secs() - 180);
+    f.set_ads(json!([stale]));
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["stale-capacity"]),
+        "{c}"
+    );
+    let mut statik = startd_ad(Some("slot1@ep"), "ep1");
+    statik["PartitionableSlot"] = json!(false);
+    f.set_ads(json!([statik]));
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["no-partitionable-slot"]),
+        "{c}"
+    );
+}
+
+#[test]
+fn an_early_wrapper_error_still_leaves_its_declared_files() {
+    let f = Farm::new("early");
+    let scratch = f.dir.join("empty-scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let out = Command::new(BIN)
+        .args(["htcondor", "wrapper", "--config"])
+        .arg(&f.worker)
+        .args(["--node", "ep1"])
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    for name in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+        assert!(scratch.join(name).exists(), "{name} landed nowhere");
+    }
+}
+
+#[test]
+fn malformed_transfers_do_not_wedge_the_launcher() {
+    use std::io::{Read, Write};
+    let f = Farm::new("malformed");
+    // The launcher takes Podman work only, so give it a container
+    // profile; the malformed scratches never reach a container.
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    cfg["profiles"]["check"]["executor"] = json!({"kind": "podman",
+        "image": format!("localhost/x@sha256:{}", "a".repeat(64))});
+    cfg["slots"] = json!(2);
+    std::fs::write(&f.worker, cfg.to_string()).unwrap();
+    let root = f.dir.join("execute");
+    std::fs::create_dir_all(&root).unwrap();
+    let socket = f.dir.join("launcher/launcher.sock");
+    let mut launcher = Command::new(BIN)
+        .args(["htcondor", "launcher", "--config"])
+        .arg(&f.worker)
+        .args(["--node", "ep1", "--socket"])
+        .arg(&socket)
+        .args(["--execute-root"])
+        .arg(&root)
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ask = |scratch: &Path| -> Value {
+        std::fs::create_dir_all(scratch).unwrap();
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        s.write_all(format!("{}\n", json!({"cwd": scratch})).as_bytes())
+            .unwrap();
+        let mut b = Vec::new();
+        s.read_to_end(&mut b).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    };
+    // Two malformed transfers in a two-slot node, then a third: the
+    // first two spawned nothing, so the third must reach the wrapper
+    // rather than a quota refusal over an empty node.
+    for name in ["a", "b", "c"] {
+        let r = ask(&root.join(name));
+        assert!(
+            !r["err"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("launcher-quota"),
+            "{name}: {r}"
+        );
+        assert!(root.join(name).join("farmd-nothing-spawned").exists());
+    }
+    let _ = launcher.kill();
+    let _ = launcher.wait();
+}
+
+/// Custody through the real launcher and the real wrapper, with a
+/// fake Podman and a one-slot node per case. The driver is Python
+/// because the cases are process shapes fakes can't reach from an
+/// assertion alone -- a SIGSTOPped launcher, a deleted scratch, a
+/// SIGKILLed wrapper, failed final writes, and a legal output named
+/// `gone: true`. Each case settles on the launcher log or its own
+/// response, never on a sleep, so a hold can't pass on an attempt
+/// that's merely still in flight.
+#[test]
+fn custody_holds_through_the_real_wrapper() {
+    let f = Farm::new("custody");
+    let driver = f.dir.join("custody_driver.py");
+    std::fs::write(&driver, CUSTODY_DRIVER).unwrap();
+    let out = Command::new("python3")
+        .arg(&driver)
+        .arg(BIN)
+        .arg(f.dir.join("c"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "custody driver:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const CUSTODY_DRIVER: &str = r#"import json,os,pathlib,shutil,signal,socket,subprocess,sys,threading,time
+BIN,BASE=sys.argv[1],pathlib.Path(sys.argv[2])
+IMG="localhost/x@sha256:"+"a"*64
+FAKE=r'''#!/usr/bin/env python3
+import json,os,pathlib,signal,sys,time
+D=pathlib.Path("%%D%%"); MODE="%%MODE%%"
+a=sys.argv[1:]
+while a[:1] in (["--root"],["--runroot"]): a=a[2:]
+if a[:1]==["info"]:
+ if "slowinfo" in MODE and not (D/"info-seen").exists():
+  (D/"info-seen").write_text(""); time.sleep(2)
+ print(json.dumps({"version":{"Version":"0-fake"},"host":{"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpuset","cpu","memory","pids"],"security":{"rootless":True}},"store":{"graphRoot":"/fake","graphDriverName":"overlay"}}))
+elif a[:2]==["image","inspect"]:
+ print(json.dumps([{"Id":"sha256:"+"b"*64,"Architecture":"amd64","Os":"linux","Digest":"sha256:"+"a"*64,"Config":{},"Size":123,"RepoDigests":["localhost/x@sha256:"+"a"*64]}]))
+elif a[:1]==["run"]:
+ open(a[a.index("--cidfile")+1],"w").write("c"*64)
+ (D/"run-pid").write_text(str(os.getpid()))
+ q=os.getppid()
+ for _ in range(6):
+  if b"wrapper" in open(f"/proc/{q}/cmdline","rb").read(): break
+  q=int([l for l in open(f"/proc/{q}/status") if l.startswith("PPid:")][0].split()[1])
+ (D/"wrapper-pid").write_text(str(q))
+ (D/"ran").write_text(" ".join(a))
+ if "long" in MODE: time.sleep(120)
+ else:
+  work=[x for x in a if x.endswith(":/work:rw")][0][:-len(":/work:rw")]
+  open(work+"/out.txt","w").write("fake\n"); print("guest-log")
+elif a[:1]==["rm"] and "slowrm" in MODE: time.sleep(70)
+elif a[:1] in (["stop"],["kill"]):
+ (D/"stop-seen").write_text("")
+ try: os.kill(int((D/"run-pid").read_text()),signal.SIGKILL)
+ except Exception: pass
+elif a[:2]==["container","inspect"]:
+ if "proven" in MODE: print("Error: no such container"); sys.exit(1)
+ print("[]")
+'''
+def envelope(s,outputs=None):
+ s.mkdir(parents=True,exist_ok=True); (s/".job.ad").write_text("NumJobStarts = 0\n")
+ job={"schema":"farmd/job/v1","id":"job-000001","sequence":1,"submitter":"me","body_sha256":"c"*64,
+  "spec":{"idempotency_key":"job-000001","label":"job-000001","class":"ci","profile":"check","input":{"kind":"none"},
+   "resources":{"cpus":1,"memory_bytes":1<<30,"disk_bytes":1000,"exclusive":False},
+   "requirements":[],"timeout_secs":60,"max_attempts":2,"outputs":outputs or ["out.txt"],"classification":"internal-only"},
+  "state":"queued","submitted_ms":1,"updated_ms":1,"attempts":[],"cancel_requested":False,"log_bytes":0,
+  "log_truncated":False,"artifacts":[],"missing_outputs":[],"stale_rejections":[],"result_reason":None,"exit_code":None,"progress":None}
+ (s/"farmd-job.json").write_text(json.dumps({"schema":"farmd/htcondor-transfer/v1","job":job,"log_cap_bytes":1048576,"upload_quota_bytes":1048576,"upload_quota_files":8}))
+def wait(cond,what,deadline=90):
+ t0=time.time()
+ while time.time()-t0<deadline:
+  if cond(): return
+  time.sleep(.01)
+ raise AssertionError(f"timed out waiting for {what}")
+class Case:
+ def __init__(self,name,mode):
+  self.name=name; d=BASE/name; self.d=d
+  shutil.rmtree(d,ignore_errors=True); (d/"execute").mkdir(parents=True)
+  fake=d/"podman"; fake.write_text(FAKE.replace("%%D%%",str(d)).replace("%%MODE%%",mode)); fake.chmod(0o755)
+  (d/"worker.json").write_text(json.dumps({"state_dir":str(d/"state"),"slots":1,"cpus":8,"memory_bytes":17179869184,
+   "disk_bytes":20000000000,"labels":["linux"],"data_tier":"internal",
+   "profiles":{"check":{"argv":["/guest"],"classes":["ci","backfill"],
+    "executor":{"kind":"podman","image":IMG,"binary":str(fake)}}}}))
+  (d/"l").mkdir(); self.sock=d/"l/l.sock"; self.p=None; self.launch()
+ def launch(self):
+  old=self.sock.stat().st_ino if self.sock.exists() else None
+  env={k:v for k,v in os.environ.items() if not k.startswith("CONTAINERS_")}
+  self.p=subprocess.Popen([BIN,"htcondor","launcher","--config",str(self.d/"worker.json"),"--node","ep1",
+   "--socket",str(self.sock),"--execute-root",str(self.d/"execute"),"--log",str(self.d/"log.jsonl")],
+   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
+  wait(lambda:self.sock.exists() and (old is None or self.sock.stat().st_ino!=old),"socket")
+ def stop(self):
+  if self.p:
+   try: self.p.send_signal(signal.SIGCONT)
+   except Exception: pass
+   self.p.kill(); self.p.wait(); self.p=None
+  # No fake container outlives its case, killed wrapper included.
+  f=self.d/"run-pid"
+  if f.exists():
+   try: os.kill(int(f.read_text()),signal.SIGKILL)
+   except Exception: pass
+ def connect(self,s):
+  s.mkdir(parents=True,exist_ok=True)
+  c=socket.socket(socket.AF_UNIX); c.settimeout(120); c.connect(str(self.sock))
+  c.sendall((json.dumps({"cwd":str(s)})+"\n").encode()); return c
+ def ask(self,s):
+  c=self.connect(s); b=b""
+  while True:
+   x=c.recv(65536)
+   if not x: break
+   b+=x
+  c.close(); return json.loads(b)
+ def settled(self,n=1):
+  # The launcher records an attempt only after custody decided its
+  # envelope, so this can't pass on an attempt still in flight.
+  log=self.d/"log.jsonl"
+  wait(lambda:log.exists() and len(log.read_text().splitlines())>=n,"launcher log")
+ def held(self):
+  r=self.ask(self.d/"execute/next")
+  assert "launcher-quota" in r.get("err",""), (self.name,"expected hold",r)
+ def freed(self):
+  r=self.ask(self.d/"execute/next")
+  assert "launcher-quota" not in r.get("err",""), (self.name,"expected free",r)
+ def result(self,a): return json.loads((a/"farmd-result.json").read_text())
+ def __enter__(self): return self
+ def __exit__(self,*x): self.stop()
+
+# Ordinary unproven custody, and each failed final write over it.
+for name,plant,outputs in [("ctl",None,None),("resdir","farmd-result.json",None),
+        ("updir","farmd-upload.bin",None),("goneout","farmd-upload.bin",["out.txt","gone: true"])]:
+ with Case(name,"normal") as c:
+  a=c.d/"execute/a"; envelope(a,outputs)
+  if plant: (a/plant).mkdir()
+  c.ask(a)
+  assert (c.d/"ran").exists() and (a/"farmd-attempt/container.json").exists(), name
+  if outputs: assert "gone: true" in c.result(a)["missing_outputs"], c.result(a)
+  c.held()
+# Proven removal plus a failed result write frees instead of wedging.
+with Case("provenres","proven") as c:
+ a=c.d/"execute/a"; envelope(a); (a/"farmd-result.json").mkdir(); c.ask(a)
+ assert not (a/"farmd-attempt/container.json").exists(); c.freed()
+# A risk write that can't land spawns nothing. The socket directory
+# becomes a regular file after the launcher binds, which stands in
+# for ENOSPC or a quota without depending on the uid.
+with Case("riskfail","long") as c:
+ a=c.d/"execute/a"; envelope(a)
+ (c.d/"l").rename(c.d/"live"); (c.d/"l").write_text("not a directory\n"); c.sock=c.d/"live/l.sock"
+ r=c.ask(a)
+ assert r["rc"]==75 and not (c.d/"ran").exists(), (r,"spawned without recorded risk")
+ assert "spawn-risk-unrecorded" in c.result(a)["reason"], c.result(a)
+ c.freed()
+# Eviction during slow plan probes: nothing spawned, slot returns.
+with Case("setupsignal","slowinfo") as c:
+ a=c.d/"execute/a"; envelope(a); s=c.connect(a)
+ wait(lambda:(c.d/"info-seen").exists(),"info"); s.close(); c.settled()
+ assert not (c.d/"ran").exists(); c.freed()
+# Descheduled launcher during slow probes: risk was written before
+# spawn by the wrapper itself, so no poll has to have seen it.
+with Case("desched","slowinfo") as c:
+ a=c.d/"execute/a"; envelope(a); out={}
+ t=threading.Thread(target=lambda:out.update(r=c.ask(a))); t.start()
+ wait(lambda:(c.d/"info-seen").exists(),"info"); c.p.send_signal(signal.SIGSTOP)
+ wait(lambda:(a/"farmd-result.json").is_file() and "custody" in (a/"farmd-result.json").read_text(),"result")
+ c.p.send_signal(signal.SIGCONT); t.join(60); assert not t.is_alive()
+ c.held()
+# Eviction over a starter-deleted scratch, unproven and proven.
+for name,mode,expect in [("evictdel","long","held"),("provendel","long-proven","freed")]:
+ with Case(name,mode) as c:
+  a=c.d/"execute/a"; envelope(a); s=c.connect(a)
+  wait(lambda:(c.d/"ran").exists(),"run"); s.close(); shutil.rmtree(a); c.settled()
+  getattr(c,expect)()
+# Wrapper SIGKILLed over a deleted scratch: no record, no result,
+# and the risk file is the only evidence. It holds, including
+# across a launcher restart.
+with Case("killed","long") as c:
+ a=c.d/"execute/a"; envelope(a); s=c.connect(a)
+ wait(lambda:(c.d/"ran").exists(),"run")
+ wp=int((c.d/"wrapper-pid").read_text())
+ assert b"wrapper" in pathlib.Path(f"/proc/{wp}/cmdline").read_bytes()
+ shutil.rmtree(a); os.kill(wp,signal.SIGKILL)
+ b=s.recv(65536); s.close(); assert b, "launcher never answered"
+ assert list((c.d/"l").glob("risk-*")), "risk evidence vanished"
+ c.held()
+ c.p.kill(); c.p.wait(); c.p=None
+ # Four slots on the restart, so the slot count can't do the
+ # refusing: only the seeded whole-node envelope can.
+ cfg=json.loads((c.d/"worker.json").read_text()); cfg["slots"]=4
+ (c.d/"worker.json").write_text(json.dumps(cfg)); c.launch()
+ # A real envelope, since a malformed one declares nothing and
+ # only the slot count could refuse it.
+ envelope(c.d/"execute/after-restart"); r=c.ask(c.d/"execute/after-restart")
+ assert "launcher-quota" in r.get("err",""), ("restart admitted beside unproven custody",r)
+# Eviction through the real launch client: the starter transfers
+# outputs when this process exits, so the aborted result has to be
+# in the scratch by then, not seconds later.
+with Case("vacate","long-proven-slowrm") as c:
+ a=c.d/"execute/a"; envelope(a)
+ client=subprocess.Popen([BIN,"htcondor","launch","--socket",str(c.sock)],cwd=a,
+  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+ wait(lambda:(c.d/"ran").exists(),"run")
+ client.send_signal(signal.SIGTERM)
+ out,err=client.communicate(timeout=120)
+ assert (a/"farmd-result.json").is_file(), ("client exited before the result existed",out,err)
+ assert c.result(a)["outcome"]=="aborted", c.result(a)
+ c.freed()
+print("custody cases ok")
+"#;
+
+/// The cancel and hold shapes live runs reached: a hold before the
+/// schedd counted the start, cancelling that hold, removal, a hold
+/// after a generation ended, and a job that completed while
+/// condor_rm acted.
+#[test]
+fn holds_and_cancel_races_settle() {
+    let f = Farm::new("holds");
+    let hold = |f: &Farm, id: &str, starts: u64| {
+        let mut d = f.fake();
+        for (_, j) in d["jobs"].as_object_mut().unwrap() {
+            if j["id"] == id {
+                j["status"] = json!(5);
+                j["starts"] = json!(starts);
+                j["hold"] = json!("transfer");
+            }
+        }
+        f.set_fake(&d);
+    };
+    f.submit("h0");
+    f.schedd("job-000001", 2, 0);
+    f.ok(&["status", "--job", "job-000001"]);
+    hold(&f, "job-000001", 0);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    let c = f.ok(&["cancel", "--job", "job-000001"]);
+    assert_eq!(c["job"]["cancel_requested"], true);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert!(
+        ["aborted", "cancelled"].contains(&st["job"]["state"].as_str().unwrap()),
+        "{st}"
+    );
+    f.submit("h1");
+    f.schedd("job-000002", 2, 0);
+    f.ok(&["status", "--job", "job-000002"]);
+    f.schedd("job-000002", 1, 1);
+    f.ok(&["status", "--job", "job-000002"]);
+    hold(&f, "job-000002", 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(st["job"]["attempts"][0]["outcome"].is_string(), "{st}");
+    // Queued at the query, completed while rm acted: cancel keeps
+    // the result. Running in that window settles as running/aborted,
+    // and a plain queued cancel still ends cancelled.
+    f.submit("race");
+    f.run_wrapper("job-000003", 0);
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status": 4, "starts": 1});
+    f.set_fake(&d);
+    let c = f.ok(&["cancel", "--job", "job-000003"]);
+    assert_eq!(c["job"]["state"], "succeeded", "{c}");
+    f.submit("race2");
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status": 3, "starts": 0});
+    f.set_fake(&d);
+    let c = f.ok(&["cancel", "--job", "job-000004"]);
+    assert_eq!(c["job"]["state"], "cancelled", "{c}");
+    f.submit("started");
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status": 3, "starts": 1});
+    f.set_fake(&d);
+    let c = f.ok(&["cancel", "--job", "job-000005"]);
+    assert_eq!(c["job"]["attempts"].as_array().unwrap().len(), 1, "{c}");
+    assert_eq!(c["job"]["attempts"][0]["generation"], 1);
+    // Generation 2 in the window, still running, idle, failed fetch.
+    f.submit("gen2");
+    f.schedd("job-000006", 2, 0);
+    f.ok(&["status", "--job", "job-000006"]);
+    f.schedd("job-000006", 1, 1);
+    f.ok(&["status", "--job", "job-000006"]);
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status":3,"starts":2});
+    f.set_fake(&d);
+    let c = f.ok(&["cancel", "--job", "job-000006"]);
+    assert_eq!(c["job"]["attempts"].as_array().unwrap().len(), 2, "{c}");
+    f.submit("still");
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status":2,"starts":0});
+    f.set_fake(&d);
+    let c = f.ok(&["cancel", "--job", "job-000007"]);
+    assert_eq!(c["job"]["state"], "running", "{c}");
+    assert_eq!(c["job"]["cancel_requested"], true);
+    f.submit("fetchfail");
+    let mut d = f.fake();
+    d["on_rm"] = json!({"status":3,"starts":0});
+    d["fail_after_rm"] = json!(true);
+    f.set_fake(&d);
+    let (ok, _, _) = f.cli(&["cancel", "--job", "job-000008"]);
+    assert!(!ok);
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("fail_q");
+    f.set_fake(&d);
+    let mut d = f.fake();
+    d["jobs"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, j| j["id"] != "job-000008");
+    f.set_fake(&d);
+    let st = f.ok(&["status", "--job", "job-000008"]);
+    assert_eq!(st["job"]["state"], "cancelled", "{st}");
+    // Hold past max
+    f.submit_attempts("pastmax", "1");
+    f.schedd("job-000009", 2, 0);
+    f.ok(&["status", "--job", "job-000009"]);
+    f.schedd("job-000009", 1, 1);
+    f.ok(&["status", "--job", "job-000009"]);
+    hold(&f, "job-000009", 2);
+    let st = f.ok(&["status", "--job", "job-000009"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    // Idle after generation 1, nothing in the window.
+    f.submit("idle1");
+    f.schedd("job-000010", 2, 0);
+    f.ok(&["status", "--job", "job-000010"]);
+    f.schedd("job-000010", 1, 1);
+    f.ok(&["status", "--job", "job-000010"]);
+    let c = f.ok(&["cancel", "--job", "job-000010"]);
+    assert_eq!(c["job"]["state"], "cancelled", "{c}");
+    // Failed removal stays queued and retryable, hold included.
+    f.submit("failrm");
+    let mut d = f.fake();
+    d["fail_rm"] = json!(true);
+    f.set_fake(&d);
+    let (ok, _, _) = f.cli(&["cancel", "--job", "job-000011"]);
+    assert!(!ok);
+    let st = f.ok(&["status", "--job", "job-000011"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    hold(&f, "job-000011", 0);
+    let st = f.ok(&["status", "--job", "job-000011"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    let c = f.ok(&["cancel", "--job", "job-000011"]);
+    assert_eq!(c["job"]["state"], "cancelled", "{c}");
+    // Failed removal of a running job, then eviction and retry.
+    f.submit("evict");
+    f.schedd("job-000012", 2, 0);
+    f.ok(&["status", "--job", "job-000012"]);
+    let mut d = f.fake();
+    d["fail_rm"] = json!(true);
+    f.set_fake(&d);
+    assert!(!f.cli(&["cancel", "--job", "job-000012"]).0);
+    f.schedd("job-000012", 2, 0);
+    f.ok(&["status", "--job", "job-000012"]);
+    f.schedd("job-000012", 1, 1);
+    let st = f.ok(&["status", "--job", "job-000012"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(
+        st["explain"].as_str().unwrap().contains("cancel pending"),
+        "{st}"
+    );
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 1);
+    let c = f.ok(&["cancel", "--job", "job-000012"]);
+    assert_eq!(c["job"]["state"], "cancelled", "{c}");
+    // Same failure, zero-start hold; and tombstoned closed hold.
+    f.submit("heldopen");
+    f.schedd("job-000013", 2, 0);
+    f.ok(&["status", "--job", "job-000013"]);
+    let mut d = f.fake();
+    d["fail_rm"] = json!(true);
+    f.set_fake(&d);
+    assert!(!f.cli(&["cancel", "--job", "job-000013"]).0);
+    hold(&f, "job-000013", 0);
+    let st = f.ok(&["status", "--job", "job-000013"]);
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    assert!(
+        st["explain"].as_str().unwrap().contains("cancel pending"),
+        "{st}"
+    );
+    f.submit("heldclosed");
+    f.schedd("job-000014", 2, 0);
+    f.ok(&["status", "--job", "job-000014"]);
+    f.schedd("job-000014", 1, 1);
+    f.ok(&["status", "--job", "job-000014"]);
+    let mut d = f.fake();
+    d["fail_rm"] = json!(true);
+    f.set_fake(&d);
+    assert!(!f.cli(&["cancel", "--job", "job-000014"]).0);
+    hold(&f, "job-000014", 1);
+    let st = f.ok(&["queue"]);
+    assert!(st["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["job"]["id"] == "job-000014"));
 }

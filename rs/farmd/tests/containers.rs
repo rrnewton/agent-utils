@@ -2901,6 +2901,9 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
         "--cgroupns=private",
         "--cgroups=enabled",
         "--no-hosts",
+        "--name",
+        // filled below
+        "NAME",
         "--cpus=2.000",
         "--memory=67108864",
         "--memory-swap=67108864",
@@ -2952,6 +2955,9 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
         "/work".into(),
     ]);
     let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
+    let i = want.iter().position(|x| x == "NAME").unwrap();
+    want[i] = runs[0][i].clone();
+    assert!(want[i].starts_with("farmd-j1-"), "{}", want[i]);
     assert_eq!(runs, vec![want.clone()], "default argv changed");
     // The pin clears the lists settled config could grant behind
     // farmd, append mode included; the scalars are on argv above.

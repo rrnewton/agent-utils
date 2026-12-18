@@ -48,6 +48,12 @@ pub mod htcondor;
 pub mod image_gc;
 /// Canonical hash-addressed job, profile, and result manifests.
 pub mod manifest;
+/// A standing HTCondor pool: templates, capacity ad, host launcher.
+/// Set by the HTCondor wrapper's signal handler, checked inside
+/// setup's git waits so an eviction during a clone stops promptly.
+pub static WRAPPER_SIGNALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub mod pool;
 /// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
 pub mod quarantine;
 /// Account, machine, and worker-key registration; pure contract, unwired.
@@ -276,6 +282,39 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// What a job's content may reach, decided before anything transfers.
+/// The vocabulary matches the transfer-manifest contract in
+/// `common/docs/local-ci-hub/store-transfer-routes.md` where that
+/// contract exists: `undecided` is a data decision nobody has made,
+/// not a tier, and a pool refuses it rather than parking it in a queue.
+pub const CLASSIFICATIONS: [&str; 3] = ["undecided", "internal-only", "external-approved"];
+/// What a worker may receive. `approved-only` workers get only content
+/// with an external approval on record; they're cooperating machines
+/// in a place internal data shouldn't go, which is a different
+/// statement from untrusted capacity.
+pub const DATA_TIERS: [&str; 2] = ["internal", "approved-only"];
+fn classification_undecided() -> String {
+    "undecided".into()
+}
+fn is_undecided(s: &String) -> bool {
+    s == "undecided"
+}
+
+/// Whether `tier` may receive `classification`, the one matrix every
+/// surface judges: submit fit, matchmaking expressions, and the
+/// execute-box recheck. A worker with no tier is the legacy reference
+/// shape and takes only undecided work, so configuring a tier or
+/// classifying a job each fail closed against a peer that did neither
+/// rather than quietly widening where content may go.
+pub fn tier_admits(classification: &str, tier: Option<&str>) -> bool {
+    matches!(
+        (classification, tier),
+        ("undecided", None)
+            | ("internal-only", Some("internal"))
+            | ("external-approved", Some("internal" | "approved-only"))
+    )
+}
+
 /// Job input: `none`, or a git bundle blob at an exact commit and tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +363,25 @@ pub struct SubmitBody {
     /// mode; `host` is therefore never a submitter's choice alone.
     #[serde(default = "network_none", skip_serializing_if = "is_network_none")]
     pub network: String,
+    /// One of [`CLASSIFICATIONS`]. Absent on an old record means
+    /// `undecided` and skips serializing, so a retained idempotency key
+    /// still hashes its identical body; HTCondor refuses undecided at
+    /// submit, and the reference farm runs it only where no worker
+    /// declares a tier. Outputs and logs inherit it, since a log of
+    /// internal work is internal.
+    #[serde(
+        default = "classification_undecided",
+        skip_serializing_if = "is_undecided"
+    )]
+    pub classification: String,
+    /// Opaque approval reference, required exactly for
+    /// `external-approved`: 64 lowercase hex, a hash of the decision
+    /// record the control plane holds, never its text or a label a
+    /// reader could resolve. A reference isn't an authorization --
+    /// farmd can't know the record exists -- so it binds which
+    /// decision the submitter claimed, and nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ref: Option<String>,
 }
 
 /// What a governed attempt that spawned cost, for sizing: memory and
@@ -611,6 +669,11 @@ pub struct Advertisement {
     /// Governor level, when this worker is governed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governor: Option<GovernorAd>,
+    /// One of [`DATA_TIERS`], when this worker declares what it may
+    /// receive. Absent is the legacy reference shape, which takes only
+    /// undecided work (see [`tier_admits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_tier: Option<String>,
 }
 
 impl Advertisement {
@@ -697,6 +760,15 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
         || r.cpus > 100_000
         || r.cpu_millicores.is_some_and(|m| m == 0)
         || !NETWORKS.contains(&spec.network.as_str())
+        || !CLASSIFICATIONS.contains(&spec.classification.as_str())
+        // The approval reference rides exactly the classification it
+        // approves: external-approved without one is an unrecorded
+        // decision, and one beside internal content is a claim nobody
+        // judged. Hex only, so no text needs screening.
+        || match spec.classification.as_str() {
+            "external-approved" => !spec.approval_ref.as_deref().is_some_and(sha256_id),
+            _ => spec.approval_ref.is_some(),
+        }
         || r.memory_bytes > 1 << 55
         || r.disk_bytes > 1 << 55
         || spec.requirements.len() > 32
@@ -877,6 +949,10 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                 || !bounded(&g.source, 64)
                 || !bounded(&g.reason, 512)
         })
+        || ad
+            .data_tier
+            .as_deref()
+            .is_some_and(|t| !DATA_TIERS.contains(&t))
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
@@ -1576,6 +1652,52 @@ pub fn read_token_file(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classification_fails_closed_in_both_directions() {
+        // The whole matrix, because each cell is a place content
+        // either may or may not go. A legacy tierless worker takes
+        // only undecided work, so classifying a job or configuring a
+        // tier each refuse against a peer that did neither.
+        let cells = [
+            ("undecided", None, true),
+            ("undecided", Some("internal"), false),
+            ("undecided", Some("approved-only"), false),
+            ("internal-only", None, false),
+            ("internal-only", Some("internal"), true),
+            ("internal-only", Some("approved-only"), false),
+            ("external-approved", None, false),
+            ("external-approved", Some("internal"), true),
+            ("external-approved", Some("approved-only"), true),
+        ];
+        for (c, t, want) in cells {
+            assert_eq!(tier_admits(c, t), want, "{c} on {t:?}");
+        }
+        // Absent fields stay absent, so a legacy record hashes as it
+        // did, and a classified one carries both fields.
+        let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"none","blob_sha256":null,"commit":null,"tree":null},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
+        let mut spec: SubmitBody = serde_json::from_str(v1).unwrap();
+        assert_eq!(spec.classification, "undecided");
+        assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
+        assert!(validate_spec(&spec, true).is_ok());
+        spec.classification = "external-approved".into();
+        assert!(
+            validate_spec(&spec, true).is_err(),
+            "approved without a reference"
+        );
+        spec.approval_ref = Some("ticket-123".into());
+        assert!(
+            validate_spec(&spec, true).is_err(),
+            "a resolvable label, not a hash"
+        );
+        spec.approval_ref = Some("a".repeat(64));
+        assert!(validate_spec(&spec, true).is_ok());
+        spec.classification = "internal-only".into();
+        assert!(
+            validate_spec(&spec, true).is_err(),
+            "a reference beside internal work"
+        );
+    }
 
     #[test]
     fn v1_body_hashes_unchanged_under_v2() {

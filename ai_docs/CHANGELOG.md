@@ -13,6 +13,7 @@ protocol is adopted.
 - [Per-step memory in the dagrun journal](plans/2026-12-16-dagrun-journal-memory.md) — peaks, applied caps, learned-cap flags, and memory.events move from the profile row into step_end in both editions. Design only.
 - [The pin set: what a tree asks for, hashed](plans/2026-12-16-validate-pin-set.md) — dependency pins hashed by content from the bundle tree, immutable snapshots keyed by pin set, coordinator-granted eviction, and a miss that is not a red. Design only.
 - [The local spool and the typed validate request](plans/2026-12-16-validate-spool-typed-request.md) — gate.py spools what it ran on its own host, a translator turns that into enumerated fields or refuses by name, and farmd accepts a validate request it validates three times; profile fingerprint, image and snapshot identity, and worker facts stay the worker's to advertise. Design only, no live submission and no credit.
+- [A generated farmd HTCondor pool, run once on loopback](reports/measurements/2026-12-16-htcondor-generated-pool/REPORT.md) — the disposable proof behind #3139, with its driver, cases, teardown, and the three template defects it caught.
 
 ## 2026-12-08
 

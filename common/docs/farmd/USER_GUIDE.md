@@ -1627,9 +1627,34 @@ attributes; `farmd htcondor wrapper` is the execute box's
 `USER_JOB_WRAPPER`, ignoring the transferred executable and running
 only a locally configured profile. Outputs arrive as one quarantined
 upload through schedd transfer and are verified before CAS promotion;
-no execute box writes the store. Governor, cpuset, exclusive jobs, and
-non-safe-id labels refuse by name in this cut. Wiring, the loopback
-demo, and every gap are in common/docs/farmd/HTCONDOR.md.
+no execute box writes the store.
+
+HTCondor work has to say what its content may reach. Submit takes
+`--classification internal-only`, or `external-approved` with an
+`--approval-ref` of 64 lowercase hex, and undecided refuses before
+the record and before the schedd. A worker config declares
+`data_tier` as `internal` or `approved-only`; the tier sits in the
+job's `Requirements`, the classification in the startd's `START`, and
+the wrapper rechecks both. A reference worker with no tier takes only
+undecided work, so either change alone fails closed.
+
+`farmd htcondor pool-templates --config POOL.json` prints a standing
+pool from one inventory and installs nothing: partitionable primary
+and backfill slots with absolute disk, fixed shared ports outside the
+ephemeral range, classic CCB, one scoped token per node with
+`COLLECTOR_REQUIREMENTS` binding it to its own names, a capacity cron
+whose freshness `START` bounds, units, tool shims, and the backend
+config. The host launcher bounds one attempt per scratch, the slots
+in flight, and aggregate declared CPU, memory, and disk, and it runs
+Podman work only. `farmd htcondor pool-check --backend-config FILE`
+then says what the ads actually show — ready, not-ready with reasons,
+ambiguous, or missing — because a node whose shared port never bound
+still advertises, without an address; `queue` names those nodes in
+`not_ready_nodes` and never calls one claimable. No object-store
+plugin is configured yet, and no backend default changed. Governor
+ramp, cpuset, exclusive jobs, and non-safe-id labels still refuse by
+name. Wiring, the loopback demo, and every gap are in
+common/docs/farmd/HTCONDOR.md.
 
 That cut isn't the destination. Cooperation is assumed among our own
 machines, so the live design puts HTCondor server and clients in Podman
@@ -1691,7 +1716,12 @@ together. The new binary reads old records, and default fields skip
 serializing, so a retained v1 idempotency key still hashes its
 identical body. The other direction doesn't hold — once a result
 with timings has landed, an old binary can't read that state, so
-rollback needs the pre-upgrade state copy.
+rollback needs the pre-upgrade state copy. Classification and
+`data_tier` follow the same rule without a wire bump: both skip
+serializing when absent, so a legacy farm is byte-identical, and an
+older peer refuses a classified body or a tiered advertisement by
+unknown field rather than ignoring where content may go. Upgrade the
+server, workers, and clients before configuring either.
 
 Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can

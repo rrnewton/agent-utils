@@ -93,6 +93,12 @@ pub struct WorkerConfig {
     /// Foreground governor; absence preserves ungoverned behaviour.
     #[serde(default)]
     pub governor: Option<governor::GovernorConfig>,
+    /// What this box may receive, one of [`DATA_TIERS`]. Absent keeps
+    /// the legacy reference shape (undecided work only); an HTCondor
+    /// execute box must declare one, and `attrs`, the wrapper, and the
+    /// pool templates all refuse without it.
+    #[serde(default)]
+    pub data_tier: Option<String>,
 }
 
 impl WorkerConfig {

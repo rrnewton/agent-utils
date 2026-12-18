@@ -118,7 +118,7 @@ digest-pinned images, labels, veto), its attributes in the startd config,
 and farmd as the job wrapper:
 
 ```bash
-farmd htcondor attrs --config worker.json --node ep1   # FarmNode/Profiles/Labels
+farmd htcondor attrs --config worker.json --node ep1   # FarmNode/DataTier/Profiles/Labels
 # in the startd configuration, beside that output:
 #   USER_JOB_WRAPPER = /usr/local/bin/farmd-wrapper
 # where farmd-wrapper is:  exec farmd htcondor wrapper --config worker.json --node ep1 "$@"
@@ -135,11 +135,15 @@ no discovery opt-out: an empty or absent list refuses by name at load
 (`bad-config: inventory is empty`) for every backend-config verb, `health`
 included (the wrapper and `attrs` load a worker config, not this one), jobs
 require a listed `FarmNode`, and `queue` shows no other ad. Collector
-identity is self-asserted on the pinned HTCondor — observed on 26.1.0, a
+identity is self-asserted in the ad itself — observed on 26.1.0, a
 hand-inserted ad spoofing another box's identity was accepted and retained
-verbatim — so farmd ships no identity clause in any expression, and the
-inventory is a filter, not authentication; a real startd claiming a listed
-node is untested. What the view can do honestly is refuse to pick a winner:
+verbatim — so farmd ships no identity clause in any job expression, and the
+inventory is a filter, not authentication. The standing-pool templates
+below close the publish side instead: `COLLECTOR_REQUIREMENTS` binds each
+node token to its own ad names, which the pool proofs showed rejecting a
+replayed ad under another name. A pool wired by hand without that clause
+keeps the older exposure, and a real startd claiming a listed node with
+that node's own token remains what it is, a compromised node. What the view can do honestly is refuse to pick a winner:
 a listed node is shown only if every ad claiming it parses to one and the
 same `Name` root (the suffix after the last `@`, non-empty on both sides,
 so a partitionable slot and its dynamic slots share one). More than one
@@ -163,6 +167,119 @@ coordinator (and HTCondor itself): the transferred
 farmd envelope is not farmd-authenticated, so `allowed_submitters` in it is
 only as strong as that WRITE policy — anyone else who can submit can name
 any submitter and profile. The demo's ALLOW_WRITE is that shape.
+
+## A standing pool, from one inventory
+
+`farmd htcondor pool-templates --config POOL.json` prints every file a
+standing pool needs and installs nothing. One strict inventory generates
+the backend list, every `ALLOW_*` list, `COLLECTOR_REQUIREMENTS`, and the
+token script, so they can't disagree about which nodes exist — a node in
+one list and forgotten in another is how a pool advertises a box it won't
+accept ads from. Capacity, tier, profiles, and labels come from each
+node's own worker config, and a box that couldn't advertise gets no
+template at all: no tier, a governor, a cpuset profile, a host profile,
+fractional CPUs, or zero disk all refuse by name before anything prints.
+
+The shape is the one the pool proofs ran, with standing intervals in place
+of their five-second cycles:
+
+- Condor runs in digest-pinned Podman containers (`--pull=never`), one
+  server with master, collector, negotiator, and schedd, and keyless
+  execute nodes. Each node token may advertise and act as a client, the
+  operator's token is the pool's only WRITE, and daemon traffic rides
+  family and match passwords, so `DAEMON` and `ADMINISTRATOR` stay
+  undefined. `COLLECTOR_REQUIREMENTS` judges identity plus name and never
+  `MyType`, because a sender asserts that string while the update command
+  picks the collector's table. `IGNORE_INVALIDATE` is on, since
+  invalidation isn't covered by that clause.
+- Every daemon binds a fixed shared port outside the hosts' ephemeral
+  range, and execute nodes reach the server through classic CCB on their
+  own private network. A shared port that draws an ephemeral port collides
+  with whatever the host hands out next, and the failure reads as a node
+  that advertises without an address.
+- Slots are partitionable, with absolute CPU, memory, and disk from the
+  worker config. Percentage disk provisions from what the daemon sees,
+  which on a container is the host filesystem, so two nodes with the same
+  config would promise different disks. Mixed shapes then carve naturally:
+  the proofs ran small and medium jobs concurrently on one node, queued
+  work that didn't fit the leftover, and reclaimed the slot when a job
+  finished. A second, backfill slot shadows the same resources unless a
+  node turns it off, takes only `backfill` work, and is preempted on
+  `ResourceConflict`. An eviction spends one of the job's attempts, so
+  backfill work should be short or carry attempts to spare.
+- `START` judges class, classification, and a fresh capacity ad before
+  the starter moves a byte. A startd cron republishes the veto and the
+  envelope every 30 seconds with `If_Changed`, and `START` stops trusting
+  it after `capacity_staleness_secs`. That's the part of the foreground
+  governor a pool can use today — admission before matching, so a veto
+  doesn't burn attempts in the wrapper. The ramp and the governed cgroup
+  stay refused by name, because neither has been proven in a wrapper.
+
+The host launcher is the only way out of the startd container. It accepts
+a scratch directory under its execute root and nothing else, checks the
+peer's uid, and bounds what actually runs on the box: one attempt per
+scratch, the worker's slots in flight, and aggregate declared CPU, memory,
+and disk inside the worker's totals. HTCondor's bookkeeping isn't a host
+quota — a backfill shadow, a stale ad, or a doubled starter can each match
+past the envelope — so the launcher is where the envelope holds. It runs
+Podman work only, because a host job shares the PID namespace where a
+daemon's `/proc/<pid>/environ` carries the family session secret, while a
+sibling container has its own. Every launch is recorded by job, outcome,
+and time, with no path in the record. The client keeps its stream open for
+the whole attempt, so when the starter signals it on eviction or cancel,
+closing its write side is the launcher's notice and it waits, bounded, for
+the aborted result before exiting; a
+primary job arriving inside that vacate window waits it out, bounded,
+rather than spending an attempt. The wrapper also dies with a restarted
+launcher, though the successor can admit beside wrappers still stopping
+containers for that window. Declared disk bounds admission, not writes.
+
+HTCondor suffixes the real hostname onto the schedd name, so read it from
+`condor_status -schedd -af Name` once the server is up and put that exact
+name in `backend.json`; skipping the step leaves submissions unable to
+find the schedd. Readiness is an ad the negotiator can use, not an ad that exists. A node
+reads claimable only with a CCB address, a partitionable slot, and a data
+tier; `queue` names the rest in `not_ready_nodes`, and
+`farmd htcondor pool-check --backend-config FILE` says which reason applies
+and exits 1 until every listed node is ready. Run it after any config
+change and believe it over the daemon logs. Submit fit doesn't consult
+readiness, since a shared port that hasn't bound yet may bind in seconds
+and refusing the job would be the wrong answer.
+
+Classification decides what content may reach, before anything transfers.
+A job declares `--classification internal-only` or `external-approved` with
+an `--approval-ref`, 64 lowercase hex hashing the decision record rather
+than naming it; undecided refuses at submit, before the record and before
+the schedd, because a queue isn't a place to park a data decision. A worker
+declares `data_tier` as `internal` or `approved-only`. The tier sits in the
+job's `Requirements` and the classification in the startd's `START`, never
+in `Rank`, since a preference can't enforce a boundary. The wrapper
+rechecks both against its own config, which is a drift backstop rather than
+the gate: by then the bytes have travelled. The schedd belongs to the
+internal tier either way, because its spool holds whatever the pool
+transfers, and outputs and logs inherit the job's classification. A
+reference worker with no tier takes only undecided work, so classifying a
+job or configuring a tier each fail closed against a peer that did neither.
+
+An execute token carries only its two ADVERTISE scopes, and every daemon
+denies it READ outright, since ADVERTISE would otherwise imply it. One
+`condor@domain` identity covers schedd, master, and
+negotiator without a name bound to it, so the shape is close rather than
+exact. A reused claim judges the ad from match time, and a leftover dynamic slot
+carries its claim-time capacity ad without refresh, so a veto can take up
+to the staleness bound to close every route; symmetric re-evaluation held
+the line in the live proof, and the bound is what closes it for certain. There's no profile
+floor either: a submitter declares the classification, outputs inherit it
+on the record alone, and an internal bundle lands in the coordinator's CAS
+and spool before matching, so "the schedd belongs to the internal tier" is
+an assumption an operator must honour. The opaque approval reference rides
+the envelope to the execute box. A label still isn't a gate.
+
+No object-store plugin is configured. The host-store plugin seam is where
+one belongs once bucket ownership and consent are decided, and the templates
+disable job-supplied transfer plugins meanwhile. Inputs and uploads still
+travel whole through the schedd.
+
 
 ## Mapping and data path
 
@@ -256,26 +373,44 @@ own, and `queue` carries the name meanwhile.
 
 ## Gaps, in the order they will bite
 
-1. **Intended network unproven.** The shipped demo is loopback, and
-   shared-port and CCB reversal behaviour are proven there, on 26.1.0.
-   The disposable two-host scratch pool cited above spoke direct TCP
-   between hosts that could reach each other, which retires "loopback
-   only" as a blanket sentence and nothing more: no link drop and no real
-   NAT appeared in it, and its binary wasn't this tree's. CCB is
-   connection reversal, not a relay (the access point must accept inbound
-   TCP, private-to-private unsupported), and link drops and a real NAT
-   execute box stay the production gate.
+1. **Private and tunnelled networks unproven.** Direct IPv6 between two
+   internal hosts is proven on 26.1.0
+   (`ai_docs/reports/measurements/2026-12-17-htcondor-cross-host/`), and a
+   private loopback node couldn't reach the collector at all. The shipped
+   demo is loopback, and the earlier two-host scratch pool's binary wasn't
+   this tree's, so neither adds a NAT or link-drop claim. CCB is connection
+   reversal, not a relay (the access point must accept inbound TCP,
+   private-to-private unsupported), and link drops and a real NAT execute
+   box are the production gate.
 2. **Grant-before-bytes does not exist.** Declaration and bundle ride one
    schedd transfer, so the capability is spent before any CAS write, not
    before the bytes travel; the spool is pre-bounded only by `request_disk`
    and pool policy (startd disk enforcement was off in the spike). No
    presigned URLs, chunking, resume, dedup, or CAS GC; whole objects in
    RAM under quota. Logs arrive at exit, not streamed.
-3. **Governor and cpuset refuse by name.** The landed governor admits for
-   the reference worker; startd START-policy integration and allocated CPU
-   sets do not exist here, so governed boxes and cpuset profiles run no
-   HTCondor job. Partitionable slots are whole CPUs (the container quota
-   is still exact); exclusive jobs and non-safe-id labels refuse.
+3. **The governor ramp and cpuset refuse by name.** Admission moved before
+   matching — a capacity cron publishes the veto and envelope and `START`
+   bounds how old that ad may be — but the foreground ramp, the governed
+   cgroup, and allocated CPU sets have no proven wrapper execution, so a
+   governed box or a cpuset profile advertises nothing and runs nothing.
+   Partitionable slots are whole CPUs (the container quota is still
+   exact); exclusive jobs and non-safe-id labels refuse. The generated
+   pool has run as a disposable loopback pool with configs split
+   mechanically from the templates
+   (`ai_docs/reports/measurements/2026-12-16-htcondor-generated-pool/`):
+   both tiers ready, a veto holding work idle with no starts, and a
+   primary job reclaiming long backfill at one attempt. It has also run
+   across two hosts with synthetic tiers and sleeping guests; tunnels,
+   private nodes, queue scale, and a standing deployment remain unproven.
+   Declared outputs need `+FailureFiles` to ride a requeued exit, which
+   a spool-watching drill proved for the generations it watched. Custody
+   lives in launcher-owned state rather than result text: the wrapper
+   records spawn risk before spawn, refusing where it can't, and clears
+   it only on proven removal, while a risk file that outlives a launcher
+   holds the whole node on restart until an operator proves the
+   container gone. An evicted
+   scratch the starter deleted isn't recreated by the launcher, though
+   the wrapper's own custody result may rebuild a stub tree.
 4. **Setup retries and submit adoption, live-unverified.** Since 0.8.0
    (#3068 htcondor-setup-retry) a written `could_not_run` -- veto, absent
    profile, governor, cpuset/device-unproven, admission refusal, unknown
@@ -297,14 +432,14 @@ own, and `queue` carries the name meanwhile.
    generation, so there is no free `refused` -- a deterministic fault
    burns its attempts fast, no backoff -- and no different-node
    requirement, hard or soft, so the same box may take the retry.
-   `ON_EXIT` transfers on the job's own exit and a missing declared
-   output holds it ([file transfer](https://htcondor.readthedocs.io/en/lts/users-manual/file-transfer.html)),
-   so an early farmd wrapper error leaves the three declared files and
-   retries, while no farmd wrapper (the exit-97 placeholder) or a wrapper
-   killed before answering lands held, operator-owned: no
-   `periodic_release`, the hold reason is named, and release is the
-   operator's. A transferred intermediate reason is kept on its attempt
-   (never its upload); no result is `lease_expired`, and a spool result
+   A missing declared output holds a job, so an early farmd wrapper error
+   leaves the three declared files and retries, while no farmd wrapper
+   (the exit-97 placeholder) or a wrapper killed before answering lands
+   held, operator-owned. Declared outputs don't ride a requeued non-success exit, so the submit
+   file also names the result and log as `+FailureFiles`; a disposable
+   drill watched the spool and saw each generation's reason arrive and
+   land on its attempt. No result is
+   `lease_expired`, and a spool result
    older than the final start is `wrapper-result-missing`, never a false
    `failed`. Only a written `failed` proves the profile ran: an eviction
    can still re-run one, bounded as before. Mixed versions degrade
@@ -348,28 +483,23 @@ own, and `queue` carries the name meanwhile.
    retention and pruning (records, spool,
    `leave_in_queue` jobs), and aged-job protection are the schedd's or
    nobody's.
-5. **One submitter per coordinator**, no enrollment automation: keys,
-   per-node split keys (the demo shares POOL between central manager and
-   access point; production must not), short-lived tokens, revocation
-   expression distribution, and rotation are operator work. Suspend
+5. **One submitter per coordinator.** The token script mints one scoped
+   token per identity and keeps execute nodes keyless, but moving a token
+   to its node, rotating it, and distributing a revocation expression are
+   operator work, and nothing enrolls a node on its own. Suspend
    through the container wrapper, plugin credentials, second-machine
    cancel timing, and schedd backup/HA are unproven.
-6. **Cooperation is assumed, and node authentication still isn't
-   claimed.** These are our machines, so a worker lying about capacity
-   isn't the current worry and self-asserted collector identity doesn't
-   block warm Rank. The observations don't change, though. Collector
-   identity is self-asserted on the pinned HTCondor (a spoofed ad
-   accepted, observed), so the inventory and `ambiguous_nodes` are a
-   filter, not authentication: an extra inflated ad under the real root
-   (`slot9@` the real host) still wins the view, untested live, and
-   root-checking cannot see it; a copied exact `Name` is a collector-key
-   question nobody has asked yet; and a real startd claiming a listed
-   node — also untested — would have a claim id and could take work its
-   wrapper config allows. Quarantine bounds one attempt's bytes, which
-   is worth keeping for accidents alone, and worker capacity in `queue`
-   is ad claims collapsed per node, an operator view rather than
-   matchmaking's input. What the replan adds is the boundary that does
-   matter: two worker tiers by data sensitivity, with classification in
-   bilateral matchmaking before any byte transfers. That gate doesn't
-   exist in this cut, so don't run internal work on a pool whose clients
-   you wouldn't send it to by hand.
+6. **Trust is unchanged.** Quarantine bounds one attempt's bytes; it does
+   not prove an untrusted box computed honestly. Result trust (quorum,
+   Sybil) is a separate problem, and worker capacity in `queue` is ad
+   claims collapsed per node, an operator view, not matchmaking's input.
+   A generated pool binds each node token to its own ad names at the
+   collector, which the proofs showed rejecting a replayed ad under
+   another name, but farmd's own view still can't authenticate what it
+   reads: an inflated ad under the real root wins the totals if the
+   collector let it in, root-checking can't see it, and a compromised
+   node holding its own token can claim a sister's tier in its ad. The
+   inventory and `ambiguous_nodes` are a filter, and the wrapper's tier
+   recheck is the last line, not a proof about the box. An approval
+   reference isn't an authorization either, since farmd can't know the
+   decision record exists.

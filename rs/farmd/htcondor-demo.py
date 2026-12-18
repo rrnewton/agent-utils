@@ -209,7 +209,7 @@ def main() -> None:
     worker.write_text(json.dumps({
         "state_dir": str(D / "w-state"), "slots": 2, "cpus": 4,
         "memory_bytes": 8_000_000_000, "disk_bytes": 20_000_000_000,
-        "labels": ["linux"],
+        "labels": ["linux"], "data_tier": "internal",
         "profiles": {"boxed": {
             "argv": ["/guest"], "classes": ["ci"],
             "executor": {"kind": "podman", "image": image, "pids": 32,
@@ -287,6 +287,7 @@ def main() -> None:
         job = farmd("submit", "--idempotency-key", "demo-1", "--profile", "boxed",
                     "--class", "ci", "--cpu-millicores", "1500",
                     "--memory-bytes", "536870912", "--require", "linux",
+                    "--classification", "internal-only",
                     "--output", "out.txt")
         jid = str(job_record(job)["id"])
         done = farmd("wait", "--job", jid, "--timeout-ms", "180000")

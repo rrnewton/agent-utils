@@ -5,6 +5,44 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.31.0] - 2026-12-16
+
+### Added
+
+- A standing HTCondor pool, generated from one inventory.
+  `farmd htcondor pool-templates` prints condor configs, units, tool
+  shims, a token script, and the backend config, and installs
+  nothing: partitionable primary and backfill slots with absolute
+  disk, fixed shared ports below the ephemeral range, classic CCB,
+  one scoped token per node bound to its own names by
+  `COLLECTOR_REQUIREMENTS`, and a capacity cron whose freshness
+  `START` bounds, so a veto closes admission before matching instead
+  of burning attempts in the wrapper. The host launcher bounds one
+  attempt per scratch, the slots in flight, and aggregate declared
+  CPU, memory, and disk, and runs Podman work only. `pool-check`
+  reports ready, not-ready with reasons, ambiguous, or missing per
+  listed node. Disposable pools ran, with no standing deployment, no default changed, and no
+  object-store plugin is configured.
+- Classification and data tiers. A job declares `internal-only` or
+  `external-approved` with an opaque approval reference, a worker
+  declares `internal` or `approved-only`, and the boundary sits in
+  `Requirements` and `START` with the wrapper as a drift backstop.
+
+### Changed
+
+- Breaking, HTCondor only: submit refuses undecided classification
+  before the record and before the schedd, an execute box must
+  declare `data_tier`, and governed or cpuset boxes no longer
+  advertise. Drain a pool before upgrading it, since an undecided
+  record can't repeat or run. A reference farm that configures
+  neither field is byte-identical, and an older peer refuses a
+  classified body by unknown field, so upgrade the server, workers,
+  and clients before configuring tiers.
+- Readiness needs a CCB address, a partitionable slot, and a tier.
+  `queue` names `not_ready_nodes`, never calls one claimable, and
+  takes totals and free capacity from the primary slot type so a
+  backfill shadow doesn't promise the host twice.
+
 ## [0.30.2] - 2026-12-16
 
 ### Fixed

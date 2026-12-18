@@ -1076,6 +1076,7 @@ mod tests {
                 cpu_millicores: 0,
                 free_cpu_millicores: 0,
                 governor: None,
+                data_tier: None,
             },
         }
     }

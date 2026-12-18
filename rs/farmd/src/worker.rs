@@ -925,7 +925,15 @@ fn admit(
         };
         executor::build_mount_tmpfs(payload).err()
     });
-    let refusal = if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
+    let refusal = if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref()) {
+        // Classification first, before veto or capacity: fixing the
+        // box must not read as fixing where the content may go.
+        Some(format!(
+            "data-tier-refused: {} content may not run on a {} worker",
+            job.spec.classification,
+            cfg.data_tier.as_deref().unwrap_or("tierless")
+        ))
+    } else if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
         Some("vetoed here: the local veto stands".to_string())
     } else if running.len() as u64 >= cfg.slots {
         Some(format!(
@@ -1310,6 +1318,7 @@ fn advertise(
         cpu_millicores: total_milli,
         free_cpu_millicores: free_milli.min(total_milli),
         governor,
+        data_tier: cfg.data_tier.clone(),
     }
 }
 
@@ -1350,6 +1359,12 @@ pub(crate) fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .process_group(0);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     if let Some(t) = std::env::var_os("TMPDIR") {
         cmd.env("TMPDIR", t);
     }
@@ -1400,13 +1415,22 @@ pub(crate) fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None)
+                if Instant::now() >= deadline
+                    || crate::WRAPPER_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
                 let pid = child.id() as i32;
                 if pid > 1 {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 }
                 let _ = child.wait();
-                return Err(format!("setup-timeout: git {args:?} past setup bound"));
+                return Err(
+                    if crate::WRAPPER_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) {
+                        "cancelled during setup; nothing spawned".into()
+                    } else {
+                        format!("setup-timeout: git {args:?} past setup bound")
+                    },
+                );
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("git {args:?}: {e}")),

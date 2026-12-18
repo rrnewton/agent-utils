@@ -454,7 +454,9 @@ fn quota(
 
 pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
     let r = &spec.resources;
-    (ad.allowed_submitters.is_empty() || ad.allowed_submitters.iter().any(|s| s == submitter))
+    tier_admits(&spec.classification, ad.data_tier.as_deref())
+        && (ad.allowed_submitters.is_empty()
+            || ad.allowed_submitters.iter().any(|s| s == submitter))
         && ad.profiles.iter().any(|p| {
             p.name == spec.profile && p.classes.contains(&spec.class) && p.network == spec.network
         })
