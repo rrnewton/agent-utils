@@ -1,14 +1,15 @@
 ---
 title: 'gate-sigterm-abort-leaves-dagrun-scope: a gate aborted by SIGTERM leaves its dagrun scope and step processes running'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - gate
 - dagrun
 - validation
-created_at: 2026-11-27T13:36:27-05:00
-updated_at: 2026-11-27T15:38:17-05:00
+created_at: 2026-11-27T18:36:27+00:00
+updated_at: 2026-12-18T12:38:11.157806258+00:00
+closed_at: 2026-12-18T12:38:11.157805587+00:00
 ---
 
 # Description
@@ -47,3 +48,7 @@ Make an abort stop the run's whole scope or cgroup, not only its process group, 
   - dagrun was gone: the scope's `supervisor` cgroup was empty. `dagrun-2185134.scope` stayed active with 15 processes (`pids.current`) in its step cgroups. `python.agentctl.build-rust` was still running a release `cargo build` and its `rustc`, and `repository.hygiene.issue-parse` and `repository.hygiene.issue-parse-self-test` were building `mb`. One `rustc` started about a minute after the abort.
   - The step processes were in their own process group, not gate.py's.
   - Every process in that one scope had its working directory in the aborted gate's worktree. Writing 1 to the scope's `cgroup.kill` cleared them: the unit went inactive, and no process was left in the worktree.
+- Closed 2026-12-18 as a duplicate of #2472, the same bug filed a day
+  later at P1. Both instances above, the diagnostic candidates, and
+  the acceptance details that #2472 stated more loosely are now in
+  #2472's notes.

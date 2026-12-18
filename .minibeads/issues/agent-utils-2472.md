@@ -66,3 +66,27 @@ Related:
 - #1254: the per-gate CPU containment that the leftover steps escaped.
 - #1370: contained preflight; its notes record preflight dagrun scopes still running during a hold.
 - #2065: the wrkslots steps that were left running.
+
+- #2398 reported the same bug a day earlier and is closed into this
+  issue. Its two 2026-11-27 instances add evidence this one lacks.
+  A SIGTERM abort of ticket 1795777479530002260-7c2ea464 left 44
+  processes in four step cgroups of dagrun-3260256.scope, including
+  cross-differential Herdr servers and fake runtimes reparented to
+  the user manager. A SIGINT abort of ticket
+  1795798933471760095-b80fe1ee left 15 processes in
+  dagrun-2185134.scope, and one rustc started about a minute after
+  the abort, so leftover steps don't just linger, they keep
+  spawning work. Stopping the first scope by name and writing 1 to
+  the second scope's cgroup.kill cleared them.
+- From #2398's design: find out why dagrun's own teardown
+  (install_scope_teardown) didn't run or didn't finish, since a
+  plain SIGTERM to dagrun should also leave nothing behind.
+  Candidates: the handler wasn't installed for the run, it failed
+  before cgroup.kill, or dagrun died before the handler thread ran.
+  The gate log can't settle this, because gate.py stops reading the
+  run's output once the abort starts.
+- From #2398's acceptance: the tests must include a step that calls
+  setsid or double-forks, gate.py reports the abort done only once
+  the cgroup has no processes (the log line and the ledger row both
+  say whether the scope was emptied), and where the host has no user
+  systemd or cgroup delegation the test skips and says why.
