@@ -228,6 +228,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
         return geo
 
     def click_and_land(selector: str, target: str) -> None:
+        page.evaluate("(s) => document.querySelector(s)?.scrollIntoView({block: 'center'})", selector)
         page.click(selector)
         page.wait_for_function(
             f"() => document.querySelector('#discord-log > li[data-id=\"{target}\"]') !== null"

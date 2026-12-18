@@ -319,6 +319,8 @@ def walk(page: "Page", api: FakeApi, label: str, resident: int, shots: Path | No
     ids = [str(x) for x in page.evaluate(IDS_JS)]
     check(newest_before in ids and arrived in ids, f"{label}: the newest rows were given up")
     # The jump still counts the arrival: giving rows up far above the reader changes no "N new".
+    wait_until(page, "() => (document.getElementById('jump-newest-label').textContent || '').startsWith('1 new')",
+               f"{label}: the jump never counted the arrival")
     chip = str(page.evaluate("() => document.getElementById('jump-newest-label').textContent || ''"))
     check(chip.startswith("1 new"), f"{label}: the jump says {chip!r} after one arrival, not '1 new'")
     if shots is not None:

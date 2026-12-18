@@ -1710,7 +1710,7 @@ stay its owner's (#1524). The pane itself already ends above the
      content, so a few collapsed follow-ups leave no blank before Latest. */
   flex: 35 100 var(--discuss-timeline-head-height);
   max-height: max-content;
-  min-height: var(--discuss-timeline-head-height);
+  min-height: calc(var(--discuss-timeline-head-height) + 3rem);
   overflow: hidden;
   border-top: 1px solid var(--edge);
 }
@@ -1930,7 +1930,8 @@ stay its owner's (#1524). The pane itself already ends above the
   }
 
   #screen-main:not([data-discuss]) > #discuss-panel:not([data-timeline-size="kept"]) > #discuss-timeline-section:not([data-collapsed="true"]) {
-    flex: 0 100 calc((100vh - 6rem) * 0.3 + var(--discuss-timeline-head-height));
+    flex: 0 1 calc((100vh - 6rem) * 0.3 + var(--discuss-timeline-head-height));
+    min-height: calc(var(--discuss-timeline-head-height) + 3rem);
   }
 
   #screen-main:not([data-discuss]) > #discuss-panel > #discuss-latest {
@@ -2054,3 +2055,6 @@ stay its owner's (#1524). The pane itself already ends above the
     max-height: none;
   }
 }
+
+/* Composing keeps the summary rows; the timeline minimum is for reading. */
+#discuss-panel[data-composing="true"] > #discuss-timeline-section { min-height: 0; }
