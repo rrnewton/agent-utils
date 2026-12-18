@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.16 — 2026-12-18
+
+The half-sheet Latest answer keeps two whole lines after Send ends composing and the Summarize bar returns (#3319).
+
 ## 0.11.15 — 2026-12-18
 
 Autoplay marks the owner's erroneously unread messages read and skips them forwards, backwards and in its banner. Unknown actors still read, because only identity mapping can prove ownership (#3327).

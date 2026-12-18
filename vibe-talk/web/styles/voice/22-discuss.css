@@ -1728,6 +1728,7 @@ stay its owner's (#1524). The pane itself already ends above the
 
 #discuss-panel > #discuss-timeline-section[data-collapsed="true"] {
   flex: 0 0 auto;
+  min-height: var(--discuss-timeline-head-height);
 }
 
 #discuss-panel > #discuss-timeline-section[hidden] {
@@ -1989,6 +1990,16 @@ stay its owner's (#1524). The pane itself already ends above the
 @media (not ((min-width: 900px) and (pointer: fine))) and (min-height: 601px) {
   #discuss-panel[data-sheet="half"]:has(> #discuss-latest:not([hidden])) > #discuss-current-section {
     min-height: 2.75rem;
+  }
+
+  /* `#3319`: Send disables the box, so composing ends and the Summarize
+   * bar returns. Latest still keeps its header and two whole lines. */
+  #discuss-panel[data-sheet="half"] > #discuss-latest:not([hidden]) {
+    min-height: 6.5rem;
+  }
+
+  #discuss-panel[data-sheet="half"]:has(> #discuss-latest:not([hidden])) > #discuss-timeline-section {
+    min-height: 0;
   }
 }
 

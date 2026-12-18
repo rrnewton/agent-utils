@@ -3731,12 +3731,12 @@ test("catchup: Send acknowledges at once while the model thinks (#3319)", async 
     // Synchronous, before any await: the owner saw nothing here.
     assert.equal(fx.els["discuss-send"].disabled, true);
     assert.match(fx.els["discuss-send"].textContent, /Sending/);
-    assert.equal(box.disabled, true);
+    assert.equal(box.readOnly, true);
     click(fx.els["discuss-send"]);
     assert.equal(fx.calls.followups.length, 1, "a second press double-sent");
     release(); await flush();
     assert.equal(fx.els["discuss-send"].disabled, false);
     assert.equal(fx.els["discuss-send"].textContent, "Send");
-    assert.equal(box.disabled, false);
+    assert.equal(box.readOnly, false);
   } finally { fx.restore(); }
 });
