@@ -827,3 +827,8 @@ def test_learned_ceiling_round_trips_and_bounds() -> None:
     assert cfg.learned_mem_cap_ceiling_bytes == 123
     assert dag_from_json(dag_to_json(cfg)).learned_mem_cap_ceiling_bytes == 123
     assert dag_from_json('{"steps":[]}').learned_mem_cap_ceiling_bytes is None
+
+def test_ceiling_is_strict() -> None:
+    from dagrun.memory_feedback import raised_learned_baseline
+    assert raised_learned_baseline(3000, 2000, 2500, 1.25) * 1.25 <= 2500
+    assert raised_learned_baseline(1600, 2000, 2500, 1.25) == 2000

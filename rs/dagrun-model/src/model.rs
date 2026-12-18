@@ -2975,6 +2975,7 @@ mod carry_tests {
             resource_caps: caps,
             mem_cap_factor: 1.5,
             mem_cap_floor_bytes: 4 * 1024i64.pow(3),
+            learned_mem_cap_ceiling_bytes: Some(64 * 1024i64.pow(3)),
             outer_mem_safety_factor: 1.2,
             default_step_timeout: 600,
             default_jobs_flag: "--jobs {n}".to_string(),

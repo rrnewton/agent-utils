@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.23.0] - 2026-12-18
+
+### Added
+
+- Explicit memory feedback can raise a baseline-derived cap killed before one test, strictly inside a configured per-DAG ceiling. Absence authorizes no raise, hard caps never move, and the cross differential for this change is still owed with heavy permission (#2339).
+
 ## [0.22.0] - 2026-12-18
 
 ### Added
