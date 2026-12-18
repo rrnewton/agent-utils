@@ -68,11 +68,12 @@ def test_selection_expiry_and_shadow_unknown(tmp_path: Path) -> None:
     assert state.ingest(green) == "sampled"
     red = _spooled(
         run_id="r2",
-        identity={"head_sha": "f" * 40, "tree_at_start": "c" * 40},
+        identity={"head_sha": "f" * 40, "tree_at_start": "c" * 40, "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40},
         ledger_row={"preflight": "passed", "verdict": "fail", "exit_code": 1,
                     "failed_steps": ["a.step"], "incomplete_steps": []})
     red["receipt"]["identity"] = {"run_id": "r2", "head_sha": "f" * 40,  # type: ignore[index]
-                                  "tree_at_start": "c" * 40}
+                                  "tree_at_start": "c" * 40,
+                                  "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40}
     assert state.ingest(red) == "sampled"
     report = state.report()
     # The green expired first, even though the red arrived later.
@@ -185,7 +186,7 @@ def test_reruns_outlive_greens_and_the_lease_fences_writes(tmp_path: Path) -> No
     assert state.ingest(_spooled()) == "sampled"
     rerun = _spooled(
         run_id="r2", kind="exclusive-rerun", rescues_run_id="gate-1", plan=None,
-        identity={"head_sha": "f" * 40, "tree_at_start": "c" * 40},
+        identity={"head_sha": "f" * 40, "tree_at_start": "c" * 40, "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40},
         gate_options={"class": "exclusive", "rerun": True},
         argv=["/repo/common/bin/dagrun", "run", "--dag", "/repo/validation.dag.yaml",
               "--selected=a.step"],
@@ -195,7 +196,7 @@ def test_reruns_outlive_greens_and_the_lease_fences_writes(tmp_path: Path) -> No
     assert state.report()["by_stratum"]["rerun"] == {"sampled": 1}  # type: ignore[index]
     # Unknown branches don't escape into a stratum.
     odd = _spooled(run_id="r3", kind="mystery",
-                   identity={"head_sha": "e" * 40, "tree_at_start": "c" * 40})
+                   identity={"head_sha": "e" * 40, "tree_at_start": "c" * 40, "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40})
     assert state.ingest(odd) == "excluded"
     # Another owner took the lease; this sampler can't write any more.
     lease = tmp_path / "sampler" / "lease.json"
