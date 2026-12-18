@@ -884,9 +884,9 @@ pub(crate) fn unique(v: &[String]) -> bool {
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if let Some(v) = &spec.validate {
         let plan = serde_json::to_string(&v.plan).unwrap_or_default();
-        let date_ok = v.pinned.gate_date.as_str().len() == 10
-            && v.pinned.gate_date.as_str().as_bytes()[4] == b'-'
-            && v.pinned.gate_date.as_str().as_bytes()[7] == b'-'
+        let date_ok = v.pinned.gate_date.len() == 10
+            && v.pinned.gate_date.as_bytes()[4] == b'-'
+            && v.pinned.gate_date.as_bytes()[7] == b'-'
             && v.pinned
                 .gate_date
                 .bytes()
