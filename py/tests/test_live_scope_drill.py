@@ -49,6 +49,8 @@ def test_green_cases_alone_do_not_unlock() -> None:
     assert drill.judge_coverage(bad)
     # A boxing skip beside the delegated labels means the split wasn't boxed.
     bad = _records()
-    bad[2]["skipped"] = [*bad[2]["skipped"], {"label": "x", "kind": "boxing"}]  # type: ignore[operator]
+    skipped = bad[2]["skipped"]
+    assert isinstance(skipped, list)
+    bad[2]["skipped"] = [*skipped, {"label": "x", "kind": "boxing"}]
     assert drill.judge_coverage(bad)
     assert drill.main(["guest"]) == 2
