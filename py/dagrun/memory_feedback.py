@@ -21,6 +21,8 @@ The rules here are the ones a caller can rely on:
   have reached still applies as a floor, so a declined step is modelled at the LARGER of its
   authored hint and that floor. "We do not know the peak" and "we know the peak is at least X"
   are different states and must not collapse into "we know nothing".
+* The profile column keeps ``cap_is_learned`` for store compatibility. It proves only
+  that the hint derived a cap from a baseline, the fact journals call ``cap_from_baseline``.
 * ``hard_mem_max_bytes`` is never touched. An explicit hard cap is an instruction, not a guess.
 
 Every estimate carries its own provenance — the sample counts by verdict, the percentile, the
@@ -45,7 +47,7 @@ from dagrun.estimates import (
     _RSS_PCTL_NUM,
     feedback_identity,
 )
-from dagrun.model import DagConfig, Step
+from dagrun.model import DagConfig, Step, oom_reached_step_cap
 
 __all__ = [
     "DEFAULT_MARGIN_PCT",
@@ -115,6 +117,7 @@ class PeakObservation:
     run_failed: bool = False
     tests_completed: int | None = None
     cap_is_learned: bool = False
+    oom_group_kills: int | None = None
 
 
 def _blank(value: str | None) -> bool:
@@ -171,6 +174,8 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         if parsed is not None and parsed >= 0
     ]
     oom_events = max(oom_candidates) if oom_candidates else None
+    group = _parse_int(row.get("memory_events_oom_group_kill"))
+    oom_group_kills = group if (group is not None and group >= 0) else None
     run_failed = _row_records_failure(row)
 
     verdict = _verdict(
@@ -199,6 +204,7 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         run_failed=run_failed,
         tests_completed=_parse_int(row.get("tests_completed")),
         cap_is_learned=_truthy(row.get("cap_is_learned")),
+        oom_group_kills=oom_group_kills,
     )
 
 
@@ -370,6 +376,29 @@ def memory_admission_from_rows(
     return result
 
 
+def _zero_test_step_oom(o: PeakObservation) -> bool:
+    """Whether a row proves this step's own cap killed it before one test.
+
+    ``oom_kill`` alone can belong to an ancestor or the host, so the scheduler's
+    :func:`dagrun.model.oom_reached_step_cap` judges the local counters and peak. A group
+    kill is a kill even when no individual task counter survived.
+    """
+    if not (o.cap_is_learned and o.tests_completed == 0 and o.applied_cap_bytes):
+        return False
+    if not ((o.oom_kills or 0) > 0 or (o.oom_group_kills or 0) > 0):
+        return False
+    events = {
+        name: value
+        for name, value in (
+            ("max", o.reclaim_events),
+            ("oom", o.oom_events),
+            ("oom_group_kill", o.oom_group_kills),
+        )
+        if value is not None
+    }
+    return oom_reached_step_cap(events or None, o.peak_bytes, str(o.applied_cap_bytes))
+
+
 def _admission_for_step(
     step: str,
     observations: Sequence[PeakObservation],
@@ -413,8 +442,9 @@ def _admission_for_step(
         margin_pct=margin_pct,
         censored_floor_bytes=floor,
         observed_peak_bytes=observed,
-        zero_test_oom_cap_bytes=max((o.applied_cap_bytes for o in observations
-            if o.cap_is_learned and o.tests_completed == 0 and (o.oom_kills or 0) > 0 and o.applied_cap_bytes), default=None),
+        zero_test_oom_cap_bytes=max(
+            (o.applied_cap_bytes or 0 for o in observations if _zero_test_step_oom(o)), default=None
+        ),
     )
     if not uncensored:
         if censored and not unknown and failed:
@@ -575,24 +605,64 @@ def apply_memory_admissions(
     return cfg.with_steps(new_steps)
 
 
-def raised_learned_baseline(current: int | None, killed_cap: int, ceiling: int, factor: float) -> int:
-    """Baseline whose cap is 1.5x a zero-test kill, bounded by the run ceiling."""
+
+def raised_learned_baseline(
+    current: int | None, killed_cap: int, ceiling: int, factor: float
+) -> int | None:
+    """Floor ``current`` at the zero-test raise; sizing enforces ``ceiling`` at installation.
+
+    The baseline deliberately isn't clamped down to the ceiling. A later authored hint or
+    uncensored estimate above an old kill must survive, while the transient ceiling on the
+    step bounds the width-scaled cap the kernel actually receives.
+    """
     target = min(ceiling, killed_cap * 3 // 2)
     if target <= killed_cap:
-        return current or 0
-    # Floor, never +1: the derived cap must stay inside the ceiling.
+        return current
     needed = int(target / factor) if factor > 0 else target
-    return needed if (current or 0) * factor <= ceiling else needed
+    return max(current or 0, needed)
 
-def apply_zero_test_raises(cfg, admissions, ceiling):
-    """Raise only learned caps killed before one test; hard caps never move."""
+
+def apply_zero_test_raises(
+    cfg: DagConfig,
+    admissions: Mapping[str, MemoryAdmission],
+    ceiling: int | None,
+    authored_baselines: Mapping[str, int | None] | None = None,
+) -> DagConfig:
+    """Raise baseline-derived caps killed before one test; hard and skipped steps don't move.
+
+    The store's largest qualifying kill is a permanent floor while that store is retained.
+    That's deliberate: a zero-test kill proved the step couldn't start its work at that cap,
+    later comfortable runs happened under the raise, and resetting the profile store is the
+    explicit way to forget it. It isn't a pin, because authored and current baselines above
+    the raise survive.
+    """
     if not ceiling or ceiling <= 0:
         return cfg
-    steps=[]
+    steps: list[Step] = []
     for step in cfg.steps:
-        a=admissions.get(step.tag)
-        if a is None or not a.zero_test_oom_cap_bytes or step.hint.hard_mem_max_bytes:
-            steps.append(step); continue
-        baseline=raised_learned_baseline(step.hint.rss_baseline_bytes, a.zero_test_oom_cap_bytes, ceiling, cfg.mem_cap_factor)
-        steps.append(replace(step, hint=replace(step.hint, rss_baseline_bytes=baseline, rss_baseline_inner_jobs=None), deps=list(step.deps), env=dict(step.env)))
+        admission = admissions.get(step.tag)
+        killed = admission.zero_test_oom_cap_bytes if admission is not None else None
+        if (
+            not killed
+            or step.skip_reason is not None
+            or (step.hint.hard_mem_max_bytes or 0) > 0
+        ):
+            steps.append(step)
+            continue
+        authored = (authored_baselines or {}).get(step.tag)
+        current = step.hint.rss_baseline_bytes
+        if authored is not None:
+            current = max(current or 0, authored)
+        baseline = raised_learned_baseline(current, killed, ceiling, cfg.mem_cap_factor)
+        hint = replace(
+            step.hint,
+            rss_baseline_bytes=baseline,
+            rss_baseline_inner_jobs=(
+                step.hint.rss_baseline_inner_jobs
+                if baseline == step.hint.rss_baseline_bytes
+                else None
+            ),
+            learned_cap_ceiling_bytes=ceiling,
+        )
+        steps.append(replace(step, hint=hint, deps=list(step.deps), env=dict(step.env)))
     return cfg.with_steps(steps)

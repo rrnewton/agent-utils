@@ -810,13 +810,13 @@ def test_asking_for_memory_feedback_with_reading_disabled_says_it_is_inert(
     assert "rss_baseline_bytes=" not in err
 
 
-def test_zero_test_oom_raises_bounded_and_completed_tests_do_not():
+def test_zero_test_oom_raises_bounded_and_completed_tests_do_not() -> None:
     from dagrun.memory_feedback import memory_admission_from_rows, raised_learned_baseline
     row=_row("g.x", peak="2000", cap="2000"); row.update(tests_completed="0", cap_is_learned="true", memory_events_oom_kill="1", oom_kills="1")
     a=memory_admission_from_rows([row])["g.x"]
     assert a.zero_test_oom_cap_bytes == 2000
-    assert raised_learned_baseline(1600,2000,10000,1.25)*1.25 >= 3000
-    assert raised_learned_baseline(1600,2000,2500,1.25) <= 2001
+    assert raised_learned_baseline(1600,2000,10000,1.25) == 2400
+    assert raised_learned_baseline(1600,2000,2500,1.25) == 2000
     assert raised_learned_baseline(2000,2500,2500,1.25) == 2000
     row["tests_completed"]="1"
     assert memory_admission_from_rows([row])["g.x"].zero_test_oom_cap_bytes is None
@@ -830,5 +830,79 @@ def test_learned_ceiling_round_trips_and_bounds() -> None:
 
 def test_ceiling_is_strict() -> None:
     from dagrun.memory_feedback import raised_learned_baseline
-    assert raised_learned_baseline(3000, 2000, 2500, 1.25) * 1.25 <= 2500
+    assert raised_learned_baseline(3000, 2000, 2500, 1.25) == 3000  # sizing clamps installation
     assert raised_learned_baseline(1600, 2000, 2500, 1.25) == 2000
+
+
+def test_zero_test_ceiling_binds_installed_width_and_keeps_current_baseline() -> None:
+    from dagrun.memory_feedback import apply_zero_test_raises, raised_learned_baseline
+    from dagrun.model import StepClass
+    from dagrun.sizing import step_mem_cap_for_inner_jobs
+
+    # Current above the old kill is a floor, never a pin back to 2400.
+    assert raised_learned_baseline(4000, 2000, 10000, 1.25) == 4000
+    assert raised_learned_baseline(None, 3000, 2500, 1.25) is None
+    row = _row("g.x", peak="2000", cap="2000")
+    row.update(tests_completed="0", cap_is_learned="true", memory_events_oom_kill="1")
+    admissions = memory_admission_from_rows([row])
+    for baseline, ceiling in ((1600, 2500), (10000, 2500)):
+        step = _step("g.x", rss=baseline)
+        step = Step(step.group, step.job, "", "true", hint=ResourceHint(
+            rss_baseline_bytes=baseline, classification=StepClass.CPU_BOUND))
+        cfg = DagConfig(steps=(step,), mem_cap_factor=1.25)
+        out = apply_zero_test_raises(cfg, admissions, ceiling).steps[0]
+        assert [step_mem_cap_for_inner_jobs(out, width, mem_cap_factor=1.25)
+                for width in (4, 8, 16, 32)] == [2500, 2500, 2500, 2500]
+    # Killed at ceiling: baseline stays, installation still can't scale past it.
+    step = Step("g", "x", "", "true", hint=ResourceHint(
+        rss_baseline_bytes=10000, classification=StepClass.CPU_BOUND))
+    out = apply_zero_test_raises(
+        DagConfig(steps=(step,), mem_cap_factor=1.25), admissions, 2000).steps[0]
+    assert out.hint.rss_baseline_bytes == 10000
+    assert step_mem_cap_for_inner_jobs(out, 32, mem_cap_factor=1.25) == 2000
+
+
+def test_zero_test_oom_attribution_and_skipped_steps() -> None:
+    from dagrun.memory_feedback import apply_zero_test_raises
+
+    def admission(**extra: str) -> int | None:
+        row = _row("g.x", peak=extra.pop("peak", "2000"), cap="2000")
+        row.update(tests_completed="0", cap_is_learned="true")
+        row.update(extra)
+        return memory_admission_from_rows([row])["g.x"].zero_test_oom_cap_bytes
+
+    # Ancestor/host kill: oom_kill fired, no local counter did, peak far below cap.
+    assert admission(peak="100", memory_events_oom_kill="1") is None
+    # Group kill alone is local and actionable; oom invocation alone isn't a kill.
+    assert admission(peak="100", memory_events_oom_group_kill="1") == 2000
+    assert admission(memory_events_oom="1") is None
+    row = _row("g.x", peak="2000", cap="2000")
+    row.update(tests_completed="0", cap_is_learned="true", memory_events_oom_kill="1")
+    admissions = memory_admission_from_rows([row])
+    skipped = _step("g.x", rss=100)
+    skipped = Step(skipped.group, skipped.job, "", "true", hint=skipped.hint,
+                   skip_reason=IntentionalSkipReason.EMPTY_MANIFEST_BUCKET)
+    out = apply_zero_test_raises(DagConfig(steps=(skipped,)), admissions, 2500)
+    assert out.steps[0] is skipped
+
+
+def test_zero_test_raise_reaches_admission_at_wide_width(tmp_path: Path) -> None:
+    """End to end: a wide CPU-bound step models the ceiling, not eight times it."""
+    machine, container = "synthhost", "affinity4_cpu-max-max"
+    store = tmp_path / "store"; store.mkdir()
+    row = _row("g.wide", peak=str(16 * GIB), cap=str(16 * GIB))
+    row.update(tests_completed="0", cap_is_learned="true", memory_events_oom_kill="1")
+    _write_store(store, machine, container, [row])
+    dag = tmp_path / "dag.json"
+    dag.write_text(
+        '{"learned_mem_cap_ceiling_bytes": 21474836480, "mem_cap_floor_bytes": 1, "steps": ['
+        '{"group": "g", "job": "wide", "cmd": "true", "deps": [], "hint": '
+        '{"rss_baseline_bytes": 13743895347, "classification": "cpu-bound",'
+        ' "preferred_inner_jobs": 32}}]}', encoding="utf-8")
+    rc, _out, err = _run_cli(
+        ["run", "--dag", str(dag), "--perf-dir", str(store), "--no-profile",
+         "--unsafe-no-cgroups", "-q", "--max-mem", "400G", "--profile-memory-feedback"],
+        {"DAGRUN_MACHINE_ID": machine, "DAGRUN_CONTAINER_CLASS": container})
+    assert rc == 0, err
+    assert "zero-test OOM at 17179869184, installed cap bounded by ceiling 21474836480" in err
+    assert "worst-case 21474836480 bytes" in err, err

@@ -137,32 +137,34 @@ pub(crate) fn step_mem_cap_for_inner_jobs_optional(
     mem_cap_factor: f64,
     default_cap_bytes: Option<i64>,
 ) -> Option<i64> {
-    let cap = step_mem_cap_bytes(step, mem_cap_factor, default_cap_bytes)?;
-    match inner_jobs {
-        Some(jobs)
-            if step.hint.hard_mem_max_bytes.is_none_or(|value| value <= 0)
-                && step_classification(step) == StepClass::CpuBound =>
+    let mut cap = step_mem_cap_bytes(step, mem_cap_factor, default_cap_bytes)?;
+    if step.hint.hard_mem_max_bytes.is_some_and(|value| value > 0) {
+        return Some(cap);
+    }
+    if let Some(jobs) = inner_jobs.filter(|_| step_classification(step) == StepClass::CpuBound) {
+        if let Some(measured_width) = step
+            .hint
+            .rss_baseline_inner_jobs
+            .filter(|measured_width| *measured_width > 0)
         {
-            if let Some(measured_width) = step
-                .hint
-                .rss_baseline_inner_jobs
-                .filter(|measured_width| *measured_width > 0)
-            {
-                // An empirical M(p) already describes the complete step at `measured_width`.
-                // Keep it unchanged at that (or a narrower) width and extrapolate only if a later
-                // caller widens beyond the measured point.
-                if jobs <= measured_width {
-                    return Some(cap);
-                }
-                return Some(cap.max(scaled_between_widths_i64(cap, jobs, measured_width)));
+            // An empirical M(p) already describes the complete step at `measured_width`.
+            // Keep it unchanged at that (or a narrower) width and extrapolate only if a later
+            // caller widens beyond the measured point.
+            if jobs > measured_width {
+                cap = cap.max(scaled_between_widths_i64(cap, jobs, measured_width));
             }
+        } else {
             // Exact integer arithmetic, truncated toward zero and saturated to i64. Python uses
             // the same operation, avoiding binary64 drift above 2^53.
-            let scaled = scaled_for_width_i64(cap, jobs);
-            Some(cap.max(scaled))
+            cap = cap.max(scaled_for_width_i64(cap, jobs));
         }
-        _ => Some(cap),
     }
+    Some(
+        step.hint
+            .learned_cap_ceiling_bytes
+            .filter(|ceiling| *ceiling > 0)
+            .map_or(cap, |ceiling| cap.min(ceiling)),
+    )
 }
 
 /// The cap one step charges to a modeled footprint at `inner_jobs`.

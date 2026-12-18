@@ -175,6 +175,9 @@ class ResourceHint:
     # transient provenance (authored DAG readers/writers deliberately do not expose it): when set,
     # the memory model must not apply the legacy width heuristic again at that same width.
     rss_baseline_inner_jobs: int | None = None
+    # Transient feedback ceiling, not authored DAG schema. Sizing applies it after width
+    # scaling to every non-hard cap for a step with qualifying zero-test OOM evidence.
+    learned_cap_ceiling_bytes: int | None = None
     # Explicit hard per-step memory cap (bytes); overrides the derived cap when set.
     hard_mem_max_bytes: int | None = None
     classification: StepClass = StepClass.LIGHT

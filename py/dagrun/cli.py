@@ -349,7 +349,8 @@ def _quickstart(c: Palette) -> str:
   hint:   resources{{name:int}}, est_duration_s, rss_baseline_bytes, hard_mem_max_bytes,
           classification("cpu-bound"|"latency-bound"|"light"), preferred_inner_jobs
   top:    include[{{path,namespace,after[]?}}], description, resource_caps{{name:int}}, mem_cap_factor, mem_cap_floor_bytes,
-          outer_mem_safety_factor, default_step_timeout, default_jobs_flag, default_jobs_env
+          outer_mem_safety_factor, learned_mem_cap_ceiling_bytes, default_step_timeout,
+          default_jobs_flag, default_jobs_env
   {c.dim('desc = short label; description = long-form docs (often multi-line, great in YAML).')}
   {c.dim('YAML: --dag also accepts .yaml/.yml (isomorphic to JSON; allows comments + block-scalar')}
   {c.dim('  descriptions). The yaml subcommand emits YAML; json emits canonical JSON.')}
@@ -1419,15 +1420,23 @@ def _apply_memory_feedback(
             file=sys.stderr,
         )
         return apply_memory_admissions(cfg, {}, baselines)
-    tags = {step.tag for step in cfg.steps}
-    for tag in sorted(tags & admissions.keys()):
-        print(_memory_admission_line(admissions[tag], baselines.get(tag)), file=sys.stderr)
     configured = cfg.learned_mem_cap_ceiling_bytes
     bound = min(configured, ceiling) if configured is not None and ceiling is not None else configured
-    return apply_zero_test_raises(apply_memory_admissions(cfg, admissions, baselines), admissions, bound)
+    result = apply_zero_test_raises(
+        apply_memory_admissions(cfg, admissions, baselines), admissions, bound, baselines
+    )
+    final = {step.tag: step for step in result.steps}
+    for tag in sorted(final.keys() & admissions.keys()):
+        print(
+            _memory_admission_line(admissions[tag], baselines.get(tag), final[tag]),
+            file=sys.stderr,
+        )
+    return result
 
 
-def _memory_admission_line(admission: MemoryAdmission, authored: int | None) -> str:
+def _memory_admission_line(
+    admission: MemoryAdmission, authored: int | None, final: Step | None = None
+) -> str:
     """One human-readable line stating the decision AND the evidence behind it.
 
     ``authored`` is the baseline the step's author wrote, which is what makes the decline half
@@ -1436,7 +1445,21 @@ def _memory_admission_line(admission: MemoryAdmission, authored: int | None) -> 
     retaining a larger ordinary estimate while claiming the authored value had been restored.
     """
     floor = admission.proven_floor_bytes()
-    if admission.source == "profile":
+    if (
+        final is not None
+        and admission.zero_test_oom_cap_bytes
+        and final.hint.learned_cap_ceiling_bytes
+    ):
+        baseline = final.hint.rss_baseline_bytes
+        verdict = (
+            f"rss_baseline_bytes={baseline}; zero-test OOM at "
+            f"{admission.zero_test_oom_cap_bytes}, installed cap bounded by ceiling "
+            f"{final.hint.learned_cap_ceiling_bytes}"
+            if baseline is not None
+            else f"no baseline; zero-test OOM at {admission.zero_test_oom_cap_bytes}, "
+            f"installed cap bounded by ceiling {final.hint.learned_cap_ceiling_bytes}"
+        )
+    elif admission.source == "profile":
         verdict = f"rss_baseline_bytes={admission.rss_baseline_bytes}"
     elif floor is not None and floor > (authored or 0):
         verdict = f"no estimate; rss_baseline_bytes={floor}, the proven floor"

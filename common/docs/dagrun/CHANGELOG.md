@@ -9,7 +9,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Added
 
-- Explicit memory feedback can raise a baseline-derived cap killed before one test, strictly inside a configured per-DAG ceiling. Absence authorizes no raise, hard caps never move, and the cross differential for this change is still owed with heavy permission (#2339).
+- Zero-test OOM raises now bind at installation (#2339, landing after #3150's 0.22.0). Validation enables censor-aware feedback with a configured ceiling, sizing clamps the width-scaled non-hard cap to that ceiling without pinning a higher current baseline, ancestor kills don't qualify, and the report names the raise. Rust callers see `raised_learned_baseline` return `Option`, `apply_zero_test_raises` take authored baselines, and `PeakObservation` gain `oom_group_kills`. The cross scenario is written but still needs its heavy-window run.
 
 ## [0.22.0] - 2026-12-18
 
