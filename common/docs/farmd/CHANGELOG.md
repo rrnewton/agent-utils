@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.33.0] - 2026-12-18
+
+### Added
+
+- A dark, shadow-only `validate` object on submit bodies (#3146). Every boundary refuses it until the leased-checkout mode exists, credit isn't representable, and ordinary bodies hash unchanged.
+
 ## [0.32.0] - 2026-12-17
 
 ### Added

@@ -388,6 +388,278 @@ pub struct SubmitBody {
     /// decision the submitter claimed, and nothing more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<String>,
+    /// Dark typed validate request (#3146). Every boundary refuses it
+    /// until the leased-checkout mode exists; absence skips serializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<ValidateRequest>,
+}
+
+/// Translator-shaped validate request. Credit isn't representable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateRequest {
+    /// Translator schema.
+    pub schema: String,
+    /// `shadow-gate` or `shadow-rerun`.
+    pub kind: String,
+    /// Gate run id.
+    pub run_id: String,
+    /// Nested identity from the spool.
+    pub identity: ValidateIdentity,
+    /// Admission facts; free text is class plus hash.
+    pub admission: ValidateAdmission,
+    /// Pinned date, preflight, and modelled environment.
+    pub pinned: ValidatePinned,
+    /// Rescued run, reruns only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescues_run_id: Option<String>,
+    /// Structured plan, null for reruns and some refusals.
+    #[serde(deserialize_with = "required_option")]
+    pub plan: Option<ValidatePlan>,
+    /// Rerun steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_steps: Vec<String>,
+    /// Selection, gates only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// All four gate options; the empty map is the canonical rerun form.
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, bool>,
+    /// Preflight failures.
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preflight_failed_steps: Option<Vec<String>>,
+    /// Pin-set hash.
+    #[serde(deserialize_with = "required_option")]
+    pub pin_set_sha256: Option<String>,
+    /// Expected fingerprint; seeded kind is owed by the lease slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fingerprint: Option<String>,
+    /// Keep-going, reruns only at top level.
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub keep_going: Option<bool>,
+    /// Refused preflight.
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_after_preflight: Option<bool>,
+}
+
+/// A present key must carry its inner type; default handles absence.
+fn present_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+/// Serde would otherwise treat a missing Option as None.
+fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(d)
+}
+/// Closed producer plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePlan {
+    /// Schema.
+    pub schema: String,
+    /// Mode.
+    pub mode: String,
+    /// Base.
+    pub base: String,
+    /// Changed paths.
+    #[serde(deserialize_with = "required_option")]
+    pub changed_paths: Option<Vec<String>>,
+    /// Contract.
+    pub all_contract: bool,
+    /// Options.
+    pub options: ValidatePlanOptions,
+    /// Groups.
+    pub groups: Vec<ValidateGroup>,
+    /// Components.
+    pub components: Vec<ValidateComponent>,
+    /// Cross.
+    pub cross: ValidateCross,
+    /// Phases.
+    pub phases: ValidatePhases,
+    /// Dropped.
+    pub dropped_steps: Vec<ValidateDropped>,
+    /// Expected cross.
+    pub expected_cross_nodes: Vec<String>,
+    /// Expected timing.
+    pub expected_timing_gates: Vec<String>,
+    /// Resources.
+    pub resources: Vec<String>,
+}
+/// Group row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateGroup {
+    /// Name.
+    pub name: String,
+    /// State.
+    pub state: String,
+    /// Reason.
+    pub reason: String,
+    /// Because.
+    #[serde(deserialize_with = "required_option")]
+    pub because: Option<String>,
+}
+/// Component row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateComponent {
+    /// Name.
+    pub name: String,
+    /// Because.
+    #[serde(deserialize_with = "required_option")]
+    pub because: Option<String>,
+}
+/// Producer options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePlanOptions {
+    /// All.
+    pub all: bool,
+    /// Groups.
+    #[serde(deserialize_with = "required_option")]
+    pub groups: Option<Vec<String>>,
+    /// Keep going.
+    pub keep_going: bool,
+    /// Cross all.
+    pub cross_all: bool,
+    /// Differentials.
+    pub cross_differentials: bool,
+    /// Disabled.
+    pub include_disabled: bool,
+    /// Main phase.
+    pub cross_in_main_phase: bool,
+}
+/// Dropped step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateDropped {
+    /// Step.
+    pub step: String,
+    /// Reason.
+    pub reason: String,
+}
+/// Cross facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateCross {
+    /// Filtered.
+    pub filtered: bool,
+    /// Note.
+    #[serde(deserialize_with = "required_option")]
+    pub note: Option<String>,
+    /// Components.
+    pub components: Vec<String>,
+    /// Shared trigger.
+    pub shared_trigger: bool,
+}
+/// Plan phases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePhases {
+    /// Main.
+    pub main: Vec<String>,
+    /// Exclusive.
+    pub gate_exclusive: Vec<String>,
+}
+/// Free text as class plus hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateFreeText {
+    /// Class.
+    pub class: String,
+    /// Hash.
+    pub sha256: String,
+}
+/// Admission facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateAdmission {
+    /// Class.
+    #[serde(deserialize_with = "required_option")]
+    pub class: Option<String>,
+    /// Priority.
+    pub priority: String,
+    /// Reason.
+    #[serde(deserialize_with = "required_option")]
+    pub priority_reason: Option<ValidateFreeText>,
+    /// Wait.
+    #[serde(deserialize_with = "required_option")]
+    pub wait_timeout: Option<f64>,
+    /// Memory class.
+    #[serde(deserialize_with = "required_option")]
+    pub memory_class: Option<String>,
+    /// Memory need.
+    #[serde(deserialize_with = "required_option")]
+    pub memory_need_gib: Option<f64>,
+    /// CPUs.
+    #[serde(deserialize_with = "required_option")]
+    pub granted_cpus: Option<u64>,
+}
+/// Pinned facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePinned {
+    /// Date.
+    pub gate_date: String,
+    /// Known red.
+    #[serde(deserialize_with = "required_option")]
+    pub known_red_list_blob: Option<String>,
+    /// Local preflight.
+    #[serde(deserialize_with = "required_option")]
+    pub local_preflight: Option<String>,
+    /// Skip reason.
+    #[serde(deserialize_with = "required_option")]
+    pub local_preflight_skip: Option<ValidateFreeText>,
+    /// Content preflight.
+    #[serde(deserialize_with = "required_option")]
+    pub content_preflight: Option<String>,
+    /// Modelled environment, enumerated keys judged below.
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Validate env keys and hash.
+    pub validate_env: ValidateEnv,
+}
+/// Validate env keys plus hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateEnv {
+    /// Keys.
+    pub keys: Vec<String>,
+    /// Values hash.
+    #[serde(deserialize_with = "required_option")]
+    pub values_sha256: Option<String>,
+}
+/// Full spool identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateIdentity {
+    /// Head.
+    pub head_sha: String,
+    /// Tree.
+    pub tree_sha: String,
+    /// Base reference.
+    pub base_ref_sha: String,
+    /// Merge base.
+    #[serde(deserialize_with = "required_option")]
+    pub merge_base_sha: Option<String>,
 }
 
 /// What a governed attempt that spawned cost, for sizing: memory and
@@ -762,6 +1034,233 @@ pub(crate) fn unique(v: &[String]) -> bool {
 /// Semantic spec validation shared by submit, state load, worker, and client.
 /// `stored` requires a bundle hash; a fresh submit has not been assigned one.
 pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
+    if let Some(v) = &spec.validate {
+        let plan = serde_json::to_string(&v.plan).unwrap_or_default();
+        let date_ok = v.pinned.gate_date.len() == 10
+            && v.pinned.gate_date.is_ascii()
+            && v.pinned.gate_date[5..7]
+                .parse::<u32>()
+                .is_ok_and(|m| (1..=12).contains(&m))
+            && v.pinned.gate_date[8..10]
+                .parse::<u32>()
+                .is_ok_and(|d| (1..=31).contains(&d))
+            && v.pinned.gate_date.as_bytes()[4] == b'-'
+            && v.pinned.gate_date.as_bytes()[7] == b'-'
+            && v.pinned
+                .gate_date
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+        if !["shadow-gate", "shadow-rerun"].contains(&v.kind.as_str())
+            || !safe_id(&v.run_id)
+            || match v.kind.as_str() {
+                "shadow-rerun" => {
+                    !v.rescues_run_id.as_deref().is_some_and(safe_id)
+                        || v.selected_steps.is_empty()
+                        || v.plan.is_some()
+                }
+                _ => {
+                    v.rescues_run_id.is_some()
+                        || !v.selected_steps.is_empty()
+                        || (v.plan.is_none() && !v.stop_after_preflight.unwrap_or(false))
+                }
+            }
+            || ![
+                &v.identity.base_ref_sha,
+                &v.identity.head_sha,
+                &v.identity.tree_sha,
+            ]
+            .iter()
+            .all(|x| full_oid(x))
+            || plan.len() > 1024 * 1024
+            || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
+            || v.schema != "agent-utils-validate-request/v1"
+            || v.pinned.environment.keys().any(|k| {
+                ![
+                    "AGENT_UTILS_INCLUDE_DISABLED",
+                    "AGENT_UTILS_CROSS_IN_MAIN_PHASE",
+                    "AGENT_UTILS_CROSS_DIFFERENTIALS",
+                    "GATE_CPU_QUOTA_CPUS",
+                    "VALIDATE_MAX_STEPS",
+                    "VALIDATE_MAX_CPUS",
+                    "GATE_MEMORY_CLASS",
+                    "GATE_MEMORY_NEED_GIB",
+                ]
+                .contains(&k.as_str())
+            })
+            || [
+                "AGENT_UTILS_INCLUDE_DISABLED",
+                "AGENT_UTILS_CROSS_DIFFERENTIALS",
+            ]
+            .iter()
+            .any(|k| v.pinned.environment.get(*k).is_some_and(|x| x == "1"))
+            || v.pinned.environment.values().any(|x| x.len() > 32)
+            || (v.kind == "shadow-rerun"
+                && (!v.options.is_empty()
+                    || v.selection.is_some()
+                    || v.stop_after_preflight.unwrap_or(false)
+                    || !v
+                        .preflight_failed_steps
+                        .as_ref()
+                        .is_none_or(|x| x.is_empty())))
+            || v.preflight_failed_steps.as_ref().map_or(0, Vec::len) > 64
+            || v.preflight_failed_steps
+                .as_ref()
+                .is_some_and(|x| !unique(x))
+            || v.preflight_failed_steps
+                .as_ref()
+                .is_some_and(|x| x.iter().any(|x| !safe_id(x)))
+            || spec.input.tree.as_deref() != Some(v.identity.tree_sha.as_str())
+            || v.expected_fingerprint
+                .as_deref()
+                .is_some_and(|x| !sha256_id(x))
+            || !date_ok
+            || v.selected_steps.len() > 4
+            || v.selected_steps
+                .iter()
+                .any(|x| !safe_id(x) || x == "cross.dagrun.live-scope")
+            || !unique(&v.selected_steps)
+            || (v.kind == "shadow-gate"
+                && (v.selection.as_deref() != Some("path")
+                    || v.options.keys().map(String::as_str).collect::<Vec<_>>()
+                        != [
+                            "cross_all",
+                            "cross_differentials",
+                            "include_disabled",
+                            "keep_going",
+                        ]
+                    || v.options.get("cross_differentials") != Some(&false)
+                    || v.options.get("include_disabled") != Some(&false)))
+            || v.pinned.environment.iter().any(|(k, x)| match k.as_str() {
+                "GATE_MEMORY_CLASS" => !["heavy", "light"].contains(&x.as_str()),
+                k if k.starts_with("AGENT_UTILS_") => !["0", "1"].contains(&x.as_str()),
+                _ => x
+                    .parse::<f64>()
+                    .map_or(true, |n| !(0.0 < n && n <= 100000.0)),
+            })
+            || v.pinned.validate_env.keys.len() > 3
+            || v.pinned
+                .validate_env
+                .values_sha256
+                .as_deref()
+                .is_some_and(|x| !sha256_id(x))
+            || v.pinned.validate_env.keys.is_empty()
+                != v.pinned.validate_env.values_sha256.is_none()
+            || v.admission
+                .priority_reason
+                .as_ref()
+                .is_some_and(|x| !sha256_id(&x.sha256) || !bounded(&x.class, 64))
+            || !bounded(&v.admission.priority, 64)
+            || (v.kind == "shadow-gate"
+                && !v.stop_after_preflight.unwrap_or(false)
+                && !v
+                    .preflight_failed_steps
+                    .as_ref()
+                    .is_none_or(|x| x.is_empty()))
+            || v.plan
+                .as_ref()
+                .is_some_and(|p| p.mode != "path" || p.schema != "agent-utils-validate-plan/v1")
+            || v.pinned.validate_env.keys.iter().any(|k| {
+                ![
+                    "AGENT_UTILS_NPM",
+                    "AGENT_UTILS_NODE_DIST_URL",
+                    "npm_config_registry",
+                ]
+                .contains(&k.as_str())
+            })
+            || !unique(&v.pinned.validate_env.keys)
+            || [&v.admission.priority_reason, &v.pinned.local_preflight_skip]
+                .iter()
+                .any(|x| {
+                    x.as_ref().is_some_and(|x| {
+                        !sha256_id(&x.sha256)
+                            || !["owner", "lane-reason"].contains(&x.class.as_str())
+                    })
+                })
+            || !["normal", "owner"].contains(&v.admission.priority.as_str())
+            || v.admission
+                .wait_timeout
+                .is_some_and(|n| !n.is_finite() || n < 0.0)
+            || v.admission
+                .memory_need_gib
+                .is_some_and(|n| !n.is_finite() || n < 0.0)
+            || v.admission.granted_cpus.is_some_and(|n| n > 100000)
+            || v.plan.as_ref().is_some_and(|p| {
+                !p.phases.gate_exclusive.is_empty()
+                    || p.phases
+                        .main
+                        .iter()
+                        .any(|t| !safe_id(t) || t == "cross.dagrun.live-scope")
+            })
+            || (v.stop_after_preflight.unwrap_or(false)
+                && v.preflight_failed_steps
+                    .as_ref()
+                    .is_none_or(|x| x.is_empty()))
+            || v.admission.wait_timeout.is_some_and(|n| n > 100000.0)
+            || v.admission.memory_need_gib.is_some_and(|n| n > 100000.0)
+            || v.plan.as_ref().is_some_and(|p| {
+                p.options.all
+                    || p.options.groups.is_some()
+                    || p.options.cross_differentials
+                    || p.options.include_disabled
+                    || !unique(&p.phases.main)
+            })
+            || v.pinned
+                .local_preflight
+                .as_deref()
+                .is_some_and(|x| !["passed", "not-required", "skipped", "missing"].contains(&x))
+            || v.pinned
+                .content_preflight
+                .as_deref()
+                .is_some_and(|x| !bounded(x, 64))
+            || v.pinned
+                .known_red_list_blob
+                .as_deref()
+                .is_some_and(|x| !full_oid(x))
+            || v.identity
+                .merge_base_sha
+                .as_deref()
+                .is_some_and(|x| !full_oid(x))
+            || v.admission
+                .class
+                .as_deref()
+                .is_some_and(|x| !bounded(x, 64))
+            || v.admission
+                .memory_class
+                .as_deref()
+                .is_some_and(|x| !["heavy", "light"].contains(&x))
+            || v.plan.as_ref().is_some_and(|p| {
+                v.options.get("keep_going") != Some(&p.options.keep_going)
+                    || v.options.get("cross_all") != Some(&p.options.cross_all)
+            })
+            || v.plan.as_ref().is_some_and(|p| {
+                p.options.cross_in_main_phase
+                    != (v
+                        .pinned
+                        .environment
+                        .get("AGENT_UTILS_CROSS_IN_MAIN_PHASE")
+                        .map(String::as_str)
+                        == Some("1"))
+            })
+            || match v.kind.as_str() {
+                "shadow-rerun" => {
+                    v.keep_going.is_none()
+                        || v.stop_after_preflight.is_some()
+                        || v.preflight_failed_steps.is_some()
+                }
+                _ => {
+                    v.keep_going.is_some()
+                        || v.stop_after_preflight.is_none()
+                        || v.preflight_failed_steps.is_none()
+                }
+            }
+            || spec.input.kind != "git-bundle"
+            || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
+        {
+            return Err(bad("validate request fields"));
+        }
+        return Err("validate-not-enabled: leased-checkout mode doesn't exist".into());
+    }
     let r = &spec.resources;
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
@@ -1860,5 +2359,244 @@ mod tests {
         });
         let back: Attempt = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back.timings.unwrap().artifact_bytes, Some(11));
+    }
+    #[test]
+    fn validate_request_is_dark_and_absent_by_default() {
+        let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"git-bundle","blob_sha256":null,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
+        let mut spec: SubmitBody = serde_json::from_str(v1).unwrap();
+        assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
+        let generated = r#"{"admission": {"class": "exclusive", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": {"class": "owner", "sha256": "e72e0962986205200e0bf2f74c86084b530afd159fb5b9ef3e265f734218c5b8"}, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "keep_going": true, "kind": "shadow-rerun", "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": null, "rescues_run_id": "gate-1", "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selected_steps": ["a.step", "b.step"]}"#;
+        spec.input.tree = Some("c".repeat(40));
+        spec.validate = Some(serde_json::from_str(generated).unwrap());
+        assert!(validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        // Neighbours get the same judgement as the fields beside them.
+        let clean = spec.clone();
+        let mut hostile: Vec<SubmitBody> = Vec::new();
+        for keys in [
+            vec!["AGENT_UTILS_NPM".into(), "AGENT_UTILS_NPM".into()],
+            vec!["INVENTED".into()],
+        ] {
+            let mut x = clean.clone();
+            let env = &mut x.validate.as_mut().unwrap().pinned.validate_env;
+            env.keys = keys;
+            env.values_sha256 = Some("e".repeat(64));
+            hostile.push(x);
+        }
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().pinned.local_preflight_skip = Some(ValidateFreeText {
+            class: "raw words".into(),
+            sha256: "nope".into(),
+        });
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.wait_timeout = Some(-1.0);
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.granted_cpus = Some(100001);
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.priority = "whatever".into();
+        hostile.push(x);
+        let mut x = clean.clone();
+        {
+            let v = x.validate.as_mut().unwrap();
+            v.kind = "shadow-gate".into();
+            v.rescues_run_id = None;
+            v.selected_steps.clear();
+            v.selection = Some("path".into());
+            v.options = [
+                ("cross_all", false),
+                ("cross_differentials", false),
+                ("include_disabled", false),
+                ("keep_going", true),
+            ]
+            .into_iter()
+            .map(|(k, b)| (k.into(), b))
+            .collect();
+            v.plan = Some(ValidatePlan {
+                schema: "agent-utils-validate-plan/v1".into(),
+                mode: "path".into(),
+                base: "github/main".into(),
+                changed_paths: None,
+                all_contract: false,
+                options: ValidatePlanOptions {
+                    all: false,
+                    groups: None,
+                    keep_going: true,
+                    cross_all: false,
+                    cross_differentials: false,
+                    include_disabled: false,
+                    cross_in_main_phase: false,
+                },
+                groups: vec![],
+                components: vec![],
+                cross: ValidateCross {
+                    filtered: false,
+                    note: None,
+                    components: vec![],
+                    shared_trigger: false,
+                },
+                phases: ValidatePhases {
+                    main: vec![],
+                    gate_exclusive: vec!["a.step".into()],
+                },
+                dropped_steps: vec![],
+                expected_cross_nodes: vec![],
+                expected_timing_gates: vec![],
+                resources: vec![],
+            });
+        }
+        hostile.push(x);
+        for x in hostile {
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"all_contract": false, "base": "HEAD~1", "changed_paths": ["rs/farmd/src/lib.rs"], "components": [{"because": "rs/farmd/src/lib.rs", "name": "farmd"}], "cross": {"components": ["farmd"], "filtered": false, "note": null, "shared_trigger": false}, "dropped_steps": [], "expected_cross_nodes": [], "expected_timing_gates": ["repository.check.wrkslots-debug-test", "python.repository-infrastructure.dispatch-wiring", "python.repository-infrastructure.package-contract", "python.repository-infrastructure.validation-graph", "rust.farmd.test"], "groups": [{"because": "always", "name": "hygiene", "reason": "always: a consuming project's name can be typed into any file, a documented default can be broken from either the prose or the code side, and renaming any file or rewording any heading can break a website link", "state": "run"}, {"because": null, "name": "docs", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-component-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "pytest-shards", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-namespace-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": "rs/farmd/src/lib.rs", "name": "rust", "reason": "Rust source or its validation configuration changed", "state": "run"}, {"because": null, "name": "rust-workspace-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "workspace", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "cross", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "rust-packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "timeline-browser", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "vibe-talk", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "vibe-talk-page", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}], "mode": "path", "options": {"all": false, "cross_all": false, "cross_differentials": false, "cross_in_main_phase": false, "groups": null, "include_disabled": false, "keep_going": true}, "phases": {"gate_exclusive": [], "main": ["repository.hygiene.component-manifest", "repository.hygiene.pytest-sharder", "repository.hygiene.sweep-test-mounts-self-test", "repository.hygiene.editions-self-test", "repository.hygiene.editions", "repository.hygiene.agent-queue-schemas-self-test", "repository.hygiene.local-ci-hub-schemas", "repository.hygiene.agent-queue-schemas", "repository.hygiene.wrkslots-schemas-self-test", "repository.hygiene.wrkslots-schemas", "repository.hygiene.wrkviz-schemas-self-test", "repository.hygiene.wrkviz-schemas", "repository.hygiene.case-timings", "repository.hygiene.validation-selector", "repository.hygiene.client-names-self-test", "repository.hygiene.client-names", "repository.hygiene.confidential-names-self-test", "repository.hygiene.confidential-names", "repository.hygiene.tool-versions", "repository.hygiene.issue-numbers-self-test", "repository.hygiene.issue-numbers", "repository.hygiene.issue-parse-self-test", "repository.hygiene.issue-parse", "repository.hygiene.signal-targets-self-test", "repository.hygiene.signal-targets", "repository.hygiene.documented-defaults-self-test", "repository.hygiene.documented-defaults", "repository.hygiene.site-self-test", "repository.hygiene.site", "repository.docs.embedded-userguides", "repository.format.rust", "repository.build.rust-launchers", "repository.check.wrkslots-debug-test", "repository.check.rust-clippy", "python.repository-infrastructure.dispatch-wiring", "python.repository-infrastructure.package-contract", "python.repository-infrastructure.validation-graph", "rust.rust-only.check", "rust.farmd.test", "rust.farmd.dashboard-js"]}, "resources": ["cargo-target"], "schema": "agent-utils-validate-plan/v1"}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        spec.validate = Some(serde_json::from_str(gate).unwrap());
+        assert!(validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        // Each mutation fails alone, for its own reason.
+        let clean_gate = spec.clone();
+        for mutate in [
+            (|v: &mut ValidateRequest| v.plan.as_mut().unwrap().mode = "all".into())
+                as fn(&mut ValidateRequest),
+            |v| v.plan.as_mut().unwrap().schema = "x".into(),
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["../x".into()],
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["cross.dagrun.live-scope".into()],
+            |v| v.plan.as_mut().unwrap().phases.main = vec!["a.step".into(), "a.step".into()],
+            |v| v.pinned.gate_date = "9999-99-99".into(),
+            |v| v.pinned.gate_date = "2026é-123".into(),
+            |v| v.plan.as_mut().unwrap().options.keep_going = false,
+            |v| v.keep_going = Some(true),
+            |v| v.keep_going = Some(false),
+            |v| v.stop_after_preflight = None,
+            |v| v.preflight_failed_steps = None,
+            |v| v.plan.as_mut().unwrap().options.cross_all = true,
+            |v| v.plan.as_mut().unwrap().options.cross_in_main_phase = true,
+        ] {
+            let mut x = clean_gate.clone();
+            mutate(x.validate.as_mut().unwrap());
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"resources\": [\"cargo-target\"], ", "")
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ValidateRequest>(&gate.replacen(
+            "\"because\": \"always\", ",
+            "",
+            1
+        ))
+        .is_err());
+        for needle in [
+            "\"changed_paths\": [\"rs/farmd/src/lib.rs\"], ",
+            "\"groups\": null, ",
+            "\"note\": null, ",
+            "{\"because\": \"rs/farmd/src/lib.rs\", \"name\": \"farmd\"}",
+        ] {
+            let removed = if needle.starts_with('{') {
+                gate.replacen(needle, "{\"name\": \"farmd\"}", 1)
+            } else {
+                gate.replacen(needle, "", 1)
+            };
+            assert_ne!(removed, gate, "{needle}");
+            assert!(
+                serde_json::from_str::<ValidateRequest>(&removed).is_err(),
+                "{needle}"
+            );
+        }
+        let mut main_phase = clean_gate.clone();
+        {
+            let v = main_phase.validate.as_mut().unwrap();
+            v.plan.as_mut().unwrap().options.cross_in_main_phase = true;
+            v.pinned
+                .environment
+                .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
+        }
+        assert!(validate_spec(&main_phase, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        for path in [
+            ["plan"].as_slice(),
+            &["pin_set_sha256"],
+            &["admission", "class"],
+            &["admission", "priority_reason"],
+            &["admission", "wait_timeout"],
+            &["admission", "memory_class"],
+            &["admission", "memory_need_gib"],
+            &["admission", "granted_cpus"],
+            &["pinned", "known_red_list_blob"],
+            &["pinned", "local_preflight"],
+            &["pinned", "local_preflight_skip"],
+            &["pinned", "content_preflight"],
+            &["pinned", "validate_env", "values_sha256"],
+            &["identity", "merge_base_sha"],
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(gate).unwrap();
+            let mut cur = &mut value;
+            for key in &path[..path.len() - 1] {
+                cur = &mut cur[*key];
+            }
+            cur.as_object_mut().unwrap().remove(path[path.len() - 1]);
+            assert!(
+                serde_json::from_value::<ValidateRequest>(value).is_err(),
+                "{path:?}"
+            );
+        }
+        let mut env_only = clean_gate.clone();
+        env_only
+            .validate
+            .as_mut()
+            .unwrap()
+            .pinned
+            .environment
+            .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
+        assert!(!validate_spec(&env_only, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        for mutate in [
+            (|v: &mut ValidateRequest| v.keep_going = None) as fn(&mut ValidateRequest),
+            |v| v.stop_after_preflight = Some(false),
+            |v| v.preflight_failed_steps = Some(vec![]),
+        ] {
+            let mut x = clean.clone();
+            mutate(x.validate.as_mut().unwrap());
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
+        assert!(serde_json::from_str::<ValidateRequest>(
+            &gate.replace("\"kind\":", "\"keep_going\": null, \"kind\":")
+        )
+        .is_err());
+        for key in ["stop_after_preflight", "preflight_failed_steps"] {
+            assert!(serde_json::from_str::<ValidateRequest>(
+                &generated.replace("\"kind\":", &format!("\"{key}\": null, \"kind\":"))
+            )
+            .is_err());
+        }
+        let mut false_rerun = clean.clone();
+        false_rerun.validate.as_mut().unwrap().keep_going = Some(false);
+        assert!(validate_spec(&false_rerun, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
+        spec.validate.as_mut().unwrap().kind = "credited".into();
+        assert!(!validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
     }
 }

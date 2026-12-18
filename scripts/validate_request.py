@@ -135,7 +135,7 @@ def _common(entry: Mapping[str, object]) -> dict[str, object]:
         "pinned": {
             "gate_date": entry.get("gate_date"),
             "known_red_list_blob": row.get("known_red_list_blob"),
-            "local_preflight": row.get("local_preflight"),
+            "local_preflight": ("skipped" if str(row.get("local_preflight") or "").startswith("skipped:") else row.get("local_preflight")),
             "local_preflight_skip": _free_text(
                 options.get("no_local_preflight"), "lane-reason"),
             "content_preflight": row.get("preflight"),
@@ -233,6 +233,9 @@ def _rerun_request(entry: Mapping[str, object], command: list[str]) -> dict[str,
             r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(entry.get("rescues_run_id"))):
         raise Refusal("rerun-rescues-nothing")
     request = _common(entry)
+    modelled = _dict(_dict(request.get("pinned")).get("environment"))
+    if modelled.get("AGENT_UTILS_INCLUDE_DISABLED") == "1" or modelled.get("AGENT_UTILS_CROSS_DIFFERENTIALS") == "1":
+        raise Refusal("timing-opt-in")
     request.update({
         "kind": "shadow-rerun",
         "rescues_run_id": entry.get("rescues_run_id"),
