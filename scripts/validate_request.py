@@ -135,7 +135,7 @@ def _common(entry: Mapping[str, object]) -> dict[str, object]:
         "pinned": {
             "gate_date": entry.get("gate_date"),
             "known_red_list_blob": row.get("known_red_list_blob"),
-            "local_preflight": row.get("local_preflight"),
+            "local_preflight": ("skipped" if str(row.get("local_preflight") or "").startswith("skipped:") else row.get("local_preflight")),
             "local_preflight_skip": _free_text(
                 options.get("no_local_preflight"), "lane-reason"),
             "content_preflight": row.get("preflight"),

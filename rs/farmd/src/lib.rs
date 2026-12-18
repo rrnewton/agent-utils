@@ -449,45 +449,34 @@ pub struct ValidatePlan {
     /// Mode.
     pub mode: String,
     /// Base.
-    #[serde(default)]
-    pub base: Option<String>,
+    pub base: String,
     /// Changed paths.
-    #[serde(default)]
     pub changed_paths: Option<Vec<String>>,
     /// Contract.
-    #[serde(default)]
-    pub all_contract: Option<bool>,
+    pub all_contract: bool,
     /// Options.
-    #[serde(default)]
-    pub options: Option<ValidatePlanOptions>,
+    pub options: ValidatePlanOptions,
     /// Groups.
-    #[serde(default)]
-    pub groups: Vec<ValidateNamed>,
+    pub groups: Vec<ValidateGroup>,
     /// Components.
-    #[serde(default)]
-    pub components: Vec<ValidateNamed>,
+    pub components: Vec<ValidateComponent>,
     /// Cross.
-    #[serde(default)]
-    pub cross: Option<ValidateCross>,
+    pub cross: ValidateCross,
     /// Phases.
     pub phases: ValidatePhases,
     /// Dropped.
-    #[serde(default)]
     pub dropped_steps: Vec<ValidateDropped>,
     /// Expected cross.
-    #[serde(default)]
     pub expected_cross_nodes: Vec<String>,
     /// Expected timing.
-    #[serde(default)]
     pub expected_timing_gates: Vec<String>,
     /// Resources.
-    #[serde(default)]
     pub resources: Vec<String>,
 }
-/// Named plan row.
+/// Group row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ValidateNamed {
+pub struct ValidateGroup {
     /// Name.
     pub name: String,
     /// State.
@@ -500,30 +489,32 @@ pub struct ValidateNamed {
     #[serde(default)]
     pub because: Option<String>,
 }
+/// Component row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateComponent {
+    /// Name.
+    pub name: String,
+    /// Because.
+    pub because: Option<String>,
+}
 /// Producer options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidatePlanOptions {
     /// All.
-    #[serde(default)]
     pub all: bool,
     /// Groups.
-    #[serde(default)]
     pub groups: Option<Vec<String>>,
     /// Keep going.
-    #[serde(default)]
     pub keep_going: bool,
     /// Cross all.
-    #[serde(default)]
     pub cross_all: bool,
     /// Differentials.
-    #[serde(default)]
     pub cross_differentials: bool,
     /// Disabled.
-    #[serde(default)]
     pub include_disabled: bool,
     /// Main phase.
-    #[serde(default)]
     pub cross_in_main_phase: bool,
 }
 /// Dropped step.
@@ -540,16 +531,12 @@ pub struct ValidateDropped {
 #[serde(deny_unknown_fields)]
 pub struct ValidateCross {
     /// Filtered.
-    #[serde(default)]
     pub filtered: bool,
     /// Note.
-    #[serde(default)]
     pub note: Option<String>,
     /// Components.
-    #[serde(default)]
     pub components: Vec<String>,
     /// Shared trigger.
-    #[serde(default)]
     pub shared_trigger: bool,
 }
 /// Plan phases.
@@ -1150,6 +1137,29 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || (v.stop_after_preflight && v.preflight_failed_steps.is_empty())
             || v.admission.wait_timeout.is_some_and(|n| n > 100000.0)
             || v.admission.memory_need_gib.is_some_and(|n| n > 100000.0)
+            || v.plan.as_ref().is_some_and(|p| {
+                p.options.all
+                    || p.options.groups.is_some()
+                    || p.options.cross_differentials
+                    || p.options.include_disabled
+                    || !unique(&p.phases.main)
+            })
+            || v.pinned
+                .local_preflight
+                .as_deref()
+                .is_some_and(|x| !["passed", "not-required", "skipped", "missing"].contains(&x))
+            || v.pinned
+                .content_preflight
+                .as_deref()
+                .is_some_and(|x| !bounded(x, 64))
+            || v.pinned
+                .known_red_list_blob
+                .as_deref()
+                .is_some_and(|x| !full_oid(x))
+            || v.identity
+                .merge_base_sha
+                .as_deref()
+                .is_some_and(|x| !full_oid(x))
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
@@ -2261,7 +2271,7 @@ mod tests {
         let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"git-bundle","blob_sha256":null,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
         let mut spec: SubmitBody = serde_json::from_str(v1).unwrap();
         assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
-        let generated = r#"{"admission": {"class": "exclusive", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": {"class": "owner", "sha256": "e72e0962986205200e0bf2f74c86084b530afd159fb5b9ef3e265f734218c5b8"}, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "keep_going": true, "kind": "shadow-rerun", "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": null, "rescues_run_id": "gate-1", "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selected_steps": ["a.step", "b.step"]}"#;
+        let generated = r#"{"admission": {"class": "exclusive", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": {"class": "owner", "sha256": "e72e0962986205200e0bf2f74c86084b530afd159fb5b9ef3e265f734218c5b8"}, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "keep_going": true, "kind": "shadow-rerun", "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": null, "rescues_run_id": "gate-1", "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selected_steps": ["a.step", "b.step"]}"#;
         spec.input.tree = Some("c".repeat(40));
         spec.validate = Some(serde_json::from_str(generated).unwrap());
         assert!(validate_spec(&spec, false)
@@ -2337,7 +2347,7 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
-        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": false}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": false}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
         spec.validate = Some(serde_json::from_str(gate).unwrap());
         assert!(validate_spec(&spec, false)
             .unwrap_err()
