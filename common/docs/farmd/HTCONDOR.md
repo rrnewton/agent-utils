@@ -215,7 +215,37 @@ of their five-second cycles:
   doesn't burn attempts in the wrapper. The ramp and the governed cgroup
   stay refused by name, because neither has been proven in a wrapper.
 
-The host launcher is the only way out of the startd container. It accepts
+A startd sees its own tree, the shared config and scripts, the
+capacity directory, and the launcher socket directory, with those
+three read-only in both startds; custody beside the socket stays
+host-owned, and a sister token doesn't exist in the container.
+The farmd binary rides
+read-only too, while each startd still writes the rest of its own tree,
+including its token, config, execute tree, logs, and worker state; none
+of that reaches capacity inputs, custody, or another identity. Daemons and shims keep host networking, though, so host TCP and abstract
+sockets remain reachable. Every pool container carries the executor's
+containers pin from the state root no container sees, dropped
+capabilities, private namespaces, a read-only root, and pids and
+memory bounds; token minting has no network, and client shims see
+`usr` plus the server state rather than the pool. The isolation rerun's negative legs passed.
+Undefined-identity reachability, a real ExecStop, SELinux,
+memory and pids enforcement, and host-environment absence still
+owe a run,
+and turning `IGNORE_INVALIDATE` off has to appear in a deployment's
+record, which the template header now prints. A startd that races
+the collector may never gain a CCB address, so deployment waits until
+`condor_status -collector` answers before starting startds, including
+after a collector restart or reboot. A `no-ccb-address` or
+`background-no-ccb` reason persisting past several 30-second intervals
+earns one restart of the affected startd unit, then investigation. An old launcher keeps
+publishing the old fact paths while a new cron reads `capacity/`, so a
+node vetoes until the launcher restarts. Shared trees take `:z`, though a host with SELinux disabled can't settle relabelling, the unlabeled binary included. farmd's pin replaces `CONTAINERS_CONF_OVERRIDE` rather than merging
+with it, so engine settings a host supplies only through an ambient
+override don't survive, and ambient `podman ps` may not see farmd's
+containers at all. A by-hand listing, exec, or stop must replicate the
+unit's environment while keeping `CONTAINERS_STORAGE_CONF`; a systemd
+service ordinarily inherits neither shell variable, so the pinned image
+has to be pulled into the store the service sees. The host launcher accepts
 a scratch directory under its execute root and nothing else, checks the
 peer's uid, and bounds what actually runs on the box: one attempt per
 scratch, the worker's slots in flight, and aggregate declared CPU, memory,
@@ -239,7 +269,10 @@ HTCondor suffixes the real hostname onto the schedd name, so read it from
 name in `backend.json`; skipping the step leaves submissions unable to
 find the schedd. Readiness is an ad the negotiator can use, not an ad that exists. A node
 reads claimable only with a CCB address, a partitionable slot, and a data
-tier; `queue` names the rest in `not_ready_nodes`, and
+tier; `queue` names the rest in `not_ready_nodes` and doesn't show a
+node with no partitionable slot as a worker at all, since every job
+requires a partitionable or dynamic slot and a legacy static ad was
+visible but never usable, and
 `farmd htcondor pool-check --backend-config FILE` says which reason applies
 and exits 1 until every listed node is ready. Run it after any config
 change and believe it over the daemon logs. Submit fit doesn't consult
@@ -411,6 +444,34 @@ own, and `queue` carries the name meanwhile.
    container gone. An evicted
    scratch the starter deleted isn't recreated by the launcher, though
    the wrapper's own custody result may rebuild a stub tree.
+   The politeness mechanisms now exist behind that refusal. Placement
+   sits beside class: foreground work reserves CPU and memory against
+   the live band, while background work reserves memory under its own
+   cap and concurrency on a separate startd, runs at nice 19 with the
+   idle weight, and yields first. `START` mirrors the launcher's
+   admission refusal term for term apart from the host reserve —
+   benchmarks whole, a factor at or below 1000 raw, rounding up,
+   slots, shared base, shared disk — and the declared snapshot it
+   judges is dated, republished on a heartbeat, and vetoed when it's
+   absent, torn, stale, or future-dated, so a dead launcher can't look
+   fresh because the cron kept running. Reclaim needs no grant file:
+   the launcher reclaims only when a validated foreground job fits
+   once background work leaves, it takes the deficit with background
+   backfill first, and it judges every pass of the wait. None of it
+   lifts `governor-scheduler-unproven`, and
+   `FARMD_GOVERNED_CONDOR_PROOF=disposable` is a gate for that proof,
+   not evidence. The [disposable placement
+   proof](../../ai_docs/reports/measurements/2026-12-18-htcondor-placement/REPORT.md)
+   has since run all twelve cases on a busy shared box: two backfill types
+   coexisting, governed beside ungoverned, missing and invalid facts
+   matching nothing (HTCondor drops vanished cron attributes), stale
+   fallback, snapshot honesty, drift reclaim twice, attempt-free
+   resubmission, and freeze beside veto; both crons published
+   throughout, including while the launcher was stopped, which earns
+   cron permissions in the disposable shape and no wider. An old job on a new node, a
+   new job on an old node, a binding host reserve, steady-state
+   reclaim, and the accounted leg still owe live evidence, and lifting
+   the refusal stays a separate reviewed decision.
 4. **Setup retries and submit adoption, live-unverified.** Since 0.8.0
    (#3068 htcondor-setup-retry) a written `could_not_run` -- veto, absent
    profile, governor, cpuset/device-unproven, admission refusal, unknown
@@ -503,3 +564,63 @@ own, and `queue` carries the name meanwhile.
    recheck is the last line, not a proof about the box. An approval
    reference isn't an authorization either, since farmd can't know the
    decision record exists.
+
+Governed wrapper enforcement belongs to the launcher, not the startd.
+The launcher starts the same governor runtime the reference worker
+uses, creates each job in its placement cgroup before spawn, and
+keeps custody accounting until removal is proven. The payload enters that cgroup; the wrapper stays outside it. The disposable pool proved band caps, freeze, and
+reclaim together, but a binding reserve is still missing, so
+`governor-scheduler-unproven` stays in place.
+
+Attempt-free Condor displacement belongs to the coordinator, and the
+mechanism exists now. HTCondor retries count starts, so an evicted
+cluster ends cleanly and reconciliation records a durable
+resubmission intent — a new epoch, its generation base, and whether
+the tool has started — before any caller reaches `condor_submit`,
+which runs outside the transaction lock. One allowance drives the
+submit file, the transfer's `max_starts`, and the wrapper, so at most
+`max_attempts + 16` starts can ever run work, and the sixteenth
+reclaim ends the job as `evictions-exhausted` rather than climbing on
+every poll. Attempt history survives, because cluster-local starts
+translate at the coordinator boundary.
+
+The retry rule is deliberately narrow. Farmd retries what it can
+prove didn't happen — spool, verified input, and spawn failures stay
+not-started for the next reconciling read — and everything after the
+marker is adopted by job and epoch or named unconfirmed for a person,
+since absence in `condor_q` doesn't prove a transaction never landed.
+Resubmitting a refused or unparseable submit would be exactly the
+duplicate the epoch exists to prevent. A downgrade isn't free either:
+an older coordinator won't load a resubmitted record, and an older
+wrapper refuses an envelope with fewer starts left than
+`max_attempts`, so both move together.
+
+Honest limits remain on this side. Oversubscription isn't fully
+delivered for foreground work on Condor, because its requests
+still carve the partitionable slot raw. Background requests are
+bookkeeping, so background oversubscription is real even though `START`, submit
+fit, and the launcher account the same way; and two jobs in one
+negotiation cycle see one declared snapshot, since the cron publishes
+every thirty seconds, so the launcher settles that race and its loser
+waits or spends a start. The judged envelope also isn't bound to the
+wrapper's second parse by a hash. The disposable proof showed two
+evictions and resubmissions with no consumed attempt, but governed
+execution still lifts only on a separate reviewed decision.
+
+A coordinator that dies after the started marker can leave a job
+unconfirmed forever, since no verb abandons that record yet and cancel
+doesn't rescue an intent whose adoption matches nothing. The priced
+scratch and the ext4 image still aren't in the storage leaf, health
+reports primary running work alone rather than both placements, and a
+hand-wired box needs the launcher and its capacity cron beside the
+attributes `htcondor attrs` prints, because attributes alone publish
+no capacity and enforce no quota.
+Current and envelope fit on the reference side still compare raw
+numbers, which is conservative rather than unsafe, so an
+oversubscribed job that fits at submit may not read as fitting the
+reference claim yet.
+Generated expressions also run through the pinned image's own
+`classad_eval` in the farmd suite, and the disposable proof refuses
+by name without that image. An ordinary validate on a host without it
+skips those cases, so `FARMD_CLASSAD_REQUIRED=1` is part of proof
+preparation rather than something a green suite implies.

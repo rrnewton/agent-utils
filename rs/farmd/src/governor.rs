@@ -52,6 +52,35 @@ impl Default for ProbeConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+/// BackgroundConfig.
+pub struct BackgroundConfig {
+    #[serde(default)]
+    /// memory cap bytes.
+    pub memory_cap_bytes: Option<u64>,
+    #[serde(default)]
+    /// memory cap percent.
+    pub memory_cap_percent: Option<u64>,
+    #[serde(default)]
+    /// concurrency.
+    pub concurrency: Option<u64>,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+/// Oversubscription.
+pub struct Oversubscription {
+    #[serde(default)]
+    /// foreground cpu milli.
+    pub foreground_cpu_milli: Option<u64>,
+    #[serde(default)]
+    /// foreground memory milli.
+    pub foreground_memory_milli: Option<u64>,
+    #[serde(default)]
+    /// background memory milli.
+    pub background_memory_milli: Option<u64>,
+}
+
 /// Optional `governor` worker-config block; absence keeps old behaviour.
 /// Every level is a percent of the worker base (configured CPU/memory,
 /// clamped by online CPUs, `MemTotal`, and ancestor cgroup caps).
@@ -59,6 +88,7 @@ impl Default for ProbeConfig {
 #[serde(deny_unknown_fields)]
 pub struct GovernorConfig {
     /// `devserver` or `desktop`.
+    #[serde(default)]
     pub profile: String,
     /// Presence probe.
     #[serde(default)]
@@ -121,6 +151,22 @@ pub struct GovernorConfig {
     /// `mkfs.ext4` and fusermount stay the system's either way.
     #[serde(default)]
     pub fuse2fs_path: Option<PathBuf>,
+    /// Aggregate declared-memory cap for soak work. Absent means soak
+    /// is off; a profile naming it then refuses at config load.
+    #[serde(default)]
+    pub soak_memory_cap_bytes: Option<u64>,
+    #[serde(default)]
+    /// preset.
+    pub preset: Option<String>,
+    #[serde(default)]
+    /// background.
+    pub background: Option<BackgroundConfig>,
+    #[serde(default)]
+    /// oversubscription.
+    pub oversubscription: Option<Oversubscription>,
+}
+fn one_milli() -> u64 {
+    1000
 }
 
 /// A governor config with profile defaults applied and bounds checked.
@@ -167,27 +213,114 @@ pub struct Resolved {
     /// Pinned `fuse2fs` binary, when configured (see
     /// [`GovernorConfig::fuse2fs_path`]).
     pub fuse2fs_path: Option<PathBuf>,
+    /// Soak cap, when the operator enabled soak.
+    pub soak_memory_cap_bytes: Option<u64>,
+    /// background cap percent.
+    pub background_cap_percent: Option<u64>,
+    /// background concurrency.
+    pub background_concurrency: u64,
+    /// foreground cpu milli.
+    pub foreground_cpu_milli: u64,
+    /// foreground memory milli.
+    pub foreground_memory_milli: u64,
+    /// background memory milli.
+    pub background_memory_milli: u64,
 }
 
+impl Resolved {
+    /// Background cap for a base.
+    pub fn background_cap(&self, base: u64) -> Option<u64> {
+        self.soak_memory_cap_bytes
+            .map(|n| n.min(base))
+            .or_else(|| {
+                self.background_cap_percent
+                    .map(|p| base.saturating_mul(p) / 100)
+            })
+            .filter(|n| *n > 0)
+    }
+}
 impl GovernorConfig {
     /// Apply profile defaults; refuse out-of-bounds values by name.
     pub fn resolve(&self) -> Result<Resolved, String> {
-        let desk = match self.profile.as_str() {
-            "devserver" => false,
-            "desktop" => true,
-            p => return Err(format!("governor-profile: {p:?} (devserver|desktop)")),
+        if self.preset.is_some() && !self.profile.is_empty() {
+            return Err("governor-config: preset and profile together".into());
+        }
+        let preset = self.preset.as_deref();
+        let (desk, dedicated) = match (preset, self.profile.as_str()) {
+            (Some("desktop"), _) | (None, "desktop") => (true, false),
+            (Some("server"), _) | (None, "devserver") => (false, false),
+            (Some("dedicated"), _) => (false, true),
+            _ => {
+                return Err(
+                    "governor-profile: preset dedicated|desktop|server or legacy profile".into(),
+                )
+            }
         };
+        // Explicit cap fields are judged before any default applies:
+        // two spellings, or bytes beside a percent, name the conflict
+        // rather than silently preferring one. A preset's empty
+        // background block then earns its default percent below,
+        // while a legacy profile's empty block stays off, because its
+        // owner never asked for a cap. An explicit cap under a legacy
+        // profile is a deliberate edit and can stay.
+        let background = self.background.as_ref();
+        let cap_bytes = background.and_then(|b| b.memory_cap_bytes);
+        let cap_percent = background.and_then(|b| b.memory_cap_percent);
+        if self.soak_memory_cap_bytes.is_some() && cap_bytes.is_some() {
+            return Err("governor-background-cap-conflict: soak_memory_cap_bytes and background.memory_cap_bytes both set; keep one".into());
+        }
+        if (self.soak_memory_cap_bytes.is_some() || cap_bytes.is_some()) && cap_percent.is_some() {
+            return Err("governor-background-cap-conflict: a byte cap (soak_memory_cap_bytes or background.memory_cap_bytes) and background.memory_cap_percent both set; keep one".into());
+        }
+        let cap_bytes = cap_bytes.or(self.soak_memory_cap_bytes);
+        let background_cap_percent = if cap_bytes.is_some() {
+            None
+        } else if cap_percent.is_some() {
+            cap_percent
+        } else if background.is_some() && preset.is_some() {
+            Some(if dedicated {
+                25
+            } else if desk {
+                10
+            } else {
+                15
+            })
+        } else {
+            None
+        };
+        if self.probe.kind == "none" && !dedicated {
+            return Err("governor-probe-none-refused: probe kind none is dedicated only; a shared box can't bypass presence".into());
+        }
+        let mut probe = self.probe.clone();
+        if dedicated {
+            probe.kind = "none".into();
+        }
         let r = Resolved {
-            profile: self.profile.clone(),
-            probe: self.probe.clone(),
-            cpu_floor: self.cpu_floor_percent.unwrap_or(if desk { 0 } else { 50 }),
-            cpu_ceiling: self.cpu_ceiling_percent.unwrap_or(90),
+            profile: preset.unwrap_or(&self.profile).into(),
+            probe,
+            cpu_floor: self.cpu_floor_percent.unwrap_or(if dedicated {
+                100
+            } else if desk {
+                0
+            } else {
+                50
+            }),
+            cpu_ceiling: self
+                .cpu_ceiling_percent
+                .unwrap_or(if dedicated { 100 } else { 90 }),
             memory_floor: self
                 .memory_floor_percent
-                .unwrap_or(self.cpu_floor_percent.unwrap_or(if desk { 0 } else { 50 })),
-            memory_ceiling: self
-                .memory_ceiling_percent
-                .unwrap_or(self.cpu_ceiling_percent.unwrap_or(90)),
+                .unwrap_or(self.cpu_floor_percent.unwrap_or(if dedicated {
+                    100
+                } else if desk {
+                    0
+                } else {
+                    50
+                })),
+            memory_ceiling: self.memory_ceiling_percent.unwrap_or(
+                self.cpu_ceiling_percent
+                    .unwrap_or(if dedicated { 100 } else { 90 }),
+            ),
             idle_after_secs: self.idle_after_secs.unwrap_or(300),
             ramp_step: self.ramp_step_percent.unwrap_or(if desk { 15 } else { 10 }),
             ramp_interval_secs: self
@@ -197,8 +330,12 @@ impl GovernorConfig {
             external_block: self
                 .external_cpu_block_percent
                 .unwrap_or(if desk { 15 } else { 30 }),
-            reserve_percent: self.host_memory_reserve_percent.unwrap_or(10),
-            cpu_weight: self.cpu_weight.unwrap_or(10),
+            reserve_percent: self.host_memory_reserve_percent.unwrap_or(if dedicated {
+                5
+            } else {
+                10
+            }),
+            cpu_weight: self.cpu_weight.unwrap_or(if dedicated { 100 } else { 10 }),
             pids_per_job: self.pids_per_job.unwrap_or(8192),
             presence_uids: self.presence_uids.clone(),
             allow_absent: self.allow_no_session_idle.unwrap_or(!desk),
@@ -206,9 +343,37 @@ impl GovernorConfig {
             host_lock_file: self.host_lock_file.clone(),
             disk_quota: self.disk_quota.clone().unwrap_or_else(|| "none".into()),
             fuse2fs_path: self.fuse2fs_path.clone(),
+            soak_memory_cap_bytes: cap_bytes,
+            background_cap_percent,
+            background_concurrency: self
+                .background
+                .as_ref()
+                .and_then(|b| b.concurrency)
+                .unwrap_or(128),
+            foreground_cpu_milli: self
+                .oversubscription
+                .as_ref()
+                .and_then(|o| o.foreground_cpu_milli)
+                .unwrap_or(if preset.is_none() || desk {
+                    1000
+                } else if dedicated {
+                    1500
+                } else {
+                    1250
+                }),
+            foreground_memory_milli: self
+                .oversubscription
+                .as_ref()
+                .and_then(|o| o.foreground_memory_milli)
+                .unwrap_or(1000),
+            background_memory_milli: self
+                .oversubscription
+                .as_ref()
+                .and_then(|o| o.background_memory_milli)
+                .unwrap_or(if preset.is_none() || desk { 1000 } else { 1250 }),
         };
         let probe_ok = match r.probe.kind.as_str() {
-            "login" => true,
+            "login" | "none" => true,
             "file" => r.probe.path.is_some(),
             "command" => !r.probe.argv.is_empty() && r.probe.argv.len() <= 32,
             _ => false,
@@ -227,13 +392,28 @@ impl GovernorConfig {
             || !(1..=10_000).contains(&r.cpu_weight)
             || !(16..=1_000_000).contains(&r.pids_per_job)
             || !matches!(r.disk_quota.as_str(), "none" | "ext4-image")
+            || r.soak_memory_cap_bytes
+                .is_some_and(|n| n == 0 || n > 1 << 55)
+            || r.background_cap_percent.is_some_and(|n| n == 0 || n > 100)
+            || !(1..=1024).contains(&r.background_concurrency)
+            || [
+                r.foreground_cpu_milli,
+                r.foreground_memory_milli,
+                r.background_memory_milli,
+            ]
+            .iter()
+            .any(|n| !(1000..=4000).contains(n))
             || !probe_ok
         {
             return Err(format!(
-                "governor-config: profile {} cpu {}..{} memory {}..{} step {} interval {} poll_ms {} reserve {} disk_quota {} probe {}",
+                "governor-config: profile {} cpu {}..{} memory {}..{} step {} interval {} poll_ms {} reserve {} disk_quota {} probe {} soak_memory_cap_bytes {:?} background.memory_cap_bytes {:?} background.memory_cap_percent {:?} background.concurrency {} oversubscription.foreground_cpu_milli {} oversubscription.foreground_memory_milli {} oversubscription.background_memory_milli {}",
                 r.profile, r.cpu_floor, r.cpu_ceiling, r.memory_floor, r.memory_ceiling,
                 r.ramp_step, r.ramp_interval_secs, r.poll_ms, r.reserve_percent, r.disk_quota,
-                r.probe.kind
+                r.probe.kind, self.soak_memory_cap_bytes,
+                self.background.as_ref().and_then(|b| b.memory_cap_bytes),
+                r.background_cap_percent, r.background_concurrency,
+                r.foreground_cpu_milli, r.foreground_memory_milli,
+                r.background_memory_milli
             ));
         }
         // A pinned binary that is not there is a config fault named
@@ -280,6 +460,371 @@ impl Observation {
     fn unknown(source: &str, reason: String) -> Self {
         Self::new("unknown", None, source, reason)
     }
+}
+
+/// Freshness bound for a governor fact, apart from capacity staleness.
+pub const GOVERNOR_FACT_TTL_MS: u64 = 120_000;
+
+/// The one fact both backends consume. Presence stays on the host;
+/// ads carry the resolved band and its numbers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GovernorFact {
+    /// schema.
+    pub schema: String,
+    /// Resolved profile name, from the closed vocabulary
+    /// `dedicated|desktop|server|devserver`.
+    #[serde(default)]
+    pub preset: String,
+    /// presence.
+    pub presence: String,
+    /// band.
+    pub band: String,
+    /// band_source.
+    pub band_source: String,
+    /// cpu_millicores.
+    pub cpu_millicores: u64,
+    /// memory_bytes.
+    pub memory_bytes: u64,
+    /// Epoch ms of the governor last band judgement.
+    pub observed_ms: u64,
+    /// Epoch ms of the presence probe behind the judgement.
+    pub presence_observed_ms: u64,
+    /// Active-band CPU, absolute.
+    pub active_cpu_millicores: u64,
+    /// Active-band memory, absolute.
+    pub active_memory_bytes: u64,
+    /// max_cpu_millicores.
+    pub max_cpu_millicores: u64,
+    /// max_memory_bytes.
+    pub max_memory_bytes: u64,
+    /// Absolute cap; producer bounds it against the static envelope.
+    /// An invalid fact drops the cap with the band, because the
+    /// renderer can't trust any field once validation fails. A stale
+    /// valid fact keeps it, since the cap came from a judged fact.
+    #[serde(default)]
+    pub soak_memory_cap_bytes: Option<u64>,
+    /// Clamped base and every other admission bound.
+    #[serde(default)]
+    /// base cpu millicores.
+    pub base_cpu_millicores: u64,
+    #[serde(default)]
+    /// base memory bytes.
+    pub base_memory_bytes: u64,
+    #[serde(default)]
+    /// base disk bytes.
+    pub base_disk_bytes: u64,
+    #[serde(default)]
+    /// foreground slots.
+    pub foreground_slots: u64,
+    #[serde(default)]
+    /// reserve bytes.
+    pub reserve_bytes: u64,
+    #[serde(default = "one_milli")]
+    /// foreground cpu milli.
+    pub foreground_cpu_milli: u64,
+    #[serde(default = "one_milli")]
+    /// foreground memory milli.
+    pub foreground_memory_milli: u64,
+    #[serde(default = "one_milli")]
+    /// background memory milli.
+    pub background_memory_milli: u64,
+    #[serde(default)]
+    /// background concurrency.
+    pub background_concurrency: u64,
+    /// CPU percent.
+    #[serde(default)]
+    pub cpu_percent: u64,
+    /// Memory percent.
+    #[serde(default)]
+    pub memory_percent: u64,
+    /// Resident memory still exceeds the target.
+    #[serde(default)]
+    pub memory_shedding: bool,
+    /// External (non-farm) CPU, percent of online CPUs.
+    #[serde(default)]
+    pub external_cpu_percent: u64,
+    /// Hard disk-quota mechanism.
+    #[serde(default)]
+    pub disk_quota: String,
+}
+impl GovernorFact {
+    /// Resolve staleness only; presence was judged by the governor.
+    /// Epoch milliseconds, future stamps are stale beyond 30 seconds.
+    pub fn resolved(&self, now_ms: u64) -> Option<Self> {
+        if self.schema != "farmd/governor-fact/v1"
+            || !matches!(self.band.as_str(), "active" | "ramping" | "ceiling")
+            || self.cpu_millicores > self.max_cpu_millicores
+            || self.memory_bytes > self.max_memory_bytes
+            || self.band_source != "governor"
+            || !matches!(
+                self.presence.as_str(),
+                "present" | "idle" | "absent" | "unknown"
+            )
+            || self.active_cpu_millicores > self.cpu_millicores
+            || self.active_memory_bytes > self.memory_bytes
+            || self.active_memory_bytes > self.max_memory_bytes
+            // Every number in its real range, with no zero sentinel:
+            // startup republishes a complete fact, and a zero
+            // concurrency once meant unlimited background admission.
+            || !matches!(
+                self.preset.as_str(),
+                "dedicated" | "desktop" | "server" | "devserver"
+            )
+            || !matches!(self.disk_quota.as_str(), "none" | "ext4-image")
+            || self.cpu_percent > 100
+            || self.memory_percent > 100
+            || self.external_cpu_percent > 100
+            || !(1..=100_000_000).contains(&self.base_cpu_millicores)
+            || self.base_memory_bytes == 0
+            || self.base_memory_bytes > 1 << 55
+            || self.base_disk_bytes > 1 << 55
+            || self.reserve_bytes > 1 << 55
+            || self.max_cpu_millicores == 0
+            || self.max_cpu_millicores > self.base_cpu_millicores
+            || self.max_memory_bytes == 0
+            || self.max_memory_bytes > self.base_memory_bytes
+            || self
+                .soak_memory_cap_bytes
+                .is_some_and(|n| n == 0 || n > self.base_memory_bytes)
+            || !(1..=256).contains(&self.foreground_slots)
+            || !(1..=1024).contains(&self.background_concurrency)
+            || [
+                self.foreground_cpu_milli,
+                self.foreground_memory_milli,
+                self.background_memory_milli,
+            ]
+            .iter()
+            .any(|n| !(1000..=4000).contains(n))
+        {
+            return None;
+        }
+        let mut f = self.clone();
+        if now_ms.saturating_sub(self.observed_ms) > GOVERNOR_FACT_TTL_MS
+            || self.observed_ms > now_ms + 30_000
+        {
+            f.band = "active".into();
+            f.band_source = "fallback".into();
+            f.cpu_millicores = f.active_cpu_millicores;
+            f.memory_bytes = f.active_memory_bytes;
+            f.cpu_percent = 0;
+            f.memory_percent = 0;
+        }
+        Some(f)
+    }
+}
+
+/// Render the settled band vocabulary; presence stays local.
+pub fn band_ad(fact: &GovernorFact, now_ms: u64) -> String {
+    let Some(resolved) = fact.resolved(now_ms) else {
+        return String::new();
+    };
+    let fact = &resolved;
+    let band = &fact.band;
+    // The observed stamp dates this resolution, fallback included:
+    // a stale fact's own stamp would make the reader refuse the very
+    // fallback the source field exists to label.
+    let mut s = format!(
+        "FarmGovernorSchema = 1\nFarmPreset = \"{}\"\nFarmBand = \"{band}\"\nFarmBandSource = \"{}\"\nFarmBandCpuMillicores = {}\nFarmBandMemoryBytes = {}\nFarmBandMaxCpuMillicores = {}\nFarmBandMaxMemoryBytes = {}\nFarmBandObservedAt = {}\nFarmCpuPercent = {}\nFarmMemoryPercent = {}\nFarmForegroundCpuMilli = {}\nFarmForegroundMemoryMilli = {}\nFarmBackgroundMemoryMilli = {}\nFarmBaseCpuMillicores = {}\nFarmBaseMemoryBytes = {}\nFarmBackgroundConcurrency = {}\nFarmMemoryShedding = {}\nFarmExternalCpuPercent = {}\nFarmDiskQuota = \"{}\"\n",
+        fact.preset, fact.band_source,
+        fact.cpu_millicores, fact.memory_bytes, fact.max_cpu_millicores,
+        fact.max_memory_bytes, now_ms / 1000, fact.cpu_percent, fact.memory_percent, fact.foreground_cpu_milli, fact.foreground_memory_milli, fact.background_memory_milli, fact.base_cpu_millicores, fact.base_memory_bytes, fact.background_concurrency, if fact.memory_shedding { "True" } else { "False" }, fact.external_cpu_percent, fact.disk_quota);
+    // Explicit zero where the cap is off, so background refusal is
+    // arithmetic rather than whether HTCondor drops a cron attribute
+    // that vanished. Readers already filter positive.
+    s += &format!(
+        "FarmSoakMemoryCapBytes = {}\n",
+        fact.soak_memory_cap_bytes.unwrap_or(0)
+    );
+    s
+}
+
+/// Declared work split the way politeness accounts it. Backfill is
+/// primary here; only soak gets separate slots and memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredWork {
+    /// Non-soak CPU.
+    pub primary_cpu: u64,
+    /// Non-soak memory.
+    pub primary_memory: u64,
+    /// Soak memory.
+    pub soak_memory: u64,
+    /// Shared priced disk.
+    pub disk: u64,
+    /// Soak's part of shared disk, for reclaim decisions.
+    pub soak_disk: u64,
+    /// Non-soak attempts.
+    pub primary_slots: u64,
+    /// Soak attempts.
+    pub soak_slots: u64,
+}
+impl DeclaredWork {
+    /// Add one declaration.
+    pub fn add(&mut self, class: &str, cpu: u64, memory: u64, disk: u64) {
+        self.disk = self.disk.saturating_add(disk);
+        if class == "soak" {
+            self.soak_memory = self.soak_memory.saturating_add(memory);
+            self.soak_slots += 1;
+            self.soak_disk = self.soak_disk.saturating_add(disk);
+        } else {
+            self.primary_cpu = self.primary_cpu.saturating_add(cpu);
+            self.primary_memory = self.primary_memory.saturating_add(memory);
+            self.primary_slots += 1;
+        }
+    }
+    /// Total declared memory.
+    pub fn memory(&self) -> u64 {
+        self.primary_memory.saturating_add(self.soak_memory)
+    }
+}
+
+/// Bounds both execute-side admission paths judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionBounds {
+    /// Current band CPU.
+    pub band_cpu: u64,
+    /// Current band memory.
+    pub band_memory: u64,
+    /// Static CPU, for one soak quota.
+    pub static_cpu: u64,
+    /// Static aggregate memory.
+    pub static_memory: u64,
+    /// Static shared disk; zero leaves disk to the caller.
+    pub disk: u64,
+    /// Slots in each split.
+    pub slots: u64,
+    /// Soak cap, absent when off.
+    pub soak_cap: Option<u64>,
+    /// reserve bytes.
+    pub reserve_bytes: u64,
+    /// foreground cpu milli.
+    pub foreground_cpu_milli: u64,
+    /// foreground memory milli.
+    pub foreground_memory_milli: u64,
+    /// background memory milli.
+    pub background_memory_milli: u64,
+    /// background concurrency.
+    pub background_concurrency: u64,
+}
+/// Convert a declaration once; benchmarks always account in full.
+pub fn accounted(declared: u64, factor_milli: u64, class: &str) -> u64 {
+    if class == "benchmark" || factor_milli <= 1000 {
+        declared
+    } else {
+        declared.saturating_mul(1000).div_ceil(factor_milli)
+    }
+}
+
+/// Why one declaration doesn't fit, or `None`. Soak CPU isn't
+/// reserved, because idle weight and nice 19 compress it; its own
+/// quota still has to fit the box. Disk doesn't compress, so both
+/// splits share it, and total memory never leaves the static box.
+impl DeclaredWork {
+    /// Add one declaration converted through these bounds.
+    pub fn add_bounded(
+        &mut self,
+        b: &AdmissionBounds,
+        class: &str,
+        cpu: u64,
+        memory: u64,
+        disk: u64,
+    ) {
+        if class == "soak" {
+            self.add(
+                class,
+                0,
+                accounted(memory, b.background_memory_milli, class),
+                disk,
+            );
+        } else {
+            self.add(
+                class,
+                accounted(cpu, b.foreground_cpu_milli, class),
+                accounted(memory, b.foreground_memory_milli, class),
+                disk,
+            );
+        }
+    }
+}
+/// Why one declaration does not fit these bounds, or None.
+pub fn admission_refusal(
+    b: &AdmissionBounds,
+    used: &DeclaredWork,
+    class: &str,
+    cpu: u64,
+    memory: u64,
+    disk: u64,
+) -> Option<&'static str> {
+    if class == "soak" {
+        let Some(cap) = b.soak_cap else {
+            return Some("background-off");
+        };
+        if b.background_concurrency == 0 || used.soak_slots >= b.background_concurrency {
+            return Some("background-concurrency");
+        }
+        let mem = accounted(memory, b.background_memory_milli, class);
+        if used.soak_memory.saturating_add(mem) > cap {
+            return Some("background-cap");
+        }
+        if used.memory().saturating_add(mem) > b.static_memory {
+            return Some("shared-base");
+        }
+        if used.disk.saturating_add(disk) > b.disk {
+            return Some("shared-disk");
+        }
+        return None;
+    }
+    if used.disk.saturating_add(disk) > b.disk {
+        return Some("foreground-disk");
+    }
+    let (cpu, mem) = (
+        accounted(cpu, b.foreground_cpu_milli, class),
+        accounted(memory, b.foreground_memory_milli, class),
+    );
+    if used.memory().saturating_add(mem) > b.static_memory {
+        return Some("shared-base");
+    }
+    if used.primary_slots >= b.slots {
+        return Some("foreground-slots");
+    }
+    if used.primary_cpu.saturating_add(cpu) > b.band_cpu {
+        return Some("band-cpu");
+    }
+    if used.primary_memory.saturating_add(mem) > b.band_memory {
+        return Some("band-memory");
+    }
+    None
+}
+
+/// Whether removing soak would admit this non-soak job. The caller
+/// owns reclaim and custody; this only keeps a job that's too big
+/// for the band itself from evicting soak for nothing.
+pub fn soak_blocks(
+    b: &AdmissionBounds,
+    used: &DeclaredWork,
+    class: &str,
+    cpu: u64,
+    memory: u64,
+    disk: u64,
+    exclusive: bool,
+) -> bool {
+    if class == "soak" || used.soak_slots == 0 {
+        return false;
+    }
+    if exclusive {
+        // Alone still has to fit the current band and disk by itself.
+        return used.primary_slots == 0
+            && admission_refusal(b, &DeclaredWork::default(), class, cpu, memory, disk).is_none();
+    }
+    if admission_refusal(b, used, class, cpu, memory, disk).is_none() {
+        return false;
+    }
+    let mut without = *used;
+    without.soak_memory = 0;
+    without.soak_slots = 0;
+    without.disk = without.disk.saturating_sub(without.soak_disk);
+    without.soak_disk = 0;
+    admission_refusal(b, &without, class, cpu, memory, disk).is_none()
 }
 
 /// Move the forked child into `cgroup` before exec, with only libc
@@ -617,6 +1162,15 @@ fn json_observation(text: &str, source: &str) -> Observation {
 /// Take one presence observation; every error is `unknown`.
 pub fn probe(r: &Resolved) -> Observation {
     match r.probe.kind.as_str() {
+        // Dedicated only, enforced at resolve: no login call at
+        // all, and idle past the threshold so the box holds its
+        // ceiling instead of shedding for a session it doesn't have.
+        "none" => Observation::new(
+            "idle",
+            Some(r.idle_after_secs),
+            "none",
+            "dedicated: no presence probe".into(),
+        ),
         "file" => {
             let path = r.probe.path.as_ref().unwrap();
             let age = std::fs::metadata(path)
@@ -989,7 +1543,18 @@ fn meminfo(key: &str) -> u64 {
         .find_map(|l| l.strip_prefix(key))
         .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
         .unwrap_or(0)
-        * 1024
+        .saturating_mul(1024)
+}
+/// A dedicated box still owes the host its reserve. Pure, on the
+/// clamped base, because config load can't see the ancestor clamps
+/// and a config naming all of `MemTotal` would otherwise leave the
+/// reserve as a percent nobody enforced.
+fn dedicated_reserve_error(base_memory: u64, reserve_bytes: u64, mem_total: u64) -> Option<String> {
+    (mem_total > 0 && base_memory.saturating_add(reserve_bytes) > mem_total).then(|| {
+        format!(
+            "governor-dedicated-reserve: base {base_memory} plus reserve {reserve_bytes} over MemTotal {mem_total}; shrink memory_bytes or host_memory_reserve_percent"
+        )
+    })
 }
 /// Worker base: configured, clamped by the host and every ancestor cap,
 /// so a small config never becomes 90% of a huge box and an enclosing
@@ -1081,10 +1646,12 @@ fn enable_controllers(dir: &Path, cpuset: bool) -> Result<(), String> {
 /// Shedding is therefore admission-only until declarations fall. Rounded up to a
 /// page so readback never trims a declaration.
 fn memory_cap(target: u64, declared: u64) -> u64 {
-    target.max(declared).div_ceil(4096) * 4096
+    target.max(declared).div_ceil(4096).saturating_mul(4096)
 }
 
 /// The live governor: scope, caps, registry, published snapshot.
+type DeclaredMap = BTreeMap<(String, u64), (String, u64, u64, u64)>;
+/// Governor runtime.
 pub struct Runtime {
     /// Resolved config.
     pub r: Resolved,
@@ -1094,19 +1661,26 @@ pub struct Runtime {
     pub base_memory: u64,
     scope: PathBuf,
     jobs: PathBuf,
+    primary: PathBuf,
+    soak_cgroup: PathBuf,
     state_dir: PathBuf,
     snapshot: Mutex<GovernorAd>,
     /// Job roots with their payload leaves (custody is per root).
-    registered: Mutex<Vec<(PathBuf, PathBuf)>>,
+    registered: Mutex<Vec<(PathBuf, PathBuf, bool)>>,
     /// Admitted (memory, millicores) declarations by (job, generation), from
     /// admission — before setup, cgroup, or spawn — until the attempt's
     /// accounting is released. Held across every aggregate
     /// `memory.max` write, so a shed and an admission cannot interleave
     /// into a cap below a declaration.
-    declared: Mutex<BTreeMap<(String, u64), (u64, u64)>>,
+    declared: Mutex<DeclaredMap>,
     /// Some profile opted into a cpuset, so the scope carries the
     /// controller; jobs that did not still write no set.
     cpuset: bool,
+    disk: u64,
+    slots: u64,
+    /// Injected `(MemAvailable, MemTotal, memory.current)` for
+    /// tests; production always reads the host.
+    host_reading: Option<(u64, u64, u64)>,
     _lock: std::fs::File,
 }
 
@@ -1134,6 +1708,10 @@ impl Runtime {
             external_cpu_percent: external.min(100),
             disk_quota: self.r.disk_quota.clone(),
             reason: truncate_str(&clean_text(&reason), 500),
+            band_source: None,
+            band_observed_secs: None,
+            foreground_cpu_milli: self.r.foreground_cpu_milli,
+            foreground_memory_milli: self.r.foreground_memory_milli,
         }
     }
     /// Current advertised level.
@@ -1147,7 +1725,7 @@ impl Runtime {
             self.base_memory * self.r.memory_ceiling / 100,
         )
     }
-    fn publish(&self, ad: GovernorAd) {
+    fn publish(&self, ad: GovernorAd, presence_ms: u64, judged_ms: u64) {
         *self.snapshot.lock().unwrap() = ad.clone();
         let mut v = serde_json::to_value(&ad).unwrap();
         v["published_ms"] = serde_json::json!(now_ms());
@@ -1155,64 +1733,194 @@ impl Runtime {
         v["jobs_cgroup"] = serde_json::json!(self.jobs.display().to_string());
         v["base_cpu_millicores"] = serde_json::json!(self.base_milli);
         v["base_memory_bytes"] = serde_json::json!(self.base_memory);
+        // Cap failure publishes zero active bounds and no soak cap.
+        // That isn't a transient label: the box matches nothing
+        // until a later tick proves its caps and publishes again.
+        let zero = ad.state == "cap-failed";
+        let fact = GovernorFact {
+            schema: "farmd/governor-fact/v1".into(),
+            preset: self.r.profile.clone(),
+            presence: ad.presence.clone(),
+            // Ceiling before active, so a dedicated box whose floor
+            // is its ceiling doesn't publish `active` forever.
+            band: if zero {
+                "active"
+            } else if ad.cpu_percent >= self.r.cpu_ceiling
+                && ad.memory_percent >= self.r.memory_ceiling
+            {
+                "ceiling"
+            } else if ad.cpu_percent <= self.r.cpu_floor && ad.memory_percent <= self.r.memory_floor
+            {
+                "active"
+            } else {
+                "ramping"
+            }
+            .into(),
+            band_source: "governor".into(),
+            cpu_millicores: ad.envelope_cpu_millicores,
+            memory_bytes: ad.envelope_memory_bytes,
+            observed_ms: judged_ms,
+            presence_observed_ms: presence_ms,
+            active_cpu_millicores: if zero {
+                0
+            } else {
+                self.base_milli * self.r.cpu_floor / 100
+            },
+            active_memory_bytes: if zero {
+                0
+            } else {
+                self.base_memory * self.r.memory_floor / 100
+            },
+            max_cpu_millicores: self.ceiling().0,
+            max_memory_bytes: self.ceiling().1,
+            soak_memory_cap_bytes: (!zero).then(|| self.background_cap()).flatten(),
+            base_cpu_millicores: self.base_milli,
+            base_memory_bytes: self.base_memory,
+            base_disk_bytes: self.disk,
+            foreground_slots: self.slots,
+            reserve_bytes: meminfo("MemTotal:") * self.r.reserve_percent / 100,
+            foreground_cpu_milli: self.r.foreground_cpu_milli,
+            foreground_memory_milli: self.r.foreground_memory_milli,
+            background_memory_milli: self.r.background_memory_milli,
+            background_concurrency: self.r.background_concurrency,
+            cpu_percent: ad.cpu_percent,
+            memory_percent: ad.memory_percent,
+            memory_shedding: ad.memory_shedding,
+            external_cpu_percent: ad.external_cpu_percent,
+            disk_quota: ad.disk_quota.clone(),
+        };
+        let fact_path = self.state_dir.join("capacity/governor-fact.json");
+        if let Err(e) = atomic_write(
+            &fact_path,
+            serde_json::to_string_pretty(&fact).unwrap().as_bytes(),
+        ) {
+            // A fresh ceiling nobody can replace is worse than no
+            // fact, because governed START fails closed on absence.
+            let cleared = std::fs::remove_file(&fact_path);
+            eprintln!(
+                "farmd governor: fact publish failed: {e}; old fact cleared: {}",
+                cleared.is_ok()
+            );
+        }
         let _ = atomic_write(
             &self.state_dir.join("governor.json"),
             serde_json::to_string_pretty(&v).unwrap().as_bytes(),
         );
     }
-    /// Free memory for admission: envelope, and what the host actually
-    /// has above its reserve once declared-but-unresident work grows.
-    pub fn free_memory(&self, declared_used: u64) -> u64 {
-        let ad = self.snapshot();
-        let current: u64 = cg_read(&self.jobs.join("memory.current"))
-            .parse()
-            .unwrap_or(0);
-        let reserve = meminfo("MemTotal:") * self.r.reserve_percent / 100;
-        let host = meminfo("MemAvailable:")
-            .saturating_sub(reserve)
-            .saturating_sub(declared_used.saturating_sub(current));
-        ad.envelope_memory_bytes
-            .saturating_sub(declared_used)
-            .min(host)
+    fn background_cap(&self) -> Option<u64> {
+        // One formula, against the clamped base this runtime proved.
+        self.r.background_cap(self.base_memory)
     }
-    /// Record an admitted declaration and raise aggregate `memory.max`
-    /// to cover the declared sum before the attempt can spawn, under
-    /// the same lock `apply_caps` writes under: whichever of a shed and
-    /// this admission runs second sees the other.
-    pub fn declare(&self, key: (String, u64), bytes: u64, millicores: u64) -> Result<(), String> {
-        let mut declared = self.declared.lock().unwrap();
-        // Recheck CPU and memory against the published envelope (and
-        // host-available memory) under this lock, which `apply_caps`
-        // holds across every cap write: a claim admitted against the
-        // old snapshot either landed here first (and the shed sees it)
-        // or is refused now, never admitted over the floor in either
-        // resource.
-        let (memory, cpu) = declared.values().fold((0u64, 0u64), |(m, c), (b, n)| {
-            (m.saturating_add(*b), c.saturating_add(*n))
+    /// Current split bounds.
+    pub fn bounds(&self, slots: u64, disk: u64) -> AdmissionBounds {
+        let ad = self.snapshot();
+        AdmissionBounds {
+            band_cpu: ad.envelope_cpu_millicores,
+            band_memory: ad.envelope_memory_bytes,
+            static_cpu: self.base_milli,
+            static_memory: self.base_memory,
+            disk,
+            slots,
+            soak_cap: (ad.state != "cap-failed")
+                .then(|| self.background_cap())
+                .flatten(),
+            reserve_bytes: meminfo("MemTotal:") * self.r.reserve_percent / 100,
+            foreground_cpu_milli: self.r.foreground_cpu_milli,
+            foreground_memory_milli: self.r.foreground_memory_milli,
+            background_memory_milli: self.r.background_memory_milli,
+            background_concurrency: self.r.background_concurrency,
+        }
+    }
+    /// Host memory above reserve, after declared-but-unresident
+    /// work. `declared_used` is the raw sum, never the accounted
+    /// one: oversubscription discounts admission arithmetic, not
+    /// the bytes a resident job may still grow into.
+    pub fn host_free_memory(&self, declared_used: u64) -> u64 {
+        let (available, total, current) = self.host_reading.unwrap_or_else(|| {
+            (
+                meminfo("MemAvailable:"),
+                meminfo("MemTotal:"),
+                cg_read(&self.jobs.join("memory.current"))
+                    .parse()
+                    .unwrap_or(0),
+            )
         });
-        let envelope = self.snapshot();
-        if cpu.saturating_add(millicores) > envelope.envelope_cpu_millicores {
-            return Err(format!(
-                "governor-shed: declared cpu {} + {millicores} millicores over the published envelope {}",
-                cpu, envelope.envelope_cpu_millicores
-            ));
+        available
+            .saturating_sub(total * self.r.reserve_percent / 100)
+            .saturating_sub(declared_used.saturating_sub(current))
+    }
+    /// What `declare` would refuse apart from the split bounds: a
+    /// duplicate key, or host memory under the reserve once the
+    /// residents a reclaim would remove are gone. Reclaim asks this
+    /// first, because evicting background work for a candidate the
+    /// declaration then refuses helps nobody.
+    pub fn declare_blocker(
+        &self,
+        key: &(String, u64),
+        bytes: u64,
+        raw_kept: u64,
+    ) -> Option<String> {
+        if self.declared.lock().unwrap().contains_key(key) {
+            return Some("governor-duplicate-declaration".into());
         }
-        if bytes > self.free_memory(memory) {
-            return Err(format!(
-                "governor-shed: declared memory {memory} + {bytes} over the published envelope or host-available memory"
-            ));
+        (bytes > self.host_free_memory(raw_kept))
+            .then(|| "governor-shed: host-available memory".to_string())
+    }
+    /// Recheck and record one declaration under the cap lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare(
+        &self,
+        key: (String, u64),
+        class: &str,
+        bytes: u64,
+        millicores: u64,
+        disk: u64,
+        slots: u64,
+        disk_total: u64,
+    ) -> Result<(), String> {
+        let mut declared = self.declared.lock().unwrap();
+        if declared.contains_key(&key) {
+            return Err("governor-duplicate-declaration".into());
         }
-        let sum = memory.saturating_add(bytes);
+        let bounds = self.bounds(slots, disk_total);
+        let mut used = DeclaredWork::default();
+        for (c, m, cpu, d) in declared.values() {
+            used.add_bounded(&bounds, c, *cpu, *m, *d);
+        }
+        if let Some(why) = admission_refusal(&bounds, &used, class, millicores, bytes, disk) {
+            return Err(format!("governor-shed: {why}"));
+        }
+        let raw_used = declared
+            .values()
+            .fold(0u64, |n, (_, m, _, _)| n.saturating_add(*m));
+        if bytes > self.host_free_memory(raw_used) {
+            return Err("governor-shed: host-available memory".into());
+        }
+        let mut raw = DeclaredWork::default();
+        for (c, m, cpu, d) in declared.values() {
+            raw.add(c, *cpu, *m, *d);
+        }
+        // Admission is accounted; the cap floor is the declared sum.
+        let (dir, sum) = if class == "soak" {
+            (&self.soak_cgroup, raw.soak_memory.saturating_add(bytes))
+        } else {
+            (&self.primary, raw.primary_memory.saturating_add(bytes))
+        };
         for name in ["memory.max", "memory.high"] {
-            let now: u64 = cg_read(&self.jobs.join(name)).parse().unwrap_or(0);
+            let now: u64 = cg_read(&dir.join(name)).parse().unwrap_or(0);
             if memory_cap(0, sum) > now {
-                cg_write_changed(
-                    &self.jobs.join(name),
-                    &memory_cap(0, sum).max(4096).to_string(),
-                )?;
+                cg_write_changed(&dir.join(name), &memory_cap(0, sum).max(4096).to_string())?;
             }
         }
-        declared.insert(key, (bytes, millicores));
+        let total = raw.memory().saturating_add(bytes);
+        let now: u64 = cg_read(&self.jobs.join("memory.max")).parse().unwrap_or(0);
+        if memory_cap(0, total) > now {
+            cg_write_changed(
+                &self.jobs.join("memory.max"),
+                &memory_cap(0, total).max(4096).to_string(),
+            )?;
+        }
+        declared.insert(key, (class.into(), bytes, millicores, disk));
         Ok(())
     }
     /// Drop a declaration whose accounting was released; the next tick
@@ -1227,47 +1935,61 @@ impl Runtime {
             .lock()
             .unwrap()
             .iter()
-            .any(|(p, _)| p.file_name().is_some_and(|n| n == root.as_str()))
+            .any(|(p, _, _)| p.file_name().is_some_and(|n| n == root.as_str()))
         {
             return;
         }
         self.declared.lock().unwrap().remove(key);
     }
     fn apply_caps(&self, cpu: u64, memory: u64) -> Result<bool, String> {
-        // The declared lock across CPU and memory alike: an admission
-        // rechecking under it cannot interleave with either cap.
         let declared = self.declared.lock().unwrap();
+        let mut used = DeclaredWork::default();
+        for (c, m, cp, d) in declared.values() {
+            used.add(c, *cp, *m, *d);
+        }
         let milli = self.base_milli * cpu / 100;
-        cg_write_changed(&self.jobs.join("cpu.max"), &cpu_max(milli))?;
-        if cg_read(&self.jobs.join("cpu.max")) != cpu_max(milli) {
+        cg_write_changed(&self.primary.join("cpu.max"), &cpu_max(milli))?;
+        if cg_read(&self.primary.join("cpu.max")) != cpu_max(milli) {
             return Err("governor-cgroup: cpu.max readback".into());
         }
         cg_write_changed(
-            &self.jobs.join("cpu.weight"),
+            &self.primary.join("cpu.weight"),
             &self.r.cpu_weight.to_string(),
         )?;
-        cg_write_changed(&self.jobs.join("memory.swap.max"), "0")?;
+        cg_write_changed(&self.primary.join("memory.swap.max"), "0")?;
         let target = self.base_memory * memory / 100;
-        // Both memory limits at the declared
-        // floor (see `memory_cap`); one page at a zero target with
-        // nothing declared, so readback is stable.
-        let declared: u64 = declared
-            .values()
-            .fold(0u64, |n, (b, _)| n.saturating_add(*b));
         for name in ["memory.max", "memory.high"] {
             cg_write_changed(
-                &self.jobs.join(name),
-                &memory_cap(target, declared).max(4096).to_string(),
+                &self.primary.join(name),
+                &memory_cap(target, used.primary_memory)
+                    .max(4096)
+                    .to_string(),
             )?;
         }
-        let current: u64 = cg_read(&self.jobs.join("memory.current"))
+        // Soak compresses first: idle weight beside nice 19, no CPU
+        // reservation, and a memory cap the band never moves.
+        cg_write_changed(&self.soak_cgroup.join("cpu.max"), "max 100000")?;
+        cg_write_changed(&self.soak_cgroup.join("cpu.idle"), "1")?;
+        cg_write_changed(&self.soak_cgroup.join("memory.swap.max"), "0")?;
+        let cap = self.r.background_cap(self.base_memory).unwrap_or(0);
+        for name in ["memory.max", "memory.high"] {
+            cg_write_changed(
+                &self.soak_cgroup.join(name),
+                &memory_cap(cap, used.soak_memory).max(4096).to_string(),
+            )?;
+        }
+        cg_write_changed(
+            &self.jobs.join("memory.max"),
+            &memory_cap(self.base_memory, used.memory())
+                .max(4096)
+                .to_string(),
+        )?;
+        let current: u64 = cg_read(&self.primary.join("memory.current"))
             .parse()
             .unwrap_or(0);
-        // Shedding until the declarations (and what is resident) fall
-        // to the target, not merely until resident happens to dip.
-        Ok(declared > target || current > target)
+        Ok(used.primary_memory > target || current > target)
     }
-    /// Freeze or thaw every job's whole payload (all root children
+    /// Freeze or thaw every primary job's whole payload; soak stays resident (all root children
     /// except `storage`, nested delegated runs included) — never a
     /// job root, whose storage daemon must keep serving — collecting
     /// every error, and proving `frozen 1` before claiming it.
@@ -1277,7 +1999,8 @@ impl Runtime {
             .lock()
             .unwrap()
             .iter()
-            .map(|(root, _)| root.clone())
+            .filter(|(_, _, soak)| !soak)
+            .map(|(root, _, _)| root.clone())
             .collect();
         let mut errors = Vec::new();
         for root in &roots {
@@ -1322,6 +2045,7 @@ pub struct JobCgroup {
     /// Storage leaf (the FUSE daemon; mkfs is supervisor setup).
     pub storage: PathBuf,
     runtime: Arc<Runtime>,
+    soak: bool,
 }
 /// Read what counters a cgroup root offers.
 pub fn read_peaks(root: &Path) -> Option<crate::Peaks> {
@@ -1368,7 +2092,7 @@ impl JobCgroup {
             .registered
             .lock()
             .unwrap()
-            .retain(|(p, _)| p != &self.root);
+            .retain(|(p, _, _)| p != &self.root);
         kill_container_payloads_first(std::slice::from_ref(&self.root));
         let deadline = Instant::now() + Duration::from_secs(5);
         while payload_populated(&self.root) && Instant::now() < deadline {
@@ -1390,8 +2114,8 @@ impl JobCgroup {
         let gone = !payload_populated(&self.root);
         if !gone {
             let mut registered = self.runtime.registered.lock().unwrap();
-            if !registered.iter().any(|(p, _)| p == &self.root) {
-                registered.push((self.root.clone(), self.leaf.clone()));
+            if !registered.iter().any(|(p, _, _)| p == &self.root) {
+                registered.push((self.root.clone(), self.leaf.clone(), self.soak));
             }
         }
         (
@@ -1402,6 +2126,10 @@ impl JobCgroup {
                 self.oom_kills()
             ),
         )
+    }
+    /// Enter this job's placement leaf before exec.
+    pub fn enter(&self, cmd: &mut Command) -> Result<(), String> {
+        enter_cgroup(cmd, &self.leaf)
     }
     /// Whether anything still lives in the payload (nested runs
     /// included, the storage daemon excluded).
@@ -1428,7 +2156,7 @@ impl JobCgroup {
             .registered
             .lock()
             .unwrap()
-            .retain(|(p, _)| p != &self.root);
+            .retain(|(p, _, _)| p != &self.root);
         let _ = thaw_tree(&self.root);
         let _ = cg_write(&self.root.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1459,6 +2187,8 @@ impl Runtime {
         generation: u64,
         res: &Resources,
         cpus: Option<&[u32]>,
+        soak: bool,
+        class: &str,
     ) -> Result<JobCgroup, String> {
         if cpus.is_some_and(<[u32]>::is_empty) {
             return Err("cpuset-unavailable: governed job allocated no CPUs".into());
@@ -1466,7 +2196,12 @@ impl Runtime {
         if cpus.is_some() && !self.cpuset {
             return Err("cpuset-unavailable: scope started without the cpuset controller".into());
         }
-        let root = self.jobs.join(format!("job-{job_id}-g{generation}"));
+        let root = if soak {
+            &self.soak_cgroup
+        } else {
+            &self.primary
+        }
+        .join(format!("job-{job_id}-g{generation}"));
         let leaf = root.join("supervisor");
         let storage = root.join("storage");
         std::fs::create_dir(&root)
@@ -1496,6 +2231,15 @@ impl Runtime {
             std::fs::create_dir(&leaf).map_err(|e| e.to_string())?;
             std::fs::create_dir(&storage).map_err(|e| e.to_string())?;
             cg_write_readback(&root.join("cpu.max"), &cpu_max(res.millicores()))?;
+            if !soak {
+                // Weight follows accounted CPU, or oversubscription
+                // would compress the benchmark it protected.
+                let w = (accounted(res.millicores(), self.r.foreground_cpu_milli, class) / 10)
+                    .clamp(1, 10000);
+                cg_write(&root.join("cpu.weight"), &w.to_string())?;
+            } else {
+                cg_write(&root.join("cpu.idle"), "1")?;
+            }
             // The opt-in visible width beside the quota, on the
             // root so the payload, nested delegated runs, and the
             // storage daemon share it as they share every other
@@ -1535,10 +2279,13 @@ impl Runtime {
         self.registered
             .lock()
             .unwrap()
-            .push((root.clone(), leaf.clone()));
-        if self.snapshot().frozen {
+            .push((root.clone(), leaf.clone(), soak));
+        if !soak && self.snapshot().frozen {
             if let Err(e) = cg_write(&leaf.join("cgroup.freeze"), "1") {
-                self.registered.lock().unwrap().retain(|(p, _)| p != &root);
+                self.registered
+                    .lock()
+                    .unwrap()
+                    .retain(|(p, _, _)| p != &root);
                 let _ = std::fs::remove_dir(&leaf);
                 let _ = std::fs::remove_dir(&storage);
                 let _ = std::fs::remove_dir(&root);
@@ -1550,6 +2297,7 @@ impl Runtime {
             leaf,
             storage,
             runtime: self.clone(),
+            soak,
         })
     }
 }
@@ -1640,13 +2388,28 @@ fn external_percent(busy_us: u64, farm_us: u64, elapsed_us: u64, online: u64) ->
 /// worker can't express at all.
 #[cfg(test)]
 pub(crate) fn test_runtime(state_dir: &Path) -> Arc<Runtime> {
-    let r = serde_json::from_str::<GovernorConfig>(
-        r#"{"profile":"devserver","disk_quota":"ext4-image"}"#,
+    test_runtime_with(
+        state_dir,
+        r#"{"profile":"devserver","disk_quota":"ext4-image","soak_memory_cap_bytes":400000000}"#,
+        None,
     )
-    .unwrap()
-    .resolve()
-    .unwrap();
-    std::fs::create_dir_all(state_dir.join("jobs-cgroup")).unwrap();
+}
+
+/// The same test runtime with a named config and an injected host
+/// memory reading, so a test judges arithmetic instead of measuring
+/// whatever machine it happens to run on.
+#[cfg(test)]
+pub(crate) fn test_runtime_with(
+    state_dir: &Path,
+    config: &str,
+    host_reading: Option<(u64, u64, u64)>,
+) -> Arc<Runtime> {
+    let r = serde_json::from_str::<GovernorConfig>(config)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    std::fs::create_dir_all(state_dir.join("jobs-cgroup/primary")).unwrap();
+    std::fs::create_dir_all(state_dir.join("jobs-cgroup/soak")).unwrap();
     Arc::new(Runtime {
         snapshot: Mutex::new(GovernorAd {
             profile: r.profile.clone(),
@@ -1662,16 +2425,25 @@ pub(crate) fn test_runtime(state_dir: &Path) -> Arc<Runtime> {
             external_cpu_percent: 0,
             disk_quota: r.disk_quota.clone(),
             reason: "test".into(),
+            band_source: None,
+            band_observed_secs: None,
+            foreground_cpu_milli: r.foreground_cpu_milli,
+            foreground_memory_milli: r.foreground_memory_milli,
         }),
         r,
         base_milli: 4_000,
         base_memory: 1_000_000_000,
         scope: state_dir.to_path_buf(),
         jobs: state_dir.join("jobs-cgroup"),
+        primary: state_dir.join("jobs-cgroup/primary"),
+        soak_cgroup: state_dir.join("jobs-cgroup/soak"),
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
         declared: Mutex::new(BTreeMap::new()),
         cpuset: false,
+        disk: 1_000_000_000,
+        slots: 2,
+        host_reading,
         _lock: std::fs::File::create(state_dir.join("governor-test.lock")).unwrap(),
     })
 }
@@ -1684,6 +2456,8 @@ pub fn start(
     cfg_milli: u64,
     cfg_memory: u64,
     cpuset: bool,
+    disk: u64,
+    slots: u64,
 ) -> Result<Arc<Runtime>, String> {
     let promised = std::env::var("FARMD_GOVERNOR_SCOPE")
         .map_err(|_| "governor-scope-unavailable: worker not in a delegated scope (start it via farmd worker)".to_string())?;
@@ -1758,6 +2532,11 @@ pub fn start(
     }
     enable_controllers(&scope, cpuset)?;
     enable_controllers(&jobs, cpuset)?;
+    let (primary, soak_cgroup) = (jobs.join("primary"), jobs.join("soak"));
+    for d in [&primary, &soak_cgroup] {
+        std::fs::create_dir(d).map_err(|e| format!("governor-cgroup: {}: {e}", d.display()))?;
+        enable_controllers(d, cpuset)?;
+    }
     let (base_milli, base_memory, _) =
         base(cfg_milli, cfg_memory, scope.parent().unwrap_or(&scope));
     if base_milli * r.cpu_ceiling / 100 < 10
@@ -1766,6 +2545,14 @@ pub fn start(
         return Err(format!(
             "governor-config: ceiling too small (base {base_milli} millicores {base_memory} bytes)"
         ));
+    }
+    if r.profile == "dedicated" {
+        let total = meminfo("MemTotal:");
+        if let Some(e) =
+            dedicated_reserve_error(base_memory, total * r.reserve_percent / 100, total)
+        {
+            return Err(e);
+        }
     }
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
     atomic_write(
@@ -1791,28 +2578,52 @@ pub fn start(
             external_cpu_percent: 0,
             disk_quota: r.disk_quota.clone(),
             reason: "startup at floor".into(),
+            band_source: None,
+            band_observed_secs: None,
+            foreground_cpu_milli: r.foreground_cpu_milli,
+            foreground_memory_milli: r.foreground_memory_milli,
         }),
         r,
         base_milli,
         base_memory,
         scope,
         jobs,
+        primary,
+        soak_cgroup,
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
         declared: Mutex::new(BTreeMap::new()),
         cpuset,
+        disk,
+        slots,
+        host_reading: None,
         _lock: lock,
     });
     rt.apply_caps(rt.r.cpu_floor, rt.r.memory_floor)?;
+    // No predecessor fact may advertise this governor. Presence
+    // stamp zero below is the startup sentinel: no probe has run,
+    // while observed_ms dates the floor judgement itself.
+    match std::fs::remove_file(state_dir.join("capacity/governor-fact.json")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("governor-fact-clear: {e}")),
+    }
     let startup = Observation::new("present", None, "startup", "startup at floor".into());
-    rt.publish(rt.ad(
-        (rt.r.cpu_floor, rt.r.memory_floor),
-        "foreground",
-        &startup,
+    rt.publish(
+        rt.ad(
+            (rt.r.cpu_floor, rt.r.memory_floor),
+            "foreground",
+            &startup,
+            0,
+            false,
+            "startup at floor".into(),
+        ),
         0,
-        false,
-        "startup at floor".into(),
-    ));
+        now_ms(),
+    );
+    if !state_dir.join("capacity/governor-fact.json").is_file() {
+        return Err("governor-fact-publish: startup couldn't publish its floor fact".into());
+    }
     let poll = Duration::from_millis(rt.r.poll_ms);
     let weak = rt.clone();
     std::thread::Builder::new()
@@ -1824,8 +2635,10 @@ pub fn start(
             let began = Instant::now();
             loop {
                 std::thread::sleep(poll);
+                let presence_ms = now_ms();
                 let o = probe(&rt.r);
                 let ext = external.sample(&rt.jobs);
+                let judged_ms = now_ms();
                 let (state, reason) =
                     machine.tick(&rt.r, began.elapsed().as_millis() as u64, &o, ext);
                 let before = rt.snapshot();
@@ -1842,7 +2655,7 @@ pub fn start(
                         reason.clone(),
                     );
                     ad.frozen = before.frozen; // not yet proven this tick
-                    rt.publish(ad);
+                    rt.publish(ad, presence_ms, judged_ms);
                 }
                 // Shed: freeze before caps. Ramp: caps up before thaw.
                 // A freeze error is a cap failure, never swallowed into
@@ -1861,14 +2674,18 @@ pub fn start(
                 };
                 match applied {
                     Ok(shedding) => {
-                        rt.publish(rt.ad(
-                            (machine.cpu, machine.memory),
-                            &state,
-                            &o,
-                            ext,
-                            shedding,
-                            reason,
-                        ));
+                        rt.publish(
+                            rt.ad(
+                                (machine.cpu, machine.memory),
+                                &state,
+                                &o,
+                                ext,
+                                shedding,
+                                reason,
+                            ),
+                            presence_ms,
+                            judged_ms,
+                        );
                     }
                     Err(e) => {
                         eprintln!("farmd governor: {e}; admission zero until caps apply");
@@ -1883,7 +2700,7 @@ pub fn start(
                         ad.envelope_cpu_millicores = 0;
                         ad.envelope_memory_bytes = 0;
                         ad.frozen = false; // unproven is not frozen
-                        rt.publish(ad);
+                        rt.publish(ad, presence_ms, judged_ms);
                     }
                 }
             }
@@ -1990,7 +2807,20 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
         // (nested runs included) must thaw to die, and the storage
         // daemons beside them die with the same `jobs/` kill, so a
         // predecessor killed mid-attempt refuses no successor.
-        kill_container_payloads_first(&child_cgroups(&jobs));
+        let roots: Vec<PathBuf> = child_cgroups(&jobs)
+            .into_iter()
+            .flat_map(|d| {
+                if matches!(
+                    d.file_name().and_then(|n| n.to_str()),
+                    Some("primary" | "soak")
+                ) {
+                    child_cgroups(&d)
+                } else {
+                    vec![d]
+                }
+            })
+            .collect();
+        kill_container_payloads_first(&roots);
         for e in child_cgroups(&jobs) {
             let _ = thaw_tree(&e);
         }
@@ -3135,5 +3965,377 @@ mod tests {
         let _ = doctor_lines(&none, 4000, 1 << 30, false, &untouched);
         assert!(!untouched.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A complete valid fact; callers mutate the field their case
+    /// is about, since no field has a zero sentinel any more.
+    fn valid_fact() -> GovernorFact {
+        GovernorFact {
+            schema: "farmd/governor-fact/v1".into(),
+            preset: "server".into(),
+            presence: "idle".into(),
+            band: "ramping".into(),
+            band_source: "governor".into(),
+            cpu_millicores: 7000,
+            memory_bytes: 8000,
+            observed_ms: 100000,
+            presence_observed_ms: 99000,
+            active_cpu_millicores: 5000,
+            active_memory_bytes: 6000,
+            max_cpu_millicores: 9000,
+            max_memory_bytes: 10000,
+            soak_memory_cap_bytes: Some(1000),
+            base_cpu_millicores: 10000,
+            base_memory_bytes: 11000,
+            base_disk_bytes: 12000,
+            foreground_slots: 3,
+            reserve_bytes: 500,
+            foreground_cpu_milli: 1250,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1250,
+            background_concurrency: 4,
+            cpu_percent: 70,
+            memory_percent: 72,
+            memory_shedding: false,
+            external_cpu_percent: 3,
+            disk_quota: "ext4-image".into(),
+        }
+    }
+    #[test]
+    fn stale_facts_fall_back_with_active_numbers() {
+        assert_eq!(GOVERNOR_FACT_TTL_MS, 120_000);
+        let mut f = valid_fact();
+        f.presence = "absent".into();
+        f.band = "ceiling".into();
+        f.cpu_millicores = 9000;
+        f.memory_bytes = 9000;
+        f.active_memory_bytes = 5000;
+        f.max_memory_bytes = 9000;
+        f.soak_memory_cap_bytes = None;
+        assert_eq!(f.resolved(110000).unwrap().cpu_millicores, 9000);
+        f.presence = "unknown".into();
+        assert_eq!(f.resolved(110000).unwrap().band, "ceiling");
+        let stale = f.resolved(220001).unwrap();
+        assert_eq!(
+            (
+                stale.band.as_str(),
+                stale.band_source.as_str(),
+                stale.cpu_millicores
+            ),
+            ("active", "fallback", 5000)
+        );
+        assert_eq!(f.resolved(1000).unwrap().cpu_millicores, 5000);
+        f.schema = "x".into();
+        assert!(f.resolved(110000).is_none());
+    }
+    #[test]
+    fn hostile_facts_never_reach_the_ad() {
+        let mut f = valid_fact();
+        f.band = "ceiling".into();
+        f.cpu_millicores = 9000;
+        f.memory_bytes = 9000;
+        f.active_memory_bytes = 5000;
+        f.max_memory_bytes = 9000;
+        let ad = band_ad(&f, 100000 + GOVERNOR_FACT_TTL_MS);
+        assert!(ad.contains("FarmBandSource = \"governor\""), "{ad}");
+        assert!(ad.contains("FarmSoakMemoryCapBytes = 1000"));
+        assert_eq!(
+            f.resolved(100000 + GOVERNOR_FACT_TTL_MS + 1)
+                .unwrap()
+                .memory_bytes,
+            5000
+        );
+        assert_eq!(f.resolved(70000).unwrap().band, "ceiling");
+        f.band_source = "x\"\nFarmVetoed = False".into();
+        assert!(f.resolved(110000).is_none());
+        assert!(band_ad(&f, 110000).is_empty());
+        f.band_source = "governor".into();
+        f.memory_bytes = 6000;
+        f.active_memory_bytes = 7000;
+        assert!(f.resolved(110000).is_none());
+        f.memory_bytes = 9000;
+        f.active_memory_bytes = 5000;
+        f.presence = "garbage".into();
+        assert!(f.resolved(110000).is_none());
+        f.presence = "idle".into();
+        f.band = "active".into();
+        f.cpu_millicores = 0;
+        f.active_cpu_millicores = 0;
+        assert_eq!(f.resolved(110000).unwrap().band, "active");
+    }
+    #[test]
+    fn band_ads_are_exact_and_bounds_isolated() {
+        let base = valid_fact();
+        assert_eq!(band_ad(&base, 110000),
+            "FarmGovernorSchema = 1\nFarmPreset = \"server\"\nFarmBand = \"ramping\"\nFarmBandSource = \"governor\"\nFarmBandCpuMillicores = 7000\nFarmBandMemoryBytes = 8000\nFarmBandMaxCpuMillicores = 9000\nFarmBandMaxMemoryBytes = 10000\nFarmBandObservedAt = 110\nFarmCpuPercent = 70\nFarmMemoryPercent = 72\nFarmForegroundCpuMilli = 1250\nFarmForegroundMemoryMilli = 1000\nFarmBackgroundMemoryMilli = 1250\nFarmBaseCpuMillicores = 10000\nFarmBaseMemoryBytes = 11000\nFarmBackgroundConcurrency = 4\nFarmMemoryShedding = False\nFarmExternalCpuPercent = 3\nFarmDiskQuota = \"ext4-image\"\nFarmSoakMemoryCapBytes = 1000\n");
+        let mut f = base.clone();
+        f.soak_memory_cap_bytes = None;
+        let stale = band_ad(&f, 220001);
+        assert!(
+            stale.contains("FarmBand = \"active\"")
+                && stale.contains("fallback")
+                && stale.contains("FarmBandCpuMillicores = 5000")
+                && stale.contains("FarmBandMemoryBytes = 6000")
+                && stale.contains("FarmSoakMemoryCapBytes = 0"),
+            "{stale}"
+        );
+        for mutate in [
+            |f: &mut GovernorFact| {
+                f.cpu_millicores = 6000;
+                f.active_cpu_millicores = 7000;
+            },
+            |f: &mut GovernorFact| f.cpu_millicores = 10000,
+            |f: &mut GovernorFact| f.memory_bytes = 11000,
+            |f: &mut GovernorFact| f.band = "garbage".into(),
+            // One mutation per bounded field: percentages, the base,
+            // the reserve, both maxima, the cap, and every count or
+            // factor that used to let zero through.
+            |f: &mut GovernorFact| f.preset = "garbage".into(),
+            |f: &mut GovernorFact| f.preset = String::new(),
+            |f: &mut GovernorFact| f.disk_quota = "garbage".into(),
+            |f: &mut GovernorFact| f.cpu_percent = 101,
+            |f: &mut GovernorFact| f.memory_percent = 101,
+            |f: &mut GovernorFact| f.external_cpu_percent = 101,
+            |f: &mut GovernorFact| f.base_cpu_millicores = 100_000_001,
+            |f: &mut GovernorFact| f.base_cpu_millicores = 0,
+            |f: &mut GovernorFact| f.base_memory_bytes = (1 << 55) + 1,
+            |f: &mut GovernorFact| f.base_disk_bytes = (1 << 55) + 1,
+            |f: &mut GovernorFact| f.reserve_bytes = (1 << 55) + 1,
+            |f: &mut GovernorFact| f.max_cpu_millicores = 0,
+            |f: &mut GovernorFact| f.max_cpu_millicores = 10001,
+            |f: &mut GovernorFact| f.max_memory_bytes = 0,
+            |f: &mut GovernorFact| f.max_memory_bytes = 11001,
+            |f: &mut GovernorFact| f.soak_memory_cap_bytes = Some(11001),
+            |f: &mut GovernorFact| f.soak_memory_cap_bytes = Some(0),
+            |f: &mut GovernorFact| f.foreground_slots = 0,
+            |f: &mut GovernorFact| f.foreground_slots = 257,
+            |f: &mut GovernorFact| f.background_concurrency = 0,
+            |f: &mut GovernorFact| f.background_concurrency = 1025,
+            |f: &mut GovernorFact| f.foreground_cpu_milli = 0,
+            |f: &mut GovernorFact| f.foreground_memory_milli = 999,
+            |f: &mut GovernorFact| f.background_memory_milli = 4001,
+        ] {
+            let mut f = base.clone();
+            mutate(&mut f);
+            assert!(f.resolved(110000).is_none());
+        }
+        assert!(band_ad(&base, 220001).contains("FarmSoakMemoryCapBytes = 1000"));
+        assert_eq!(base.resolved(69999).unwrap().band, "active");
+        let mut f = base;
+        f.band = "active".into();
+        f.cpu_millicores = 5000;
+        f.memory_bytes = 6000;
+        assert_eq!(f.resolved(220001).unwrap().band_source, "fallback");
+    }
+    #[test]
+    fn both_backends_read_one_band() {
+        // The reference snapshot envelope and the cron fact are built
+        // from the same judgement, so their numbers agree by construction.
+        let mut fact = valid_fact();
+        fact.soak_memory_cap_bytes = None;
+        let ad = band_ad(&fact, 110000);
+        assert!(ad.contains("FarmBandCpuMillicores = 7000"));
+        assert!(ad.contains("FarmBandMemoryBytes = 8000"));
+    }
+    #[test]
+    fn split_admission_matrix() {
+        let b = AdmissionBounds {
+            band_cpu: 2000,
+            band_memory: 500,
+            static_cpu: 4000,
+            static_memory: 1000,
+            disk: 1000,
+            slots: 2,
+            soak_cap: Some(400),
+            reserve_bytes: 0,
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1000,
+            background_concurrency: 128,
+        };
+        let mut used = DeclaredWork::default();
+        used.add("soak", 0, 400, 0);
+        // Soak CPU isn't reserved and its slots are separate.
+        assert_eq!(admission_refusal(&b, &used, "ci", 2000, 500, 400), None);
+        assert_eq!(
+            admission_refusal(&b, &used, "soak", 1, 1, 1),
+            Some("background-cap")
+        );
+        assert_eq!(
+            admission_refusal(&b, &used, "ci", 1, 501, 1),
+            Some("band-memory")
+        );
+        assert_eq!(
+            admission_refusal(&b, &used, "ci", 1, 500, 1001),
+            Some("foreground-disk")
+        );
+        {
+            let mut b = b;
+            b.band_memory = 700;
+            assert!(soak_blocks(&b, &used, "ci", 1, 650, 1, false));
+        }
+        assert!(
+            !soak_blocks(&b, &used, "ci", 3000, 1, 1, false),
+            "too big for band evicts nothing"
+        );
+        assert!(soak_blocks(&b, &used, "ci", 1, 1, 1, true));
+        used.add("ci", 1, 1, 1);
+        assert!(
+            !soak_blocks(&b, &used, "ci", 1, 1, 1, true),
+            "primary resident"
+        );
+        let mut off = b;
+        off.soak_cap = None;
+        assert_eq!(
+            admission_refusal(&off, &DeclaredWork::default(), "soak", 1, 1, 1),
+            Some("background-off")
+        );
+        // Zero floor: primary matches nothing, soak remains admissible.
+        let mut z = b;
+        z.band_cpu = 0;
+        z.band_memory = 0;
+        assert_eq!(
+            admission_refusal(&z, &DeclaredWork::default(), "ci", 1, 1, 1),
+            Some("band-cpu")
+        );
+        assert_eq!(
+            admission_refusal(&z, &DeclaredWork::default(), "soak", 4000, 400, 1),
+            None
+        );
+    }
+    #[test]
+    fn duplicate_declaration_refuses() {
+        let d = std::env::temp_dir().join(format!("farmd-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = test_runtime(&d);
+        g.declare(("job-a".into(), 1), "ci", 1000, 1000, 1000, 2, 1000000)
+            .unwrap();
+        assert!(g
+            .declare(("job-a".into(), 1), "ci", 1000, 1000, 1000, 2, 1000000)
+            .is_err());
+        g.release_declared(&("job-a".into(), 1));
+        g.declare(("job-b".into(), 1), "ci", 1000, 1000, 1000, 2, 1000000)
+            .unwrap();
+    }
+    #[test]
+    fn oversubscribed_residents_account_once() {
+        let b = AdmissionBounds {
+            band_cpu: 4000,
+            band_memory: 1000,
+            static_cpu: 4000,
+            static_memory: 1000,
+            disk: 1000,
+            slots: 4,
+            soak_cap: Some(400),
+            reserve_bytes: 0,
+            foreground_cpu_milli: 2000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1000,
+            background_concurrency: 4,
+        };
+        let mut used = DeclaredWork::default();
+        used.add_bounded(&b, "ci", 4000, 100, 1);
+        assert_eq!(used.primary_cpu, 2000);
+        assert_eq!(admission_refusal(&b, &used, "ci", 4000, 100, 1), None);
+        assert_eq!(accounted(4000, 2000, "benchmark"), 4000);
+    }
+    #[test]
+    fn background_caps_and_the_dedicated_probe_resolve_honestly() {
+        let resolve = |json: &str| {
+            serde_json::from_str::<GovernorConfig>(json)
+                .unwrap()
+                .resolve()
+        };
+        // Empty blocks: a preset earns its default percent, while a
+        // legacy profile stays off because nobody asked it for a cap.
+        // Explicit caps survive under either, in either spelling.
+        for (json, cap) in [
+            (r#"{"preset":"desktop","background":{}}"#, Some(100)),
+            (r#"{"preset":"server","background":{}}"#, Some(150)),
+            (r#"{"preset":"dedicated","background":{}}"#, Some(250)),
+            (r#"{"profile":"desktop","background":{}}"#, None),
+            (
+                r#"{"profile":"devserver","background":{"concurrency":4}}"#,
+                None,
+            ),
+            (r#"{"preset":"desktop"}"#, None),
+            (
+                r#"{"profile":"desktop","background":{"memory_cap_percent":20}}"#,
+                Some(200),
+            ),
+            (
+                r#"{"profile":"desktop","background":{"memory_cap_bytes":300}}"#,
+                Some(300),
+            ),
+            (
+                r#"{"profile":"desktop","soak_memory_cap_bytes":300,"background":{"concurrency":4}}"#,
+                Some(300),
+            ),
+            (
+                r#"{"preset":"server","background":{"memory_cap_percent":20}}"#,
+                Some(200),
+            ),
+            // A byte cap clears the percent, so a clamped base can't
+            // resurrect a default beside it.
+            (
+                r#"{"preset":"server","background":{"memory_cap_bytes":300}}"#,
+                Some(300),
+            ),
+        ] {
+            let r = resolve(json).unwrap();
+            assert_eq!(r.background_cap(1000), cap, "{json}");
+            if r.soak_memory_cap_bytes.is_some() {
+                assert_eq!(r.background_cap_percent, None, "{json}");
+            }
+        }
+        // The percent resolves against the base it's given, which is
+        // the runtime's clamped base and never a generator's config.
+        let r = resolve(r#"{"preset":"server","background":{"memory_cap_percent":20}}"#).unwrap();
+        assert_eq!(r.background_cap(500), Some(100));
+        for json in [
+            r#"{"profile":"desktop","soak_memory_cap_bytes":1,"background":{"memory_cap_bytes":2}}"#,
+            r#"{"profile":"desktop","soak_memory_cap_bytes":1,"background":{"memory_cap_percent":2}}"#,
+            r#"{"preset":"server","background":{"memory_cap_bytes":1,"memory_cap_percent":2}}"#,
+        ] {
+            let e = resolve(json).unwrap_err();
+            assert!(
+                e.starts_with("governor-background-cap-conflict"),
+                "{json}: {e}"
+            );
+        }
+        // A bounds refusal names the new field that broke it.
+        let e =
+            resolve(r#"{"preset":"server","background":{"memory_cap_percent":101}}"#).unwrap_err();
+        assert!(e.contains("background.memory_cap_percent Some(101)"), "{e}");
+        let e =
+            resolve(r#"{"preset":"server","oversubscription":{"background_memory_milli":4001}}"#)
+                .unwrap_err();
+        assert!(e.contains("background_memory_milli 4001"), "{e}");
+        // Dedicated never probes logins, and nobody else may claim
+        // that exemption.
+        let d = resolve(r#"{"preset":"dedicated"}"#).unwrap();
+        let o = probe(&d);
+        assert_eq!((o.state.as_str(), o.source.as_str()), ("idle", "none"));
+        assert_eq!(o.idle_secs, Some(d.idle_after_secs));
+        let mut m = Machine::new(&d);
+        assert_eq!(m.tick(&d, 0, &o, 99).0, "ceiling");
+        for json in [
+            r#"{"preset":"desktop","probe":{"kind":"none"}}"#,
+            r#"{"profile":"devserver","probe":{"kind":"none"}}"#,
+            r#"{"preset":"server","probe":{"kind":"none"}}"#,
+        ] {
+            let e = resolve(json).unwrap_err();
+            assert!(e.starts_with("governor-probe-none-refused"), "{json}: {e}");
+        }
+        // The reserve guard, on either side of its boundary.
+        assert!(dedicated_reserve_error(950, 50, 1000).is_none());
+        assert!(dedicated_reserve_error(951, 50, 1000)
+            .unwrap()
+            .starts_with("governor-dedicated-reserve"));
+        assert!(dedicated_reserve_error(u64::MAX, 50, 1000).is_some());
+        assert!(
+            dedicated_reserve_error(950, 50, 0).is_none(),
+            "unreadable total"
+        );
     }
 }

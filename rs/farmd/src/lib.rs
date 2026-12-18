@@ -114,7 +114,7 @@ pub const QUEUE_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest single log chunk a worker may send.
 pub const LOG_CHUNK_CAP: u64 = 1024 * 1024;
 /// Job classes.
-pub const CLASSES: [&str; 4] = ["ci", "benchmark", "batch", "backfill"];
+pub const CLASSES: [&str; 5] = ["ci", "benchmark", "batch", "backfill", "soak"];
 
 /// SHA-256 of `bytes`, lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -132,6 +132,12 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Profiles and labels also lowercase, because ClassAd `member`
+/// ignores case while the wrapper's lookup doesn't, so a mixed-case
+/// spelling would match only to burn a start.
+pub fn lowercase_id(s: &str) -> bool {
+    safe_id(s) && !s.chars().any(|c| c.is_ascii_uppercase())
+}
 /// Whether `s` is safe as one path component and record id.
 pub fn safe_id(s: &str) -> bool {
     !s.is_empty()
@@ -392,6 +398,9 @@ pub struct SubmitBody {
     /// until the leased-checkout mode exists; absence skips serializing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validate: Option<ValidateRequest>,
+    /// Foreground band or memory-bound background.
+    #[serde(default = "foreground", skip_serializing_if = "is_foreground")]
+    pub placement: String,
 }
 
 /// Translator-shaped validate request. Credit isn't representable.
@@ -661,6 +670,32 @@ pub struct ValidateIdentity {
     #[serde(deserialize_with = "required_option")]
     pub merge_base_sha: Option<String>,
 }
+fn foregrounds() -> Vec<String> {
+    vec!["foreground".into()]
+}
+fn only_foreground(v: &Vec<String>) -> bool {
+    v == &foregrounds()
+}
+fn foreground() -> String {
+    "foreground".into()
+}
+fn is_foreground(s: &String) -> bool {
+    s == "foreground"
+}
+impl SubmitBody {
+    /// Background placement, including the unlanded soak spelling during migration.
+    pub fn background(&self) -> bool {
+        self.placement == "background" || self.class == "soak"
+    }
+    /// Internal admission split; class remains the queue axis.
+    pub fn admission_key(&self) -> &str {
+        if self.background() {
+            "soak"
+        } else {
+            &self.class
+        }
+    }
+}
 
 /// What a governed attempt that spawned cost, for sizing: memory and
 /// pids high-water marks plus cumulative CPU, read from the job cgroup
@@ -758,7 +793,7 @@ impl AttemptTimings {
         self.valid()
             && match outcome {
                 Some("could_not_run") => self.run_ms.is_none() && self.collect_ms.is_none(),
-                Some("succeeded" | "failed" | "aborted") => true,
+                Some("succeeded" | "failed" | "aborted" | "evicted") => true,
                 _ => false,
             }
     }
@@ -841,6 +876,10 @@ pub struct Job {
     pub exit_code: Option<i64>,
     /// Last progress note carried by a lease renewal.
     pub progress: Option<String>,
+    /// Attempt-free soak reclaims, so livelock stays visible even
+    /// though only the newest reclaim attempt is retained.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evictions: u64,
 }
 
 impl Job {
@@ -856,7 +895,7 @@ impl Job {
     pub(crate) fn consumed_attempts(&self) -> u64 {
         self.attempts
             .iter()
-            .filter(|a| a.outcome.as_deref() != Some("refused"))
+            .filter(|a| !matches!(a.outcome.as_deref(), Some("refused" | "evicted")))
             .count() as u64
     }
 }
@@ -869,6 +908,9 @@ pub struct ProfileAd {
     pub name: String,
     /// Classes it may run.
     pub classes: Vec<String>,
+    #[serde(default = "foregrounds", skip_serializing_if = "only_foreground")]
+    /// placements.
+    pub placements: Vec<String>,
     /// Administrator-configured network mode (`none` on old records).
     #[serde(default = "network_none", skip_serializing_if = "is_network_none")]
     pub network: String,
@@ -881,6 +923,9 @@ pub struct ProfileAd {
     /// farmd-controllers-missing).
     #[serde(default = "limits_cgroup", skip_serializing_if = "is_limits_cgroup")]
     pub limits: String,
+    /// Exact class:placement tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
 }
 
 /// A governed worker's live level, as advertised. Totals in the enclosing
@@ -914,6 +959,64 @@ pub struct GovernorAd {
     pub disk_quota: String,
     /// Why this level, in one bounded line.
     pub reason: String,
+    /// `governor|fallback`, when the band came through a capacity
+    /// ad. This isn't [`GovernorAd::source`], which names the
+    /// presence probe on the reference path, so a stale fact's
+    /// zeroed percentages stay labelled as a fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_source: Option<String>,
+    /// Epoch seconds when the capacity ad resolved the band,
+    /// fallback included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_observed_secs: Option<u64>,
+    /// Foreground oversubscription, so submit fit accounts the way
+    /// admission does instead of comparing raw numbers to a ceiling.
+    #[serde(default = "one_milli_default", skip_serializing_if = "is_one_milli")]
+    pub foreground_cpu_milli: u64,
+    /// Foreground memory oversubscription.
+    #[serde(default = "one_milli_default", skip_serializing_if = "is_one_milli")]
+    pub foreground_memory_milli: u64,
+}
+fn one_milli_default() -> u64 {
+    1000
+}
+fn is_one_milli(n: &u64) -> bool {
+    *n == 1000
+}
+
+/// Separate soak capacity. The enclosing totals remain the primary
+/// ceiling, while static memory bounds primary plus soak together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoakAd {
+    /// Aggregate soak memory cap.
+    pub memory_cap_bytes: u64,
+    /// Static CPU, for one soak quota.
+    pub static_cpu_millicores: u64,
+    /// Static aggregate memory.
+    pub static_memory_bytes: u64,
+    /// Soak attempts running.
+    pub running: u64,
+    /// Soak memory free under cap, static box, and host reserve.
+    pub free_memory_bytes: u64,
+    /// Configured background safety cap.
+    #[serde(default = "conc")]
+    pub concurrency: u64,
+    /// Foreground CPU factor.
+    #[serde(default = "conc1000")]
+    pub foreground_cpu_milli: u64,
+    /// Foreground memory factor.
+    #[serde(default = "conc1000")]
+    pub foreground_memory_milli: u64,
+    /// Background memory factor.
+    #[serde(default = "conc1000")]
+    pub background_memory_milli: u64,
+}
+fn conc1000() -> u64 {
+    1000
+}
+fn conc() -> u64 {
+    128
 }
 
 /// What a worker advertises on every claim poll, vetoed and full included,
@@ -961,6 +1064,10 @@ pub struct Advertisement {
     /// undecided work (see [`tier_admits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_tier: Option<String>,
+    /// Soak split, absent when off. An older server refuses this
+    /// claim before granting anything, which is the closed direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak: Option<SoakAd>,
 }
 
 impl Advertisement {
@@ -1262,6 +1369,18 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
         return Err("validate-not-enabled: leased-checkout mode doesn't exist".into());
     }
     let r = &spec.resources;
+    // Placement is shape, not a hint: anything that isn't
+    // "background" used to read as foreground, so a garbage transfer
+    // got foreground treatment from both the launcher and the wrapper.
+    if !matches!(spec.placement.as_str(), "foreground" | "background") {
+        return Err(bad("job placement foreground|background"));
+    }
+    if spec.background() && spec.class == "benchmark" {
+        return Err(bad("benchmark work is never background"));
+    }
+    if spec.background() && r.exclusive {
+        return Err(bad("background work never takes a worker alone"));
+    }
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
         || spec.label.is_empty()
@@ -1338,6 +1457,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         "aborted",
         "lease_expired",
         "refused",
+        "evicted",
     ];
     if j.schema != JOB_SCHEMA
         || !safe_id(&j.id)
@@ -1350,6 +1470,11 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         || j.attempts
             .iter()
             .filter(|a| a.outcome.as_deref() == Some("refused"))
+            .count()
+            > 1
+        || j.attempts
+            .iter()
+            .filter(|a| a.outcome.as_deref() == Some("evicted"))
             .count()
             > 1
         || j.log_bytes > BLOB_CAP
@@ -1405,7 +1530,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     let retried = |a: &Attempt| {
         matches!(
             a.outcome.as_deref(),
-            Some("could_not_run" | "lease_expired" | "refused")
+            Some("could_not_run" | "lease_expired" | "refused" | "evicted")
         )
     };
     let last = j.attempts.last();
@@ -1465,8 +1590,10 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.cpu_millicores > 100_000_000
         || (ad.cpu_millicores != 0 && ad.free_cpu_millicores > ad.cpu_millicores)
         || ad.governor.as_ref().is_some_and(|g| {
-            !matches!(g.profile.as_str(), "devserver" | "desktop")
-                || g.cpu_percent > 100
+            !matches!(
+                g.profile.as_str(),
+                "devserver" | "desktop" | "dedicated" | "server"
+            ) || g.cpu_percent > 100
                 || g.memory_percent > 100
                 || g.external_cpu_percent > 100
                 || g.envelope_cpu_millicores > ad.millicores()
@@ -1476,6 +1603,13 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                 || !bounded(&g.presence, 64)
                 || !bounded(&g.source, 64)
                 || !bounded(&g.reason, 512)
+                || g.band_source
+                    .as_deref()
+                    .is_some_and(|s| !matches!(s, "governor" | "fallback"))
+                || g.band_source.is_some() != g.band_observed_secs.is_some()
+                || g.band_observed_secs.is_some_and(|t| t == 0)
+                || !(1000..=4000).contains(&g.foreground_cpu_milli)
+                || !(1000..=4000).contains(&g.foreground_memory_milli)
         })
         || ad
             .data_tier
@@ -1484,13 +1618,58 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
-        || (ad.can_claim && (ad.vetoed || ad.running >= ad.slots))
+        || ad.soak.as_ref().is_some_and(|s| {
+            ad.governor.is_none()
+                || s.memory_cap_bytes == 0
+                || s.memory_cap_bytes > s.static_memory_bytes
+                || s.static_memory_bytes > 1 << 55
+                || !(1..=100_000_000).contains(&s.static_cpu_millicores)
+                || s.running > s.concurrency
+                || !(1..=1024).contains(&s.concurrency)
+                || [
+                    s.foreground_cpu_milli,
+                    s.foreground_memory_milli,
+                    s.background_memory_milli,
+                ]
+                .iter()
+                .any(|n| !(1000..=4000).contains(n))
+                || s.free_memory_bytes > s.memory_cap_bytes
+        })
+        || (ad.can_claim
+            && (ad.vetoed
+                || (ad.running >= ad.slots
+                    && ad.soak.as_ref().is_none_or(|s| s.running >= s.concurrency))))
         || ad.labels.len() > 64
         || ad.labels.iter().any(|l| l.is_empty() || !bounded(l, 128))
         || !unique(&ad.labels)
         || ad.allowed_submitters.len() > 256
         || ad.allowed_submitters.iter().any(|s| !safe_id(s))
         || ad.profiles.is_empty()
+        || ad.profiles.iter().any(|p| {
+            p.placements.is_empty()
+                || p.placements.len() > 2
+                || (p.placements.len() == 2 && p.placements[0] == p.placements[1])
+                || p.placements
+                    .iter()
+                    .any(|x| !matches!(x.as_str(), "foreground" | "background"))
+        })
+        // Tokens name exactly a claimed class and a claimed
+        // placement, at most five classes in two placements. A
+        // profile claiming the background must carry them, since
+        // classes and placements alone would admit every pairing;
+        // a foreground-only old record carries none and stays valid.
+        || ad.profiles.iter().any(|p| {
+            p.tokens.len() > 10
+                || !unique(&p.tokens)
+                || (p.placements.iter().any(|x| x == "background") && p.tokens.is_empty())
+                || p.tokens.iter().any(|x| {
+                    x.split_once(':').is_none_or(|(c, pl)| {
+                        pl.contains(':')
+                            || !p.classes.iter().any(|y| y == c)
+                            || !p.placements.iter().any(|y| y == pl)
+                    })
+                })
+        })
         || ad.profiles.len() > 64
         || !unique(
             &ad.profiles
@@ -1585,6 +1764,7 @@ impl ServerConfig {
             ("benchmark", 3_600_000),
             ("batch", 600_000),
             ("backfill", 0),
+            ("soak", 0),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -2598,5 +2778,76 @@ mod tests {
         assert!(!validate_spec(&spec, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
+    }
+    #[test]
+    fn profile_tokens_name_only_claimed_pairings() {
+        let old = r#"{"labels":[],"profiles":[{"name":"p","classes":["ci","batch"]}],"allowed_submitters":[],"slots":2,"cpus":2,"memory_bytes":10,"disk_bytes":20,"free_cpus":2,"free_memory_bytes":10,"free_disk_bytes":20,"running":0,"vetoed":false,"can_claim":true}"#;
+        let base: Advertisement = serde_json::from_str(old).unwrap();
+        // A foreground-only old record has no tokens and stays valid.
+        validate_ad(&base).unwrap();
+        let mut background = base.clone();
+        background.profiles[0].placements = vec!["foreground".into(), "background".into()];
+        background.profiles[0].tokens = vec!["ci:foreground".into(), "batch:background".into()];
+        validate_ad(&background).unwrap();
+        for tokens in [
+            vec![],                                               // background without tokens
+            vec!["garbage".into()],                               // no pairing at all
+            vec!["ci:foreground:extra".into()],                   // not exactly one pairing
+            vec!["ci:foreground".into(), "ci:foreground".into()], // duplicate
+            vec!["soak:background".into()],                       // class never claimed
+            vec!["ci:sideways".into()],                           // placement never claimed
+            (0..11).map(|i| format!("ci:foreground{i}")).collect(),
+        ] {
+            let mut ad = background.clone();
+            ad.profiles[0].tokens = tokens;
+            assert!(validate_ad(&ad).is_err(), "{:?}", ad.profiles[0].tokens);
+        }
+        // Soak bounds ride the same validator: concurrency and the
+        // static CPU each have a real ceiling, not just a nonzero.
+        let mut ad = background;
+        ad.governor = Some(GovernorAd {
+            profile: "dedicated".into(),
+            state: "ceiling".into(),
+            presence: "unknown".into(),
+            source: "unknown".into(),
+            cpu_percent: 100,
+            memory_percent: 100,
+            envelope_cpu_millicores: 2000,
+            envelope_memory_bytes: 10,
+            frozen: false,
+            memory_shedding: false,
+            external_cpu_percent: 0,
+            disk_quota: "ext4-image".into(),
+            reason: "capacity ad".into(),
+            band_source: Some("fallback".into()),
+            band_observed_secs: Some(123),
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+        });
+        ad.soak = Some(SoakAd {
+            memory_cap_bytes: 5,
+            static_cpu_millicores: 2000,
+            static_memory_bytes: 10,
+            running: 0,
+            free_memory_bytes: 5,
+            concurrency: 4,
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1000,
+        });
+        validate_ad(&ad).unwrap();
+        let text = serde_json::to_string(&ad).unwrap();
+        assert!(text.contains(r#""band_source":"fallback""#), "{text}");
+        assert!(text.contains(r#""band_observed_secs":123"#), "{text}");
+        for mutate in [
+            |a: &mut Advertisement| a.soak.as_mut().unwrap().concurrency = 1025,
+            |a: &mut Advertisement| a.soak.as_mut().unwrap().static_cpu_millicores = 100_000_001,
+            |a: &mut Advertisement| a.governor.as_mut().unwrap().band_source = Some("probe".into()),
+            |a: &mut Advertisement| a.governor.as_mut().unwrap().band_observed_secs = None,
+        ] {
+            let mut a = ad.clone();
+            mutate(&mut a);
+            assert!(validate_ad(&a).is_err());
+        }
     }
 }

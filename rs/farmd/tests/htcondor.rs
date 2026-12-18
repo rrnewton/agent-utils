@@ -15,7 +15,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_farmd");
 static N: AtomicU64 = AtomicU64::new(0);
 
 const FAKE: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, re, sys
+import fcntl, json, os, pathlib, re, signal, sys
+parent = os.getppid()
 cfg = pathlib.Path(os.environ["CONDOR_CONFIG"]); state = cfg.parent / "fake.json"
 d = json.loads(state.read_text()) if state.exists() else {"next": 41, "jobs": {}}
 name = pathlib.Path(sys.argv[0]).name; args = sys.argv[1:]
@@ -40,18 +41,54 @@ elif name == "condor_submit":
         return int(m[0])
     assert "job_max_vacate_time = 300" in sub or "backfill" not in sub, sub
     assert "periodic_release" not in sub and "on_exit_remove" not in sub, sub
-    if d.get("submit_mode") == "refuse":
+    jid = re.search(r'FarmdJobId = "([^"]+)"', sub).group(1)
+    epoch = one(r"^\+FarmdEpoch = (\d+)$")
+    mode = d.get("submit_mode")
+    # The coordinator record as it stood when the tool ran, the spool
+    # it was handed, and whether the transaction lock was free. A
+    # nonblocking flock proves the lock claim without any timing
+    # assertion, and the record is what makes a durable epoch a fact
+    # here rather than something a later read could have written.
+    spool = pathlib.Path(os.getcwd()); coord = spool.parent.parent
+    rec_path = coord / "records" / f"{jid}.json"
+    lock_free = False
+    try:
+        with open(coord / "transaction.lock", "a+") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free = True; fcntl.flock(lf, fcntl.LOCK_UN)
+            except BlockingIOError:
+                pass
+    except OSError:
+        pass
+    d.setdefault("submits", []).append(
+        {"id": jid, "epoch": epoch, "mode": mode, "lock_free": lock_free,
+         "record": json.loads(rec_path.read_text()) if rec_path.exists() else None,
+         "spool": sorted(x.name for x in spool.iterdir())})
+    if mode == "refuse":
         d["next"] -= 1; save()
         print("schedd refused the transaction", file=sys.stderr); sys.exit(1)
-    d["jobs"][c] = {"id": re.search(r'FarmdJobId = "([^"]+)"', sub).group(1),
+    if mode == "zero":
+        d["next"] -= 1; save(); print("0.0 - 0.0"); sys.exit(0)
+    if mode == "garble":
+        # Nothing landed, but the answer names no job either: farmd
+        # can't tell this from a transaction that did land.
+        d["next"] -= 1; save(); print("submitted, probably"); sys.exit(0)
+    d["jobs"][c] = {"id": jid, "epoch": epoch,
                     "status": 1, "starts": 0, "spool": os.getcwd(), "proc": 0,
                     "max_retries": one(r"^max_retries = (\d+)$"),
                     "success_exit_code": one(r"^success_exit_code = (\d+)$"),
                     "periodic_max": one(r"^periodic_remove = \(NumJobStarts > (\d+)\)$")}
+    if mode == "kill-parent":
+        # The job landed and farmd died before it could record the
+        # answer. One-shot, so the next read is the recovery.
+        d.pop("submit_mode", None); save()
+        if os.getppid() == parent: os.kill(parent, signal.SIGKILL)
+        sys.exit(0)
     save()
     # lose-id: the job landed, the reply never names it (a timeout or
     # an unparsable answer after the schedd accepted).
-    print("submitted, probably" if d.get("submit_mode") == "lose-id" else f"{c}.0 - {c}.0")
+    print("submitted, probably" if mode == "lose-id" else f"{c}.0 - {c}.0")
 elif name == "condor_rm":
     jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
     c, p = jid.split("."); j = d["jobs"].get(c)
@@ -86,6 +123,7 @@ elif name == "condor_q":
         if j["id"] not in ids and (int(c), p) not in pairs: continue
         ad = {"ClusterId": int(c), "ProcId": p, "JobStatus": j["status"],
               "NumJobStarts": j["starts"], "FarmdJobId": j["id"],
+              "FarmdEpoch": j.get("epoch", 0),
               "ExitCode": j.get("exit", 0)}
         if j["starts"] or j["status"] in (2, 6, 7):
             ad["MachineAttrFarmNode0"] = j.get("node", "ep1")
@@ -126,7 +164,7 @@ impl Farm {
             dir.join("fake.json"),
             json!({"next": 41, "jobs": {}, "ads": [
                 {"Name": "slot1@ep", "FarmNode": "ep1",
-                 "FarmProfiles": "check:ci:none,check:batch:none",
+                 "FarmProfiles": "check:ci:foreground:none,check:ci:none,check:batch:foreground:none,check:batch:none",
                  "FarmLabels": "linux", "FarmDataTier": "internal", "PartitionableSlot": true, "SlotTypeId": 1,
                  "MyAddress": "<[2001:db8::1]:19620?CCBID=[2001:db8::2]:19618&PrivNet=ep1-private>", "Cpus": 4, "TotalCpus": 4,
                  "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
@@ -134,7 +172,7 @@ impl Farm {
                  "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()},
                 // A claim outside the inventory: never shown, never matched.
                 {"Name": "slot1@fake", "FarmNode": "fake9",
-                 "FarmProfiles": "check:ci:none", "FarmLabels": "linux",
+                 "FarmProfiles": "check:ci:foreground:none", "FarmLabels": "linux",
                  "Cpus": 999, "Memory": 8192, "Disk": 20000000,
                  "State": "Unclaimed", "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()}
             ]})
@@ -299,6 +337,12 @@ impl Farm {
                 "./farmd-placeholder",
             ])
             .current_dir(&scratch)
+            .envs(
+                self.dir
+                    .join("disposable-proof")
+                    .exists()
+                    .then_some(("FARMD_GOVERNED_CONDOR_PROOF", "disposable")),
+            )
             .output()
             .unwrap();
         // The retry-bit contract, never loosened (#3068): a
@@ -431,6 +475,153 @@ impl Farm {
             "empty.txt",
         ])
     }
+
+    /// A farm whose one box also carries a background startd, with the
+    /// worker config admitting background work for the real wrapper.
+    fn background(name: &str) -> Farm {
+        let farm = Farm::new(name);
+        let (fg, bg) = governed_ads("ep1");
+        farm.set_ads(json!([fg, bg]));
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&farm.worker).unwrap()).unwrap();
+        cfg["profiles"]["check"]["placements"] = json!(["foreground", "background"]);
+        cfg["governor"] = json!({"preset": "server", "disk_quota": "ext4-image",
+            "background": {"memory_cap_bytes": 2500000000u64, "concurrency": 4}});
+        std::fs::write(&farm.worker, cfg.to_string()).unwrap();
+        std::fs::write(farm.dir.join("disposable-proof"), "").unwrap();
+        farm
+    }
+    fn bg_args(&self, key: &str, max: &str) -> Vec<String> {
+        [
+            "submit",
+            "--idempotency-key",
+            key,
+            "--profile",
+            "check",
+            "--class",
+            "batch",
+            "--placement",
+            "background",
+            "--memory-bytes",
+            "300000000",
+            "--disk-bytes",
+            "100000000",
+            "--max-attempts",
+            max,
+            "--output",
+            "out.txt",
+            "--output",
+            "empty.txt",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect()
+    }
+    fn submit_bg_raw(&self, args: &[String]) -> (bool, String, String) {
+        self.cli(&args.iter().map(|a| a.as_str()).collect::<Vec<_>>())
+    }
+    fn submit_bg(&self, key: &str, max: &str) -> String {
+        let (ok, out, err) = self.submit_bg_raw(&self.bg_args(key, max));
+        assert!(ok, "submit background {key}: {err}");
+        serde_json::from_str::<Value>(&out).unwrap()["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    /// The `condor_submit` invocations the fake recorded, each with
+    /// the coordinator record and spool it was handed.
+    fn submits(&self) -> Vec<Value> {
+        self.fake()["submits"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn cluster(&self, id: &str) -> u64 {
+        self.record(id)["cluster"]
+            .as_u64()
+            .expect("a recorded cluster")
+    }
+    fn set_submit_mode(&self, mode: Option<&str>) {
+        let mut d = self.fake();
+        match mode {
+            Some(m) => d["submit_mode"] = json!(m),
+            None => {
+                d.as_object_mut().unwrap().remove("submit_mode");
+            }
+        }
+        self.set_fake(&d);
+    }
+    /// Cluster-scoped `schedd`: after an eviction one job id sits on
+    /// several retained clusters, and moving them all would judge the
+    /// new epoch by an old cluster's state.
+    fn schedd_cluster(&self, cluster: u64, status: u64, starts: u64) {
+        let mut d = self.fake();
+        let j = d["jobs"]
+            .as_object_mut()
+            .unwrap()
+            .get_mut(&cluster.to_string())
+            .unwrap_or_else(|| panic!("no fake cluster {cluster}"));
+        j["status"] = json!(status);
+        j["starts"] = json!(starts);
+        self.set_fake(&d);
+    }
+    /// Cluster-scoped `exit_start`, for the same reason.
+    fn exit_cluster(&self, id: &str, cluster: u64, code: i32) {
+        let spool = self.dir.join("state/spool").join(id);
+        for f in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+            assert!(spool.join(f).exists(), "exit_cluster without {f}");
+        }
+        let mut d = self.fake();
+        let j = d["jobs"]
+            .as_object_mut()
+            .unwrap()
+            .get_mut(&cluster.to_string())
+            .unwrap();
+        let retries = j["max_retries"].as_u64().unwrap();
+        assert_eq!(j["periodic_max"].as_u64().unwrap(), retries + 1, "{j}");
+        let starts = j["starts"].as_u64().unwrap() + 1;
+        j["starts"] = json!(starts);
+        j["exit"] = json!(code);
+        j["status"] = json!(if code as i64 != j["success_exit_code"].as_i64().unwrap()
+            && starts <= retries
+        {
+            1
+        } else {
+            4
+        });
+        self.set_fake(&d);
+    }
+    /// A reclaim in the exact shape `refuse_scratch` writes for the
+    /// launcher: a could-not-run result naming the local start, its
+    /// log, and an empty upload, with the cluster completed because
+    /// the launcher answers 0 for a reclaimed attempt.
+    fn reclaim(&self, id: &str, local: u64) {
+        let spool = self.dir.join("state/spool").join(id);
+        let reason =
+            "background-reclaim: higher work needs this box; the wrapper stopped its container first";
+        std::fs::write(
+            spool.join("farmd-job.log"),
+            format!("[farmd could-not-run] {reason}\n"),
+        )
+        .unwrap();
+        std::fs::write(spool.join("farmd-upload.bin"), "").unwrap();
+        std::fs::write(
+            spool.join("farmd-result.json"),
+            json!({"schema": "farmd/htcondor-result/v1", "job_id": id,
+                   "generation": local, "worker": "ep1", "outcome": "could_not_run",
+                   "reason": reason, "exit_code": null,
+                   "missing_outputs": self.record(id)["job"]["spec"]["outputs"],
+                   "upload": null, "log_truncated": false})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fn evict(&self, id: &str, local: u64) -> u64 {
+        let cluster = self.cluster(id);
+        self.reclaim(id, local);
+        self.schedd_cluster(cluster, 4, local);
+        cluster
+    }
 }
 
 fn now_secs() -> u64 {
@@ -444,7 +635,7 @@ fn now_secs() -> u64 {
 /// mutate the fields their case is about.
 fn startd_ad(name: Option<&str>, node: &str) -> Value {
     let mut ad = json!({"FarmNode": node,
-        "FarmProfiles": "check:ci:none,check:batch:none",
+        "FarmProfiles": "check:ci:foreground:none,check:ci:none,check:batch:foreground:none,check:batch:none",
         "FarmLabels": "linux", "FarmDataTier": "internal", "PartitionableSlot": true,
         "SlotTypeId": 1, "MyAddress": "<[2001:db8::1]:19620?CCBID=[2001:db8::2]:19618&PrivNet=ep-private>",
         "Cpus": 4, "TotalCpus": 4,
@@ -455,6 +646,55 @@ fn startd_ad(name: Option<&str>, node: &str) -> Value {
         ad["Name"] = json!(name);
     }
     ad
+}
+
+/// The foreground and background capacity ads of one governed node,
+/// exactly as the cron publishes them. The fake tool filters by
+/// `-attributes`, so a dropped projection entry fails these cases
+/// instead of reading a field farmd never asked for. `FarmPresence`
+/// is hand-inserted: the cron won't emit it, and the queue must
+/// still say `unknown`.
+fn governed_ads(node: &str) -> (Value, Value) {
+    let mut fg = startd_ad(Some(&format!("slot1@{node}.example")), node);
+    fg["FarmProfiles"] = json!("check:ci:foreground:none,check:ci:none,check:batch:foreground:none,check:batch:background:none");
+    for (k, v) in [
+        ("FarmGoverned", json!(true)),
+        ("FarmGovernorSchema", json!(1)),
+        ("FarmPreset", json!("server")),
+        ("FarmBand", json!("ramping")),
+        ("FarmBandSource", json!("governor")),
+        ("FarmBandCpuMillicores", json!(7000)),
+        ("FarmBandMemoryBytes", json!(7_000_000_000u64)),
+        ("FarmBandMaxCpuMillicores", json!(9000)),
+        ("FarmBandMaxMemoryBytes", json!(9_000_000_000u64)),
+        ("FarmBandObservedAt", json!(now_secs())),
+        ("FarmCpuPercent", json!(70)),
+        ("FarmMemoryPercent", json!(70)),
+        ("FarmForegroundCpuMilli", json!(1250)),
+        ("FarmForegroundMemoryMilli", json!(1000)),
+        ("FarmBackgroundMemoryMilli", json!(1250)),
+        ("FarmBaseCpuMillicores", json!(10000)),
+        ("FarmBaseMemoryBytes", json!(10_000_000_000u64)),
+        ("FarmBackgroundConcurrency", json!(4)),
+        ("FarmDeclaredCpuMillicores", json!(1000)),
+        ("FarmDeclaredMemoryBytes", json!(2_000_000_000u64)),
+        ("FarmDeclaredBackgroundBytes", json!(1_000_000_000u64)),
+        ("FarmDeclaredDiskBytes", json!(1_000_000_000u64)),
+        ("FarmEnvelopeDiskBytes", json!(20_000_000_000u64)),
+        ("FarmSlots", json!(3)),
+        ("FarmMemoryShedding", json!(false)),
+        ("FarmExternalCpuPercent", json!(3)),
+        ("FarmDiskQuota", json!("ext4-image")),
+        ("FarmSoakMemoryCapBytes", json!(2_500_000_000u64)),
+        ("FarmVetoed", json!(false)),
+        ("FarmPresence", json!("present")),
+    ] {
+        fg[k] = v;
+    }
+    let mut bg = fg.clone();
+    bg["Name"] = json!(format!("slot1@{node}-bg.example"));
+    bg["FarmPlacement"] = json!("background");
+    (fg, bg)
 }
 
 /// Whether a caller-visible record carries the fake schedd's first
@@ -503,7 +743,7 @@ fn exact_cli_one_upload_and_cas() {
         .unwrap();
     let attrs = String::from_utf8(attrs.stdout).unwrap();
     assert!(
-        attrs.contains("FarmProfiles = \"check:ci:none,check:batch:none\""),
+        attrs.contains("FarmProfiles = \"check:ci:foreground:none,check:ci:none,check:batch:foreground:none,check:batch:none\""),
         "{attrs}"
     );
 
@@ -521,8 +761,8 @@ fn exact_cli_one_upload_and_cas() {
     for want in [
         "request_cpus = 2", // 1500 millicores, whole partitionable CPUs
         "request_memory = 256",
-        "member(\"check:ci:none\", split(FarmProfiles, \",\"))",
-        "member(\"linux\", split(FarmLabels, \",\"))",
+        "member(\"check:ci:foreground:none\", split(FarmProfiles ?: \"\", \",\"))",
+        "member(\"linux\", split(FarmLabels ?: \"\", \",\"))",
         "member(FarmNode, {\"ep1\"})",
         "transfer_output_files = farmd-result.json,farmd-upload.bin,farmd-job.log",
         "leave_in_queue = true",
@@ -1243,17 +1483,20 @@ fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
     // The honest collapse control, without which the case above
     // passes vacuously if the root parse splits real slots: a
     // partitionable slot and its claimed dynamic slot share a root
-    // (the suffix after the last `@`), totals come from the largest,
-    // the claimed slot is counted running, and the empty list is
-    // present rather than omitted.
+    // (the suffix after the last `@`), totals come from the
+    // partitionable slot, the claimed slot is counted running, and
+    // the empty list is present rather than omitted. The dynamic
+    // slot comes last with equal totals and different profiles, so
+    // the old biggest-ad tie-break would have let collector order
+    // pick it.
     let f = Farm::new("collapse");
     let mut partitionable = startd_ad(Some("slot1@ep"), "ep1");
     partitionable["Cpus"] = json!(2);
     let mut dynamic = startd_ad(Some("slot1_1@ep"), "ep1");
+    dynamic["PartitionableSlot"] = json!(false);
     dynamic["State"] = json!("Claimed");
-    dynamic["Cpus"] = json!(2);
-    dynamic["TotalCpus"] = json!(2);
-    dynamic["TotalMemory"] = json!(4096);
+    dynamic["FarmProfiles"] = json!("other:soak:background:host");
+    dynamic["FarmLabels"] = json!("other");
     f.set_ads(json!([partitionable, dynamic]));
     let q = f.ok(&["queue"]);
     assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
@@ -1262,12 +1505,13 @@ fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
     assert_eq!(q["workers"][0]["ad"]["memory_bytes"], 8192u64 << 20, "{q}");
     assert_eq!(q["workers"][0]["ad"]["free_cpus"], 2, "{q}");
     assert_eq!(q["workers"][0]["ad"]["running"], 1, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["profiles"][0]["name"], "check", "{q}");
+    assert_eq!(q["workers"][0]["ad"]["labels"], json!(["linux"]), "{q}");
     assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
     // The last `@`, not the first.
-    f.set_ads(json!([
-        startd_ad(Some("slot1@ep"), "ep1"),
-        startd_ad(Some("slot2@nested@ep"), "ep1"),
-    ]));
+    let mut nested = startd_ad(Some("slot2@nested@ep"), "ep1");
+    nested["PartitionableSlot"] = json!(false);
+    f.set_ads(json!([startd_ad(Some("slot1@ep"), "ep1"), nested,]));
     let q = f.ok(&["queue"]);
     assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
     assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
@@ -2567,6 +2811,13 @@ fn classification_is_bilateral_and_readiness_needs_an_address() {
         !ok && c["nodes"][0]["reasons"] == json!(["no-partitionable-slot"]),
         "{c}"
     );
+    // And it isn't capacity in the queue either. Every job requires a
+    // partitionable or dynamic slot, so a legacy static ad was visible
+    // but never usable; showing it as a worker let submit fit pass for
+    // work that would queue forever beside an honest non-fitting node.
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "{q}");
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
 }
 
 #[test]
@@ -2766,10 +3017,13 @@ class Case:
   log=self.d/"log.jsonl"
   wait(lambda:log.exists() and len(log.read_text().splitlines())>=n,"launcher log")
  def held(self):
-  r=self.ask(self.d/"execute/next")
+  envelope(self.d/"execute/next"); r=self.ask(self.d/"execute/next")
   assert "launcher-quota" in r.get("err",""), (self.name,"expected hold",r)
  def freed(self):
-  r=self.ask(self.d/"execute/next")
+  # A real envelope in a quick mode: the case's own long or slow fake
+  # would run the control job for minutes instead of answering it.
+  fake=self.d/"podman"; fake.write_text(FAKE.replace("%%D%%",str(self.d)).replace("%%MODE%%","proven")); fake.chmod(0o755)
+  envelope(self.d/"execute/next"); r=self.ask(self.d/"execute/next")
   assert "launcher-quota" not in r.get("err",""), (self.name,"expected free",r)
  def result(self,a): return json.loads((a/"farmd-result.json").read_text())
  def __enter__(self): return self
@@ -3037,4 +3291,1012 @@ fn holds_and_cancel_races_settle() {
         .unwrap()
         .iter()
         .any(|j| j["job"]["id"] == "job-000014"));
+}
+
+#[test]
+fn background_submit_passes_visible_worker_fit() {
+    let farm = Farm::new("background");
+    let (fg, bg) = governed_ads("ep1");
+    farm.set_ads(json!([fg, bg]));
+    let (ok, out, err) = farm.cli(&[
+        "submit",
+        "--idempotency-key",
+        "bg1",
+        "--profile",
+        "check",
+        "--class",
+        "batch",
+        "--placement",
+        "background",
+        "--memory-bytes",
+        "100000000",
+        "--disk-bytes",
+        "100000000",
+    ]);
+    assert!(ok, "{out} {err}");
+    let q = farm.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["soak"]["concurrency"], 4, "{q}");
+}
+
+#[test]
+fn governed_records_are_honest_and_background_reasons_suppress_soak() {
+    let f = Farm::new("governed-records");
+    f.set_inventory(Some(json!(["ep1", "ep2"])));
+    for d in ["state/records", "state/cas/objects", "state/logs"] {
+        std::fs::create_dir_all(f.dir.join(d)).unwrap();
+    }
+    std::fs::set_permissions(f.dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A dedicated box at its ceiling over a non-MiB base, beside an
+    // active desktop. The template truncates the slot to 10 MiB, so
+    // ceiling totals from the band are what keep the node visible.
+    let (mut fg, mut bg) = governed_ads("ep1");
+    for a in [&mut fg, &mut bg] {
+        a["FarmPreset"] = json!("dedicated");
+        a["FarmBand"] = json!("ceiling");
+        a["FarmCpuPercent"] = json!(100);
+        a["FarmMemoryPercent"] = json!(100);
+        a["FarmBandCpuMillicores"] = json!(10000);
+        a["FarmBandMaxCpuMillicores"] = json!(10000);
+        a["Memory"] = json!(10);
+        a["TotalMemory"] = json!(10);
+        for k in [
+            "FarmBandMemoryBytes",
+            "FarmBandMaxMemoryBytes",
+            "FarmBaseMemoryBytes",
+        ] {
+            a[k] = json!(11_010_048u64); // 10.5 MiB
+        }
+        for k in [
+            "FarmDeclaredCpuMillicores",
+            "FarmDeclaredMemoryBytes",
+            "FarmDeclaredBackgroundBytes",
+            "FarmDeclaredDiskBytes",
+        ] {
+            a[k] = json!(0);
+        }
+        a["FarmSoakMemoryCapBytes"] = json!(2_752_512u64);
+    }
+    let observed = fg["FarmBandObservedAt"].clone();
+    let (mut desk, mut desk_bg) = governed_ads("ep2");
+    for a in [&mut desk, &mut desk_bg] {
+        a["FarmPreset"] = json!("desktop");
+        a["FarmBand"] = json!("active");
+        a["FarmBandCpuMillicores"] = json!(0);
+        a["FarmBandMemoryBytes"] = json!(0);
+        a["FarmCpuPercent"] = json!(0);
+        a["FarmMemoryPercent"] = json!(0);
+        a["FarmDeclaredCpuMillicores"] = json!(0);
+        a["FarmDeclaredMemoryBytes"] = json!(0);
+    }
+    f.set_ads(json!([fg, bg, desk, desk_bg]));
+    let q = f.ok(&["queue"]);
+    let ad = &q["workers"][0]["ad"];
+    assert_eq!(q["workers"][0]["id"], "ep1", "{q}");
+    assert_eq!(ad["memory_bytes"], 11_010_048u64, "byte-exact ceiling: {q}");
+    assert_eq!(ad["free_memory_bytes"], 11_010_048u64, "{q}");
+    assert_eq!(ad["cpu_millicores"], 10000, "{q}");
+    assert_eq!(ad["free_cpu_millicores"], 10000, "{q}");
+    assert_eq!(ad["slots"], 3, "FarmSlots, not invented: {q}");
+    assert_eq!(ad["can_claim"], true, "{q}");
+    let g = &ad["governor"];
+    assert_eq!(g["profile"], "dedicated", "{q}");
+    assert_eq!(g["state"], "ceiling", "{q}");
+    assert_eq!(g["presence"], "unknown", "hand-inserted presence: {q}");
+    assert_eq!(g["band_source"], "governor", "{q}");
+    assert_eq!(g["band_observed_secs"], observed, "{q}");
+    assert_eq!(ad["soak"]["static_memory_bytes"], 11_010_048u64, "{q}");
+    let g = &q["workers"][1]["ad"]["governor"];
+    assert_eq!(
+        (g["profile"].as_str(), g["state"].as_str()),
+        (Some("desktop"), Some("active")),
+        "{q}"
+    );
+    let (_, out, err) = f.cli(&["health"]);
+    let h: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("health: {err} {out}"));
+    let items = h["workers"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{h}");
+    assert_eq!(items[0]["governor"]["profile"], "dedicated", "{h}");
+    assert_eq!(items[0]["governor"]["state"], "ceiling", "{h}");
+    assert_eq!(items[0]["governor"]["band_source"], "governor", "{h}");
+    assert_eq!(items[0]["governor"]["band_observed_secs"], observed, "{h}");
+    assert_eq!(items[1]["governor"]["profile"], "desktop", "{h}");
+    assert_eq!(items[1]["governor"]["state"], "active", "{h}");
+    f.set_inventory(Some(json!(["ep1"])));
+
+    // A claimed background dynamic slot listed first, with a small
+    // Memory and no cap of its own, can't lend the healthy
+    // partitionable slot anything but its running count.
+    let (fg, bg) = governed_ads("ep1");
+    let mut dynamic = bg.clone();
+    dynamic["Name"] = json!("slot1_1@ep1-bg.example");
+    dynamic["PartitionableSlot"] = json!(false);
+    dynamic["State"] = json!("Claimed");
+    dynamic["Memory"] = json!(1);
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .remove("FarmSoakMemoryCapBytes");
+    f.set_ads(json!([dynamic, bg.clone(), fg.clone()]));
+    let q = f.ok(&["queue"]);
+    let soak = &q["workers"][0]["ad"]["soak"];
+    assert_eq!(soak["running"], 1, "{q}");
+    assert_eq!(
+        soak["free_memory_bytes"], 1_500_000_000u64,
+        "cap less declared: {q}"
+    );
+    assert_eq!(soak["static_cpu_millicores"], 10000, "{q}");
+    assert_eq!(soak["static_memory_bytes"], 10_000_000_000u64, "{q}");
+    assert_eq!(soak["concurrency"], 4, "{q}");
+    assert_eq!(soak["background_memory_milli"], 1250, "{q}");
+    assert_eq!(
+        q["workers"][0]["ad"]["memory_bytes"], 9_000_000_000u64,
+        "{q}"
+    );
+    assert_eq!(
+        q["workers"][0]["ad"]["free_memory_bytes"], 5_000_000_000u64,
+        "{q}"
+    );
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+
+    // Each background reason suppresses the soak record while the
+    // foreground stays claimable, and the node still reads not ready.
+    for (name, mutate) in [
+        ("vetoed", 0),
+        ("capless", 1),
+        ("stale", 2),
+        ("bad-factor", 3),
+        ("bad-concurrency", 4),
+    ] {
+        // Both ads where the field is stable, or the disagreement
+        // check would mask the reason each mutant exists to pin.
+        let (mut fg, mut bg) = governed_ads("ep1");
+        match mutate {
+            0 => bg["FarmVetoed"] = json!(true),
+            1 => {
+                fg.as_object_mut().unwrap().remove("FarmSoakMemoryCapBytes");
+                bg.as_object_mut().unwrap().remove("FarmSoakMemoryCapBytes");
+            }
+            2 => bg["LastHeardFrom"] = json!(now_secs() - 1000),
+            3 => {
+                fg["FarmBackgroundMemoryMilli"] = json!(4001);
+                bg["FarmBackgroundMemoryMilli"] = json!(4001);
+            }
+            _ => {
+                fg["FarmBackgroundConcurrency"] = json!(0);
+                bg["FarmBackgroundConcurrency"] = json!(0);
+            }
+        }
+        f.set_ads(json!([fg, bg]));
+        let q = f.ok(&["queue"]);
+        assert_eq!(q["workers"][0]["ad"]["soak"], Value::Null, "{name}: {q}");
+        assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{name}: {q}");
+        assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{name}: {q}");
+        assert_eq!(q["ambiguous_nodes"], json!([]), "{name}: {q}");
+    }
+    // With no soak record, a background submit refuses by name
+    // instead of queuing against a vetoed background.
+    let (fg, mut bg) = governed_ads("ep1");
+    bg["FarmVetoed"] = json!(true);
+    f.set_ads(json!([fg, bg]));
+    let (ok, _, err) = f.cli(&[
+        "submit",
+        "--idempotency-key",
+        "vetoed-bg",
+        "--profile",
+        "check",
+        "--class",
+        "batch",
+        "--placement",
+        "background",
+        "--memory-bytes",
+        "100000000",
+        "--disk-bytes",
+        "100000000",
+    ]);
+    assert!(!ok && err.contains("no-worker-can-fit"), "{err}");
+
+    // A fallback keeps its zeroed percentages labelled, with current,
+    // maximum, and observed numbers each distinct.
+    let (mut fg, mut bg) = governed_ads("ep1");
+    for a in [&mut fg, &mut bg] {
+        a["FarmBand"] = json!("active");
+        a["FarmBandSource"] = json!("fallback");
+        a["FarmCpuPercent"] = json!(0);
+        a["FarmMemoryPercent"] = json!(0);
+        a["FarmBandCpuMillicores"] = json!(5000);
+        a["FarmBandMemoryBytes"] = json!(5_000_000_000u64);
+    }
+    let observed = fg["FarmBandObservedAt"].clone();
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    let g = &q["workers"][0]["ad"]["governor"];
+    assert_eq!(g["band_source"], "fallback", "{q}");
+    assert_eq!(g["cpu_percent"], 0, "{q}");
+    assert_eq!(g["envelope_cpu_millicores"], 5000, "{q}");
+    assert_eq!(
+        q["workers"][0]["ad"]["cpu_millicores"], 9000,
+        "the maximum: {q}"
+    );
+    assert_eq!(g["band_observed_secs"], observed, "{q}");
+
+    // A band nobody can judge is a named not-ready node, never an
+    // ungoverned record.
+    let (mut fg, bg) = governed_ads("ep1");
+    fg["FarmBandSource"] = json!("probe");
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "{q}");
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+
+    // Ambiguity, three ways: profiles disagreeing about a network,
+    // two foreground partitionable ads, and placements disagreeing
+    // about the node. Each names the node instead of vanishing.
+    let (mut fg, mut bg) = governed_ads("ep1");
+    for a in [&mut fg, &mut bg] {
+        a["FarmProfiles"] = json!("check:ci:foreground:none,check:batch:foreground:host");
+    }
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "split network: {q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "split network: {q}");
+    let (fg, bg) = governed_ads("ep1");
+    let mut second = fg.clone();
+    second["Name"] = json!("slot9@ep1.example");
+    f.set_ads(json!([fg.clone(), second, bg.clone()]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(
+        q["ambiguous_nodes"],
+        json!(["ep1"]),
+        "two partitionable: {q}"
+    );
+    let mut bg = bg;
+    // A static field, since the two crons run on their own clocks
+    // and a band caught mid-change is readiness rather than ambiguity.
+    bg["FarmLabels"] = json!("other");
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "node disagreement: {q}");
+    assert_eq!(
+        q["ambiguous_nodes"],
+        json!(["ep1"]),
+        "node disagreement: {q}"
+    );
+    // A stable fact field disagreeing between crons suppresses only
+    // soak: the foreground stays claimable and the node is named.
+    let (fg, mut bg) = governed_ads("ep1");
+    bg["FarmBaseMemoryBytes"] = json!(11_000_000_000u64);
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
+    assert_eq!(q["workers"][0]["id"], "ep1", "{q}");
+    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+    // A capped node whose background startd never advertised isn't
+    // ready with the background quietly missing.
+    let (fg, _bg) = governed_ads("ep1");
+    f.set_ads(json!([fg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    let out = Command::new(BIN)
+        .args(["htcondor", "pool-check", "--backend-config"])
+        .arg(&f.backend)
+        .output()
+        .unwrap();
+    let ok = out.status.success();
+    let c: Value = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["background-no-slot"]),
+        "{c}"
+    );
+}
+
+#[test]
+fn attempt_history_survives_a_resubmitted_epoch() {
+    // A reclaim used to resubmit inside reconcile, under the lock, with
+    // the whole record as the transfer and local starts clamped back
+    // onto max_attempts. This job spends one attempt, gets reclaimed on
+    // the next, and then has to finish its remaining two in the new
+    // cluster without folding any of them onto the history it followed.
+    let f = Farm::background("epoch-history");
+    f.arm_veto();
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    let id = f.submit_bg("history", "3");
+    let first = f.cluster(&id);
+    f.schedd_cluster(first, 2, 0);
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "running");
+    f.exit_cluster(&id, first, f.run_wrapper(&id, 0));
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+
+    f.evict(&id, 2);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("resubmitted after eviction (epoch 1)"),
+        "{st}"
+    );
+    let second = f.cluster(&id);
+    assert_ne!(second, first);
+    // What the fake saw when the tool ran: the epoch and base already
+    // durable with the started marker, the transaction lock free, and a
+    // spool with no stale reclaim result, upload, or log to translate
+    // into the new epoch's first generation.
+    let submits = f.submits();
+    let seen = submits.last().unwrap();
+    assert_eq!(seen["lock_free"], true, "{seen}");
+    assert_eq!(seen["record"]["epoch"], 1, "{seen}");
+    assert_eq!(seen["record"]["epoch_generation_base"], 2, "{seen}");
+    assert_eq!(seen["record"]["resubmit"], "started", "{seen}");
+    assert_eq!(seen["record"]["cluster"], Value::Null, "{seen}");
+    for stale in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+        assert!(
+            !seen["spool"].as_array().unwrap().iter().any(|n| n == stale),
+            "{stale} rode into the new epoch: {seen}"
+        );
+    }
+    // One allowance, three places: two starts left of three.
+    let transfer: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("farmd-job.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transfer["max_starts"], 2, "{transfer}");
+    assert_eq!(transfer["job"]["state"], "queued", "{transfer}");
+    assert_eq!(transfer["job"]["attempts"], json!([]), "{transfer}");
+    assert!(transfer["job"].get("evictions").is_none(), "{transfer}");
+    let ad = f.fake()["jobs"].as_object().unwrap()[&second.to_string()].clone();
+    assert_eq!(ad["epoch"], 1, "{ad}");
+    assert_eq!(ad["max_retries"], 1, "{ad}");
+    assert_eq!(ad["periodic_max"], 2, "{ad}");
+
+    // Local start 1 dies without a result, and a poll catches the
+    // exiting window: running, with the count already incremented.
+    // That's indistinguishable from a live second start, so it opens a
+    // phantom generation 4 that the first ended poll has to drop
+    // rather than wedge the record with.
+    f.schedd_cluster(second, 2, 0);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "evicted"], [3, null]]),
+        "{st}"
+    );
+    f.schedd_cluster(second, 2, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert!(
+        st["explain"].as_str().unwrap().contains("generation 4"),
+        "phantom not named globally: {st}"
+    );
+    f.schedd_cluster(second, 1, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "evicted"], [3, "lease_expired"]]),
+        "{st}"
+    );
+
+    // The real local start 2 runs the real wrapper, and its upload
+    // intent translates with its result or the fence would refuse it.
+    f.schedd_cluster(second, 2, 1);
+    f.exit_cluster(&id, second, f.run_wrapper(&id, 1));
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([
+            [1, "could_not_run"],
+            [2, "evicted"],
+            [3, "lease_expired"],
+            [4, "succeeded"]
+        ]),
+        "{st}"
+    );
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2, "{st}");
+    assert_eq!(st["job"]["evictions"], 1, "{st}");
+    assert_eq!(f.submits().len(), 2, "one submit per epoch");
+}
+
+#[test]
+fn a_started_resubmission_adopts_or_stays_unconfirmed() {
+    // Once the marker says the tool started, farmd adopts by job and
+    // epoch and never resubmits. Absence in condor_q doesn't prove the
+    // transaction never landed, so a refusal and a lost reply aren't
+    // farmd's to tell apart.
+    let f = Farm::background("epoch-crash");
+    let id = f.submit_bg("crash", "1");
+    let first = f.evict(&id, 1);
+    f.set_submit_mode(Some("kill-parent"));
+    let (ok, _, _) = f.cli(&["status", "--job", &id]);
+    assert!(!ok, "farmd survived its own submit");
+    let rec = f.record(&id);
+    assert_eq!(rec["epoch"], 1, "{rec}");
+    assert_eq!(rec["resubmit"], "started", "{rec}");
+    assert_eq!(rec["cluster"], Value::Null, "{rec}");
+    assert_eq!(f.fake()["jobs"].as_object().unwrap().len(), 2);
+    // The retained cluster from epoch 0 isn't an ambiguity, and the
+    // job that did land gets adopted instead of a second one submitted.
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_ne!(f.cluster(&id), first);
+    assert_eq!(f.record(&id)["resubmit"], Value::Null);
+    assert_eq!(f.submits().len(), 2, "recovery resubmitted");
+    // A twin at the new epoch still refuses, because both write one
+    // spool whichever one the record names.
+    let mut d = f.fake();
+    let twin = d["jobs"].as_object().unwrap()[&f.cluster(&id).to_string()].clone();
+    d["jobs"]["97"] = twin;
+    f.set_fake(&d);
+    let (ok, _, err) = f.cli(&["status", "--job", &id]);
+    assert!(
+        !ok && err.contains("scheduler-ambiguous-submission"),
+        "{err}"
+    );
+    // And the recorded cluster answering for another epoch is protocol,
+    // not a quiet reconcile judged by the wrong starts.
+    let mut d = f.fake();
+    d["jobs"].as_object_mut().unwrap().remove("97");
+    d["jobs"]
+        .as_object_mut()
+        .unwrap()
+        .get_mut(&f.cluster(&id).to_string())
+        .unwrap()["epoch"] = json!(2);
+    f.set_fake(&d);
+    let (ok, _, err) = f.cli(&["status", "--job", &id]);
+    assert!(!ok && err.contains("scheduler-protocol"), "{err}");
+
+    // A lost id adopts on the following read.
+    let f = Farm::background("epoch-lost-id");
+    let id = f.submit_bg("lost", "1");
+    f.evict(&id, 1);
+    f.set_submit_mode(Some("lose-id"));
+    let st = f.ok(&["status", "--job", &id]);
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("submission not confirmed"),
+        "{st}"
+    );
+    assert_eq!(f.record(&id)["resubmit"], "started");
+    f.set_submit_mode(None);
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "queued");
+    assert!(f.record(&id)["cluster"].is_number(), "adopted by epoch");
+    assert_eq!(f.submits().len(), 2);
+
+    // A refusal and an unparseable answer with nothing behind either:
+    // the reason is recorded, and no verb produces another submit.
+    for mode in ["refuse", "garble", "zero"] {
+        let f = Farm::background(mode);
+        let id = f.submit_bg(mode, "1");
+        f.evict(&id, 1);
+        f.set_submit_mode(Some(mode));
+        let st = f.ok(&["status", "--job", &id]);
+        assert!(
+            st["explain"]
+                .as_str()
+                .unwrap()
+                .contains("submission not confirmed"),
+            "{mode}: {st}"
+        );
+        let rec = f.record(&id);
+        assert_eq!(rec["resubmit"], "started", "{mode}: {rec}");
+        assert!(
+            !rec["submit_error"].as_str().unwrap_or("").trim().is_empty(),
+            "{mode}: blank reason in {rec}"
+        );
+        f.set_submit_mode(None);
+        let before = f.submits().len();
+        let st = f.ok(&["status", "--job", &id]);
+        assert!(
+            st["explain"]
+                .as_str()
+                .unwrap()
+                .contains("submission not confirmed"),
+            "{mode}: {st}"
+        );
+        let q = f.ok(&["queue"]);
+        assert!(
+            q["jobs"][0]["explain"]
+                .as_str()
+                .unwrap()
+                .contains("submission not confirmed"),
+            "{mode}: {q}"
+        );
+        let (ok, _, err) = f.submit_bg_raw(&f.bg_args(mode, "1"));
+        assert!(
+            !ok && err.contains("scheduler-submit-unconfirmed"),
+            "{mode}: {err}"
+        );
+        let (ok, _, err) = f.cli(&["cancel", "--job", &id]);
+        assert!(
+            !ok && err.contains("scheduler-submit-unconfirmed"),
+            "{mode}: {err}"
+        );
+        assert_eq!(f.submits().len(), before, "{mode}: farmd resubmitted");
+        assert_eq!(f.fake()["jobs"].as_object().unwrap().len(), 1, "{mode}");
+    }
+}
+
+#[test]
+fn resubmission_retries_only_what_provably_did_not_happen() {
+    // Spool, input, and spawn failures leave the intent not started
+    // with a named error, so fixing the cause lets the next status
+    // finish the job. None of them may reach condor_submit meanwhile,
+    // the spawn case included, since the binary is the thing missing.
+    let f = Farm::background("epoch-spool");
+    let id = f.submit_bg("spool", "1");
+    f.evict(&id, 1);
+    let spool = f.dir.join("state/spool").join(&id);
+    std::fs::remove_file(spool.join("job.sub")).unwrap();
+    std::fs::create_dir(spool.join("job.sub")).unwrap();
+    let st = f.ok(&["status", "--job", &id]);
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("scheduler-resubmit-pending"),
+        "{st}"
+    );
+    let rec = f.record(&id);
+    assert_eq!(rec["resubmit"], "not_started", "{rec}");
+    assert!(
+        rec["submit_error"].as_str().unwrap().contains("spool"),
+        "{rec}"
+    );
+    assert_eq!(f.submits().len(), 1, "a broken spool reached the tool");
+    // A repeat submit drives the same intent and names the same wait,
+    // rather than refusing the key as unconfirmed for good.
+    let (ok, _, err) = f.submit_bg_raw(&f.bg_args("spool", "1"));
+    assert!(!ok && err.contains("scheduler-resubmit-pending"), "{err}");
+    assert_eq!(f.submits().len(), 1);
+    std::fs::remove_dir(spool.join("job.sub")).unwrap();
+    // The repeat that fixes nothing itself still drives the intent,
+    // and only then is it a duplicate.
+    let (ok, out, err) = f.submit_bg_raw(&f.bg_args("spool", "1"));
+    assert!(ok, "repeat after the fix: {err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["duplicate"],
+        true
+    );
+    assert!(f.record(&id)["cluster"].is_number());
+    assert_eq!(f.submits().len(), 2);
+    // Cancelling a job whose reclaim this very call reconciled ends it
+    // under the lock. Resubmitting an evicted job just to remove it was
+    // the old behavior, and the submit count is what catches it.
+    let id = f.submit_bg("cancel-pending", "1");
+    f.evict(&id, 1);
+    let before = f.submits().len();
+    let cancelled = f.ok(&["cancel", "--job", &id]);
+    assert_eq!(cancelled["job"]["state"], "cancelled", "{cancelled}");
+    assert_eq!(
+        cancelled["job"]["result_reason"], "cancelled before resubmission",
+        "{cancelled}"
+    );
+    assert_eq!(f.submits().len(), before, "cancel resubmitted");
+
+    // Input: neither copy verifies, then the CAS object alone restores
+    // the spool bundle. A bundle that merely survived wouldn't do,
+    // since the spec's hash is the only thing that proves these are the
+    // bytes somebody submitted.
+    let f = Farm::background("epoch-input");
+    let repo = f.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("file.txt"), "exact-bytes\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let (commit, tree) = (
+        git(&["rev-parse", "HEAD"]),
+        git(&["rev-parse", "HEAD^{tree}"]),
+    );
+    git(&[
+        "bundle",
+        "create",
+        f.dir.join("run.bundle").to_str().unwrap(),
+        "HEAD",
+    ]);
+    let bundle = std::fs::read(f.dir.join("run.bundle")).unwrap();
+    let mut args = f.bg_args("bundled", "1");
+    args.extend([
+        "--bundle".into(),
+        f.dir.join("run.bundle").to_str().unwrap().into(),
+        "--commit".into(),
+        commit,
+        "--tree".into(),
+        tree,
+    ]);
+    let (ok, out, err) = f.submit_bg_raw(&args);
+    assert!(ok, "bundled background submit: {err}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.evict(&id, 1);
+    let spool = f.dir.join("state/spool").join(&id);
+    let sha = f.record(&id)["job"]["spec"]["input"]["blob_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cas = f.dir.join("state/cas/objects").join(&sha);
+    std::fs::write(spool.join("farmd-input.bundle"), b"not the bundle").unwrap();
+    std::fs::remove_file(&cas).unwrap();
+    let st = f.ok(&["status", "--job", &id]);
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("resubmit-input-unverified"),
+        "{st}"
+    );
+    assert_eq!(f.record(&id)["resubmit"], "not_started");
+    assert_eq!(f.submits().len(), 1);
+    std::fs::remove_file(spool.join("farmd-input.bundle")).unwrap();
+    std::fs::write(&cas, &bundle).unwrap();
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "queued");
+    assert!(f.record(&id)["cluster"].is_number());
+    assert_eq!(
+        std::fs::read(spool.join("farmd-input.bundle")).unwrap(),
+        bundle,
+        "the CAS copy didn't restore the spool"
+    );
+
+    // A process that never spawned provably submitted nothing, which
+    // is the one tool failure that reverts the marker.
+    let f = Farm::background("epoch-spawn");
+    let id = f.submit_bg("spawn", "1");
+    f.evict(&id, 1);
+    std::fs::remove_file(f.dir.join("bin/condor_submit")).unwrap();
+    let st = f.ok(&["status", "--job", &id]);
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("scheduler-resubmit-pending"),
+        "{st}"
+    );
+    let rec = f.record(&id);
+    assert_eq!(rec["resubmit"], "not_started", "{rec}");
+    assert!(
+        rec["submit_error"]
+            .as_str()
+            .unwrap()
+            .contains("scheduler-unavailable"),
+        "{rec}"
+    );
+    std::fs::write(f.dir.join("bin/condor_submit"), FAKE).unwrap();
+    std::fs::set_permissions(
+        f.dir.join("bin/condor_submit"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "queued");
+    assert!(f.record(&id)["cluster"].is_number());
+    assert_eq!(f.submits().len(), 2);
+}
+
+#[test]
+fn sixteen_evictions_end_the_job_and_the_wrapper_holds_the_allowance() {
+    // The ceiling counts evicted starts job-wide, while consumed starts
+    // stay inside max_attempts. Sixteen reclaims therefore buy fifteen
+    // resubmissions, and the record that ends doesn't climb on later
+    // reads however often somebody asks.
+    let f = Farm::background("epoch-ceiling");
+    let id = f.submit_bg("ceiling", "1");
+    let mut st = json!(null);
+    for n in 1..=16 {
+        f.evict(&id, 1);
+        st = f.ok(&["status", "--job", &id]);
+        if n < 16 {
+            assert_eq!(st["job"]["state"], "queued", "eviction {n}: {st}");
+            assert_eq!(st["job"]["evictions"], n, "eviction {n}: {st}");
+        }
+    }
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert_eq!(st["job"]["evictions"], 16, "{st}");
+    let reason = st["job"]["result_reason"].as_str().unwrap();
+    assert!(reason.starts_with("evictions-exhausted:"), "{reason}");
+    assert!(
+        reason.contains("background-reclaim:"),
+        "reclaim text lost: {reason}"
+    );
+    // Only the newest reclaim and the start it ended on stay, which is
+    // also the only history the shared validator would save.
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[15, "evicted"], [16, "could_not_run"]]),
+        "{st}"
+    );
+    assert_eq!(
+        f.submits().len(),
+        16,
+        "the first submit and fifteen resubmissions"
+    );
+    assert!(f.submits()[1..].iter().all(|s| s["lock_free"] == true));
+    for _ in 0..2 {
+        let again = f.ok(&["status", "--job", &id]);
+        assert_eq!(again["job"]["evictions"], 16, "{again}");
+        assert_eq!(again["job"]["state"], "could_not_run", "{again}");
+    }
+    assert_eq!(f.ok(&["queue"])["jobs"][0]["job"]["evictions"], 16);
+    assert_eq!(f.submits().len(), 16, "a terminal record resubmitted");
+
+    // The wrapper is the bound a periodic-remove race can't talk past:
+    // one consumed start and a reclaim leave this epoch a single start,
+    // so local start 2 runs nothing even though max_attempts is 2.
+    let id = f.submit_bg("allowance", "2");
+    let first = f.cluster(&id);
+    f.schedd_cluster(first, 1, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(attempt_shapes(&st), json!([[1, "lease_expired"]]), "{st}");
+    f.evict(&id, 2);
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "queued");
+    let transfer: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("farmd-job.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transfer["max_starts"], 1, "{transfer}");
+    assert_eq!(f.run_wrapper(&id, 1), 75);
+    assert!(
+        !f.dir.join(format!("scratch-{id}/farmd-attempt")).exists(),
+        "an extra start ran the profile"
+    );
+    let result: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            f.dir
+                .join("state/spool")
+                .join(&id)
+                .join("farmd-result.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .contains("attempts-exhausted"),
+        "{result}"
+    );
+
+    // A record the old code left at epoch 16 has no base and no intent,
+    // and its eroded history can't be reconstructed. The next reclaim
+    // still brings it under the ceiling, once.
+    let f = Farm::background("epoch-legacy");
+    let id = f.submit_bg("legacy", "1");
+    let mut rec = f.record(&id);
+    rec["epoch"] = json!(16);
+    rec["job"]["evictions"] = json!(16);
+    rec.as_object_mut().unwrap().remove("epoch_generation_base");
+    rec.as_object_mut().unwrap().remove("resubmit");
+    f.write_record(&id, &rec);
+    let cluster = f.cluster(&id);
+    let mut d = f.fake();
+    d["jobs"]
+        .as_object_mut()
+        .unwrap()
+        .get_mut(&cluster.to_string())
+        .unwrap()["epoch"] = json!(16);
+    f.set_fake(&d);
+    f.evict(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("evictions-exhausted:"),
+        "{st}"
+    );
+    let evictions = st["job"]["evictions"].clone();
+    assert_eq!(
+        f.ok(&["status", "--job", &id])["job"]["evictions"],
+        evictions
+    );
+    assert_eq!(f.submits().len(), 1, "a legacy record got another epoch");
+}
+
+#[test]
+fn queue_resubmits_after_one_query_without_holding_the_lock() {
+    // Everything reconciles under the lock, then the tool runs outside
+    // it. One broken spool is that job's explanation rather than the
+    // whole verb's failure, which is what holding the lock through a
+    // submit per evicted job couldn't offer.
+    let f = Farm::background("epoch-queue");
+    let ids: Vec<String> = ["one", "two", "broken"]
+        .iter()
+        .map(|key| f.submit_bg(key, "1"))
+        .collect();
+    for id in &ids {
+        f.evict(id, 1);
+    }
+    let spool = f.dir.join("state/spool").join(&ids[2]);
+    std::fs::remove_file(spool.join("job.sub")).unwrap();
+    std::fs::create_dir(spool.join("job.sub")).unwrap();
+    f.clear_calls();
+    let q = f.ok(&["queue"]);
+    assert_eq!(f.q_calls().len(), 1, "one condor_q for three evictions");
+    let jobs = q["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3, "{q}");
+    for job in &jobs[..2] {
+        assert_eq!(job["job"]["state"], "queued", "{q}");
+        assert!(
+            job["explain"]
+                .as_str()
+                .unwrap()
+                .contains("resubmitted after eviction"),
+            "{q}"
+        );
+    }
+    assert_eq!(jobs[2]["job"]["state"], "queued", "{q}");
+    assert!(
+        jobs[2]["explain"]
+            .as_str()
+            .unwrap()
+            .contains("scheduler-resubmit-pending"),
+        "{q}"
+    );
+    let submits = f.submits();
+    assert_eq!(
+        submits.len(),
+        5,
+        "three first submits and two resubmissions"
+    );
+    assert!(
+        submits[3..]
+            .iter()
+            .all(|s| s["lock_free"] == true && s["epoch"] == 1),
+        "{submits:?}"
+    );
+    assert_eq!(f.record(&ids[2])["resubmit"], "not_started");
+    // Fixing the spool lets the next queue finish it, still in one query.
+    std::fs::remove_dir(spool.join("job.sub")).unwrap();
+    f.clear_calls();
+    let q = f.ok(&["queue"]);
+    assert_eq!(f.q_calls().len(), 1);
+    assert!(
+        q["jobs"][2]["explain"]
+            .as_str()
+            .unwrap()
+            .contains("resubmitted after eviction"),
+        "{q}"
+    );
+    assert!(f.record(&ids[2])["cluster"].is_number());
+}
+
+#[test]
+fn a_capped_pool_generates_and_a_dead_fact_fails_closed() {
+    let f = Farm::background("capped-pool");
+    let root = f.dir.join("pool");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    cfg["state_dir"] = json!(root.join("ep1/farmd-state"));
+    cfg["profiles"]["check"]["executor"] = json!({"kind": "podman",
+        "image": format!("localhost/x@sha256:{}", "a".repeat(64))});
+    std::fs::write(&f.worker, cfg.to_string()).unwrap();
+    let pool = f.dir.join("pool.json");
+    std::fs::write(
+        &pool,
+        json!({"domain": "pool.invalid", "operator_user": "operator", "submitter": "me",
+            "condor_image": format!("docker.io/htcondor/htc@sha256:{}", "b".repeat(64)),
+            "farmd_binary": "/usr/local/bin/farmd", "state_root": root,
+            "server": {"name": "server1", "address": "2001:db8::2", "port": 19618},
+            "nodes": [{"name": "ep1", "address": "2001:db8::1", "port": 19620,
+                       "worker_config": "worker.json"}],
+            "ephemeral_ports": {"low": 32768, "high": 60999},
+            "token_lifetime_secs": 86400, "upload_quota_bytes": 1048576,
+            "upload_quota_files": 8})
+        .to_string(),
+    )
+    .unwrap();
+    // Without the disposable guard a governed pool refuses by name;
+    // with it, a capped pool has to actually generate. The name test's
+    // ungoverned control and a direct background_extra call let a
+    // reserved-then-judged name pass a whole suite.
+    let run = |proof: bool| {
+        let mut c = Command::new(BIN);
+        c.args(["htcondor", "pool-templates", "--config"])
+            .arg(&pool);
+        if proof {
+            c.env("FARMD_GOVERNED_CONDOR_PROOF", "disposable");
+        }
+        c.output().unwrap()
+    };
+    assert!(!run(false).status.success());
+    let out = run(true);
+    let t = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "capped pool: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for want in [
+        "PRIVATE_NETWORK_NAME = ep1-bg-private",
+        "FarmGoverned = True",
+        "SHARED_PORT_PORT = 20620",
+        "FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency",
+        "Environment=FARMD_GOVERNED_CONDOR_PROOF=disposable",
+    ] {
+        assert!(t.contains(want), "missing {want}:\n{t}");
+    }
+    // Governed identity is static, so a fact that vanished or turned
+    // invalid reads not-ready rather than as an ungoverned box.
+    let (mut fg, mut bg) = governed_ads("ep1");
+    for a in [&mut fg, &mut bg] {
+        for k in [
+            "FarmGovernorSchema",
+            "FarmPreset",
+            "FarmBand",
+            "FarmBandSource",
+        ] {
+            a.as_object_mut().unwrap().remove(k);
+        }
+    }
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "dead fact read as capacity: {q}");
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+    // Two crons on their own clocks: a band caught mid-change is
+    // readiness, never ambiguity that drops the whole node.
+    let (fg, mut bg) = governed_ads("ep1");
+    bg["FarmBand"] = json!("ceiling");
+    bg["FarmDeclaredMemoryBytes"] = json!(0);
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
+    assert_eq!(q["workers"][0]["id"], "ep1", "{q}");
+}
+
+#[test]
+fn unpolled_retries_still_spend_the_allowance() {
+    // Starts 1-2 fail setup while nobody polls, so only the reclaim
+    // at start 3 reaches the history. Counting remembered attempts
+    // gave max_attempts=3 a fresh 3; position gives it the one start
+    // it has left, whatever the polling was.
+    let f = Farm::background("epoch-unpolled");
+    let id = f.submit_bg("unpolled", "3");
+    // Memory decoupled like CPUs and disk, with the exact declaration
+    // still on the job for START to judge.
+    let sub = std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("job.sub")).unwrap();
+    assert!(
+        sub.contains("request_cpus = 1")
+            && sub.contains("request_memory = 128")
+            && sub.contains("+FarmMemoryBytes = 300000000"),
+        "{sub}"
+    );
+    f.evict(&id, 3);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    let transfer: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("farmd-job.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transfer["max_starts"], 1, "{transfer}");
+    let ad = f.fake()["jobs"].as_object().unwrap()[&f.cluster(&id).to_string()].clone();
+    assert_eq!(ad["max_retries"], 0, "{ad}");
+    assert_eq!(ad["periodic_max"], 1, "{ad}");
 }

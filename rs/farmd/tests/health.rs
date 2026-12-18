@@ -119,7 +119,7 @@ fn schema_keys(v: &Value) {
         assert_eq!(keys(&v["jobs"]["by_state"]).len(), 7);
         assert_eq!(
             keys(&v["jobs"]["by_class"]),
-            ["backfill", "batch", "benchmark", "ci"]
+            ["backfill", "batch", "benchmark", "ci", "soak"]
         );
         assert_eq!(
             keys(&v["workers"]),
@@ -672,8 +672,14 @@ fn htcondor_last_reconciled_one_status_call_and_deadline() {
         write(&p, body);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
+    // A generated node's foreground partitionable ad, since that's
+    // the one ad the reader builds a record from. A static slot with
+    // no tier or CCB contact is a named not-ready node, not capacity.
     let ads = json!([{"Name": "slot1@ep", "FarmNode": "ep1",
-        "FarmProfiles": "canaryprofile:ci:none", "FarmLabels": "canarylabel",
+        "FarmProfiles": "canaryprofile:ci:foreground:none", "FarmLabels": "canarylabel",
+        "FarmDataTier": "internal", "PartitionableSlot": true, "SlotTypeId": 1,
+        "MyAddress": "<127.0.0.1:20020?CCBID=127.0.0.1:20018#1&PrivNet=ep1-private&addrs=127.0.0.1-20020>",
+        "FarmSlots": 4, "FarmVetoed": false, "FarmCapacityObserved": now / 1000,
         "Cpus": 4, "TotalCpus": 4, "Memory": 8192, "TotalMemory": 8192,
         "Disk": 20000000, "TotalDisk": 20000000, "State": "Unclaimed",
         "LastHeardFrom": now / 1000}]);

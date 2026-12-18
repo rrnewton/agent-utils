@@ -7,6 +7,9 @@ use crate::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+fn fg() -> Vec<String> {
+    vec!["foreground".into()]
+}
 fn poll_default() -> u64 {
     500
 }
@@ -28,6 +31,9 @@ pub struct Profile {
     pub argv: Vec<String>,
     /// Classes allowed.
     pub classes: Vec<String>,
+    #[serde(default = "fg")]
+    /// placements.
+    pub placements: Vec<String>,
     /// Host (default) or a digest-pinned per-job container.
     #[serde(default)]
     pub executor: executor::Executor,

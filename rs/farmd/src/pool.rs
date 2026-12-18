@@ -28,7 +28,7 @@
 //! matching, which is the part of that work a pool can honestly use
 //! today, and it doesn't claim the rest.
 
-use crate::htcondor::startd_attrs_from;
+use crate::htcondor::{node_attrs, startd_attrs_from};
 use crate::worker::{self, WorkerConfig};
 use crate::*;
 use serde::Deserialize;
@@ -139,6 +139,14 @@ struct Checked {
     ephemeral: (u16, u16),
 }
 
+fn unsafe_unit_path(p: &Path) -> bool {
+    // Unquoted in units, configs, scripts, and -v syntax: spaces
+    // split words, : and , belong to Podman, % to systemd.
+    p.to_string_lossy()
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "$`\"'\\;|&<>(){}:%,*?[".contains(c))
+}
+
 fn bad_pool(why: impl std::fmt::Display) -> String {
     format!("bad-pool-config: {why}")
 }
@@ -185,7 +193,7 @@ fn check(path: &Path) -> Result<Checked, String> {
         // every surface.
         || [&cfg.farmd_binary, &cfg.state_root]
             .iter()
-            .any(|p| p.to_string_lossy().chars().any(|c| c.is_whitespace() || c.is_control() || "$`\"'\\;|&<>(){}".contains(c)))
+            .any(|p| unsafe_unit_path(p))
         || cfg.nodes.is_empty()
         || !(60..=30 * 86400).contains(&cfg.token_lifetime_secs)
         || !(1..=BLOB_CAP).contains(&cfg.upload_quota_bytes)
@@ -238,7 +246,28 @@ fn check(path: &Path) -> Result<Checked, String> {
     .into_iter()
     .collect();
     let mut ports = BTreeSet::new();
-    let mut judge = |name: &str, address: &str, port: u16| -> Result<(), String> {
+    // A background identity exists in the tokens, ALLOW lists, and
+    // collector clauses whether or not a cap turns its startd on, so
+    // its name is reserved before the server is judged. That catches a
+    // server, operator, or sister node wearing it, and a node name
+    // that only stops being a safe id once `-bg` lands on it. The port
+    // stays conditional below, since reserving it for a node with no
+    // background startd would refuse ordinary pools.
+    for n in &cfg.nodes {
+        let bg = format!("{}-bg", n.name);
+        if !safe_id(&bg) || bg.contains('.') || !names.insert(bg.to_ascii_lowercase()) {
+            return Err(bad_pool(format!(
+                "{bg:?}: background names are safe ids, once each"
+            )));
+        }
+    }
+    let judge_port = |name: &str,
+                      address: &str,
+                      port: u16,
+                      reserve: bool,
+                      names: &mut BTreeSet<String>,
+                      ports: &mut BTreeSet<u16>|
+     -> Result<(), String> {
         let ip: IpAddr = address
             .parse()
             .map_err(|_| bad_pool(format!("{name}: address must be an IP literal")))?;
@@ -247,7 +276,9 @@ fn check(path: &Path) -> Result<Checked, String> {
                 "{name}: address family differs from the server's; one pool, one family"
             )));
         }
-        if !safe_id(name) || name.contains('.') || !names.insert(name.to_ascii_lowercase()) {
+        if reserve
+            && (!safe_id(name) || name.contains('.') || !names.insert(name.to_ascii_lowercase()))
+        {
             return Err(bad_pool(format!("{name:?}: names are safe ids, once each")));
         }
         // Fixed and below the ephemeral range, by construction. A
@@ -262,11 +293,25 @@ fn check(path: &Path) -> Result<Checked, String> {
         }
         Ok(())
     };
-    judge(&cfg.server.name, &cfg.server.address, cfg.server.port)?;
+    judge_port(
+        &cfg.server.name,
+        &cfg.server.address,
+        cfg.server.port,
+        true,
+        &mut names,
+        &mut ports,
+    )?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut workers = Vec::new();
     for node in &cfg.nodes {
-        judge(&node.name, &node.address, node.port)?;
+        judge_port(
+            &node.name,
+            &node.address,
+            node.port,
+            true,
+            &mut names,
+            &mut ports,
+        )?;
         let worker_path = if node.worker_config.is_absolute() {
             node.worker_config.clone()
         } else {
@@ -274,6 +319,27 @@ fn check(path: &Path) -> Result<Checked, String> {
         };
         let w = worker::load_config(&worker_path)
             .map_err(|e| bad_pool(format!("{}: {e}", node.name)))?;
+        // Before the governed refusal, so the path rule is reachable.
+        // Every node, governed or not: the capacity cron runs inside
+        // the startd container, where only this node's root is
+        // mounted, and a declared snapshot it can't see vetoes the
+        // node for good rather than advertising zeros.
+        if unsafe_unit_path(&w.state_dir) {
+            return Err(bad_pool(format!(
+                "{}: state_dir spelling can't ride unquoted in a unit or volume",
+                node.name
+            )));
+        }
+        if !w.state_dir.starts_with(cfg.state_root.join(&node.name))
+            || w.state_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(bad_pool(format!(
+                "{}: state_dir must live under the mounted node root",
+                node.name
+            )));
+        }
         // Every refusal the ads would meet, met here instead: tier,
         // governor, cpuset, and the profile grants HTCondor hasn't
         // proven. A template for a box that can't advertise is a
@@ -289,15 +355,31 @@ fn check(path: &Path) -> Result<Checked, String> {
         // The capacity cron runs inside the startd container, where
         // only this node's state is mounted. A veto it can't see is
         // admission that silently never closes.
+        // The cron mounts capacity/ alone, so the veto belongs
+        // there beside the fact and snapshot, under its own name.
         if let Some(veto) = &w.veto_file {
-            if !veto.starts_with(cfg.state_root.join(&node.name)) {
+            let capacity = w.state_dir.join("capacity");
+            if veto.parent() != Some(capacity.as_path())
+                || matches!(
+                    veto.file_name().and_then(|n| n.to_str()),
+                    Some("governor-fact.json" | "declared.json") | None
+                )
+            {
                 return Err(bad_pool(format!(
-                    "{}: veto_file must live under {}/{} so the capacity cron in the container can see it",
-                    node.name,
-                    cfg.state_root.display(),
+                    "{}: veto_file must live in capacity/ under its own name so the capacity cron in the container can see it",
                     node.name
                 )));
             }
+        }
+        let node_root = cfg.state_root.join(&node.name);
+        if ["shared", "launcher"].iter().any(|d| {
+            let d = node_root.join(d);
+            w.state_dir.starts_with(&d) || d.starts_with(&w.state_dir)
+        }) {
+            return Err(bad_pool(format!(
+                "{}: state_dir can't overlap shared/ or launcher/",
+                node.name
+            )));
         }
         // Jobs run as sibling containers in their own PID namespace,
         // which is what keeps the family session secret -- recoverable
@@ -309,6 +391,26 @@ fn check(path: &Path) -> Result<Checked, String> {
                 "{}: profile {name} runs {} work; a standing pool takes Podman sibling containers only, since a host job could read a daemon's environ and the family secret in it",
                 node.name, p.executor.kind
             )));
+        }
+        if w.governor
+            .as_ref()
+            .and_then(|g| g.resolve().ok())
+            .and_then(|r| r.background_cap(w.memory_bytes))
+            .is_some()
+        {
+            let port = node
+                .port
+                .checked_add(1000)
+                .ok_or_else(|| bad_pool("background port overflow"))?;
+            // The name was reserved up front; only the port is new.
+            judge_port(
+                &format!("{}-bg", node.name),
+                &node.address,
+                port,
+                false,
+                &mut names,
+                &mut ports,
+            )?;
         }
         workers.push(w);
     }
@@ -323,8 +425,11 @@ fn check(path: &Path) -> Result<Checked, String> {
 /// the units `START` compares requests against. The veto closes
 /// admission before matching rather than in the wrapper, where a
 /// refusal burns one of the job's attempts. `FarmCapacityObserved`
-/// changes on every run, so `If_Changed` republishes each period and
-/// the staleness bound in `START` is what a dead cron runs into.
+/// is the declared snapshot's own timestamp, never this cron's clock:
+/// a launcher that stopped writing can't look fresh because the cron
+/// kept running, so the staleness bound in `START` is what a dead
+/// writer runs into. The launcher refreshes the snapshot on a
+/// heartbeat, or an idle node would stale out between admissions.
 pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
     let cfg = worker::load_config(worker_config)?;
     Ok(capacity_ad_from(&cfg, crate::now_ms() / 1000))
@@ -333,20 +438,81 @@ pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
 fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|v| v.exists());
     let millicores = cfg.cpu_millicores.unwrap_or(cfg.cpus * 1000);
+    let raw_fact = cfg
+        .governor
+        .as_ref()
+        .and_then(|_| std::fs::read(cfg.state_dir.join("capacity/governor-fact.json")).ok())
+        .and_then(|b| serde_json::from_slice::<crate::governor::GovernorFact>(&b).ok());
+    let fact = raw_fact.as_ref().and_then(|f| f.resolved(observed * 1000));
+    // The band renders from the raw fact: `band_ad` resolves it
+    // itself, and resolving a fallback a second time rejects the
+    // very state the first resolution produced.
+    let band = if fact.is_some() {
+        raw_fact
+            .as_ref()
+            .map(|f| crate::governor::band_ad(f, observed * 1000))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    // Governed identity is static in the startd config, and a fact
+    // that doesn't resolve vetoes here. That settles no-fact and
+    // invalid-fact in code, rather than in whether HTCondor drops
+    // cron attributes that vanished.
+    let vetoed = vetoed || (cfg.governor.is_some() && fact.is_none());
+    // Absent, torn, or misshapen all veto, with no timestamp to
+    // be fresh by. Zeros beside `FarmVetoed = False`
+    // would promise the whole envelope on no evidence at all, which
+    // is what a launcher that never started used to advertise.
+    let declared = std::fs::read_to_string(cfg.state_dir.join("capacity/declared.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|d| {
+            d.as_object().is_some_and(|o| {
+                o.len() == 7
+                    && [
+                        "cpu",
+                        "memory",
+                        "background",
+                        "disk",
+                        "slots",
+                        "background_slots",
+                        "observed_secs",
+                    ]
+                    .iter()
+                    .all(|k| {
+                        o.get(*k)
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| n <= 1 << 55)
+                    })
+            })
+        });
+    // A stale but valid snapshot keeps its own time and vetoes on it.
+    // The launcher republishes every ten seconds and the cron runs
+    // every thirty, so ninety seconds is several missed heartbeats
+    // rather than a busy host, and it's under the generator's 120s
+    // staleness floor for `START`.
+    let capacity_observed = declared
+        .as_ref()
+        .and_then(|d| d["observed_secs"].as_u64())
+        .unwrap_or(0);
+    let vetoed = vetoed
+        || declared.is_none()
+        || capacity_observed > observed.saturating_add(30)
+        || observed.saturating_sub(capacity_observed) > 90;
+    let declared = declared.unwrap_or_default();
     format!(
-        // Daemon ClassAd hook output: attributes, then a lone dash
-        // ending the ad (manual, startd cron job output).
-        "FarmCapacityObserved = {observed}\n\
+        "{band}FarmDeclaredCpuMillicores = {}\nFarmDeclaredMemoryBytes = {}\nFarmDeclaredBackgroundBytes = {}\nFarmDeclaredDiskBytes = {}\nFarmDeclaredSlots = {}\nFarmDeclaredBackgroundSlots = {}\nFarmEnvelopeDiskBytes = {}\nFarmCapacityObserved = {capacity_observed}\n\
          FarmVetoed = {}\n\
          FarmEnvelopeCpus = {}\n\
          FarmEnvelopeMemoryMiB = {}\n\
          FarmEnvelopeDiskKiB = {}\n\
          FarmSlots = {}\n-\n",
-        if vetoed { "True" } else { "False" },
+        declared["cpu"].as_u64().unwrap_or(0), declared["memory"].as_u64().unwrap_or(0), declared["background"].as_u64().unwrap_or(0), declared["disk"].as_u64().unwrap_or(0), declared["slots"].as_u64().unwrap_or(0), declared["background_slots"].as_u64().unwrap_or(0), fact.as_ref().map(|f| f.base_disk_bytes).filter(|n| *n > 0).unwrap_or(cfg.disk_bytes), if vetoed { "True" } else { "False" },
         millicores / 1000,
         cfg.memory_bytes >> 20,
         cfg.disk_bytes >> 10,
-        cfg.slots,
+        fact.as_ref().map(|f| f.foreground_slots).unwrap_or(cfg.slots),
     )
 }
 
@@ -356,18 +522,60 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
 /// an absent cron attribute leaves the expression undefined, which
 /// matches nothing. That's the safe reading of a box whose first
 /// capacity run hasn't happened.
-fn start_expr(class_backfill: bool, tier: &str, staleness: u64) -> String {
-    format!(
-        "{} \
-         && FarmVetoed =?= False \
-         && (time() - FarmCapacityObserved) >= -30 \
-         && (time() - FarmCapacityObserved) <= {staleness} \
-         && (NumDynamicSlots is undefined || NumDynamicSlots < FarmSlots) \
-         && TARGET.RequestCpus <= FarmEnvelopeCpus \
-         && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB \
-         && TARGET.RequestDisk <= FarmEnvelopeDiskKiB",
-        crate::htcondor::start_clauses(class_backfill, tier)
-    )
+pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool) -> String {
+    // The launcher's `governor::accounted`, spelled in ClassAd:
+    // benchmarks count whole, a factor at or below 1000 is raw (zero
+    // included, since a fact may carry it), and the rest rounds up.
+    // Plain division here matched benchmarks the launcher then
+    // refused, and it put division by zero into governed START.
+    fn accounted(value: &str, factor: &str) -> String {
+        // ClassAd integers wrap silently at i64, so a declaration at
+        // the spec's own 2^55 bound used to account negative and pass
+        // the cap. Past 2^53 the value stays raw, which every real
+        // bound refuses, and the multiplication can't wrap.
+        format!(
+            "((TARGET.FarmClass =?= \"benchmark\" || {factor} <= 1000 || {value} > 9007199254740992) ? {value} : ({value} * 1000 + {factor} - 1) / {factor})"
+        )
+    }
+    // ClassAd's ?: binds tighter than *, so an unparenthesised
+    // fallback multiplies the exact declaration too. The live proof
+    // watched a 1000-millicore job judge as a million.
+    let cpu = accounted(
+        "(TARGET.FarmCpuMillicores ?: (TARGET.RequestCpus * 1000))",
+        "FarmForegroundCpuMilli",
+    );
+    let mem = accounted(
+        "(TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576))",
+        "FarmForegroundMemoryMilli",
+    );
+    let bg_mem = accounted(
+        "(TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576))",
+        "FarmBackgroundMemoryMilli",
+    );
+    let disk = "(TARGET.FarmDiskBytes ?: (TARGET.RequestDisk * 1024))";
+    let common = format!(
+        "{} && FarmVetoed =?= False && (time() - FarmCapacityObserved) >= -30 && (time() - FarmCapacityObserved) <= {staleness} && (NumDynamicSlots is undefined || NumDynamicSlots < FarmSlots) && TARGET.RequestDisk <= FarmEnvelopeDiskKiB",
+        crate::htcondor::start_clauses(slot, tier));
+    if slot == "background" {
+        let common = format!("{} && FarmVetoed =?= False && (time() - FarmCapacityObserved) >= -30 && (time() - FarmCapacityObserved) <= {staleness}", crate::htcondor::start_clauses(slot,tier));
+        // No band term: background runs while the owner is present and
+        // compresses under primary work. The rest mirrors the
+        // launcher's soak refusal -- concurrency, cap, shared base,
+        // shared disk -- and an absent cap is undefined, so a missing
+        // or cap-failed fact matches nothing.
+        return format!("{common} && FarmBackgroundConcurrency >= 1 && FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency && {bg_mem} + FarmDeclaredBackgroundBytes <= FarmSoakMemoryCapBytes && {bg_mem} + FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes && {disk} + FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes");
+    }
+    // Governed foreground mirrors `admission_refusal` term for term,
+    // apart from the host reserve only the launcher can read. Two jobs
+    // in one negotiation cycle still see the same snapshot, since the
+    // cron publishes every thirty seconds; the launcher is the quota
+    // that settles that race, and its loser waits or spends a start.
+    let band = if governed {
+        format!(" && FarmDeclaredSlots < FarmSlots && {cpu} + FarmDeclaredCpuMillicores <= FarmBandCpuMillicores && {mem} + FarmDeclaredMemoryBytes <= FarmBandMemoryBytes && {mem} + FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes && {disk} + FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes")
+    } else {
+        String::new()
+    };
+    format!("{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB{band}")
 }
 
 fn collector_requirements(cfg: &PoolConfig) -> String {
@@ -384,7 +592,18 @@ fn collector_requirements(cfg: &PoolConfig) -> String {
         "(TARGET.AuthenticatedIdentity == \"condor@family\")".to_string(),
         format!("(TARGET.AuthenticatedIdentity == \"condor@{domain}\")"),
     ];
-    for n in &cfg.nodes {
+    for n in cfg
+        .nodes
+        .iter()
+        .flat_map(|n| [n.name.clone(), format!("{}-bg", n.name)])
+    {
+        let n = &Node {
+            name: n,
+            address: String::new(),
+            port: 0,
+            worker_config: Default::default(),
+            backfill: false,
+        };
         clauses.push(format!(
             "(TARGET.AuthenticatedIdentity == \"{}@{domain}\" && \
              regexp(\"^(slot[0-9]+(_[0-9]+)?@)?{}[.]{dotted}(@.*)?$\", TARGET.Name))",
@@ -427,7 +646,12 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
     let eps = cfg
         .nodes
         .iter()
-        .map(|n| format!("{}@{domain}", n.name))
+        .flat_map(|n| {
+            [
+                format!("{}@{domain}", n.name),
+                format!("{}-bg@{domain}", n.name),
+            ]
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let ipv6 = if cfg.server.address.contains(':') {
@@ -530,12 +754,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
     // Attrs without its START lines: the pool writes each slot's
     // START once, with capacity terms, rather than relying on
     // HTCondor taking the later redefinition.
-    let attrs: String = startd_attrs_from(w, &node.name)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.contains("_START ="))
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let attrs = node_attrs(w, &node.name, tier);
     let backfill = if node.backfill {
         format!(
             "SLOT_TYPE_2 = cpus={cpus}, memory={memory}, disk={disk}\n\
@@ -544,14 +763,19 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
              NUM_SLOTS_TYPE_2 = 1\n\
              SLOT_TYPE_2_START = {}\n\
              SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0\n",
-            start_expr(true, tier, cfg.capacity_staleness_secs)
+            start_expr(
+                "backfill",
+                tier,
+                cfg.capacity_staleness_secs,
+                w.governor.is_some()
+            )
         )
     } else {
         String::new()
     };
     format!(
         "{attrs}\
-         USER_JOB_WRAPPER = {root}/launcher-wrapper\n\
+         USER_JOB_WRAPPER = {root}/shared/launcher-wrapper\n\
          SHARED_PORT_PORT = {port}\n\
          CCB_ADDRESS = {collector}:{sport}\n\
          PRIVATE_NETWORK_NAME = {name}-private\n\
@@ -573,7 +797,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
          WANT_SUSPEND = False\n\
          WANT_VACATE = True\n\
          STARTD_CRON_JOBLIST = FARMD_CAPACITY\n\
-         STARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/capacity-cron\n\
+         STARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\n\
          STARTD_CRON_FARMD_CAPACITY_PERIOD = 30\n\
          STARTD_CRON_FARMD_CAPACITY_MODE = Periodic\n\
          STARTD_CRON_AUTOPUBLISH = If_Changed\n\
@@ -587,15 +811,85 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
         ),
         sport = cfg.server.port,
         name = node.name,
-        start = start_expr(false, tier, cfg.capacity_staleness_secs),
+        start = start_expr(
+            "primary",
+            tier,
+            cfg.capacity_staleness_secs,
+            w.governor.is_some()
+        ),
         quantum = cfg.memory_quantum_mib,
     )
 }
 
-fn podman_unit(cfg: &PoolConfig, name: &str, what: &str) -> String {
-    let root = cfg.state_root.join(name);
+fn background_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> Option<String> {
+    let resolved = w.governor.as_ref().and_then(|g| g.resolve().ok())?;
+    // The template can't know a remote node's clamps, so the cap
+    // resolved against configured memory decides only whether a
+    // background startd exists. HTCondor reads MEMORY in MiB and
+    // DISK in KiB, with memory as a 32-bit integer, so the bookkeeping
+    // numbers book the concurrency and 1 TiB in its units, not bytes:
+    // the byte spelling made the startd refuse its own config while
+    // pool-check called the node ready. Slot memory is bookkeeping like its
+    // CPUs and disk, and the fact's cap in START, resolved by the
+    // runtime against the clamped base, is the only memory bound.
+    resolved.background_cap(w.memory_bytes)?;
+    let conc = resolved.background_concurrency;
+    let root = cfg.state_root.join(&node.name);
     let root = root.display();
+    let tier = w.data_tier.as_deref().unwrap();
+    Some(format!("{}FarmPlacement = \"background\"\nUSER_JOB_WRAPPER = {root}/shared/launcher-wrapper\nSHARED_PORT_PORT = {}\nCCB_ADDRESS = {}:{}\nPRIVATE_NETWORK_NAME = {}-bg-private\nNUM_CPUS = {conc}\nMEMORY = {}\nDISK = 1073741824\nSLOT_TYPE_1 = cpus={conc}, memory={}, disk=1073741824\nSLOT_TYPE_1_PARTITIONABLE = True\nNUM_SLOTS_TYPE_1 = 1\nMODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, {{ 128 }})\nSLOT_WEIGHT = max({{Cpus, Memory / 4096}})\nSLOT_TYPE_1_START = {}\nSTART = False\nSUSPEND = False\nPREEMPT = False\nKILL = False\nCONTINUE = True\nWANT_SUSPEND = False\nWANT_VACATE = True\nSTARTD_CRON_JOBLIST = FARMD_CAPACITY\nSTARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\nSTARTD_CRON_FARMD_CAPACITY_PERIOD = 30\nSTARTD_CRON_FARMD_CAPACITY_MODE = Periodic\nSTARTD_CRON_AUTOPUBLISH = If_Changed\nSTARTD_CRON_FARMD_CAPACITY_RECONFIG = False\nSTARTD_CRON_FARMD_CAPACITY_KILL = True\n",
+        node_attrs(w,&node.name,tier),node.port+1000,bracket(cfg.forwarding_host.as_deref().unwrap_or(&cfg.server.address)),cfg.server.port,node.name,conc * 128,conc * 128,
+        start_expr("background",tier,cfg.capacity_staleness_secs,true)))
+}
+
+fn podman_unit(
+    cfg: &PoolConfig,
+    name: &str,
+    what: &str,
+    node: Option<(&Node, &WorkerConfig)>,
+) -> String {
+    let root = cfg.state_root.join(name);
+    let root = root.display().to_string();
     let farmd = cfg.farmd_binary.display();
+    // A startd sees its own tree plus exactly what the cron and
+    // wrapper name: shared config and scripts, the capacity
+    // directory, and the launcher socket directory, all read-only.
+    // A read-only bind still accepts socket connects, while unlink
+    // and creation come back EROFS, so custody beside the socket
+    // stays host-owned in both startds. The foreground token simply
+    // doesn't exist in the background container.
+    let (extra_dirs, mounts) = match node {
+        Some((n, w)) => {
+            let fg = cfg.state_root.join(&n.name);
+            let shared = fg.join("shared");
+            let capacity = w.state_dir.join("capacity");
+            let launcher = fg.join("launcher");
+            (
+                format!(
+                    " {} {} {}",
+                    shared.display(),
+                    capacity.display(),
+                    launcher.display()
+                ),
+                format!(
+                    " -v {0}:{0}:ro,z -v {1}:{1}:ro,z -v {2}:{2}:ro,z",
+                    shared.display(),
+                    capacity.display(),
+                    launcher.display()
+                ),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+    // Generous runaway bounds, not proven needs: a schedd holding a
+    // queue gets more than a startd transferring job material, and
+    // tmpfs charges the same cgroup. A two-node run won't prove them.
+    let memory = if node.is_some() { "4g" } else { "8g" };
+    let state_pre = if node.is_none() {
+        format!("ExecStartPre=/usr/bin/mkdir -p -m 700 {root}/farmd-state\n         ExecStartPre=/usr/bin/chmod 700 {root}/farmd-state\n         ")
+    } else {
+        String::new()
+    };
     format!(
         "[Unit]\n\
          Description=farmd HTCondor {what} ({name})\n\
@@ -603,24 +897,33 @@ fn podman_unit(cfg: &PoolConfig, name: &str, what: &str) -> String {
          [Service]\n\
          # The image is pulled out of band and pinned by digest;\n\
          # --pull=never keeps a registry outage or a moved tag from\n\
-         # changing the daemon under a running queue.\n\
-         ExecStartPre=/usr/bin/mkdir -p {root}/run/condor {root}/log/condor \
-\
-         \x20 {root}/lock/condor {root}/lib/condor/spool {root}/lib/condor/execute \
-\
-         \x20 {root}/passwords.d {root}/tokens.d\n\
-         ExecStart=/usr/bin/podman run --rm --name farmd-condor-{name} --pull=never \\\n\
-         \x20 --init --network=host --userns=keep-id \\\n\
-         \x20 -v {root}:{root}:Z -v {farmd}:{farmd}:ro \\\n\
+         # changing the daemon under a running queue. The containers\n\
+         # pin lives at the state root, which no container sees, and\n\
+         # seccomp stays the settled runtime default.\n\
+         ExecStartPre=/usr/bin/mkdir -p {root}/run/condor {root}/log/condor \\\n\
+         \x20 {root}/lock/condor {root}/lib/condor/spool {root}/lib/condor/execute \\\n\
+         \x20 {root}/passwords.d {root}/tokens.d{extra_dirs}\n\
+         {state_pre}ExecStart=/usr/bin/env -u CONTAINER_HOST -u CONTAINER_CONNECTION \\\n\
+         \x20 -u CONTAINERS_CONF -u PODMAN_CONNECTIONS_CONF \\\n\
+         \x20 CONTAINERS_CONF_OVERRIDE={state_root}/containers.conf \\\n\
+         \x20 /usr/bin/podman run --rm --name farmd-condor-{name} --pull=never \\\n\
+         \x20 --init --network=host --userns=keep-id --cap-drop=ALL \\\n\
+         \x20 --security-opt no-new-privileges --privileged=false \\\n\
+         \x20 --pid=private --ipc=private --uts=private --cgroupns=private \\\n\
+         \x20 --cgroups=enabled --env-host=false --http-proxy=false \\\n\
+         \x20 --read-only --tmpfs /tmp:rw,size=256m --tmpfs /run:rw,size=64m \\\n\
+         \x20 --tmpfs /var/tmp:rw,size=256m --pids-limit=4096 --memory={memory} --memory-swap={memory} \\\n\
+         \x20 -v {root}:{root}:Z{mounts} -v {farmd}:{farmd}:ro \\\n\
          \x20 -e CONDOR_CONFIG={root}/condor_config -e HOME={root} \\\n\
          \x20 -e USER={user} --entrypoint /usr/sbin/condor_master \\\n\
          \x20 {image} -f\n\
-         ExecStop=/usr/bin/podman stop farmd-condor-{name}\n\
+         ExecStop=/usr/bin/env -u CONTAINER_HOST -u CONTAINER_CONNECTION -u CONTAINERS_CONF -u PODMAN_CONNECTIONS_CONF CONTAINERS_CONF_OVERRIDE={state_root}/containers.conf /usr/bin/podman stop farmd-condor-{name}\n\
          Restart=on-failure\n\
          RestartSec=10\n\
          TimeoutStopSec=120\n\n\
          [Install]\n\
          WantedBy=default.target\n",
+        state_root = cfg.state_root.display(),
         user = cfg.operator_user,
         image = cfg.condor_image,
     )
@@ -652,7 +955,13 @@ fn token_script(cfg: &PoolConfig) -> String {
          \x20 args=\"\"\n\
          \x20 for z in \"$@\"; do args=\"$args -authz $z\"; done\n\
          \x20 # shellcheck disable=SC2086\n\
-         \x20 /usr/bin/podman run --rm --pull=never --network=host --userns=keep-id \\\n\
+         \x20 env -u CONTAINER_HOST -u CONTAINER_CONNECTION -u CONTAINERS_CONF \\\n\
+         \x20   -u PODMAN_CONNECTIONS_CONF CONTAINERS_CONF_OVERRIDE={root}/containers.conf \\\n\
+         \x20   /usr/bin/podman run --rm --pull=never --network=none --no-hosts \\\n\
+         \x20   --userns=keep-id --cap-drop=ALL --security-opt no-new-privileges \\\n\
+         \x20   --privileged=false --pid=private --ipc=private --uts=private \\\n\
+         \x20   --cgroupns=private --cgroups=enabled --env-host=false --http-proxy=false \\\n\
+         \x20   --read-only --tmpfs /tmp:rw,size=64m --pids-limit=256 --memory=512m --memory-swap=512m \\\n\
          \x20   -v \"$S:$S:Z\" -e CONDOR_CONFIG=\"$S/condor_config\" -e HOME=\"$S\" \\\n\
          \x20   --entrypoint /usr/bin/condor_token_create {image} \\\n\
          \x20   -identity \"$id\" -lifetime {life} $args > \"$file.tmp\"\n\
@@ -665,12 +974,12 @@ fn token_script(cfg: &PoolConfig) -> String {
         image = cfg.condor_image,
         user = cfg.operator_user,
     );
-    for n in &cfg.nodes {
-        out += &format!(
-            "mkdir -p {root}/{}/tokens.d {root}/{}/passwords.d\n\
-             mint {}@{domain} {root}/{}/tokens.d/tok ADVERTISE_STARTD ADVERTISE_MASTER\n",
-            n.name, n.name, n.name, n.name
-        );
+    for name in cfg
+        .nodes
+        .iter()
+        .flat_map(|n| [n.name.clone(), format!("{}-bg", n.name)])
+    {
+        out += &format!("mkdir -p {root}/{name}/tokens.d {root}/{name}/passwords.d\nmint {name}@{domain} {root}/{name}/tokens.d/tok ADVERTISE_STARTD ADVERTISE_MASTER\n");
     }
     out += "# Copy each node's tokens.d/tok to that node alone. Rotate by\n\
             # removing a token file and rerunning; the lifetime above is\n\
@@ -680,14 +989,26 @@ fn token_script(cfg: &PoolConfig) -> String {
 
 fn shim(cfg: &PoolConfig, tool: &str) -> String {
     let root = cfg.state_root.display();
+    let state = cfg.state_root.join(&cfg.server.name).join("farmd-state");
+    let state = state.display();
     format!(
         "#!/bin/sh\n\
-         # farmd calls the real tool in the pinned image; the spool it\n\
-         # names lives under the state root, which is the one tree the\n\
-         # container sees.\n\
-         W=\"$PWD\"; case \"$W\" in {root}|{root}/*) ;; *) W={root};; esac\n\
-         exec /usr/bin/podman run --rm --pull=never --network=host --userns=keep-id \\\n\
-         \x20 -v {root}:{root}:Z -w \"$W\" -e HOME={root}/usr -e USER={user} \\\n\
+         # farmd calls the real tool in the pinned image. The client\n\
+         # config and operator token live under usr and the spool\n\
+         # under the server state, so those are the only trees here;\n\
+         # POOL and node tokens don't exist in this container. Host\n\
+         # networking stays, because the tools dial the collector.\n\
+         mkdir -p -m 700 {root}/usr {state} && chmod 700 {state} || exit 1\n         W=\"$PWD\"; case \"$W\" in {root}/usr|{root}/usr/*|{state}|{state}/*) ;; *) W={root}/usr;; esac\n\
+         exec env -u CONTAINER_HOST -u CONTAINER_CONNECTION -u CONTAINERS_CONF \\\n\
+         \x20 -u PODMAN_CONNECTIONS_CONF CONTAINERS_CONF_OVERRIDE={root}/containers.conf \\\n\
+         \x20 /usr/bin/podman run --rm --pull=never --network=host --userns=keep-id \\\n\
+         \x20 --cap-drop=ALL --security-opt no-new-privileges --privileged=false \\\n\
+         \x20 --pid=private --ipc=private --uts=private --cgroupns=private \\\n\
+         \x20 --cgroups=enabled --env-host=false --http-proxy=false \\\n\
+         \x20 --read-only --tmpfs /tmp:rw,size=256m --tmpfs /run:rw,size=64m \\\n\
+         \x20 --pids-limit=512 --memory=2g --memory-swap=2g \\\n\
+         \x20 -v {root}/usr:{root}/usr:z -v {state}:{state}:z -w \"$W\" \\\n\
+         \x20 -e HOME={root}/usr -e USER={user} \\\n\
          \x20 -e CONDOR_CONFIG=\"$CONDOR_CONFIG\" --entrypoint /usr/bin/{tool} \\\n\
          \x20 {image} \"$@\"\n",
         user = cfg.operator_user,
@@ -736,7 +1057,7 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
             "~/.config/systemd/user/farmd-condor-{}.service",
             cfg.server.name
         ),
-        podman_unit(&cfg, &cfg.server.name, "server"),
+        podman_unit(&cfg, &cfg.server.name, "server", None),
     ));
     // The client config the tools run under. It starts no daemon, so
     // its address is the server's and its port is nobody's.
@@ -746,13 +1067,18 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
     ));
     for (node, w) in cfg.nodes.iter().zip(&workers) {
         let n = &node.name;
+        let proof = if std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() == Ok("disposable") {
+            "Environment=FARMD_GOVERNED_CONDOR_PROOF=disposable\n                 "
+        } else {
+            ""
+        };
         files.push((
             format!("{root}/{n}/condor_config"),
             common(&cfg, n, &node.address, "MASTER, STARTD") + &node_extra(&cfg, node, w),
         ));
         files.push((
             format!("~/.config/systemd/user/farmd-condor-{n}.service"),
-            podman_unit(&cfg, n, "execute node"),
+            podman_unit(&cfg, n, "execute node", Some((node, w))),
         ));
         files.push((
             format!("~/.config/systemd/user/farmd-launcher-{n}.service"),
@@ -764,7 +1090,7 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
                  # Host-side on purpose: sibling containers, the socket,\n\
                  # and the aggregate quotas all live where the work runs.\n\
                  # The startd container reaches only the socket.\n\
-                 ExecStart={farmd} htcondor launcher --config {root}/{n}/worker.json \\\n\
+                 {proof}                 ExecStart={farmd} htcondor launcher --config {root}/{n}/shared/worker.json \\\n\
                  \x20 --node {n} --socket {root}/{n}/launcher/launcher.sock \\\n\
                  \x20 --execute-root {root}/{n}/lib/condor/execute \\\n\
                  \x20 --log {root}/{n}/launcher.jsonl\n\
@@ -775,7 +1101,7 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
             ),
         ));
         files.push((
-            format!("{root}/{n}/launcher-wrapper  (mode 755)"),
+            format!("{root}/{n}/shared/launcher-wrapper  (mode 755)"),
             format!(
                 "#!/bin/sh\n\
                  # USER_JOB_WRAPPER inside the startd container. The\n\
@@ -785,16 +1111,33 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
             ),
         ));
         files.push((
-            format!("{root}/{n}/capacity-cron  (mode 755)"),
+            format!("{root}/{n}/shared/capacity-cron  (mode 755)"),
             format!(
                 "#!/bin/sh\n\
                  # Startd cron passes its job name first, so drop it here\n\
                  # rather than teaching farmd a phantom argument.\n\
                  shift\n\
-                 exec {farmd} htcondor capacity-ad --config {root}/{n}/worker.json\n"
+                 exec {farmd} htcondor capacity-ad --config {root}/{n}/shared/worker.json\n"
             ),
         ));
     }
+    for (node, w) in cfg.nodes.iter().zip(&workers) {
+        if let Some(extra) = background_extra(&cfg, node, w) {
+            let n = format!("{}-bg", node.name);
+            files.push((
+                format!("{root}/{n}/condor_config"),
+                common(&cfg, &n, &node.address, "MASTER, STARTD") + &extra,
+            ));
+            files.push((
+                format!("~/.config/systemd/user/farmd-condor-{n}.service"),
+                podman_unit(&cfg, &n, "background startd", Some((node, w))),
+            ));
+        }
+    }
+    files.push((
+        format!("{root}/containers.conf"),
+        crate::executor::PIN_TEXT.into(),
+    ));
     files.push((
         format!("{root}/mint-tokens  (mode 755, server host only)"),
         token_script(&cfg),
@@ -840,10 +1183,10 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
          # a capacity ad no older than {}s before anything transfers.\n\
          #\n\
          # Before work runs, an operator still owes: pull the pinned\n\
-         # image on every host, copy each node's worker config to\n\
-         # {root}/<node>/worker.json, run mint-tokens on the server\n\
+         # image and containers.conf on every host, copy each node's worker config to\n\
+         # {root}/<node>/shared/worker.json, run mint-tokens on the server\n\
          # and move each node token to its node alone, place these\n\
-         # files, and start the launcher before its startd. HTCondor\n\
+         # files, start the server and wait until condor_status -collector\n         # answers, then start each launcher before its startd. HTCondor\n\
          # suffixes the real hostname onto the schedd name, so read it\n\
          # from `condor_status -schedd -af Name` once the server is up\n\
          # and put that exact name in backend.json's schedd field. Then ask\n\
@@ -851,11 +1194,18 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
          # and believe it over the daemon logs: a node whose shared\n\
          # port never bound still advertises, without an address.\n\
          #\n\
-         # Nothing here switches a backend default, and no object-store\n\
+         {invalidate}         # Nothing here switches a backend default, and no object-store\n\
          # plugin is configured. The host-store plugin seam is where one\n\
          # belongs once bucket ownership and consent are decided; job-\n\
          # supplied transfer plugins stay disabled either way.\n",
-        ephemeral.0, ephemeral.1, cfg.capacity_staleness_secs
+        ephemeral.0,
+        ephemeral.1,
+        cfg.capacity_staleness_secs,
+        invalidate = if cfg.ignore_invalidate {
+            ""
+        } else {
+            "# IGNORE_INVALIDATE is OFF in this pool: a node token can invalidate ads it may not publish.\n"
+        }
     );
     for (path, body) in files {
         out += &format!("\n# ===== {path}\n{body}");
@@ -869,12 +1219,73 @@ struct LaunchRequest {
     cwd: String,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone)]
 struct Declared {
     millicores: u64,
     memory: u64,
     disk: u64,
-    backfill: bool,
+    class: String,
+    background: bool,
+    exclusive: bool,
+    reclaim: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Default for Declared {
+    fn default() -> Self {
+        Self {
+            millicores: 0,
+            memory: 0,
+            disk: 0,
+            class: "ci".into(),
+            background: false,
+            exclusive: false,
+            reclaim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Launcher bounds from the same resolved fact the cron publishes.
+/// A governed box without a valid fact admits nothing.
+fn launcher_bounds(cfg: &WorkerConfig, now_ms: u64) -> Result<governor::AdmissionBounds, String> {
+    let disk = if cfg.disk_bytes == 0 {
+        u64::MAX
+    } else {
+        cfg.disk_bytes
+    };
+    if cfg.governor.is_none() {
+        return Ok(governor::AdmissionBounds {
+            band_cpu: cfg.millicores(),
+            band_memory: cfg.memory_bytes,
+            static_cpu: cfg.millicores(),
+            static_memory: cfg.memory_bytes,
+            disk,
+            slots: cfg.slots,
+            soak_cap: None,
+            reserve_bytes: 0,
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1000,
+            background_concurrency: 128,
+        });
+    }
+    let f = std::fs::read(cfg.state_dir.join("capacity/governor-fact.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<governor::GovernorFact>(&b).ok())
+        .and_then(|f| f.resolved(now_ms))
+        .ok_or("governor-fact-missing: governed launcher admits nothing without a valid fact")?;
+    Ok(governor::AdmissionBounds {
+        band_cpu: f.cpu_millicores,
+        band_memory: f.memory_bytes,
+        static_cpu: f.base_cpu_millicores,
+        static_memory: f.base_memory_bytes,
+        disk: f.base_disk_bytes,
+        slots: f.foreground_slots,
+        soak_cap: f.soak_memory_cap_bytes,
+        reserve_bytes: f.reserve_bytes,
+        foreground_cpu_milli: f.foreground_cpu_milli,
+        foreground_memory_milli: f.foreground_memory_milli,
+        background_memory_milli: f.background_memory_milli,
+        background_concurrency: f.background_concurrency,
+    })
 }
 
 /// The host side of one execute node. The startd container can reach
@@ -901,6 +1312,7 @@ pub struct Launcher {
     execute_root: PathBuf,
     log: Option<PathBuf>,
     program: PathBuf,
+    governor: Option<Arc<governor::Runtime>>,
 }
 
 impl Launcher {
@@ -919,6 +1331,7 @@ impl Launcher {
             execute_root: execute_root.into(),
             log: log.map(PathBuf::from),
             program: std::env::current_exe().map_err(|e| e.to_string())?,
+            governor: None,
         })
     }
 
@@ -929,7 +1342,21 @@ impl Launcher {
             return Err(format!("bad-id: node {:?} must be a safe id", self.node));
         }
         let cfg = worker::load_config(&self.config)?;
+        // Governed execution stays refused until disposable proof;
+        // the runtime wiring below is what that proof will exercise.
         startd_attrs_from(&cfg, &self.node)?;
+        let governor = match &cfg.governor {
+            Some(g) => Some(governor::start(
+                g.resolve()?,
+                &cfg.state_dir,
+                cfg.millicores(),
+                cfg.memory_bytes,
+                cfg.cpuset_wanted(),
+                cfg.disk_bytes,
+                cfg.slots,
+            )?),
+            None => None,
+        };
         std::fs::create_dir_all(&self.execute_root).map_err(|e| e.to_string())?;
         let root = self
             .execute_root
@@ -957,6 +1384,12 @@ impl Launcher {
             .map_err(|e| format!("bind {}: {e}", self.socket.display()))?;
         std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
+        // Ownership first, then the snapshot. A second launcher fails
+        // on the governor lock or the live socket above without erasing
+        // residents it doesn't own, and a launcher that failed earlier
+        // leaves the old file to stale out rather than a fresh zero.
+        // Absence vetoes while custody seeds below.
+        let _ = std::fs::remove_file(cfg.state_dir.join("capacity/declared.json"));
         // A risk file that outlived the last launcher is custody
         // nobody proved. The envelope it belonged to isn't in the
         // file, so each one holds the whole node as bound until
@@ -975,13 +1408,32 @@ impl Launcher {
                             millicores: cfg.cpu_millicores.unwrap_or(cfg.cpus * 1000),
                             memory: cfg.memory_bytes,
                             disk: cfg.disk_bytes,
-                            backfill: false,
+                            // Benchmarks account whole, so unproven
+                            // custody holds the node it seeded rather
+                            // than a discounted share of it.
+                            class: "benchmark".into(),
+                            ..Declared::default()
                         },
                     );
                 }
             }
         }
         let state: Arc<Mutex<BTreeMap<PathBuf, Declared>>> = Arc::new(Mutex::new(seeded));
+        snapshot(&cfg, &state.lock().unwrap());
+        // The heartbeat that makes the snapshot's timestamp mean
+        // "the launcher is alive and this is its state", rather than
+        // "something last changed". It reloads the config each tick
+        // and writes nothing where that fails, so a broken config
+        // stales the ad closed instead of refreshing it on old totals.
+        {
+            let (state, config) = (state.clone(), self.config.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                if let Ok(cfg) = worker::load_config(&config) {
+                    snapshot(&cfg, &state.lock().unwrap());
+                }
+            });
+        }
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let (state, root) = (state.clone(), root.clone());
@@ -992,6 +1444,7 @@ impl Launcher {
                 execute_root: self.execute_root.clone(),
                 log: self.log.clone(),
                 program: self.program.clone(),
+                governor: governor.clone(),
             };
             std::thread::spawn(move || me.handle(stream, &root, &state));
         }
@@ -1050,42 +1503,125 @@ fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 /// malformed envelope declares nothing and still takes a slot: the
 /// wrapper refuses it by its own name, and the launcher doesn't get
 /// to invent a second vocabulary for broken transfers.
-fn declared(scratch: &Path, cfg: &WorkerConfig) -> (String, Declared, u64, Option<String>) {
-    let text = std::fs::read(scratch.join("farmd-job.json"))
-        .ok()
-        .filter(|b| b.len() <= 1 << 20);
-    let Some(v) = text.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-        return (String::new(), Declared::default(), 0, None);
-    };
-    let job = &v["job"];
-    let spec = &job["spec"];
-    let r = &spec["resources"];
-    let get = |v: &Value| v.as_u64().unwrap_or(0);
-    let profile = spec["profile"].as_str().unwrap_or_default();
-    let container = cfg
-        .profiles
-        .get(profile)
-        .is_some_and(|p| p.executor.kind == "podman");
-    (
-        job["id"].as_str().unwrap_or_default().into(),
-        Declared {
-            millicores: r["cpu_millicores"].as_u64().unwrap_or_else(|| get(&r["cpus"]) * 1000),
-            memory: get(&r["memory_bytes"]),
-            // The priced scratch, not the declaration alone: a
-            // zero-disk job still lands an input, a log, and an
-            // upload. This bounds admission, not writes, since an
-            // ungoverned container has no hard disk quota.
-            disk: get(&r["disk_bytes"]).max(
-                get(&v["upload_quota_bytes"])
-                    .saturating_add(get(&v["log_cap_bytes"]))
-                    .saturating_add(64 << 20),
-            ),
-            backfill: spec["class"].as_str() == Some("backfill"),
-        },
-        get(&spec["timeout_secs"]),
-        (!container && cfg.profiles.contains_key(profile))
-            .then(|| format!("launcher-container-required: profile {profile} isn't Podman work, and a host job here could read a daemon's environ and the family secret in it")),
-    )
+fn snapshot(cfg: &WorkerConfig, running: &BTreeMap<PathBuf, Declared>) {
+    let b = launcher_bounds(cfg, crate::now_ms()).unwrap_or(governor::AdmissionBounds {
+        band_cpu: 0,
+        band_memory: 0,
+        static_cpu: 0,
+        static_memory: 0,
+        disk: 0,
+        slots: 0,
+        soak_cap: None,
+        reserve_bytes: 0,
+        foreground_cpu_milli: 1000,
+        foreground_memory_milli: 1000,
+        background_memory_milli: 1000,
+        background_concurrency: 128,
+    });
+    let mut u = governor::DeclaredWork::default();
+    for j in running.values() {
+        u.add_bounded(
+            &b,
+            if j.background { "soak" } else { &j.class },
+            j.millicores,
+            j.memory,
+            j.disk,
+        );
+    }
+    // `atomic_write` creates the state directory, which a fresh node
+    // hasn't got yet, and it uses a unique temporary, since the state
+    // mutex only serializes one process. A failure is said out loud and
+    // removes the old snapshot where it can: absence vetoes now, where
+    // a leftover file would keep promising the envelope until the
+    // staleness bound caught it, and the heartbeat heals either way.
+    let path = cfg.state_dir.join("capacity/declared.json");
+    let body = serde_json::json!({"cpu": u.primary_cpu, "memory": u.primary_memory,
+        "background": u.soak_memory, "disk": u.disk, "slots": u.primary_slots,
+        "background_slots": u.soak_slots, "observed_secs": crate::now_ms() / 1000});
+    if let Err(why) = atomic_write(&path, body.to_string().as_bytes()) {
+        eprintln!("farmd launcher: declared snapshot didn't write: {why}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+/// What a validated transfer declares. The shape, state, quotas,
+/// generation, and this box's config were all judged before this
+/// runs, so nothing here defaults a missing field or invents a
+/// second vocabulary for a broken transfer.
+/// The shortest victim prefix that satisfies accounted admission and
+/// the host reserve together. Those differ by the background factor,
+/// so a prefix that stops at admission can leave a survivor whose raw
+/// bytes still shed the candidate; the trial keeps selecting while
+/// either check refuses, and gives up where no prefix works.
+fn select_victims<'a>(
+    running: &'a BTreeMap<PathBuf, Declared>,
+    bounds: &governor::AdmissionBounds,
+    used: governor::DeclaredWork,
+    want: &Declared,
+    reserve_ok: impl Fn(u64) -> bool,
+) -> Option<Vec<&'a Declared>> {
+    let mut victims: Vec<_> = running.iter().filter(|(_, j)| j.background).collect();
+    victims.sort_by(|(pa, a), (pb, b)| {
+        (a.class != "backfill")
+            .cmp(&(b.class != "backfill"))
+            .then(b.memory.cmp(&a.memory))
+            .then(a.class.cmp(&b.class))
+            .then(pa.cmp(pb))
+    });
+    let mut trial = used;
+    let mut raw_kept = running
+        .values()
+        .fold(0u64, |n, j| n.saturating_add(j.memory));
+    let mut selected = Vec::new();
+    for (_, j) in victims {
+        selected.push(j);
+        raw_kept = raw_kept.saturating_sub(j.memory);
+        trial.soak_memory = trial.soak_memory.saturating_sub(governor::accounted(
+            j.memory,
+            bounds.background_memory_milli,
+            &j.class,
+        ));
+        trial.soak_slots -= 1;
+        trial.disk = trial.disk.saturating_sub(j.disk);
+        trial.soak_disk = trial.soak_disk.saturating_sub(j.disk);
+        if governor::admission_refusal(
+            bounds,
+            &trial,
+            &want.class,
+            want.millicores,
+            want.memory,
+            want.disk,
+        )
+        .is_none()
+            && reserve_ok(raw_kept)
+        {
+            return Some(selected);
+        }
+    }
+    None
+}
+
+fn declared(t: &crate::htcondor::Transfer, profile: &worker::Profile) -> Result<Declared, String> {
+    let (job, r) = (&t.job, &t.job.spec.resources);
+    if profile.executor.kind != "podman" {
+        return Err(format!(
+            "launcher-container-required: profile {} isn't Podman work",
+            job.spec.profile
+        ));
+    }
+    Ok(Declared {
+        millicores: r.millicores(),
+        memory: r.memory_bytes,
+        // The priced scratch, not the declaration alone: a zero-disk
+        // job still lands an input, a log, and an upload. The log cap
+        // clamps the way the wrapper clamps it, rather than pricing
+        // whatever the envelope claimed. This bounds admission, not
+        // writes, since an ungoverned container has no hard disk quota.
+        disk: crate::htcondor::priced_disk(r.disk_bytes, t.upload_quota_bytes, t.log_cap_bytes),
+        class: job.spec.class.clone(),
+        background: job.spec.background(),
+        exclusive: r.exclusive,
+        reclaim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
 }
 
 /// Whether the wrapper client is gone. The starter signals that
@@ -1145,7 +1681,17 @@ impl Launcher {
         let Ok(scratch) = Path::new(&req.cwd).canonicalize() else {
             return refuse("scratch doesn't exist".into());
         };
-        if scratch == root || !scratch.starts_with(root) {
+        let bg = root
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|p| {
+                p.with_file_name(format!("{}-bg", self.node))
+                    .join("lib/condor/execute")
+            });
+        if scratch == root
+            || !(scratch.starts_with(root) || bg.as_ref().is_some_and(|b| scratch.starts_with(b)))
+        {
             return refuse("scratch outside the execute root".into());
         }
         let cfg = match worker::load_config(&self.config) {
@@ -1155,31 +1701,96 @@ impl Launcher {
                 return (rc, String::new(), e, String::new());
             }
         };
-        let (job, want, timeout_secs, not_container) = declared(&scratch, &cfg);
-        if let Some(why) = not_container {
+        // The whole transfer and this box's config, before custody,
+        // reclaim, declaration, or a cgroup. A candidate the wrapper
+        // would refuse mustn't displace background work first. This is
+        // once per admission decision: the wrapper reparses as a
+        // second process, so a scratch mutated during the wait isn't
+        // bound to this envelope by a hash.
+        let transfer = match crate::htcondor::read_transfer(&scratch) {
+            Ok(t) => t,
+            Err(why) => {
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, String::new());
+            }
+        };
+        let job = transfer.job.id.clone();
+        let generation = crate::htcondor::job_generation(&scratch);
+        let judged = crate::htcondor::validate_transfer_start(&transfer, generation)
+            .and_then(|()| crate::htcondor::wrapper_admission(&cfg, &transfer.job))
+            .and_then(|profile| declared(&transfer, profile));
+        let want = match judged {
+            Ok(w) => w,
+            Err(why) => {
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, job);
+            }
+        };
+        let timeout_secs = transfer.job.spec.timeout_secs;
+        let risk = self.socket.with_file_name(format!(
+            "risk-{}",
+            &sha256_hex(scratch.display().to_string().as_bytes())[..16]
+        ));
+        if risk.exists() {
+            // Never cleared for a new attempt at the same scratch:
+            // the file is unproven custody, and this scratch keeps
+            // its envelope in `state` beside the refusal.
+            let why = "container-custody-unproven: spawn risk from an earlier attempt still stands, so nothing runs here".to_string();
             let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
             return (rc, String::new(), why, job);
         }
-        let totals = Declared {
-            millicores: cfg.cpu_millicores.unwrap_or(cfg.cpus * 1000),
-            memory: cfg.memory_bytes,
-            disk: cfg.disk_bytes,
-            backfill: false,
-        };
-        // A primary job can arrive inside the vacate window of the
-        // backfill it displaced, through no fault of its own. Wait
-        // out that window, bounded, rather than refusing it and
-        // spending an attempt; anything else refuses at once.
+        // The input, verified before anything is displaced. A missing
+        // or hash-mismatched bundle used to surface in wrapper setup,
+        // after background work had already been reclaimed for it.
+        if transfer.job.spec.input.kind == "git-bundle" {
+            let got = crate::htcondor::read_cap(&scratch.join("farmd-input.bundle"), BLOB_CAP)
+                .filter(|b| b.len() as u64 <= BLOB_CAP)
+                .map(|b| sha256_hex(&b));
+            if got.as_ref() != transfer.job.spec.input.blob_sha256.as_ref() {
+                let why =
+                    "bundle-hash-mismatch: the transferred input isn't the bundle the record names"
+                        .to_string();
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, job);
+            }
+        }
+        // Primary work waits out backfill vacate and soak reclaim,
+        // bounded. A Condor refusal still spends a start today; the
+        // attempt-free retry mechanism isn't claimed here, and
+        // governed execution stays refused until it and the live
+        // two-backfill proof land.
         let wait_until = Instant::now() + Duration::from_secs(210);
         loop {
+            // A candidate vacated during validation or a wait pass
+            // marks no victims and spawns nothing.
+            if client_gone(stream) {
+                let why = "launcher-vacated: the wrapper client is gone".to_string();
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, job);
+            }
+            // A veto created during the wait counts too.
+            if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
+                let why = "vetoed: the local veto file exists".to_string();
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, job);
+            }
+            // The runtime's live bounds where there is one, since
+            // `declare` re-judges against those and a fact caught
+            // mid-ramp would let reclaim evict for a band that moved.
+            let bounds = match self
+                .governor
+                .as_ref()
+                .map(|g| Ok(g.bounds(cfg.slots, cfg.disk_bytes)))
+                .unwrap_or_else(|| launcher_bounds(&cfg, crate::now_ms()))
+            {
+                Ok(b) => b,
+                Err(why) => {
+                    let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                    return (rc, String::new(), why, job);
+                }
+            };
             let refusal = {
                 let mut running = state.lock().unwrap();
-                let sum = running.values().fold(Declared::default(), |a, b| Declared {
-                    millicores: a.millicores.saturating_add(b.millicores),
-                    memory: a.memory.saturating_add(b.memory),
-                    disk: a.disk.saturating_add(b.disk),
-                    backfill: a.backfill || b.backfill,
-                });
                 if running.contains_key(&scratch) {
                     return (
                         97,
@@ -1188,41 +1799,83 @@ impl Launcher {
                         job,
                     );
                 }
-                let why = if running.len() as u64 >= cfg.slots {
-                    Some(format!(
-                        "launcher-quota: {} attempts in flight against {} slots",
-                        running.len(),
-                        cfg.slots
-                    ))
-                } else if sum.millicores.saturating_add(want.millicores) > totals.millicores
-                    || sum.memory.saturating_add(want.memory) > totals.memory
-                    || (totals.disk > 0 && sum.disk.saturating_add(want.disk) > totals.disk)
-                {
-                    Some(format!(
-                        "launcher-quota: declared {}m/{}B/{}B in flight plus this job's {}m/{}B/{}B leaves the worker's {}m/{}B/{}B",
-                        sum.millicores, sum.memory, sum.disk,
-                        want.millicores, want.memory, want.disk,
-                        totals.millicores, totals.memory, totals.disk
-                    ))
+                let mut used = governor::DeclaredWork::default();
+                for j in running.values() {
+                    used.add_bounded(
+                        &bounds,
+                        if j.background { "soak" } else { &j.class },
+                        j.millicores,
+                        j.memory,
+                        j.disk,
+                    );
+                }
+                let exclusive_block = (want.exclusive && !running.is_empty())
+                    || running.values().any(|j| j.exclusive);
+                let fit = if exclusive_block {
+                    Some("exclusive")
                 } else {
-                    None
+                    governor::admission_refusal(
+                        &bounds,
+                        &used,
+                        if want.background { "soak" } else { &want.class },
+                        want.millicores,
+                        want.memory,
+                        want.disk,
+                    )
                 };
-                match why {
+                match fit {
                     None => {
-                        running.insert(scratch.clone(), want);
+                        running.insert(scratch.clone(), want.clone());
+                        snapshot(&cfg, &running);
                         None
                     }
-                    Some(w) => Some((w, sum.backfill)),
+                    Some(why) => {
+                        // No grant file: `soak_blocks` is the policy,
+                        // since it already proves this validated
+                        // foreground job fits once background work
+                        // leaves. The victims are selected before the
+                        // reserve check, because the trial evicts only
+                        // the prefix admission needs and the survivor
+                        // still counts in `declare`'s raw sum.
+                        let policy = !exclusive_block
+                            && governor::soak_blocks(
+                                &bounds,
+                                &used,
+                                if want.background { "soak" } else { &want.class },
+                                want.millicores,
+                                want.memory,
+                                want.disk,
+                                want.exclusive,
+                            );
+                        let selected = if policy {
+                            select_victims(&running, &bounds, used, &want, |raw_kept| {
+                                self.governor.as_ref().is_none_or(|g| {
+                                    g.declare_blocker(
+                                        &(job.clone(), generation),
+                                        want.memory,
+                                        raw_kept,
+                                    )
+                                    .is_none()
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let blocks = selected.is_some();
+                        let selected = selected.unwrap_or_default();
+                        if blocks {
+                            for j in selected {
+                                j.reclaim.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        Some((format!("launcher-quota: {why} (declared primary {}m/{}B soak {}B disk {}B, this {} {}m/{}B/{}B)",
+                            used.primary_cpu,used.primary_memory,used.soak_memory,used.disk,want.class,want.millicores,want.memory,want.disk),
+                            blocks || (!want.background && want.class!="backfill" && running.values().any(|j| !j.background && j.class=="backfill"))))
+                    }
                 }
             };
-            let Some((why, backfill_in_flight)) = refusal else {
-                break;
-            };
-            if want.backfill
-                || !backfill_in_flight
-                || Instant::now() >= wait_until
-                || client_gone(stream)
-            {
+            let Some((why, wait)) = refusal else { break };
+            if !wait || Instant::now() >= wait_until || client_gone(stream) {
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
@@ -1237,18 +1890,54 @@ impl Launcher {
                 .saturating_add(120)
                 .clamp(60, 7 * 86400),
         );
-        let risk = self.socket.with_file_name(format!(
-            "risk-{}",
-            &sha256_hex(scratch.display().to_string().as_bytes())[..16]
-        ));
-        if risk.exists() {
-            // Never cleared for a new attempt at the same scratch:
-            // the file is unproven custody, and this scratch keeps
-            // its envelope in `state` beside the refusal.
-            let why = "container-custody-unproven: spawn risk from an earlier attempt still stands, so nothing runs here".to_string();
-            let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-            return (rc, String::new(), why, job);
+        if let Some(g) = &self.governor {
+            if let Err(why) = g.declare(
+                (job.clone(), generation),
+                if want.background { "soak" } else { &want.class },
+                want.memory,
+                want.millicores,
+                want.disk,
+                cfg.slots,
+                cfg.disk_bytes,
+            ) {
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.remove(&scratch);
+                    snapshot(&cfg, &s);
+                }
+                return (rc, String::new(), why, job);
+            }
         }
+        let job_cg = match &self.governor {
+            Some(g) => match g.create_job(
+                &job,
+                generation,
+                &crate::Resources {
+                    cpus: want.millicores.div_ceil(1000),
+                    cpu_millicores: Some(want.millicores),
+                    memory_bytes: want.memory,
+                    disk_bytes: want.disk,
+                    exclusive: want.exclusive,
+                },
+                None,
+                want.background,
+                &want.class,
+            ) {
+                Ok(c) => Some(c),
+                Err(why) => {
+                    let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                    g.release_declared(&(job.clone(), generation));
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.remove(&scratch);
+                        snapshot(&cfg, &s);
+                    }
+                    return (rc, String::new(), why, job);
+                }
+            },
+            None => None,
+        };
         let out = run_wrapper(
             &self.program,
             &self.config,
@@ -1257,10 +1946,33 @@ impl Launcher {
             bound,
             stream,
             &risk,
+            &want,
+            job_cg.as_ref(),
         );
         if !out.3 {
+            if let Some(cg) = &job_cg {
+                let (gone, _) = cg.kill();
+                if !gone {
+                    if std::fs::write(&risk, b"cgroup-custody-unproven\n").is_err() {
+                        eprintln!("farmd launcher: durable risk write failed for {job}");
+                    }
+                    return (
+                        out.0,
+                        out.1,
+                        "container-custody-unproven: cgroup still populated".into(),
+                        job,
+                    );
+                }
+            }
+            if let Some(g) = &self.governor {
+                g.release_declared(&(job.clone(), generation));
+            }
             let _ = std::fs::remove_file(&risk);
-            state.lock().unwrap().remove(&scratch);
+            {
+                let mut s = state.lock().unwrap();
+                s.remove(&scratch);
+                snapshot(&cfg, &s);
+            }
         }
         (out.0, out.1, out.2, job)
     }
@@ -1277,6 +1989,7 @@ fn custody_held(scratch: &Path, risk: &Path) -> bool {
     scratch.join("farmd-attempt/container.json").exists() || risk.exists()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wrapper(
     program: &Path,
     config: &Path,
@@ -1285,6 +1998,8 @@ fn run_wrapper(
     bound: Duration,
     stream: &std::os::unix::net::UnixStream,
     risk: &Path,
+    want: &Declared,
+    job_cg: Option<&governor::JobCgroup>,
 ) -> (i32, String, String, bool) {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
@@ -1301,8 +2016,12 @@ fn run_wrapper(
     // containers it no longer knows about, so the wrapper dies with
     // its parent and stops its recorded container on the way.
     unsafe {
-        cmd.pre_exec(|| {
+        let soak = want.background;
+        cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if soak && libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -1315,6 +2034,9 @@ fn run_wrapper(
         if k.to_string_lossy().starts_with("CONTAINERS_") {
             cmd.env_remove(&k);
         }
+    }
+    if let Some(cg) = job_cg {
+        cmd.env("FARMD_JOB_LEAF", &cg.leaf);
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1354,6 +2076,7 @@ fn run_wrapper(
     };
     let deadline = Instant::now() + bound;
     let mut evicted = false;
+    let mut reclaimed = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1380,8 +2103,9 @@ fn run_wrapper(
             }
             Ok(None)
                 if Instant::now() >= deadline || {
+                    reclaimed = want.reclaim.load(std::sync::atomic::Ordering::SeqCst);
                     evicted = client_gone(stream);
-                    evicted
+                    reclaimed || evicted
                 } =>
             {
                 // The wrapper's own group, by the pid we spawned. It
@@ -1402,7 +2126,9 @@ fn run_wrapper(
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 }
                 let _ = child.wait();
-                let why = if evicted {
+                let why = if reclaimed && !evicted {
+                    "background-reclaim: higher work needs this box; the wrapper stopped its container first".to_string()
+                } else if evicted {
                     // Eviction or cancel: the starter signalled the
                     // client, and stopping the wrapper group is what
                     // actually reclaims the container. The scratch
@@ -1432,7 +2158,10 @@ fn run_wrapper(
                         .and_then(|v| v["reason"].as_str().map(String::from))
                         .unwrap_or_default()
                 );
-                let rc = if result.trim().is_empty() {
+                let rc = if reclaimed && !evicted {
+                    crate::htcondor::refuse_scratch(scratch, node, &why);
+                    0 // terminal until an attempt epoch exists
+                } else if result.trim().is_empty() {
                     crate::htcondor::refuse_scratch(scratch, node, &why)
                 } else {
                     75
@@ -1531,11 +2260,11 @@ mod tests {
         d
     }
 
-    fn worker_json(dir: &Path, name: &str, tier: &str, veto: bool) -> Value {
-        json!({"state_dir": dir.join(format!("{name}-state")), "slots": 4, "cpus": 8,
+    fn worker_json(_dir: &Path, name: &str, tier: &str, veto: bool) -> Value {
+        json!({"state_dir": format!("/srv/pool/{name}/farmd-state"), "slots": 4, "cpus": 8,
             "memory_bytes": 17179869184u64, "disk_bytes": 20000000000u64,
             "labels": ["linux"], "data_tier": tier,
-            "veto_file": veto.then(|| format!("/srv/pool/{name}/veto")),
+            "veto_file": veto.then(|| format!("/srv/pool/{name}/farmd-state/capacity/veto")),
             "profiles": {"check": {"argv": ["/guest"], "classes": ["ci", "backfill"],
                 "executor": {"kind": "podman",
                     "image": format!("localhost/x@sha256:{}", "a".repeat(64))}}}})
@@ -1578,9 +2307,9 @@ mod tests {
             "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
             "regexp(\"^(slot[0-9]+(_[0-9]+)?@)?ep1[.]pool[.]invalid(@.*)?$\", TARGET.Name)",
             "IGNORE_INVALIDATE = True",
-            "ALLOW_ADVERTISE_STARTD = ep1@pool.invalid ep2@pool.invalid\n",
+            "ALLOW_ADVERTISE_STARTD = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
             "ALLOW_WRITE = operator@pool.invalid\n",
-            "DENY_READ = ep1@pool.invalid ep2@pool.invalid\n",
+            "DENY_READ = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
             "mint ep2@pool.invalid /srv/pool/ep2/tokens.d/tok ADVERTISE_STARTD ADVERTISE_MASTER",
             "\"inventory\": [\n    \"ep1\",\n    \"ep2\"\n  ]",
             // Absolute disk and a backfill shadow on ep1 alone.
@@ -1597,12 +2326,32 @@ mod tests {
             "STARTER_DISABLE_USER_SUPPLIED_TRANSFER_PLUGINS = True",
             "CGROUP_MEMORY_LIMIT_POLICY = none",
             "--pull=never",
+            // Isolation: specific read-only mounts, the executor pin
+            // at the root no container sees, bounds, networkless mint.
+            "-v /srv/pool/ep1/shared:/srv/pool/ep1/shared:ro,z",
+            "-v /srv/pool/ep1/farmd-state/capacity:/srv/pool/ep1/farmd-state/capacity:ro,z",
+            "-v /srv/pool/ep1/launcher:/srv/pool/ep1/launcher:ro,z",
+            "CONTAINERS_CONF_OVERRIDE=/srv/pool/containers.conf",
+            "# ===== /srv/pool/containers.conf",
+            "--cap-drop=ALL",
+            "--read-only --tmpfs /tmp:rw,size=256m",
+            "--pids-limit=4096 --memory=8g",
+            "--pids-limit=4096 --memory=4g",
+            "--network=none --no-hosts",
+            "-v /srv/pool/usr:/srv/pool/usr:z -v /srv/pool/server1/farmd-state:/srv/pool/server1/farmd-state:z",
+            "env_host=false",
             "printed, not installed",
             "pool-check",
         ] {
             assert!(t.contains(want), "missing {want}:\n{t}");
         }
         assert!(!t.contains("MyType"), "a clause keyed on MyType:\n{t}");
+        // No container mounts the whole root or a sibling tree.
+        assert!(!t.contains("-v /srv/pool:/srv/pool"), "{t}");
+        assert!(
+            !t.contains("ep1:/srv/pool/ep1:Z -v /usr/local/bin/farmd"),
+            "{t}"
+        );
         assert!(
             !t.contains("ALLOW_DAEMON"),
             "daemon traffic is family:\n{t}"
@@ -1633,6 +2382,89 @@ mod tests {
         assert!(t.contains("CCB_ADDRESS = [2001:db8::99]:19618"), "{t}");
         assert!(t.contains("CONDOR_HOST = 2001:db8::99"));
         assert!(t.contains("NETWORK_INTERFACE = 2001:db8::2"));
+    }
+
+    #[test]
+    fn every_daemon_unit_is_pinned_and_the_background_sees_no_sister() {
+        let d = dir("units");
+        let (p, _) = pool(&d);
+        let Checked { cfg, workers, .. } = check(&p).unwrap();
+        let units = [
+            podman_unit(&cfg, &cfg.server.name, "server", None),
+            podman_unit(
+                &cfg,
+                "ep1",
+                "execute node",
+                Some((&cfg.nodes[0], &workers[0])),
+            ),
+            podman_unit(
+                &cfg,
+                "ep1-bg",
+                "background startd",
+                Some((&cfg.nodes[0], &workers[0])),
+            ),
+        ];
+        for u in &units {
+            // Start and stop both carry the pin; counting calls is
+            // what a document-wide contains check couldn't do.
+            assert_eq!(
+                u.matches("CONTAINERS_CONF_OVERRIDE=/srv/pool/containers.conf")
+                    .count(),
+                2,
+                "{u}"
+            );
+            for name in [
+                "CONTAINER_HOST",
+                "CONTAINER_CONNECTION",
+                "CONTAINERS_CONF",
+                "PODMAN_CONNECTIONS_CONF",
+            ] {
+                assert_eq!(u.matches(&format!("-u {name}")).count(), 2, "{u}");
+            }
+            assert_eq!(u.matches("/usr/bin/podman ").count(), 2, "{u}");
+            assert!(
+                (u.contains("--memory=8g --memory-swap=8g")
+                    || u.contains("--memory=4g --memory-swap=4g"))
+                    && u.contains("--cap-drop=ALL"),
+                "{u}"
+            );
+        }
+        let bg = &units[2];
+        for want in [
+            "/ep1/shared:/srv/pool/ep1/shared:ro,z",
+            "capacity:/srv/pool/ep1/farmd-state/capacity:ro,z",
+            "/ep1/launcher:/srv/pool/ep1/launcher:ro,z",
+        ] {
+            assert!(bg.contains(want), "{bg}");
+        }
+        assert!(!bg.contains("-v /srv/pool/ep1:/srv/pool/ep1"), "{bg}");
+        assert_eq!(units[1].matches(":ro,z").count(), 3, "{}", units[1]);
+        assert!(token_script(&cfg).contains("CONTAINERS_CONF_OVERRIDE=/srv/pool/containers.conf"));
+        let shims: Vec<String> = [
+            "condor_submit",
+            "condor_q",
+            "condor_rm",
+            "condor_status",
+            "condor_history",
+        ]
+        .iter()
+        .map(|t| shim(&cfg, t))
+        .collect();
+        assert!(shims.iter().all(|s| s
+            .matches("CONTAINERS_CONF_OVERRIDE=/srv/pool/containers.conf")
+            .count()
+            == 1
+            && !s.contains("-v /srv/pool:/srv/pool")));
+        assert!(token_script(&cfg).contains("--network=none"));
+        assert!(units[0].contains("mkdir -p -m 700 /srv/pool/server1/farmd-state"));
+        assert!(shims.iter().all(|s| s
+            .contains("mkdir -p -m 700 /srv/pool/usr /srv/pool/server1/farmd-state && chmod 700")));
+        let (p2, mut v) = pool(&d);
+        v["ignore_invalidate"] = json!(false);
+        std::fs::write(&p2, v.to_string()).unwrap();
+        assert!(pool_templates(&p2)
+            .unwrap()
+            .contains("IGNORE_INVALIDATE is OFF"));
     }
 
     #[test]
@@ -1707,7 +2539,38 @@ mod tests {
                 },
                 "limits-scheduler-unproven",
             ),
-        ] as [(fn(&mut Value), &str); 6]
+            (
+                |w: &mut Value| {
+                    w["veto_file"] = json!("/srv/pool/ep1/farmd-state/capacity/declared.json");
+                },
+                "capacity cron",
+            ),
+            (
+                |w: &mut Value| {
+                    w["state_dir"] = json!("/srv/pool/ep1/shared/state");
+                    w["veto_file"] = json!("/srv/pool/ep1/shared/state/capacity/veto");
+                },
+                "overlap",
+            ),
+            (
+                |w: &mut Value| {
+                    w["state_dir"] = json!("/srv/pool/ep1/farmd state");
+                },
+                "spelling",
+            ),
+            (
+                |w: &mut Value| {
+                    w["state_dir"] = json!("/srv/pool/ep1/a:b");
+                },
+                "spelling",
+            ),
+            (
+                |w: &mut Value| {
+                    w["state_dir"] = json!("/srv/pool/ep1/a[1]*?");
+                },
+                "spelling",
+            ),
+        ] as [(fn(&mut Value), &str); 11]
         {
             let mut w = worker_json(&d, "ep1", "internal", true);
             mutate(&mut w);
@@ -1722,14 +2585,202 @@ mod tests {
         let d = dir("capacity");
         let mut w = worker_json(&d, "ep1", "internal", false);
         w["veto_file"] = json!(d.join("veto"));
+        w["state_dir"] = json!(d.join("state"));
         let p = d.join("worker.json");
         std::fs::write(&p, w.to_string()).unwrap();
+        // No launcher has written yet, so nothing promises capacity.
+        assert!(capacity_ad(&p).unwrap().contains("FarmVetoed = True"));
+        let cfg: WorkerConfig = serde_json::from_str(&w.to_string()).unwrap();
+        snapshot(&cfg, &BTreeMap::new());
         let ad = capacity_ad(&p).unwrap();
         assert!(ad.contains("FarmVetoed = False"), "{ad}");
         assert!(ad.contains("FarmEnvelopeCpus = 8"), "{ad}");
         assert!(ad.contains("FarmSlots = 4\n-\n"), "{ad}");
         std::fs::write(d.join("veto"), "veto\n").unwrap();
         assert!(capacity_ad(&p).unwrap().contains("FarmVetoed = True"));
+    }
+
+    #[test]
+    fn a_dated_snapshot_vetoes_absent_torn_stale_and_future() {
+        let d = dir("dated-snapshot");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        let path = w.state_dir.join("capacity/declared.json");
+        let ad = |w: &WorkerConfig| capacity_ad_from(w, 1000);
+        // Absent, torn, empty, misshapen, extra, mistyped, and undated
+        // all read the same way: vetoed, with no time to be fresh by.
+        for body in [
+            None,
+            Some(""),
+            Some("{\"cpu\":1,"),
+            Some("{\"cpu\":1,\"memory\":2,\"background\":3}"),
+            Some("{\"cpu\":1,\"memory\":2,\"background\":3,\"observed_secs\":1000,\"x\":1}"),
+            Some("{\"cpu\":-1,\"memory\":2,\"background\":3,\"observed_secs\":1000}"),
+            Some("{\"cpu\":1.5,\"memory\":2,\"background\":3,\"observed_secs\":1000}"),
+            Some("[1,2,3,1000]"),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            if let Some(body) = body {
+                std::fs::create_dir_all(w.state_dir.join("capacity")).unwrap();
+                std::fs::write(&path, body).unwrap();
+            }
+            let a = ad(&w);
+            assert!(
+                a.contains("FarmVetoed = True") && a.contains("FarmCapacityObserved = 0\n"),
+                "{body:?}: {a}"
+            );
+        }
+        // Distinct numbers, so a transposition can't pass, and the ad
+        // carries the snapshot's time rather than the cron's 1000.
+        let write = |t: u64| {
+            std::fs::write(
+                &path,
+                json!({"cpu": 111, "memory": 222, "background": 333, "disk": 444, "slots": 5, "background_slots": 6, "observed_secs": t})
+                    .to_string(),
+            )
+            .unwrap()
+        };
+        for (t, vetoed) in [
+            (1000, false),
+            (910, false),
+            (909, true),
+            (100, true),
+            (1030, false),
+            (1031, true),
+        ] {
+            write(t);
+            let a = ad(&w);
+            assert_eq!(a.contains("FarmVetoed = True"), vetoed, "t={t}: {a}");
+            assert!(
+                a.contains(&format!("FarmCapacityObserved = {t}\n")),
+                "t={t}: {a}"
+            );
+            assert!(
+                a.contains("FarmDeclaredCpuMillicores = 111")
+                    && a.contains("FarmDeclaredMemoryBytes = 222")
+                    && a.contains("FarmDeclaredBackgroundBytes = 333")
+                    && a.contains("FarmDeclaredDiskBytes = 444")
+                    && a.contains("FarmDeclaredSlots = 5")
+                    && a.contains("FarmDeclaredBackgroundSlots = 6"),
+                "t={t}: {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_snapshot_writer_creates_heals_and_carries_custody() {
+        let d = dir("snapshot-writer");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("missing/state"));
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        // A fresh node hasn't got a state directory, and a risk file
+        // seeds the whole envelope, so the first publication has to
+        // create one and say the node is bound rather than empty.
+        let mut seeded = BTreeMap::new();
+        seeded.insert(
+            d.join("risk-x"),
+            Declared {
+                millicores: 8000,
+                memory: w.memory_bytes,
+                disk: w.disk_bytes,
+                ..Declared::default()
+            },
+        );
+        snapshot(&w, &seeded);
+        let path = w.state_dir.join("capacity/declared.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["cpu"], 8000, "{v}");
+        assert_eq!(v["memory"], w.memory_bytes, "{v}");
+        assert!(v["observed_secs"].as_u64().is_some_and(|t| t > 0), "{v}");
+        assert!(capacity_ad_from(&w, v["observed_secs"].as_u64().unwrap())
+            .contains("FarmVetoed = False"));
+        // Deletion and corruption heal on the next publication, which
+        // is what the heartbeat is for; neither needs an admission.
+        for break_it in [None, Some("torn")] {
+            match break_it {
+                None => std::fs::remove_file(&path).unwrap(),
+                Some(body) => std::fs::write(&path, body).unwrap(),
+            }
+            assert!(capacity_ad_from(&w, crate::now_ms() / 1000).contains("FarmVetoed = True"));
+            snapshot(&w, &seeded);
+            assert!(capacity_ad_from(&w, crate::now_ms() / 1000).contains("FarmVetoed = False"));
+        }
+    }
+
+    #[test]
+    fn a_governed_cron_vetoes_a_fact_that_doesnt_resolve() {
+        let d = dir("cron-dead-fact");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["governor"] = json!({"preset": "server", "disk_quota": "ext4-image"});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        snapshot(&w, &BTreeMap::new());
+        let now = crate::now_ms() / 1000;
+        // A fresh snapshot beside no fact, then a torn one: governed
+        // identity is static, and both veto in the cron itself.
+        for body in [None, Some("{torn"), Some("{}")] {
+            let path = w.state_dir.join("capacity/governor-fact.json");
+            let _ = std::fs::remove_file(&path);
+            if let Some(body) = body {
+                std::fs::write(&path, body).unwrap();
+            }
+            let a = capacity_ad_from(&w, now);
+            assert!(a.contains("FarmVetoed = True"), "{body:?}: {a}");
+            assert!(!a.contains("FarmBandCpuMillicores"), "{body:?}: {a}");
+        }
+    }
+
+    #[test]
+    fn reclaim_grows_the_prefix_for_the_host_reserve() {
+        // Two soak jobs of 100 raw each count 50 accounted at a factor
+        // of 4000. A 60-byte job against a 100-byte base needs one gone
+        // for admission, but 130 bytes above reserve leaves only 30
+        // beside the survivor, so the honest answer is both.
+        let bounds = governor::AdmissionBounds {
+            band_cpu: 8000,
+            band_memory: 100,
+            static_cpu: 8000,
+            static_memory: 100,
+            disk: 1_000_000,
+            slots: 4,
+            soak_cap: Some(100),
+            reserve_bytes: 0,
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 4000,
+            background_concurrency: 4,
+        };
+        let mut running = BTreeMap::new();
+        for n in ["a", "b"] {
+            running.insert(
+                PathBuf::from(n),
+                Declared {
+                    memory: 100,
+                    class: "batch".into(),
+                    background: true,
+                    ..Declared::default()
+                },
+            );
+        }
+        let used = governor::DeclaredWork {
+            soak_memory: 50,
+            soak_slots: 2,
+            ..Default::default()
+        };
+        let want = Declared {
+            millicores: 1000,
+            memory: 60,
+            class: "ci".into(),
+            ..Declared::default()
+        };
+        let both = select_victims(&running, &bounds, used, &want, |kept| kept + 60 <= 130);
+        assert_eq!(both.map(|v| v.len()), Some(2));
+        // Room above reserve for the survivor, and the prefix stays
+        // shortest; no room even empty, and nothing is selected.
+        let one = select_victims(&running, &bounds, used, &want, |kept| kept + 60 <= 200);
+        assert_eq!(one.map(|v| v.len()), Some(1));
+        assert!(select_victims(&running, &bounds, used, &want, |kept| kept + 60 <= 50).is_none());
     }
 
     fn envelope(scratch: &Path, id: &str, cpus: u64, memory: u64) {
@@ -1976,6 +3027,11 @@ mod tests {
             ("operator", "ep2", "Operator"),
             ("e.p1", "ep2", "operator"),
             ("ep1", "ep2", "condor"),
+            // Background identities, whoever wears one.
+            ("ep1", "ep1-bg", "operator"),
+            ("ep1", "EP1-BG", "operator"),
+            ("ep1", "ep2", "ep1-bg"),
+            ("ep1", "ep2", "EP2-BG"),
         ] {
             let mut v = base.clone();
             v["nodes"][0]["name"] = json!(a);
@@ -1984,5 +3040,1268 @@ mod tests {
             std::fs::write(&p, v.to_string()).unwrap();
             assert!(pool_templates(&p).is_err(), "{a} {b} {op}");
         }
+        // The server wearing a background name, and a node whose name
+        // only overflows the safe-id bound once `-bg` lands on it.
+        for mutate in [
+            |v: &mut Value| v["server"]["name"] = json!("ep1-bg"),
+            |v: &mut Value| v["server"]["name"] = json!("EP2-BG"),
+            |v: &mut Value| v["nodes"][0]["name"] = json!("e".repeat(126)),
+        ] {
+            let mut v = base.clone();
+            mutate(&mut v);
+            std::fs::write(&p, v.to_string()).unwrap();
+            assert!(pool_templates(&p).is_err(), "{v}");
+        }
+        // The control: the ordinary inventory still generates, so the
+        // reservation didn't refuse every pool.
+        std::fs::write(&p, base.to_string()).unwrap();
+        assert!(pool_templates(&p).is_ok());
+    }
+    #[test]
+    fn start_bands_are_per_node() {
+        // `governor::accounted` term for term: benchmarks whole, a
+        // factor at or below 1000 raw, the rest rounded up. The Rust
+        // boundary beside each fragment is what the fragment means.
+        assert_eq!(governor::accounted(5001, 1250, "benchmark"), 5001);
+        assert_eq!(governor::accounted(5001, 0, "ci"), 5001);
+        assert_eq!(governor::accounted(5001, 1000, "ci"), 5001);
+        assert_eq!(governor::accounted(5001, 1250, "ci"), 4001);
+        for slot in ["primary", "backfill"] {
+            let g = start_expr(slot, "internal", 120, true);
+            for want in [
+                "((TARGET.FarmClass =?= \"benchmark\" || FarmForegroundCpuMilli <= 1000 || (TARGET.FarmCpuMillicores ?: (TARGET.RequestCpus * 1000)) > 9007199254740992) ? (TARGET.FarmCpuMillicores ?: (TARGET.RequestCpus * 1000)) : ((TARGET.FarmCpuMillicores ?: (TARGET.RequestCpus * 1000)) * 1000 + FarmForegroundCpuMilli - 1) / FarmForegroundCpuMilli) + FarmDeclaredCpuMillicores <= FarmBandCpuMillicores",
+                "((TARGET.FarmClass =?= \"benchmark\" || FarmForegroundMemoryMilli <= 1000 || (TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576)) > 9007199254740992) ? (TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576)) : ((TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576)) * 1000 + FarmForegroundMemoryMilli - 1) / FarmForegroundMemoryMilli) + FarmDeclaredMemoryBytes <= FarmBandMemoryBytes",
+                "FarmDeclaredSlots < FarmSlots",
+                "+ FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes",
+                "(TARGET.FarmDiskBytes ?: (TARGET.RequestDisk * 1024)) + FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes",
+                "TARGET.RequestCpus <= FarmEnvelopeCpus",
+                "TARGET.RequestMemory <= FarmEnvelopeMemoryMiB",
+                "TARGET.RequestDisk <= FarmEnvelopeDiskKiB",
+            ] {
+                assert!(g.contains(want), "{slot} missing {want}:\n{g}");
+            }
+            assert!(!g.contains("FarmBand is undefined") && !g.contains("FarmBand ="));
+        }
+        assert!(!start_expr("primary", "internal", 120, false).contains("FarmBand"));
+        let s = start_expr("background", "internal", 120, true);
+        for want in [
+            "FarmPlacement =?= \"background\"",
+            "FarmBackgroundMemoryMilli <= 1000",
+            "<= FarmSoakMemoryCapBytes",
+            "FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency",
+            "+ FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes",
+            "+ FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes",
+        ] {
+            assert!(s.contains(want), "background missing {want}:\n{s}");
+        }
+        assert!(!s.contains("FarmBand"), "{s}");
+    }
+    #[test]
+    fn soak_slot_is_conditional_and_satisfiable() {
+        let d = dir("soak-slot");
+        let (_, v) = pool(&d);
+        let cfg: PoolConfig = serde_json::from_value(v).unwrap();
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["profiles"]["check"]["classes"] = json!(["ci", "backfill", "soak"]);
+        wv["governor"] = json!({"profile":"desktop","disk_quota":"ext4-image","soak_memory_cap_bytes":4294967296u64,"background":{"concurrency":4}});
+        let w: WorkerConfig = serde_json::from_value(wv.clone()).unwrap();
+        let node: Node = serde_json::from_value(
+            json!({"name":"ep1","address":"2001:db8::1","port":19620,"worker_config":"ep1.json"}),
+        )
+        .unwrap();
+        assert!(!node_extra(&cfg, &node, &w).contains("SLOT_TYPE_3"));
+        let text = background_extra(&cfg, &node, &w).unwrap();
+        assert!(text.contains("NUM_CPUS = 4"));
+        assert!(
+            text.contains("FarmPlacement")
+                && text.contains("FarmSoakMemoryCapBytes")
+                && !text.contains("BACKFILL"),
+            "{text}"
+        );
+        // Slot memory can't bind: the template doesn't know the
+        // node's clamps, so the percent moves nothing here, while
+        // START still names the fact's cap and base.
+        let memory = |percent: u64| {
+            let mut wv = wv.clone();
+            wv["governor"] = json!({"preset":"server","disk_quota":"ext4-image",
+                "background":{"memory_cap_percent":percent,"concurrency":4}});
+            let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+            background_extra(&cfg, &node, &w).unwrap()
+        };
+        assert_eq!(memory(5), memory(80));
+        assert!(memory(5).contains(
+            "MEMORY = 512\nDISK = 1073741824\nSLOT_TYPE_1 = cpus=4, memory=512, disk=1073741824"
+        ));
+        assert!(memory(5)
+            .contains("MODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, { 128 })"));
+        // The lawful top of the range, with a cap past any flat slot:
+        // memory books concurrency, so 1024 jobs fit beside a cap
+        // the slot couldn't spell in bytes anyway.
+        let mut big = wv.clone();
+        big["memory_bytes"] = json!(512u64 << 30);
+        big["governor"] = json!({"preset":"server","disk_quota":"ext4-image",
+            "background":{"concurrency":1024}});
+        let w: WorkerConfig = serde_json::from_value(big).unwrap();
+        assert!(
+            w.governor
+                .as_ref()
+                .unwrap()
+                .resolve()
+                .unwrap()
+                .background_cap(w.memory_bytes)
+                .unwrap()
+                > 64 << 30
+        );
+        let text = background_extra(&cfg, &node, &w).unwrap();
+        assert!(
+            text.contains(
+                "NUM_CPUS = 1024\nMEMORY = 131072\nDISK = 1073741824\nSLOT_TYPE_1 = cpus=1024, memory=131072, disk=1073741824"
+            ),
+            "{text}"
+        );
+        assert!(
+            memory(5).contains("<= FarmSoakMemoryCapBytes")
+                && memory(5).contains("<= FarmBaseMemoryBytes"),
+            "{}",
+            memory(5)
+        );
+        wv["governor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("soak_memory_cap_bytes");
+        wv["governor"].as_object_mut().unwrap().remove("background");
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        assert!(background_extra(&cfg, &node, &w).is_none());
+    }
+    #[test]
+    fn launcher_and_cron_read_the_resolved_fact() {
+        let d = dir("fact-bounds");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d);
+        wv["governor"] =
+            json!({"profile":"desktop","disk_quota":"ext4-image","soak_memory_cap_bytes":400});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        assert!(
+            launcher_bounds(&w, 110000).is_err(),
+            "missing fact admits nothing"
+        );
+        let f = governor::GovernorFact {
+            schema: "farmd/governor-fact/v1".into(),
+            preset: "desktop".into(),
+            presence: "idle".into(),
+            band: "ceiling".into(),
+            band_source: "governor".into(),
+            cpu_millicores: 7000,
+            memory_bytes: 8000,
+            observed_ms: 100000,
+            presence_observed_ms: 99000,
+            active_cpu_millicores: 5000,
+            active_memory_bytes: 6000,
+            max_cpu_millicores: 9000,
+            max_memory_bytes: 10000,
+            soak_memory_cap_bytes: Some(400),
+            base_cpu_millicores: 10000,
+            base_memory_bytes: 11000,
+            base_disk_bytes: 7000,
+            foreground_slots: 3,
+            reserve_bytes: 500,
+            foreground_cpu_milli: 1250,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1250,
+            background_concurrency: 128,
+            cpu_percent: 0,
+            memory_percent: 0,
+            memory_shedding: false,
+            external_cpu_percent: 0,
+            disk_quota: "ext4-image".into(),
+        };
+        std::fs::create_dir_all(d.join("capacity")).unwrap();
+        std::fs::write(
+            d.join("capacity/governor-fact.json"),
+            serde_json::to_string(&f).unwrap(),
+        )
+        .unwrap();
+        // Stale ceiling resolves to active in both readers.
+        let b = launcher_bounds(&w, 220001).unwrap();
+        assert_eq!(
+            (b.band_cpu, b.band_memory, b.soak_cap),
+            (5000, 6000, Some(400))
+        );
+        // A fresh snapshot beside the stale ceiling: the fallback
+        // publishes unvetoed, which double resolution used to delete.
+        snapshot(&w, &BTreeMap::new());
+        let dated = std::fs::read_to_string(d.join("capacity/declared.json")).unwrap();
+        std::fs::write(
+            d.join("capacity/declared.json"),
+            dated.replace(
+                &serde_json::from_str::<Value>(&dated).unwrap()["observed_secs"].to_string(),
+                "221",
+            ),
+        )
+        .unwrap();
+        let ad = capacity_ad_from(&w, 221);
+        assert!(
+            ad.contains("FarmVetoed = False")
+                && ad.contains("FarmBandSource = \"fallback\"")
+                && ad.contains("FarmSoakMemoryCapBytes = 400"),
+            "{ad}"
+        );
+        assert!(
+            ad.contains("FarmBandCpuMillicores = 5000")
+                && ad.contains("FarmBandMemoryBytes = 6000")
+                && ad.contains("FarmSoakMemoryCapBytes = 400"),
+            "{ad}"
+        );
+        // A future stamp takes the same fallback, named rather than
+        // assumed from sharing a branch.
+        let mut future = f.clone();
+        future.observed_ms = 300000;
+        future.presence_observed_ms = 299000;
+        std::fs::write(
+            d.join("capacity/governor-fact.json"),
+            serde_json::to_string(&future).unwrap(),
+        )
+        .unwrap();
+        let ad = capacity_ad_from(&w, 221);
+        assert!(
+            ad.contains("FarmVetoed = False")
+                && ad.contains("FarmBandSource = \"fallback\"")
+                && ad.contains("FarmBandCpuMillicores = 5000"),
+            "{ad}"
+        );
+        // Clamped base below config, with every bound from the fact.
+        assert_eq!(
+            (
+                b.static_cpu,
+                b.static_memory,
+                b.disk,
+                b.slots,
+                b.reserve_bytes
+            ),
+            (10000, 11000, 7000, 3, 500)
+        );
+        assert_eq!(governor::accounted(5000, 1250, "ci"), 4000);
+        assert_eq!(governor::accounted(5000, 1250, "benchmark"), 5000);
+        // The same pure admission the reference worker calls.
+        assert_eq!(
+            governor::admission_refusal(
+                &b,
+                &governor::DeclaredWork::default(),
+                "soak",
+                8000,
+                400,
+                1
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_classads_evaluate_in_the_real_evaluator() {
+        // Real `classad_eval`, because string assertions can't see
+        // operator precedence or undefined arithmetic. The elvis
+        // proof watched a 1000-millicore job judge as a million
+        // while every exact-clause assertion passed (196f9cae), and
+        // the audit fixes beside this test each had a value, not a
+        // spelling, wrong: `2^55` wrapping negative, concurrency 0
+        // reading as unlimited, and `split` of a missing attribute
+        // returning `error`. Every expression below comes from its
+        // generator -- `start_expr`, `collector_requirements`, and
+        // the `requirements =` line of `submit_text` as rendered,
+        // which is what farmd hands `condor_submit` rather than the
+        // ad that tool may then add terms of its own to. The machine
+        // ad is rendered too, from `node_attrs` and
+        // `capacity_ad_from` over a judged fact, so a cron rename
+        // fails the true cases instead of escaping. Overrides name
+        // the one term a case moves, and jobs mirror submit:
+        // exact declarations beside rounded requests, with
+        // background requests decoupled.
+        //
+        // The evaluator isn't the negotiator or the collector,
+        // though. A proof watched `classad_eval` read a regexp as
+        // true that the live collector matched nothing with, so the
+        // collector cases judge the generated `[.]` form here and
+        // the live proofs keep the daemon claim. What this catches
+        // is the class the proofs shouldn't have to rediscover on
+        // every change.
+        //
+        // Availability follows `FARMD_GOVERNOR_REQUIRED`: the
+        // digest-pinned image the pool proofs ran, run through
+        // podman with `--pull=never` when it's present, and a skip
+        // when it isn't. Test capture hides that skip in an ordinary
+        // run, so a green suite alone proves nothing about ClassAds;
+        // required mode is the guard. `FARMD_CLASSAD_REQUIRED=1` turns that
+        // skip into a failure for a host that's supposed to prove
+        // this, `FARMD_CLASSAD_IMAGE` names another pinned image,
+        // and `FARMD_CLASSAD_EVAL` names a `classad_eval` binary
+        // directly. Naming either is an operator claim, so a named
+        // evaluator that isn't there fails rather than skipping.
+        const IMAGE: &str = "localhost/htcondor/base@sha256:b35bc44b8852dd1fc8187aaad4103b385fd392edeb05bf4b9bb509e03187e6cf";
+        enum Evaluator {
+            Direct(String),
+            Podman(String),
+        }
+        // Bounded, with room for a hot machine. Podman starting
+        // slowly isn't a ClassAd answer either way.
+        fn run(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+            use std::io::Read as _;
+            let mut child = cmd
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            // Both pipes drain beside the wait, since a chatty Podman
+            // warning shouldn't hang the test to its deadline.
+            let drain = |p: Option<Box<dyn std::io::Read + Send>>| {
+                std::thread::spawn(move || {
+                    let mut b = Vec::new();
+                    if let Some(mut p) = p {
+                        let _ = p.read_to_end(&mut b);
+                    }
+                    b
+                })
+            };
+            let out_pipe = drain(
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+            );
+            let err_pipe = drain(
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+            );
+            let deadline = Instant::now() + Duration::from_secs(600);
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("classad evaluator didn't finish in 600s: {cmd:?}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            Ok(std::process::Output {
+                status,
+                stdout: out_pipe.join().unwrap_or_default(),
+                stderr: err_pipe.join().unwrap_or_default(),
+            })
+        }
+        let required = std::env::var("FARMD_CLASSAD_REQUIRED").as_deref() == Ok("1");
+        let evaluator = if let Ok(path) = std::env::var("FARMD_CLASSAD_EVAL") {
+            assert!(
+                Path::new(&path).is_file(),
+                "FARMD_CLASSAD_EVAL={path} isn't a file"
+            );
+            Evaluator::Direct(path)
+        } else {
+            let named = std::env::var("FARMD_CLASSAD_IMAGE").ok();
+            let image = named.clone().unwrap_or_else(|| IMAGE.to_string());
+            match run(std::process::Command::new("podman").args([
+                "image",
+                "exists",
+                image.as_str(),
+            ])) {
+                Ok(out) if out.status.success() => Evaluator::Podman(image),
+                other => {
+                    let why = match other {
+                        Ok(out) => format!(
+                            "podman image exists exited {} {}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                        Err(e) => format!("podman won't run: {e}"),
+                    };
+                    assert!(
+                        !required && named.is_none(),
+                        "the classad evaluator is required but {image} isn't present ({why}); \
+                         pull or import the pinned image, or name one with \
+                         FARMD_CLASSAD_IMAGE or FARMD_CLASSAD_EVAL"
+                    );
+                    eprintln!(
+                        "SKIP classad_eval: the pinned Condor image {image} isn't present \
+                         ({why}), so the generated START, COLLECTOR_REQUIREMENTS, and \
+                         Requirements weren't evaluated"
+                    );
+                    return;
+                }
+            }
+        };
+
+        // One ad is a map of already-rendered literals, and `None`
+        // in an override means the attribute is absent. That absence
+        // is half the matrix, so it shouldn't take a second helper.
+        type Ad = BTreeMap<String, String>;
+        fn n(v: i64) -> Option<String> {
+            Some(v.to_string())
+        }
+        fn s(v: &str) -> Option<String> {
+            Some(format!("{v:?}"))
+        }
+        fn with(mut ad: Ad, over: &[(&str, Option<String>)]) -> Ad {
+            for (key, value) in over {
+                match value {
+                    Some(value) => {
+                        ad.insert(key.to_string(), value.clone());
+                    }
+                    None => {
+                        ad.remove(*key);
+                    }
+                }
+            }
+            ad
+        }
+        fn rendered_ad(text: &str) -> Ad {
+            // The cron's bare assignments, keeping the Farm
+            // vocabulary alone: `STARTD_ATTRS` is a config list, not
+            // a ClassAd value, and the cron's closing `-` has no
+            // assignment at all.
+            text.lines()
+                .filter_map(|l| l.split_once(" = "))
+                .filter(|(k, _)| k.starts_with("Farm"))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        }
+        const MIB: i64 = 1 << 20;
+        const BAND_CPU: i64 = 4000;
+        const BAND_MEM: i64 = 8 * 1024 * MIB;
+        const CAP: i64 = 4 * 1024 * MIB;
+        const DISK: i64 = 256 * MIB;
+        const ENVELOPE_DISK: i64 = 20_000_000_000;
+        fn fg(cpu: i64, mem: i64) -> Ad {
+            // Submit's shape: requests rounded up to whole units
+            // beside the exact declarations START prices with.
+            with(
+                Ad::new(),
+                &[
+                    ("FarmClass", s("ci")),
+                    ("FarmPlacement", s("foreground")),
+                    ("FarmClassification", s("internal-only")),
+                    ("RequestCpus", n(((cpu + 999) / 1000).max(1))),
+                    ("RequestMemory", n(((mem + MIB - 1) / MIB).max(64))),
+                    ("RequestDisk", n(DISK / 1024)),
+                    ("FarmCpuMillicores", n(cpu)),
+                    ("FarmMemoryBytes", n(mem)),
+                    ("FarmDiskBytes", n(DISK)),
+                ],
+            )
+        }
+        fn bg(mem: i64) -> Ad {
+            // Requests are bookkeeping here, as submit writes them,
+            // so the exact memory against the cap is the only memory
+            // bound. That's also what makes the wrap case reachable:
+            // a foreground request that large would meet the
+            // envelope first.
+            with(
+                Ad::new(),
+                &[
+                    ("FarmClass", s("batch")),
+                    ("FarmPlacement", s("background")),
+                    ("FarmClassification", s("internal-only")),
+                    ("RequestCpus", n(1)),
+                    ("RequestMemory", n(128)),
+                    ("RequestDisk", n(1024)),
+                    ("FarmCpuMillicores", n(1000)),
+                    ("FarmMemoryBytes", n(mem)),
+                    ("FarmDiskBytes", n(DISK)),
+                ],
+            )
+        }
+
+        let d = dir("classad-eval");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["governor"] = json!({"preset": "server", "disk_quota": "ext4-image"});
+        wv["profiles"]["check"]["classes"] = json!(["ci", "backfill", "batch"]);
+        wv["profiles"]["check"]["placements"] = json!(["foreground", "background"]);
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        snapshot(&w, &BTreeMap::new());
+        let now_ms = crate::now_ms();
+        let now = (now_ms / 1000) as i64;
+        let fact = governor::GovernorFact {
+            schema: "farmd/governor-fact/v1".into(),
+            preset: "server".into(),
+            presence: "present".into(),
+            band: "active".into(),
+            band_source: "governor".into(),
+            cpu_millicores: BAND_CPU as u64,
+            memory_bytes: BAND_MEM as u64,
+            observed_ms: now_ms,
+            presence_observed_ms: now_ms,
+            active_cpu_millicores: BAND_CPU as u64,
+            active_memory_bytes: BAND_MEM as u64,
+            max_cpu_millicores: 8000,
+            max_memory_bytes: (16 * 1024 * MIB) as u64,
+            soak_memory_cap_bytes: Some(CAP as u64),
+            base_cpu_millicores: 8000,
+            base_memory_bytes: (16 * 1024 * MIB) as u64,
+            base_disk_bytes: ENVELOPE_DISK as u64,
+            foreground_slots: 4,
+            reserve_bytes: 0,
+            foreground_cpu_milli: 1000,
+            foreground_memory_milli: 1000,
+            background_memory_milli: 1000,
+            background_concurrency: 4,
+            cpu_percent: 50,
+            memory_percent: 50,
+            memory_shedding: false,
+            external_cpu_percent: 0,
+            disk_quota: "ext4-image".into(),
+        };
+        let capacity = |cap: Option<u64>| {
+            let mut f = fact.clone();
+            f.soak_memory_cap_bytes = cap;
+            std::fs::write(
+                w.state_dir.join("capacity/governor-fact.json"),
+                serde_json::to_string(&f).unwrap(),
+            )
+            .unwrap();
+            rendered_ad(&capacity_ad_from(&w, now_ms / 1000))
+        };
+        let node = rendered_ad(&node_attrs(&w, "ep1", "internal"));
+        let mut machine = node.clone();
+        machine.extend(capacity(Some(CAP as u64)));
+        let mut cap_off = node.clone();
+        cap_off.extend(capacity(None));
+        // The fixtures are the rendered ads, so check they rendered
+        // the thing the cases lean on before blaming the evaluator.
+        assert_eq!(machine["FarmVetoed"].as_str(), "False", "{machine:?}");
+        assert_eq!(machine["FarmSoakMemoryCapBytes"], CAP.to_string());
+        assert_eq!(
+            cap_off["FarmSoakMemoryCapBytes"].as_str(),
+            "0",
+            "{cap_off:?}"
+        );
+        assert!(machine["FarmProfiles"].contains("check:ci:foreground:none"));
+        assert!(machine["FarmProfiles"].contains("check:batch:background:none"));
+
+        // Staleness is the generator's parameter, and an hour keeps
+        // podman startup on a hot machine from becoming part of the
+        // test. The stale case is hours out in each direction for
+        // the same reason; nothing here waits on a clock.
+        let fg_start = start_expr("primary", "internal", 3600, true);
+        let bf_start = start_expr("backfill", "internal", 3600, true);
+        let bg_start = start_expr("background", "internal", 3600, true);
+        let ungoverned = start_expr("primary", "internal", 3600, false);
+        let cfg: PoolConfig = serde_json::from_value(pool(&d).1).unwrap();
+        let collector = collector_requirements(&cfg);
+        let scheduler = crate::htcondor::HtCondorScheduler::new(crate::htcondor::CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: d.join("coordinator"),
+            submitter: "me".into(),
+            condor_config: d.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into(), "ep2".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 8,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 60,
+            capacity_staleness_secs: Some(3600),
+        });
+        let requirements = |class: &str, placement: &str| {
+            let job: Job = serde_json::from_value(json!({"schema": JOB_SCHEMA, "id": "job1",
+                "sequence": 1, "submitter": "me", "body_sha256": "c".repeat(64),
+                "spec": {"idempotency_key": "job1", "label": "job1", "class": class,
+                    "profile": "check", "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "memory_bytes": 512 * MIB, "disk_bytes": DISK,
+                                  "exclusive": false},
+                    "requirements": ["linux"], "timeout_secs": 30, "max_attempts": 2,
+                    "outputs": [], "classification": "internal-only",
+                    "placement": placement},
+                "state": "queued", "submitted_ms": 1, "updated_ms": 1, "attempts": [],
+                "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+                "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+                "result_reason": null, "exit_code": null, "progress": null}))
+            .unwrap();
+            let text = scheduler.submit_text(&job, 0, 0, 2);
+            text.lines()
+                .find_map(|l| l.strip_prefix("requirements = "))
+                .unwrap_or_else(|| panic!("no requirements in the submit text:\n{text}"))
+                .to_string()
+        };
+        let req_fg = requirements("ci", "foreground");
+        let req_bg = requirements("batch", "background");
+
+        let mut cases: Vec<(&str, String, Ad, Ad, &str)> = Vec::new();
+        let mut add = |name: &'static str, expr: &str, my: Ad, target: Ad, want: &'static str| {
+            cases.push((name, expr.to_string(), my, target, want));
+        };
+        let m = |over: &[(&str, Option<String>)]| with(machine.clone(), over);
+        let ordinary = fg(1000, 512 * MIB);
+        // Submit's floors, pinned where a case alone couldn't see
+        // them: zero would also match.
+        let tiny = fg(0, 1);
+        assert_eq!(tiny["RequestCpus"], "1");
+        assert_eq!(tiny["RequestMemory"], "64");
+
+        // Exact declarations, then each band edge on its own. A job
+        // just past the band rounds to a request still inside the
+        // envelope, so the band term is what settles the case.
+        add(
+            "exact-governed",
+            &fg_start,
+            m(&[]),
+            ordinary.clone(),
+            "true",
+        );
+        add("tiny-floors", &fg_start, m(&[]), tiny, "true");
+        add(
+            "exact-at-band",
+            &fg_start,
+            m(&[]),
+            fg(BAND_CPU, BAND_MEM),
+            "true",
+        );
+        add(
+            "past-band-cpu",
+            &fg_start,
+            m(&[]),
+            fg(BAND_CPU + 1, 512 * MIB),
+            "false",
+        );
+        add(
+            "past-band-memory",
+            &fg_start,
+            m(&[]),
+            fg(1000, BAND_MEM + 1),
+            "false",
+        );
+        // Fallbacks, both sides of each edge. A raw request would let
+        // the past-band job through, and a conversion applied twice
+        // would refuse the one at the band; the elvis precedence bug
+        // was the second of those. Disk needs a declared resident,
+        // since the envelope's KiB term already refuses a request
+        // past the whole envelope.
+        add(
+            "cpu-fallback-at-band",
+            &fg_start,
+            m(&[]),
+            with(
+                ordinary.clone(),
+                &[("FarmCpuMillicores", None), ("RequestCpus", n(4))],
+            ),
+            "true",
+        );
+        add(
+            "cpu-fallback-past-band",
+            &fg_start,
+            m(&[]),
+            with(
+                ordinary.clone(),
+                &[("FarmCpuMillicores", None), ("RequestCpus", n(5))],
+            ),
+            "false",
+        );
+        add(
+            "memory-fallback-at-band",
+            &fg_start,
+            m(&[]),
+            with(fg(1000, BAND_MEM), &[("FarmMemoryBytes", None)]),
+            "true",
+        );
+        add(
+            "memory-fallback-past-band",
+            &fg_start,
+            m(&[]),
+            with(
+                ordinary.clone(),
+                &[
+                    ("FarmMemoryBytes", None),
+                    ("RequestMemory", n(BAND_MEM / MIB + 1)),
+                ],
+            ),
+            "false",
+        );
+        let disk_full = m(&[("FarmDeclaredDiskBytes", n(ENVELOPE_DISK - DISK))]);
+        add(
+            "disk-fallback-at-shared-boundary",
+            &fg_start,
+            disk_full.clone(),
+            with(ordinary.clone(), &[("FarmDiskBytes", None)]),
+            "true",
+        );
+        add(
+            "disk-fallback-past-shared-boundary",
+            &fg_start,
+            disk_full,
+            with(
+                ordinary.clone(),
+                &[("FarmDiskBytes", None), ("RequestDisk", n(DISK / 1024 + 1))],
+            ),
+            "false",
+        );
+        // Discounting needs a declared resident too, because on an
+        // empty node a job past the discounted edge rounds to a
+        // request the envelope refuses anyway. Half the band resident
+        // at a factor of 2000 puts the edge inside the envelope, where
+        // ceiling division separates the pair. The refused benchmark
+        // wears the admitted ci job's exact numbers.
+        let dc = m(&[
+            ("FarmDeclaredCpuMillicores", n(BAND_CPU / 2)),
+            ("FarmForegroundCpuMilli", n(2000)),
+        ]);
+        add(
+            "discounted-cpu-at-boundary",
+            &fg_start,
+            dc.clone(),
+            fg(BAND_CPU, 512 * MIB),
+            "true",
+        );
+        add(
+            "discounted-cpu-past-boundary",
+            &fg_start,
+            dc.clone(),
+            fg(BAND_CPU + 1, 512 * MIB),
+            "false",
+        );
+        add(
+            "benchmark-not-discounted",
+            &fg_start,
+            dc.clone(),
+            with(fg(BAND_CPU, 512 * MIB), &[("FarmClass", s("benchmark"))]),
+            "false",
+        );
+        add(
+            "benchmark-raw-at-boundary",
+            &fg_start,
+            dc,
+            with(
+                fg(BAND_CPU / 2, 512 * MIB),
+                &[("FarmClass", s("benchmark"))],
+            ),
+            "true",
+        );
+        let dm = m(&[
+            ("FarmDeclaredMemoryBytes", n(BAND_MEM / 2)),
+            ("FarmForegroundMemoryMilli", n(2000)),
+        ]);
+        add(
+            "discounted-memory-at-boundary",
+            &fg_start,
+            dm.clone(),
+            fg(1000, BAND_MEM),
+            "true",
+        );
+        add(
+            "discounted-memory-past-boundary",
+            &fg_start,
+            dm,
+            fg(1000, BAND_MEM + 1),
+            "false",
+        );
+        // At or below 1000 the price is raw, zero included. A judged
+        // fact can't carry either -- `resolved` refuses them -- so
+        // these are START's own defence: 999 through the discount
+        // formula would inflate the job past the band, and zero would
+        // divide by it.
+        add(
+            "factor-zero-raw-at-band",
+            &fg_start,
+            m(&[
+                ("FarmForegroundCpuMilli", n(0)),
+                ("FarmForegroundMemoryMilli", n(0)),
+            ]),
+            fg(BAND_CPU, BAND_MEM),
+            "true",
+        );
+        add(
+            "factor-999-raw-at-band",
+            &fg_start,
+            m(&[("FarmForegroundCpuMilli", n(999))]),
+            fg(BAND_CPU, 512 * MIB),
+            "true",
+        );
+        // A pre-placement job carries no placement at all, and
+        // foreground is the reading both foreground slots give it.
+        add(
+            "legacy-placement-absent",
+            &fg_start,
+            m(&[]),
+            with(ordinary.clone(), &[("FarmPlacement", None)]),
+            "true",
+        );
+        // Absence stays distinct. One missing cron term leaves the
+        // whole expression undefined, while no capacity at all is
+        // plain false, because `=?=` against False settles the veto.
+        // Both match nothing, and a case that collapsed them couldn't
+        // tell a cron rename from a vetoed box.
+        add(
+            "missing-capacity-observed",
+            &fg_start,
+            m(&[("FarmCapacityObserved", None)]),
+            ordinary.clone(),
+            "undefined",
+        );
+        add(
+            "missing-declared-cpu",
+            &fg_start,
+            m(&[("FarmDeclaredCpuMillicores", None)]),
+            ordinary.clone(),
+            "undefined",
+        );
+        add(
+            "missing-band-memory",
+            &fg_start,
+            m(&[("FarmBandMemoryBytes", None)]),
+            ordinary.clone(),
+            "undefined",
+        );
+        add(
+            "no-capacity-at-all",
+            &fg_start,
+            node.clone(),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "vetoed",
+            &fg_start,
+            m(&[("FarmVetoed", Some("True".into()))]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "stale-capacity",
+            &fg_start,
+            m(&[("FarmCapacityObserved", n(now - 7200))]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "future-capacity",
+            &fg_start,
+            m(&[("FarmCapacityObserved", n(now + 3600))]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "declared-slots-full",
+            &fg_start,
+            m(&[("FarmDeclaredSlots", n(4))]),
+            ordinary.clone(),
+            "false",
+        );
+        // ClassAd integers wrap silently at i64. At the spec's own
+        // `2^55` bound the discount multiplication used to account
+        // negative and pass every cap, which the evaluator called
+        // true before the guard; past `2^53` the value stays raw now.
+        // The request stays ordinary here so the accounted term, not
+        // the envelope, settles it.
+        add(
+            "wrap-foreground-2pow55",
+            &fg_start,
+            m(&[("FarmForegroundCpuMilli", n(2000))]),
+            with(ordinary.clone(), &[("FarmCpuMillicores", n(1 << 55))]),
+            "false",
+        );
+        add(
+            "backfill-legacy-placement",
+            &bf_start,
+            m(&[]),
+            with(
+                ordinary.clone(),
+                &[("FarmClass", s("backfill")), ("FarmPlacement", None)],
+            ),
+            "true",
+        );
+        add(
+            "backfill-refuses-ci",
+            &bf_start,
+            m(&[]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "ungoverned-has-no-band",
+            &ungoverned,
+            m(&[]),
+            fg(8000, 512 * MIB),
+            "true",
+        );
+
+        // Background has no band term, so the cap is the bound. The
+        // cap-off ad is the rendered one, cap as an explicit zero, and
+        // refusal there is arithmetic rather than whether HTCondor
+        // drops a cron attribute that vanished. An absent cap stays
+        // undefined beside it, for a fact that never rendered at all.
+        let soak = bg(512 * MIB);
+        add("background-exact", &bg_start, m(&[]), soak.clone(), "true");
+        add("background-at-cap", &bg_start, m(&[]), bg(CAP), "true");
+        add(
+            "background-past-cap",
+            &bg_start,
+            m(&[]),
+            bg(CAP + 1),
+            "false",
+        );
+        add(
+            "background-cap-explicit-zero",
+            &bg_start,
+            cap_off,
+            soak.clone(),
+            "false",
+        );
+        add(
+            "background-cap-absent",
+            &bg_start,
+            m(&[("FarmSoakMemoryCapBytes", None)]),
+            soak.clone(),
+            "undefined",
+        );
+        // Concurrency zero is nobody, not everybody. `<= 0 ||` read it
+        // as unlimited here while the launcher refused, and a judged
+        // fact can't carry the zero, so this is START's own defence
+        // again -- worth keeping, since the two spellings disagreed.
+        add(
+            "background-concurrency-zero",
+            &bg_start,
+            m(&[("FarmBackgroundConcurrency", n(0))]),
+            soak.clone(),
+            "false",
+        );
+        add(
+            "background-concurrency-full",
+            &bg_start,
+            m(&[("FarmDeclaredBackgroundSlots", n(4))]),
+            soak.clone(),
+            "false",
+        );
+        add(
+            "background-discounted-at-cap",
+            &bg_start,
+            m(&[("FarmBackgroundMemoryMilli", n(2000))]),
+            bg(2 * CAP),
+            "true",
+        );
+        add(
+            "background-discounted-past-cap",
+            &bg_start,
+            m(&[("FarmBackgroundMemoryMilli", n(2000))]),
+            bg(2 * CAP + 1),
+            "false",
+        );
+        add(
+            "background-factor-zero-at-cap",
+            &bg_start,
+            m(&[("FarmBackgroundMemoryMilli", n(0))]),
+            bg(CAP),
+            "true",
+        );
+        // The reachable wrap: background requests are decoupled, so
+        // nothing stands between a `2^55` declaration and the cap.
+        add(
+            "background-wrap-2pow55",
+            &bg_start,
+            m(&[("FarmBackgroundMemoryMilli", n(2000))]),
+            bg(1 << 55),
+            "false",
+        );
+        add(
+            "background-missing-declared-bytes",
+            &bg_start,
+            m(&[("FarmDeclaredBackgroundBytes", None)]),
+            soak.clone(),
+            "undefined",
+        );
+        add(
+            "background-refuses-foreground",
+            &bg_start,
+            m(&[]),
+            with(soak, &[("FarmPlacement", s("foreground"))]),
+            "false",
+        );
+
+        // Identity plus name. A node token may publish only its own
+        // names, its background startd's included in what it may not,
+        // an unknown identity publishes nothing, and a name that
+        // keeps going past the domain isn't this node's. An absent
+        // identity passes by design, since the collector needs that
+        // clause for its own ads.
+        let server = with(Ad::new(), &[("Name", s("server1.pool.invalid"))]);
+        for (name, want, identity, ad_name) in [
+            (
+                "collector-node-allowed",
+                "true",
+                Some("ep1@pool.invalid"),
+                "slot1@ep1.pool.invalid",
+            ),
+            (
+                "collector-background-allowed",
+                "true",
+                Some("ep1-bg@pool.invalid"),
+                "slot1_2@ep1-bg.pool.invalid",
+            ),
+            (
+                "collector-family-allowed",
+                "true",
+                Some("condor@family"),
+                "server1.pool.invalid",
+            ),
+            (
+                "collector-condor-domain-allowed",
+                "true",
+                Some("condor@pool.invalid"),
+                "server1.pool.invalid",
+            ),
+            (
+                "collector-undefined-identity",
+                "true",
+                None,
+                "slot1@ep1.pool.invalid",
+            ),
+            (
+                "collector-foreign-node-name",
+                "false",
+                Some("ep1@pool.invalid"),
+                "slot1@ep2.pool.invalid",
+            ),
+            (
+                "collector-foreign-background-name",
+                "false",
+                Some("ep1@pool.invalid"),
+                "slot1@ep1-bg.pool.invalid",
+            ),
+            (
+                "collector-unknown-identity",
+                "false",
+                Some("mallory@pool.invalid"),
+                "slot1@ep1.pool.invalid",
+            ),
+            (
+                "collector-suffix-spoof",
+                "false",
+                Some("ep1@pool.invalid"),
+                "slot1@ep1.pool.invalid.evil",
+            ),
+        ] {
+            let mut target = with(Ad::new(), &[("Name", s(ad_name))]);
+            if let Some(identity) = identity {
+                target = with(target, &[("AuthenticatedIdentity", s(identity))]);
+            }
+            add(name, &collector, server.clone(), target, want);
+        }
+
+        // Requirements as submit renders it, judged the way
+        // matchmaking scopes it: the job is MY, the machine TARGET,
+        // and an unqualified name the job doesn't carry resolves
+        // against the machine. The machine is the rendered node ad
+        // plus the slot shape HTCondor itself advertises.
+        let slot = with(node, &[("PartitionableSlot", Some("True".into()))]);
+        let job_my = with(Ad::new(), &[("FarmClass", s("ci"))]);
+        let r = |over: &[(&str, Option<String>)]| with(slot.clone(), over);
+        add(
+            "requirements-exact",
+            &req_fg,
+            job_my.clone(),
+            r(&[]),
+            "true",
+        );
+        // A pre-placement node carries only the three-part token, and
+        // a foreground job accepts either spelling. Background has no
+        // legacy spelling, both as a token a foreground job won't
+        // take and as a job the old token won't admit.
+        add(
+            "requirements-legacy-profile-token",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmProfiles", s("check:ci:none"))]),
+            "true",
+        );
+        add(
+            "requirements-background-token-only",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmProfiles", s("check:ci:background:none"))]),
+            "false",
+        );
+        // A machine ad without the Farm vocabulary refuses cleanly.
+        // `split` of a missing attribute returns `error`, not false,
+        // which is what these cases called it before the elvis.
+        add(
+            "requirements-missing-profiles",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmProfiles", None)]),
+            "false",
+        );
+        add(
+            "requirements-missing-labels",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmLabels", None)]),
+            "false",
+        );
+        add(
+            "requirements-wrong-label",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmLabels", s("other"))]),
+            "false",
+        );
+        add(
+            "requirements-foreign-node",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmNode", s("ep9"))]),
+            "false",
+        );
+        add(
+            "requirements-approved-only-tier",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmDataTier", s("approved-only"))]),
+            "false",
+        );
+        add(
+            "requirements-static-slot",
+            &req_fg,
+            job_my.clone(),
+            r(&[("PartitionableSlot", None)]),
+            "false",
+        );
+        add(
+            "requirements-dynamic-slot",
+            &req_fg,
+            job_my.clone(),
+            r(&[
+                ("PartitionableSlot", None),
+                ("DynamicSlot", Some("True".into())),
+            ]),
+            "true",
+        );
+        let bg_my = with(Ad::new(), &[("FarmClass", s("batch"))]);
+        add(
+            "requirements-background-exact",
+            &req_bg,
+            bg_my.clone(),
+            r(&[]),
+            "true",
+        );
+        add(
+            "requirements-background-no-legacy",
+            &req_bg,
+            bg_my,
+            r(&[("FarmProfiles", s("check:batch:none"))]),
+            "false",
+        );
+        assert_eq!(
+            cases.iter().map(|c| c.0).collect::<BTreeSet<_>>().len(),
+            cases.len(),
+            "a case name repeats, so its fixtures would overwrite another's"
+        );
+
+        // One container for the whole matrix. A podman run per case
+        // would make startup, not evaluation, the test's cost, and
+        // the script keeps each expression in its own file so quotes
+        // and dollars travel as one argument.
+        let fixtures = d.join("classad-check");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let ad_text = |ad: &Ad| {
+            let mut text = "[\n".to_string();
+            for (k, v) in ad {
+                text += &format!("{k} = {v};\n");
+            }
+            text += "]\n";
+            text
+        };
+        for (name, expr, my, target, _) in &cases {
+            std::fs::write(fixtures.join(format!("{name}.expr")), expr).unwrap();
+            std::fs::write(fixtures.join(format!("{name}.my")), ad_text(my)).unwrap();
+            std::fs::write(fixtures.join(format!("{name}.target")), ad_text(target)).unwrap();
+        }
+        std::fs::write(
+            fixtures.join("names"),
+            cases
+                .iter()
+                .map(|c| format!("{}\n", c.0))
+                .collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            fixtures.join("run.sh"),
+            r#"#!/bin/sh
+bin=$1
+dir=$2
+while IFS= read -r name; do
+  expr=$(cat "$dir/$name.expr")
+  out=$("$bin" -file "$dir/$name.my" -target-file "$dir/$name.target" -quiet "$expr" 2>"$dir/$name.err")
+  rc=$?
+  printf '%s\t%s\t%s\n' "$name" "$rc" "$out"
+done < "$dir/names"
+"#,
+        )
+        .unwrap();
+        let output = match &evaluator {
+            Evaluator::Direct(path) => run(std::process::Command::new("/bin/sh")
+                .arg(fixtures.join("run.sh"))
+                .arg(path)
+                .arg(&fixtures)),
+            Evaluator::Podman(image) => run(std::process::Command::new("podman")
+                .args([
+                    "run",
+                    "--rm",
+                    "--pull=never",
+                    "--network=none",
+                    "--userns=keep-id",
+                    "-v",
+                ])
+                .arg(format!("{0}:{0}:Z", fixtures.display()))
+                .args(["--entrypoint", "/bin/sh", image.as_str()])
+                .arg(fixtures.join("run.sh"))
+                .arg("/usr/bin/classad_eval")
+                .arg(&fixtures)),
+        }
+        .unwrap_or_else(|e| panic!("the classad evaluator wouldn't run: {e}"));
+        assert!(
+            output.status.success(),
+            "the classad evaluator exited {}: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut got: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for line in stdout.lines() {
+            let mut parts = line.splitn(3, '\t');
+            if let Some(name) = parts.next() {
+                got.insert(
+                    name.to_string(),
+                    (
+                        parts.next().unwrap_or_default().to_string(),
+                        parts.next().unwrap_or_default().to_string(),
+                    ),
+                );
+            }
+        }
+        // Every case reported at once, since one precedence change
+        // usually moves several and the set is the diagnosis.
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(name, expr, _, _, want)| match got.get(*name) {
+                Some((rc, value)) if rc.as_str() == "0" && value.as_str() == *want => None,
+                other => Some(format!(
+                    "{name}: want {want}, got {other:?}, stderr {}, expression {expr}",
+                    std::fs::read_to_string(fixtures.join(format!("{name}.err")))
+                        .unwrap_or_default()
+                        .trim()
+                )),
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} classad cases didn't evaluate as expected, fixtures in {}:\n{}",
+            failures.len(),
+            cases.len(),
+            fixtures.display(),
+            failures.join("\n")
+        );
+        eprintln!(
+            "classad_eval: {} generated-expression cases evaluated as expected",
+            cases.len()
+        );
     }
 }

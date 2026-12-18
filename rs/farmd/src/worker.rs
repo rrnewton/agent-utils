@@ -519,8 +519,8 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
     }
-    if let Some(g) = &cfg.governor {
-        let resolved = g.resolve()?;
+    let resolved = cfg.governor.as_ref().map(|g| g.resolve()).transpose()?;
+    if let Some(resolved) = &resolved {
         // The refusal narrows, never vanishes: Podman split with
         // network none is the nesting proven by inspection; Docker,
         // oci-runner, egress, and host-network containers refuse by
@@ -556,9 +556,42 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         // Governed jobs must declare disk, so a governed worker with
         // no hard disk mechanism could run nothing: refuse the config
         // rather than every job.
-        if g.resolve()?.disk_quota == "none" || cfg.disk_bytes == 0 {
+        if resolved.disk_quota == "none" || cfg.disk_bytes == 0 {
             return Err("disk-quota-unenforceable: a governed worker needs disk_bytes and governor disk_quota \"ext4-image\"".into());
         }
+    }
+    // Background work is one thing however it's spelled: the soak
+    // class, or any class placed in the background. The cap is
+    // judged resolved, so a percent and a preset's empty block count
+    // and an explicit byte cap is bounded under either spelling.
+    let wants_background = |p: &Profile| {
+        p.classes.iter().any(|c| c == "soak") || p.placements.iter().any(|x| x == "background")
+    };
+    if cfg.profiles.values().any(wants_background)
+        && resolved
+            .as_ref()
+            .and_then(|r| r.background_cap(cfg.memory_bytes))
+            .is_none()
+    {
+        return Err(
+            "soak-off: a profile names soak or background placement but no background memory cap resolves (set governor.background or soak_memory_cap_bytes)".into(),
+        );
+    }
+    if cfg
+        .profiles
+        .values()
+        .any(|p| p.cpuset && wants_background(p))
+    {
+        return Err(
+            "soak-cpuset-refused: background CPU isn't reserved, so it can't pin CPUs".into(),
+        );
+    }
+    if resolved
+        .as_ref()
+        .and_then(|r| r.soak_memory_cap_bytes)
+        .is_some_and(|n| n > cfg.memory_bytes)
+    {
+        return Err("soak-cap-over-envelope: the background byte cap exceeds memory_bytes".into());
     }
     // The advertisement this config will send must satisfy the server.
     // It runs after the profile loop, whose refusals name the rule a
@@ -725,6 +758,7 @@ impl Ctx {
 #[derive(Clone)]
 struct RunningJob {
     key: (String, u64),
+    class: String,
     res: Resources,
     cpus: Option<Vec<u32>>,
 }
@@ -856,29 +890,58 @@ fn admit(
         return Admission::Duplicate;
     }
     let r = &job.spec.resources;
-    let profile = cfg
-        .profiles
-        .get(&job.spec.profile)
-        .filter(|p| p.classes.contains(&job.spec.class));
-    let used = |f: &dyn Fn(&Resources) -> u64| {
-        running
-            .iter()
-            .fold(0u64, |n, j| n.saturating_add(f(&j.res)))
-    };
-    // Governed: the snapshot envelope (and host-available memory) is the
-    // cap, rechecked here so a relayed or racing claim cannot override it.
-    let (cpu_free, memory_free) = match gov {
-        Some(g) => (
-            g.snapshot()
-                .envelope_cpu_millicores
-                .saturating_sub(used(&|x| x.millicores())),
-            g.free_memory(used(&|x| x.memory_bytes)),
-        ),
-        None => (
-            cfg.millicores().saturating_sub(used(&|x| x.millicores())),
-            cfg.memory_bytes.saturating_sub(used(&|x| x.memory_bytes)),
-        ),
-    };
+    let profile = cfg.profiles.get(&job.spec.profile).filter(|p| {
+        p.classes.contains(&job.spec.class)
+            && p.placements.iter().any(|x| {
+                x == if job.spec.background() {
+                    "background"
+                } else {
+                    "foreground"
+                }
+            })
+    });
+    let bounds =
+        gov.map(|g| g.bounds(cfg.slots, cfg.disk_bytes))
+            .unwrap_or(governor::AdmissionBounds {
+                band_cpu: cfg.millicores(),
+                band_memory: cfg.memory_bytes,
+                static_cpu: cfg.millicores(),
+                static_memory: cfg.memory_bytes,
+                disk: cfg.disk_bytes,
+                slots: cfg.slots,
+                soak_cap: None,
+                reserve_bytes: 0,
+                foreground_cpu_milli: 1000,
+                foreground_memory_milli: 1000,
+                background_memory_milli: 1000,
+                background_concurrency: 128,
+            });
+    let mut used = governor::DeclaredWork::default();
+    for j in running.iter() {
+        used.add_bounded(
+            &bounds,
+            &j.class,
+            j.res.millicores(),
+            j.res.memory_bytes,
+            j.res.disk_bytes,
+        );
+    }
+    let fit = governor::admission_refusal(
+        &bounds,
+        &used,
+        job.spec.admission_key(),
+        r.millicores(),
+        r.memory_bytes,
+        r.disk_bytes,
+    );
+    // Raw, not accounted: a factor discounts the band arithmetic,
+    // not the bytes a resident job may still grow into.
+    let raw_used = running
+        .iter()
+        .fold(0u64, |n, j| n.saturating_add(j.res.memory_bytes));
+    let host_free = gov
+        .map(|g| g.host_free_memory(raw_used))
+        .unwrap_or(u64::MAX);
     // The generated label is worker-global, so it is necessary but
     // not sufficient: this profile's own grants, against the cached
     // probe, decide. Refusal requeues and burns no attempt.
@@ -985,11 +1048,18 @@ fn admit(
         ))
     } else if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
         Some("vetoed here: the local veto stands".to_string())
-    } else if running.len() as u64 >= cfg.slots {
+    } else if job.spec.background() && r.exclusive {
+        Some("exclusive-background-refused: background never takes a worker alone".into())
+    } else if !job.spec.background() && used.primary_slots >= cfg.slots {
         Some(format!(
-            "no free slot here: {} of {} running",
-            running.len(),
-            cfg.slots
+            "no free slot here: {} of {} {} running",
+            if job.spec.background() {
+                used.soak_slots
+            } else {
+                used.primary_slots
+            },
+            cfg.slots,
+            job.spec.class
         ))
     } else if profile.is_none() {
         Some(format!(
@@ -1042,13 +1112,10 @@ fn admit(
             "disk-quota-unenforceable: {} bytes under the {DISK_QUOTA_MIN_BYTES}-byte ext4-image minimum",
             r.disk_bytes
         ))
-    } else if r.millicores() > cpu_free
-        || r.memory_bytes > memory_free
-        || r.disk_bytes.saturating_add(used(&|x| x.disk_bytes)) > cfg.disk_bytes
-    {
+    } else if fit.is_some() || r.memory_bytes > host_free {
         Some(format!(
-            "resources over this worker's free capacity ({} millicores, {} memory bytes free)",
-            cpu_free, memory_free
+            "resources over this worker's free capacity ({})",
+            fit.unwrap_or("host-memory")
         ))
     } else if (r.exclusive && !running.is_empty()) || running.iter().any(|j| j.res.exclusive) {
         Some("exclusive attempt would not be alone".into())
@@ -1083,6 +1150,7 @@ fn admit(
                 };
                 let held: Vec<(u64, &[u32])> = running
                     .iter()
+                    .filter(|j| j.class != "soak")
                     .filter_map(|j| j.cpus.as_ref().map(|c| (j.res.millicores(), &c[..])))
                     .collect();
                 Some(cpuset::allocate(&pool, &held, r.millicores()))
@@ -1092,14 +1160,21 @@ fn admit(
             // The declaration is the aggregate memory floor from this
             // moment — setup and a shed included — or no admission.
             if let Some(g) = gov {
-                if let Err(e) =
-                    g.declare((job.id.clone(), generation), r.memory_bytes, r.millicores())
-                {
+                if let Err(e) = g.declare(
+                    (job.id.clone(), generation),
+                    job.spec.admission_key(),
+                    r.memory_bytes,
+                    r.millicores(),
+                    r.disk_bytes,
+                    cfg.slots,
+                    cfg.disk_bytes,
+                ) {
                     return Admission::Refused(e);
                 }
             }
             running.push(RunningJob {
                 key: (job.id.clone(), generation),
+                class: job.spec.admission_key().into(),
                 res: r.clone(),
                 cpus: cpus.clone(),
             });
@@ -1153,6 +1228,8 @@ pub fn run(
             cfg.millicores(),
             cfg.memory_bytes,
             cfg.cpuset_wanted(),
+            cfg.disk_bytes,
+            cfg.slots,
         )?),
         None => None,
     };
@@ -1318,27 +1395,65 @@ fn advertise(
     generated: &[String],
 ) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
-    let used = |f: &dyn Fn(&Resources) -> u64| running.iter().map(|j| f(&j.res)).sum::<u64>();
-    // Governed totals are the ceiling, so oversize submit refusal is
-    // honest; free is the envelope now in force.
-    let (total_milli, total_memory, free_milli, free_memory, governor) = match gov {
+    // Raw declarations. The accounted sum inside the governed arm
+    // discounts by the factors, and it used to shadow this one.
+    let mut raw = governor::DeclaredWork::default();
+    for j in running {
+        raw.add(
+            &j.class,
+            j.res.millicores(),
+            j.res.memory_bytes,
+            j.res.disk_bytes,
+        );
+    }
+    let (total_milli, total_memory, free_milli, free_memory, governor, soak) = match gov {
         Some(g) => {
             let (cm, cme) = g.ceiling();
             let ad = g.snapshot();
+            let b = g.bounds(cfg.slots, cfg.disk_bytes);
+            let mut used = governor::DeclaredWork::default();
+            for j in running {
+                used.add_bounded(
+                    &b,
+                    &j.class,
+                    j.res.millicores(),
+                    j.res.memory_bytes,
+                    j.res.disk_bytes,
+                );
+            }
+            let host = g.host_free_memory(raw.memory());
+            let soak = b.soak_cap.map(|cap| SoakAd {
+                memory_cap_bytes: cap,
+                static_cpu_millicores: b.static_cpu,
+                static_memory_bytes: b.static_memory,
+                running: used.soak_slots,
+                free_memory_bytes: cap
+                    .saturating_sub(used.soak_memory)
+                    .min(b.static_memory.saturating_sub(used.memory()))
+                    .min(host),
+                concurrency: b.background_concurrency,
+                foreground_cpu_milli: b.foreground_cpu_milli,
+                foreground_memory_milli: b.foreground_memory_milli,
+                background_memory_milli: b.background_memory_milli,
+            });
             (
                 cm,
                 cme,
-                ad.envelope_cpu_millicores
-                    .saturating_sub(used(&|r| r.millicores())),
-                g.free_memory(used(&|r| r.memory_bytes)),
+                b.band_cpu.saturating_sub(used.primary_cpu),
+                b.band_memory
+                    .saturating_sub(used.primary_memory)
+                    .min(b.static_memory.saturating_sub(used.memory()))
+                    .min(host),
                 Some(ad),
+                soak,
             )
         }
         None => (
             cfg.millicores(),
             cfg.memory_bytes,
-            cfg.millicores().saturating_sub(used(&|r| r.millicores())),
-            cfg.memory_bytes.saturating_sub(used(&|r| r.memory_bytes)),
+            cfg.millicores().saturating_sub(raw.primary_cpu),
+            cfg.memory_bytes.saturating_sub(raw.memory()),
+            None,
             None,
         ),
     };
@@ -1353,8 +1468,17 @@ fn advertise(
             .map(|(n, p)| ProfileAd {
                 name: n.clone(),
                 classes: p.classes.clone(),
+                placements: p.placements.clone(),
                 network: p.network.clone(),
                 limits: p.executor.limits.clone(),
+                tokens: if p.placements.iter().any(|x| x == "background") {
+                    p.classes
+                        .iter()
+                        .flat_map(|c| p.placements.iter().map(move |pl| format!("{c}:{pl}")))
+                        .collect()
+                } else {
+                    vec![]
+                },
             })
             .collect(),
         allowed_submitters: cfg.allowed_submitters.clone(),
@@ -1364,17 +1488,18 @@ fn advertise(
         disk_bytes: cfg.disk_bytes,
         free_cpus: free_milli / 1000,
         free_memory_bytes: free_memory.min(total_memory),
-        free_disk_bytes: cfg.disk_bytes.saturating_sub(used(&|r| r.disk_bytes)),
-        running: running.len() as u64,
+        free_disk_bytes: cfg.disk_bytes.saturating_sub(raw.disk),
+        running: raw.primary_slots,
         vetoed,
         can_claim: !vetoed
-            && !frozen
-            && (running.len() as u64) < cfg.slots
-            && !running.iter().any(|j| j.res.exclusive),
+            && !running.iter().any(|j| j.res.exclusive)
+            && ((!frozen && raw.primary_slots < cfg.slots)
+                || soak.as_ref().is_some_and(|s| s.running < s.concurrency)),
         cpu_millicores: total_milli,
         free_cpu_millicores: free_milli.min(total_milli),
         governor,
         data_tier: cfg.data_tier.clone(),
+        soak,
     }
 }
 
@@ -2191,6 +2316,7 @@ struct Lease {
     generation: u64,
     stop: AtomicBool,
     cancelled: AtomicBool,
+    reclaimed: AtomicBool,
     stale: AtomicBool,
     phase: Mutex<String>,
     gate: Mutex<()>,
@@ -2225,6 +2351,7 @@ impl LeaseGuard {
             generation: grant.generation,
             stop: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            reclaimed: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             phase: Mutex::new("setup".into()),
             gate: Mutex::new(()),
@@ -2303,6 +2430,10 @@ impl Lease {
             Ok((body, _)) => {
                 let c = body["cancel_requested"].as_bool() == Some(true);
                 self.cancelled.store(c, Ordering::SeqCst);
+                self.reclaimed.store(
+                    body["soak_reclaim_requested"].as_bool() == Some(true),
+                    Ordering::SeqCst,
+                );
                 Ok(c)
             }
             Err(e) => {
@@ -2591,12 +2722,27 @@ pub(crate) fn collect_outputs(
             notes,
         });
     });
-    rx.recv_timeout(bound).map_err(|_| {
-        format!(
-            "artifact-collection-timeout: outputs unread within {}s (hung storage?)",
-            bound.as_secs()
-        )
-    })
+    // Polled against the signal flag, as setup git already is: a
+    // TERM a millisecond after the caller's check shouldn't spend
+    // the whole bound in one receive nobody can wake.
+    let deadline = Instant::now() + bound;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(c) => return Ok(c),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if crate::WRAPPER_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                return Err("cancelled during collection".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(_) => {
+                return Err(format!(
+                    "artifact-collection-timeout: outputs unread within {}s (hung storage?)",
+                    bound.as_secs()
+                ))
+            }
+        }
+    }
 }
 
 fn execute(
@@ -2677,7 +2823,14 @@ fn execute(
     // cgroup guard kills what remains, on every exit path, after
     // artifacts are collected.
     let job_cg = match &ctx.governor {
-        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources, cpus.as_deref()) {
+        Some(g) => match g.create_job(
+            &job.id,
+            generation,
+            &job.spec.resources,
+            cpus.as_deref(),
+            job.spec.background(),
+            &job.spec.class,
+        ) {
             Ok(c) => Some(c),
             Err(e) => return fail_setup(&mut log, e),
         },
@@ -2718,6 +2871,20 @@ fn execute(
     // Fencing and cancellation rechecked immediately before spawn, however
     // long setup took: a stale or cancelled attempt runs nothing.
     match lease.renew(ctx) {
+        Ok(false) if lease.reclaimed.load(Ordering::SeqCst) => {
+            return report(
+                ctx,
+                &lease,
+                "evicted",
+                &named(&reason_with_setup(
+                    "background-reclaim: higher work needs this box; nothing spawned",
+                    &setup.borrow(),
+                )),
+                None,
+                job.spec.outputs.clone(),
+                (None, setup.borrow().as_ref().map(|t| t.typed())),
+            );
+        }
         Ok(false) => {}
         Ok(true) => {
             return report(
@@ -2810,8 +2977,11 @@ fn execute(
             return fail_setup(&mut log, e);
         }
     };
-    if lease.cancelled.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
-        // Cancelled or fenced during runtime preflight: spawn nothing,
+    if lease.cancelled.load(Ordering::SeqCst)
+        || lease.reclaimed.load(Ordering::SeqCst)
+        || lease.stale.load(Ordering::SeqCst)
+    {
+        // Cancelled, reclaimed, or fenced during runtime preflight: spawn nothing,
         // so the pre-spawn record is proven moot.
         if let Some(c) = &plan.container {
             c.discard_records();
@@ -2823,16 +2993,26 @@ fn execute(
             lease.stop_renewal();
             return;
         }
+        let reclaimed =
+            lease.reclaimed.load(Ordering::SeqCst) && !lease.cancelled.load(Ordering::SeqCst);
         return report(
             ctx,
             &lease,
-            "aborted",
+            if reclaimed { "evicted" } else { "aborted" },
             &named(&reason_with_setup(
-                "cancelled before spawn",
+                if reclaimed {
+                    "background-reclaim: higher work needs this box; nothing spawned"
+                } else {
+                    "cancelled before spawn"
+                },
                 &setup.borrow(),
             )),
             None,
-            vec![],
+            if reclaimed {
+                job.spec.outputs.clone()
+            } else {
+                vec![]
+            },
             (None, setup.borrow().as_ref().map(|t| t.typed())),
         );
     }
@@ -3041,9 +3221,26 @@ fn execute(
             }
             break ("aborted", format!("cancelled; {}", proof.text), None);
         }
+        if lease.reclaimed.load(Ordering::SeqCst) {
+            let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
+            if let (_, Some(note)) = settle(proof.proven) {
+                proof.text = format!("{}; {note}", proof.text);
+            }
+            // Unproven custody keeps accounting in the thread guard;
+            // the server won't grant exclusive work to this worker
+            // while its advertisement still carries the soak slot.
+            break (
+                "evicted",
+                format!(
+                    "background-reclaim: higher work needs this box; {}",
+                    proof.text
+                ),
+                None,
+            );
+        }
         // Local timeout excludes frozen time; the server wall timeout
         // plus attempt grace still bounds a frozen lease.
-        if ctx.governor.as_ref().is_some_and(|g| g.snapshot().frozen) {
+        if !job.spec.background() && ctx.governor.as_ref().is_some_and(|g| g.snapshot().frozen) {
             start += last_tick.elapsed();
         }
         last_tick = Instant::now();
@@ -3091,12 +3288,23 @@ fn execute(
         }
     }
     let mut missing = vec![];
-    match collect_outputs(
-        &work,
-        &job.spec.outputs,
-        grant.artifact_cap,
-        Duration::from_secs(ctx.cfg.setup_timeout_secs),
-    ) {
+    if outcome == "evicted" {
+        missing = job.spec.outputs.clone();
+    }
+    match if outcome == "evicted" {
+        Ok(Collected {
+            got: vec![],
+            missing: vec![],
+            notes: vec![],
+        })
+    } else {
+        collect_outputs(
+            &work,
+            &job.spec.outputs,
+            grant.artifact_cap,
+            Duration::from_secs(ctx.cfg.setup_timeout_secs),
+        )
+    } {
         Ok(Collected {
             got,
             missing: mut missed,
@@ -4140,6 +4348,193 @@ mod tests {
         assert!(e.starts_with("identity-trusted-submitters-required"), "{e}");
         let e = load_config(&write(false, vec!["me"])).unwrap_err();
         assert!(e.starts_with("identity-ungoverned-unproven"), "{e}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    #[test]
+    fn reference_admission_matches_launcher_arithmetic() {
+        let state = cache_state("soak-equivalence");
+        let cfg: WorkerConfig =
+            serde_json::from_value(json!({"state_dir":state.join("w"),"slots":1,"cpus":4,
+            "memory_bytes":1_000_000_000u64,"disk_bytes":1_000_000_000u64,
+            "profiles":{"p":{"argv":["/guest"],"classes":["ci","soak"],"placements":["foreground","background"]}}}))
+            .unwrap();
+        let job = |id: &str, class: &str, cpu: u64, mem: u64| -> Job {
+            serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":id,"sequence":1,"submitter":"me","body_sha256":"0".repeat(64),
+            "state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{"idempotency_key":id,"label":id,"class":class,"profile":"p","input":{"kind":"none"},
+            "resources":{"cpus":1,"cpu_millicores":cpu,"memory_bytes":mem,"disk_bytes":33_554_432u64,"exclusive":false},
+            "requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}})).unwrap()
+        };
+        let gov = governor::test_runtime(&state);
+        let b = gov.bounds(1, 1_000_000_000);
+        let mut used = governor::DeclaredWork::default();
+        let mut running = vec![];
+        // One slot each: soak's full CPU quota doesn't reserve the band.
+        for (id, class, cpu, mem) in [
+            ("s1", "soak", 4000, 300_000_000),
+            ("c1", "ci", 4000, 300_000_000),
+        ] {
+            assert_eq!(
+                governor::admission_refusal(&b, &used, class, cpu, mem, 33_554_432),
+                None
+            );
+            assert!(
+                matches!(
+                    admit(
+                        &cfg,
+                        Some(&gov),
+                        &mut running,
+                        &job(id, class, cpu, mem),
+                        1,
+                        &HostProbes::default()
+                    ),
+                    Admission::Admitted(_, _)
+                ),
+                "{class}"
+            );
+            used.add(class, cpu, mem, 33_554_432);
+        }
+        assert_eq!(
+            governor::admission_refusal(&b, &used, "soak", 1, 1, 33_554_432),
+            None
+        );
+        assert!(matches!(
+            admit(
+                &cfg,
+                Some(&gov),
+                &mut running,
+                &job("s2", "soak", 1, 1),
+                1,
+                &HostProbes::default()
+            ),
+            Admission::Admitted(_, _)
+        ));
+        let ad = advertise(&cfg, &running, Some(&gov), &[]);
+        assert_eq!((ad.running, ad.soak.as_ref().unwrap().running), (1, 2));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    #[test]
+    fn background_config_is_judged_resolved_however_spelled() {
+        let state = cache_state("background-config");
+        let load = |governor: serde_json::Value, profile: serde_json::Value| {
+            let f = state.join("worker.json");
+            std::fs::write(
+                &f,
+                json!({"state_dir": state.join("w"), "slots": 2, "cpus": 4,
+                    "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+                    "governor": governor, "profiles": {"p": profile}})
+                .to_string(),
+            )
+            .unwrap();
+            load_config(&f)
+        };
+        let soak = json!({"argv": ["/guest"], "classes": ["soak"],
+            "placements": ["background"]});
+        let preset = |background: serde_json::Value| {
+            json!({"preset": "server", "disk_quota": "ext4-image",
+                "background": background})
+        };
+        // A percent alone and a preset's empty block each resolve a cap.
+        load(preset(json!({"memory_cap_percent": 20})), soak.clone()).unwrap();
+        load(preset(json!({})), soak.clone()).unwrap();
+        // A legacy empty block resolves none, so soak still refuses.
+        let e = load(
+            json!({"profile": "desktop", "disk_quota": "ext4-image", "background": {}}),
+            soak.clone(),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("soak-off"), "{e}");
+        // Ci in the background wants a cap just as soak does.
+        let e = load(
+            json!({"preset": "server", "disk_quota": "ext4-image"}),
+            json!({"argv": ["/guest"], "classes": ["ci"],
+                "placements": ["foreground", "background"]}),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("soak-off"), "{e}");
+        // A byte cap over the envelope refuses under either spelling.
+        for governor in [
+            preset(json!({"memory_cap_bytes": 2_000_000_000u64})),
+            json!({"preset": "server", "disk_quota": "ext4-image",
+                "soak_memory_cap_bytes": 2_000_000_000u64}),
+        ] {
+            let e = load(governor, soak.clone()).unwrap_err();
+            assert!(e.starts_with("soak-cap-over-envelope"), "{e}");
+        }
+        // Background CPU isn't reserved, whatever the class: a cpuset
+        // ci profile in both placements refuses, and its
+        // foreground-only twin still loads.
+        let e = load(
+            preset(json!({})),
+            json!({"argv": ["/guest"], "classes": ["ci"], "cpuset": true,
+                "placements": ["foreground", "background"]}),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("soak-cpuset-refused"), "{e}");
+        load(
+            preset(json!({})),
+            json!({"argv": ["/guest"], "classes": ["ci"], "cpuset": true}),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    #[test]
+    fn host_memory_counts_raw_bytes_not_accounted_ones() {
+        let state = cache_state("host-raw");
+        let cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": state.join("w"), "slots": 2, "cpus": 4,
+            "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+            "profiles": {"p": {"argv": ["/guest"], "classes": ["ci"]}}}))
+        .unwrap();
+        // A factor of two, with the host reading injected: 850M
+        // available, 1G total (100M reserve), nothing resident yet.
+        let gov = governor::test_runtime_with(
+            &state,
+            r#"{"preset":"server","disk_quota":"ext4-image","oversubscription":{"foreground_memory_milli":2000}}"#,
+            Some((850_000_000, 1_000_000_000, 0)),
+        );
+        let res = |memory_bytes| Resources {
+            cpus: 1,
+            cpu_millicores: Some(1000),
+            memory_bytes,
+            disk_bytes: 33_554_432,
+            exclusive: false,
+        };
+        // 600M raw accounts as 300M, so the accounted sum would
+        // promise 450M of host memory where 150M is the truth.
+        let mut running = vec![RunningJob {
+            key: ("r1".into(), 1),
+            class: "ci".into(),
+            res: res(600_000_000),
+            cpus: None,
+        }];
+        assert_eq!(
+            advertise(&cfg, &running, Some(&gov), &[]).free_memory_bytes,
+            150_000_000
+        );
+        let job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"j1","sequence":1,"submitter":"me","body_sha256":"0".repeat(64),
+            "state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{"idempotency_key":"j1","label":"j1","class":"ci","profile":"p","input":{"kind":"none"},
+            "resources":{"cpus":1,"cpu_millicores":1000,"memory_bytes":200_000_000u64,"disk_bytes":33_554_432u64,"exclusive":false},
+            "requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}})).unwrap();
+        match admit(
+            &cfg,
+            Some(&gov),
+            &mut running,
+            &job,
+            1,
+            &HostProbes::default(),
+        ) {
+            Admission::Refused(e) => assert!(e.contains("host-memory"), "{e}"),
+            _ => panic!("the accounted sum admitted what the host can't hold"),
+        }
+        assert_eq!(running.len(), 1);
         let _ = std::fs::remove_dir_all(&state);
     }
 }

@@ -1299,7 +1299,7 @@ fn local_host(name: &str) -> Option<String> {
 /// A memfd, not a file: this seam has no state directory, and a temp
 /// file's lifetime (cleanup, reaping under a long-lived worker) has
 /// no owner here. Sealed so no call can rewrite the pin for the next.
-const PIN_TEXT: &str = "[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n";
+pub(crate) const PIN_TEXT: &str = "[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n";
 fn pin_text(hooks: Option<&Path>) -> Result<String, String> {
     let Some(dir) = hooks else {
         return Ok(PIN_TEXT.into());
@@ -3117,6 +3117,9 @@ pub fn plan(
     }
     if ex.delegated_cgroup {
         args.extend(["--annotation".into(), "farmd.delegated-cgroup=1".into()]);
+    }
+    if job.spec.background() && ex.kind == "podman" {
+        args.push("--cgroup-conf=cpu.idle=1".into());
     }
     args.push(network_arg);
     args.extend(podman_isolation_args(

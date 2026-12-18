@@ -7,6 +7,10 @@ No `CHANGELOG-PROTOCOL.md` exists in this repository, and the root
 rule: one line per dated document, with its date and path. Replace this rule if a
 protocol is adopted.
 
+## 2026-12-18
+
+- [Governed placement in a disposable HTCondor pool](reports/measurements/2026-12-18-htcondor-placement/REPORT.md) — twelve cases on a busy shared box, from consent and a full foreground band through drift reclaim and freeze beside veto, plus the isolation rerun's negative legs, with the sanitized rerun driver and the limits the run doesn't cross.
+
 ## 2026-12-16
 
 - [HTCondor mixed shapes](reports/measurements/2026-12-16-htcondor-mixed-shapes/REPORT.md) — one disposable two-host pool, 15 farmd jobs against artificial partitionable caps, a shared port in the ephemeral range hiding a node for 117s, and the scripts and sanitized logs; scratch binary, so no claim about current farmd, Rank, or packing quality (#3008 job-farm-prototype).

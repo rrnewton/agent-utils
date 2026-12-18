@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.34.0] - 2026-12-18
+
+### Added
+
+- Placement beside class (#3186). Foreground work reserves CPU and
+  memory against the live governor band, while background work reserves
+  memory on a separate HTCondor startd and yields first. A disposable
+  pool proved the band, freeze, reclaim, attempt-free resubmission, and
+  container isolation; governed HTCondor execution still refuses by
+  name, and no default switches.
+
 ## [0.33.0] - 2026-12-18
 
 ### Added

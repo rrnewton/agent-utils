@@ -702,6 +702,7 @@ fn jobs_panel(d: &Dashboard) -> String {
         ("benchmark", &j.by_class.benchmark),
         ("batch", &j.by_class.batch),
         ("backfill", &j.by_class.backfill),
+        ("soak", &j.by_class.soak),
     ]
     .into_iter()
     .map(|(name, c)| {

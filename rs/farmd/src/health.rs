@@ -102,6 +102,8 @@ pub(crate) struct ByClass {
     pub(crate) benchmark: ClassCounts,
     pub(crate) batch: ClassCounts,
     pub(crate) backfill: ClassCounts,
+    #[serde(default)]
+    pub(crate) soak: ClassCounts,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -144,6 +146,13 @@ pub(crate) struct GovernorLevel {
     pub(crate) external_cpu_percent: u64,
     pub(crate) disk_quota: String,
     pub(crate) reason: String,
+    /// `governor|fallback` for a band read from a capacity ad,
+    /// otherwise null.
+    #[serde(default)]
+    pub(crate) band_source: Option<String>,
+    /// Epoch seconds that band was resolved, otherwise null.
+    #[serde(default)]
+    pub(crate) band_observed_secs: Option<u64>,
 }
 
 /// One worker, derived from its record only: deliberately no
@@ -314,6 +323,7 @@ pub(crate) fn jobs_rollup(
             "ci" => &mut j.by_class.ci,
             "benchmark" => &mut j.by_class.benchmark,
             "batch" => &mut j.by_class.batch,
+            "soak" => &mut j.by_class.soak,
             _ => &mut j.by_class.backfill,
         };
         match *state {
@@ -338,6 +348,9 @@ fn governor_state(s: &str) -> Option<&'static str> {
         "unknown-hold",
         "unknown-floor",
         "idle-wait",
+        // A capacity ad carries the band alone (`active` included),
+        // never the probe detail behind it.
+        "active",
         "ramping",
         "ceiling",
         "cap-failed",
@@ -358,7 +371,8 @@ fn governor_presence(s: &str) -> Option<&'static str> {
 /// path), so truncation is not a fix. A code already closed by the
 /// server passes through, so the client may re-close a wire reply.
 fn governor_reason_code(state: &str, reason: &str) -> &'static str {
-    const CODES: [&str; 11] = [
+    const CODES: [&str; 12] = [
+        "capacity-ad",
         "startup-at-floor",
         "present",
         "probe-unknown",
@@ -376,6 +390,8 @@ fn governor_reason_code(state: &str, reason: &str) -> &'static str {
         "cap-failed"
     } else if let Some(code) = CODES.into_iter().find(|k| *k == reason) {
         code
+    } else if reason == "capacity ad" {
+        "capacity-ad"
     } else if reason == "startup at floor" {
         "startup-at-floor"
     } else if reason.starts_with("present: ") {
@@ -406,11 +422,22 @@ fn close_level(g: &mut GovernorLevel) {
     g.reason = governor_reason_code(&g.state, &g.reason).into();
     g.state = governor_state(&g.state).unwrap_or("unknown").into();
     g.presence = governor_presence(&g.presence).unwrap_or("unknown").into();
-    if !matches!(g.profile.as_str(), "devserver" | "desktop") {
+    if !matches!(
+        g.profile.as_str(),
+        "devserver" | "desktop" | "dedicated" | "server"
+    ) {
         g.profile = "unknown".into();
     }
     if !matches!(g.disk_quota.as_str(), "none" | "ext4-image") {
         g.disk_quota = "unknown".into();
+    }
+    if g.band_source
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "governor" | "fallback"))
+        || g.band_source.is_some() != g.band_observed_secs.is_some()
+    {
+        g.band_source = None;
+        g.band_observed_secs = None;
     }
 }
 
@@ -428,6 +455,8 @@ fn level(g: &GovernorAd) -> GovernorLevel {
         external_cpu_percent: g.external_cpu_percent,
         disk_quota: g.disk_quota.clone(),
         reason: g.reason.clone(),
+        band_source: g.band_source.clone(),
+        band_observed_secs: g.band_observed_secs,
     };
     close_level(&mut out);
     out
@@ -1060,8 +1089,10 @@ mod tests {
                 profiles: vec![ProfileAd {
                     name: "p".into(),
                     classes: vec!["ci".into()],
+                    placements: vec!["foreground".into()],
                     network: "none".into(),
                     limits: executor::LIMITS_CGROUP.into(),
+                    tokens: vec![],
                 }],
                 allowed_submitters: vec![],
                 slots: 1,
@@ -1078,6 +1109,7 @@ mod tests {
                 free_cpu_millicores: 0,
                 governor: None,
                 data_tier: None,
+                soak: None,
             },
         }
     }
@@ -1204,9 +1236,12 @@ mod tests {
             ("ramping", "/CANARY free text", "unknown"),
             // Already closed by the server: re-closing is idempotent.
             ("unknown-floor", "probe-unknown", "probe-unknown"),
+            ("active", "capacity ad", "capacity-ad"),
+            ("active", "capacity-ad", "capacity-ad"),
         ] {
             assert_eq!(governor_reason_code(state, raw), code, "{raw}");
         }
+        assert_eq!(governor_state("active"), Some("active"));
         assert_eq!(governor_state("CANARYstate"), None);
         assert_eq!(governor_presence("CANARYpresence"), None);
     }
@@ -1275,6 +1310,8 @@ mod tests {
                         external_cpu_percent: 0,
                         disk_quota: "CANARYquota".into(),
                         reason: "probe unknown x3: /CANARY/probe unreadable".into(),
+                        band_source: Some("CANARYsource".into()),
+                        band_observed_secs: Some(7),
                     }),
                 }],
                 items_omitted: 0,

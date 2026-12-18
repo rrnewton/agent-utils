@@ -458,11 +458,23 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
         && (ad.allowed_submitters.is_empty()
             || ad.allowed_submitters.iter().any(|s| s == submitter))
         && ad.profiles.iter().any(|p| {
-            p.name == spec.profile && p.classes.contains(&spec.class) && p.network == spec.network
+            p.name == spec.profile && p.classes.contains(&spec.class) && p.placements.iter().any(|x| x==if spec.background(){"background"}else{"foreground"}) && p.network == spec.network && (p.tokens.is_empty() || p.tokens.contains(&format!("{}:{}",spec.class,if spec.background(){"background"}else{"foreground"})))
         })
         && spec.requirements.iter().all(|l| ad.labels.contains(l))
-        && r.millicores() <= ad.millicores()
-        && r.memory_bytes <= ad.memory_bytes
+        && if spec.background() {
+            !r.exclusive && ad.soak.as_ref().is_some_and(|s|
+                r.millicores() <= s.static_cpu_millicores && governor::accounted(r.memory_bytes,s.background_memory_milli,&spec.class) <= s.memory_cap_bytes)
+        } else {
+            // Accounted the way admission and START account it, with
+            // benchmarks whole; an ungoverned box carries no factors
+            // and stays raw.
+            let (cpu_milli, mem_milli) = ad.governor.as_ref().map_or((1000, 1000), |g| {
+                (g.foreground_cpu_milli, g.foreground_memory_milli)
+            });
+            governor::accounted(r.millicores(), cpu_milli, &spec.class) <= ad.millicores()
+                && governor::accounted(r.memory_bytes, mem_milli, &spec.class)
+                    <= ad.memory_bytes
+        }
         && r.disk_bytes <= ad.disk_bytes
         // Governed jobs declare memory and disk, with a hard quota:
         // zero disk would be an uncapped work directory, and under
@@ -487,12 +499,132 @@ fn envelope_fit(ad: &Advertisement, j: &Job) -> bool {
 
 fn current_fit(ad: &Advertisement, j: &Job) -> bool {
     let r = &j.spec.resources;
-    ad.can_claim
-        && static_fit(ad, &j.spec, &j.submitter)
+    if !ad.can_claim || !static_fit(ad, &j.spec, &j.submitter) || r.disk_bytes > ad.free_disk_bytes
+    {
+        return false;
+    }
+    if j.spec.background() {
+        return ad.soak.as_ref().is_some_and(|s| {
+            s.running < s.concurrency
+                && governor::accounted(r.memory_bytes, s.background_memory_milli, &j.spec.class)
+                    <= s.free_memory_bytes
+        });
+    }
+    ad.running < ad.slots
         && r.millicores() <= ad.free_millicores()
         && r.memory_bytes <= ad.free_memory_bytes
-        && r.disk_bytes <= ad.free_disk_bytes
-        && (!r.exclusive || ad.running == 0)
+        && (!r.exclusive || (ad.running == 0 && ad.soak.as_ref().is_none_or(|s| s.running == 0)))
+}
+
+/// Whether this running soak attempt should yield. Exclusive work
+/// reclaims every soak attempt; ordinary work reclaims only a
+/// deterministic prefix, largest first, until the earliest queued
+/// job it blocks fits. Custody stays the worker's: its accounting
+/// doesn't leave the advertisement until removal is proven, so the
+/// server can't grant exclusive work on hope.
+fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, job: &Job) -> bool {
+    if !job.spec.background() {
+        return false;
+    }
+    let Some(ad) = workers.iter().find(|w| w.id == worker).map(|w| &w.ad) else {
+        return false;
+    };
+    let (Some(g), Some(s)) = (&ad.governor, &ad.soak) else {
+        return false;
+    };
+    if ad.vetoed {
+        return false;
+    }
+    let mine: Vec<&Job> = all
+        .iter()
+        .filter(|j| j.state == "running" && j.attempts.last().is_some_and(|a| a.worker == worker))
+        .collect();
+    let b = governor::AdmissionBounds {
+        band_cpu: g.envelope_cpu_millicores,
+        band_memory: g.envelope_memory_bytes,
+        static_cpu: s.static_cpu_millicores,
+        static_memory: s.static_memory_bytes,
+        disk: ad.disk_bytes,
+        slots: ad.slots,
+        soak_cap: Some(s.memory_cap_bytes),
+        reserve_bytes: 0,
+        foreground_cpu_milli: s.foreground_cpu_milli,
+        foreground_memory_milli: s.foreground_memory_milli,
+        background_memory_milli: s.background_memory_milli,
+        background_concurrency: s.concurrency,
+    };
+    let mut used = governor::DeclaredWork::default();
+    for j in &mine {
+        used.add_bounded(
+            &b,
+            j.spec.admission_key(),
+            j.spec.resources.millicores(),
+            j.spec.resources.memory_bytes,
+            j.spec.resources.disk_bytes,
+        );
+    }
+    let mut queued: Vec<&Job> = all
+        .iter()
+        .filter(|j| {
+            j.state == "queued"
+                && !j.spec.background()
+                && static_fit(ad, &j.spec, &j.submitter)
+                && governor::soak_blocks(
+                    &b,
+                    &used,
+                    j.spec.admission_key(),
+                    j.spec.resources.millicores(),
+                    j.spec.resources.memory_bytes,
+                    j.spec.resources.disk_bytes,
+                    j.spec.resources.exclusive,
+                )
+        })
+        .collect();
+    queued.retain(|q| {
+        !workers.iter().any(|w| {
+            w.id != worker && w.last_seen_ms + 300000 >= crate::now_ms() && current_fit(&w.ad, q)
+        })
+    });
+    queued.sort_by_key(|j| j.sequence);
+    let Some(q) = queued.first() else {
+        return false;
+    };
+    if q.spec.resources.exclusive {
+        return true;
+    }
+    let mut soak: Vec<&Job> = mine.into_iter().filter(|j| j.spec.background()).collect();
+    soak.sort_by(|a, b| {
+        (a.spec.class != "backfill")
+            .cmp(&(b.spec.class != "backfill"))
+            .then((b.spec.resources.memory_bytes).cmp(&a.spec.resources.memory_bytes))
+            .then(a.id.cmp(&b.id))
+    });
+    for j in soak {
+        if governor::admission_refusal(
+            &b,
+            &used,
+            &q.spec.class,
+            q.spec.resources.millicores(),
+            q.spec.resources.memory_bytes,
+            q.spec.resources.disk_bytes,
+        )
+        .is_none()
+        {
+            return false;
+        }
+        if j.id == job.id {
+            return true;
+        }
+        used.soak_memory = used.soak_memory.saturating_sub(governor::accounted(
+            j.spec.resources.memory_bytes,
+            b.background_memory_milli,
+            &j.spec.class,
+        ));
+        used.soak_disk = used.soak_disk.saturating_sub(j.spec.resources.disk_bytes);
+        used.disk = used.disk.saturating_sub(j.spec.resources.disk_bytes);
+        used.soak_slots = used.soak_slots.saturating_sub(1);
+    }
+    false
 }
 
 fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
@@ -500,7 +632,7 @@ fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
 }
 
 fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
-    now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
+    !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
 }
 
 fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], now: u64) -> String {
@@ -554,7 +686,12 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
             .iter()
             .filter_map(|w| {
                 w.ad.governor.as_ref().map(|g| {
-                    if g.frozen {
+                    if j.spec.background() {
+                        // A frozen band doesn't close background work,
+                        // so naming it here would send the operator
+                        // after the wrong bound.
+                        format!("{} background cap or concurrency full ({})", w.id, g.state)
+                    } else if g.frozen {
                         format!("{} governor frozen ({})", w.id, g.state)
                     } else {
                         format!(
@@ -760,6 +897,21 @@ pub(crate) fn validate_submit_blob(
     }
     if !CLASSES.contains(&spec.class.as_str()) {
         return Err(format!("bad-class: {} (one of {CLASSES:?})", spec.class));
+    }
+    if spec.class == "soak" {
+        spec.class = "batch".into();
+        spec.placement = "background".into();
+    }
+    if !matches!(spec.placement.as_str(), "foreground" | "background") {
+        return Err(format!("bad-placement: {}", spec.placement));
+    }
+    if spec.background() && spec.class == "benchmark" {
+        return Err(
+            "benchmark-background-refused: a measurement at idle weight isn't a measurement".into(),
+        );
+    }
+    if spec.background() && spec.resources.exclusive {
+        return Err("exclusive-background-refused: background shares a box at idle weight".into());
     }
     if spec.timeout_secs == 0 || spec.max_attempts == 0 || spec.max_attempts > 20 {
         return Err(format!(
@@ -1126,6 +1278,7 @@ fn handle(
                 result_reason: None,
                 exit_code: None,
                 progress: None,
+                evictions: 0,
             };
             save_job(state, &job)?;
             Ok((
@@ -1151,7 +1304,18 @@ fn handle(
             } else {
                 "no free slot".into()
             };
-            if mine.len() as u64 > ad.running {
+            let mut used = governor::DeclaredWork::default();
+            for j in &mine {
+                used.add(
+                    j.spec.admission_key(),
+                    j.spec.resources.millicores(),
+                    j.spec.resources.memory_bytes,
+                    j.spec.resources.disk_bytes,
+                );
+            }
+            if used.primary_slots > ad.running
+                || used.soak_slots > ad.soak.as_ref().map_or(0, |s| s.running)
+            {
                 why = format!(
                     "server has {} running attempt(s) for this worker",
                     mine.len()
@@ -1162,27 +1326,32 @@ fn handle(
                 why = "exclusive job running".into();
                 ad.can_claim = false;
             }
-            ad.running = ad.running.max(mine.len() as u64).min(ad.slots);
-            let used = |f: fn(&Resources) -> u64| {
-                mine.iter()
-                    .fold(0u64, |n, j| n.saturating_add(f(&j.spec.resources)))
-            };
-            ad.free_cpus = ad.free_cpus.min(ad.cpus.saturating_sub(used(|r| r.cpus)));
+            ad.running = ad.running.max(used.primary_slots).min(ad.slots);
+            ad.free_cpus = ad
+                .free_cpus
+                .min(ad.cpus.saturating_sub(used.primary_cpu.div_ceil(1000)));
             if ad.cpu_millicores != 0 {
-                let used_milli = mine
-                    .iter()
-                    .fold(0u64, |n, j| n.saturating_add(j.spec.resources.millicores()));
                 ad.free_cpu_millicores = ad
                     .free_cpu_millicores
-                    .min(ad.cpu_millicores.saturating_sub(used_milli));
+                    .min(ad.cpu_millicores.saturating_sub(used.primary_cpu));
             }
             ad.free_memory_bytes = ad
                 .free_memory_bytes
-                .min(ad.memory_bytes.saturating_sub(used(|r| r.memory_bytes)));
+                .min(ad.memory_bytes.saturating_sub(used.primary_memory));
+            if let Some(s) = &mut ad.soak {
+                s.running = s.running.max(used.soak_slots).min(s.concurrency);
+                let static_free = s.static_memory_bytes.saturating_sub(used.memory());
+                ad.free_memory_bytes = ad.free_memory_bytes.min(static_free);
+                s.free_memory_bytes = s
+                    .free_memory_bytes
+                    .min(s.memory_cap_bytes.saturating_sub(used.soak_memory))
+                    .min(static_free);
+            }
             ad.free_disk_bytes = ad
                 .free_disk_bytes
-                .min(ad.disk_bytes.saturating_sub(used(|r| r.disk_bytes)));
-            if ad.running >= ad.slots {
+                .min(ad.disk_bytes.saturating_sub(used.disk));
+            if ad.running >= ad.slots && ad.soak.as_ref().is_none_or(|s| s.running >= s.concurrency)
+            {
                 ad.can_claim = false;
             }
             let rec = WorkerRecord {
@@ -1234,6 +1403,7 @@ fn handle(
                 eligible.sort_by_key(|&i| {
                     let j = &all[i];
                     (
+                        j.spec.background(),
                         j.submitted_ms as i128
                             - cfg.credits_ms.get(&j.spec.class).copied().unwrap_or(0) as i128,
                         j.sequence,
@@ -1301,6 +1471,7 @@ fn handle_rest(
                 return Err("bad-progress: over 512 bytes or control characters".into());
             }
             let i = find(all, &b.job_id)?;
+            let reclaim = soak_reclaim_requested(all, workers, &who.id, &all[i]);
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "renew")?;
             j.attempts.last_mut().unwrap().lease_expires_ms = now.saturating_add(cfg.lease_ms);
@@ -1308,7 +1479,7 @@ fn handle_rest(
             j.updated_ms = now;
             save_job(state, j)?;
             Ok((
-                json!({"cancel_requested": j.cancel_requested, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
+                json!({"cancel_requested": j.cancel_requested, "soak_reclaim_requested": reclaim, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
                 no_blob(),
             ))
         }
@@ -1406,7 +1577,7 @@ fn handle_rest(
             let b: ReportBody = parse(req.body, "report")?;
             if !matches!(
                 b.outcome.as_str(),
-                "succeeded" | "failed" | "could_not_run" | "aborted" | "refused"
+                "succeeded" | "failed" | "could_not_run" | "aborted" | "refused" | "evicted"
             ) {
                 return Err(format!("bad-outcome: {}", b.outcome));
             }
@@ -1440,6 +1611,9 @@ fn handle_rest(
             }
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "report")?;
+            if b.outcome == "evicted" && !j.spec.background() {
+                return Err("bad-outcome: evicted for non-soak work".into());
+            }
             // Peaks belong to a payload that spawned, judged on the
             // outcome the worker reported: clearing only `refused`
             // left a could-not-run to fail the save as a corrupt
@@ -1447,7 +1621,10 @@ fn handle_rest(
             // and judging after the tombstone below would let a
             // cancelled refusal keep numbers for work that never ran,
             // while a cancelled success must keep its real ones.
-            let peaks = if matches!(b.outcome.as_str(), "succeeded" | "failed" | "aborted") {
+            let peaks = if matches!(
+                b.outcome.as_str(),
+                "succeeded" | "failed" | "aborted" | "evicted"
+            ) {
                 b.peaks.clone()
             } else {
                 None
@@ -1475,6 +1652,13 @@ fn handle_rest(
             a.reason = Some(b.reason.clone());
             a.peaks = peaks;
             a.timings = timings;
+            if b.outcome == "evicted" {
+                j.evictions = j.evictions.saturating_add(1);
+                let generation = j.attempts.last().unwrap().generation;
+                j.attempts.retain(|a| {
+                    a.generation == generation || a.outcome.as_deref() != Some("evicted")
+                });
+            }
             if b.outcome == "refused" {
                 // Local admission ran nothing, so it consumes no
                 // attempt; keep only this newest refusal (its
@@ -1489,7 +1673,7 @@ fn handle_rest(
             // Setup/verification could-not-run retries; a failure (timeout
             // included) does not. A tombstone turns requeue into aborted.
             j.state = match b.outcome.as_str() {
-                "refused" => "queued".into(),
+                "refused" | "evicted" => "queued".into(),
                 "could_not_run" if j.cancel_requested => "aborted".into(),
                 "could_not_run" if j.consumed_attempts() < j.spec.max_attempts => "queued".into(),
                 o => o.into(),
@@ -2202,5 +2386,73 @@ mod tests {
             .starts_with("unix-socket-in-use"));
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn soak_never_drains_and_yields_to_exclusive() {
+        let ad:Advertisement=serde_json::from_value(json!({"labels":[],"profiles":[{"name":"p","classes":["ci","soak"],"placements":["foreground","background"],"network":"none","tokens":["ci:foreground","soak:background"]}],
+            "allowed_submitters":[],"slots":2,"cpus":4,"memory_bytes":900,"disk_bytes":100000000,
+            "free_cpus":2,"free_memory_bytes":500,"free_disk_bytes":100000000,"running":0,"vetoed":false,"can_claim":true,
+            "cpu_millicores":3600,"free_cpu_millicores":2000,
+            "governor":{"profile":"desktop","state":"foreground","presence":"present","source":"file","cpu_percent":50,"memory_percent":50,
+            "envelope_cpu_millicores":2000,"envelope_memory_bytes":500,"frozen":false,"memory_shedding":false,
+            "external_cpu_percent":0,"disk_quota":"ext4-image","reason":"present"},
+            "soak":{"memory_cap_bytes":400,"static_cpu_millicores":4000,"static_memory_bytes":1000,"running":1,"free_memory_bytes":0}})).unwrap();
+        let job = |id: &str,
+                   seq: u64,
+                   class: &str,
+                   state: &str,
+                   mem: u64,
+                   exclusive: bool|
+         -> Job {
+            serde_json::from_value(json!({
+            "schema":JOB_SCHEMA,"id":id,"sequence":seq,"submitter":"me","body_sha256":"a".repeat(64),
+            "spec":{"idempotency_key":id,"label":id,"class":class,"profile":"p","input":{"kind":"none"},
+            "resources":{"cpus":1,"cpu_millicores":1000,"memory_bytes":mem,"disk_bytes":32u64<<20,"exclusive":exclusive},
+            "timeout_secs":60,"max_attempts":1},"state":state,"submitted_ms":0,"updated_ms":0,
+            "attempts":if state=="running" {json!([{"worker":"w1","generation":1,"lease_expires_ms":999999,"started_ms":0,"outcome":null,"reason":null}])} else {json!([])},
+            "cancel_requested":false,"log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],
+            "stale_rejections":[],"result_reason":null,"exit_code":null,"progress":null})).unwrap()
+        };
+        let cfg = ServerConfig::new(PathBuf::from("/tmp/unused"));
+        let aged = job("job-soak", 1, "soak", "queued", 400, false);
+        assert!(!protected(&cfg, &aged, cfg.protected_after_ms * 2));
+        assert!(static_fit(&ad, &aged.spec, "me"));
+        assert!(
+            !static_fit(
+                &ad,
+                &job("job-big", 2, "soak", "queued", 401, false).spec,
+                "me"
+            ),
+            "cap, not ceiling"
+        );
+        let running = job("job-run", 3, "soak", "running", 400, false);
+        let workers = vec![WorkerRecord {
+            id: "w1".into(),
+            last_seen_ms: 0,
+            ad: ad.clone(),
+        }];
+        let exclusive = job("job-ex", 4, "ci", "queued", 100, true);
+        assert!(soak_reclaim_requested(
+            &[running.clone(), exclusive.clone()],
+            &workers,
+            "w1",
+            &running
+        ));
+        assert!(!current_fit(&ad, &exclusive), "exclusive waits for custody");
+        let too_big = job("job-ci", 5, "ci", "queued", 501, false);
+        assert!(!soak_reclaim_requested(
+            &[running.clone(), too_big],
+            &workers,
+            "w1",
+            &running
+        ));
+        // Attempt-free reclaim record validates and keeps its count.
+        let mut done = running;
+        done.state = "queued".into();
+        done.evictions = 3;
+        done.attempts[0].outcome = Some("evicted".into());
+        done.attempts[0].reason = Some("soak-reclaimed".into());
+        assert_eq!(done.consumed_attempts(), 0);
+        validate_job(&done).unwrap();
     }
 }

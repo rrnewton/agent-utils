@@ -59,6 +59,11 @@ const TRANSFER_SCHEMA: &str = "farmd/htcondor-transfer/v1";
 /// is far under the byte cap, so past it is corrupt by name.
 const HEALTH_RECORD_CAP: usize = 200_000;
 const HEALTH_RECORD_BYTES: u64 = 1 << 20;
+/// Evicted starts one job may ever take, across every epoch. Consumed
+/// starts stay bounded by `max_attempts` beside it, so at most
+/// `max_attempts + MAX_EVICTIONS` starts can run work. The sixteenth
+/// reclaim ends the job by name instead of asking for another epoch.
+const MAX_EVICTIONS: u64 = 16;
 
 fn log_cap_default() -> u64 {
     8 << 20
@@ -169,6 +174,98 @@ struct Record {
     /// validate with cancel_requested, so the tombstone lives here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cancel_tombstone: bool,
+    #[serde(default)]
+    epoch: u64,
+    /// The global generation this epoch starts after: the evicted
+    /// attempt the reclaim hit, or 0 for the first epoch and for a
+    /// legacy record whose eroded history can't be reconstructed.
+    /// The wrapper and the launcher keep speaking in cluster-local
+    /// starts, and this is what the coordinator translates by.
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    epoch_generation_base: u64,
+    /// A durable resubmission intent, recorded by reconcile and
+    /// driven by the calling verb after it drops the lock. Absent on
+    /// a legacy unconfirmed record, which keeps adoption-only
+    /// behavior: its submit may well have happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resubmit: Option<Resubmit>,
+}
+
+/// How far a recorded resubmission got, which is the whole retry
+/// rule. Farmd retries everything it can prove didn't happen, and
+/// only those things: spool, input, and spawn failures (a crash
+/// before the marker saved included) leave `NotStarted`, so the next
+/// reconciling read tries again. Once the marker says `Started`, a
+/// crash, timeout, bad exit, or unparseable answer is adopted by job
+/// and epoch and never resubmitted, because absence in `condor_q`
+/// doesn't prove the transaction never landed. A `Started` record
+/// with no matching ad is named unconfirmed for a person to decide.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Resubmit {
+    NotStarted,
+    Started,
+}
+
+/// Starts this epoch may still take: `max_attempts` minus the
+/// attempts it consumed at or below the base. Attempts past the base
+/// don't move it, so one number serves the submit file, the transfer,
+/// and every generation this epoch translates.
+fn epoch_allowance(rec: &Record) -> u64 {
+    // Position, not remembered attempts. `finish` records only the
+    // final generation, so starts that failed setup while nobody
+    // polled aren't in the history; counting them there gave a fresh
+    // allowance to a job that had already spent one, and the ceiling
+    // depended on polling. Every generation at or below the base ran
+    // except the evictions themselves.
+    rec.job
+        .spec
+        .max_attempts
+        .saturating_sub(rec.epoch_generation_base.saturating_sub(rec.job.evictions))
+}
+
+/// An ad-derived local start as a global generation.
+fn ad_generation(rec: &Record, local: u64) -> u64 {
+    rec.epoch_generation_base + local.clamp(1, epoch_allowance(rec))
+}
+
+/// The global generation an ended local count reaches; nothing past
+/// it has ended, and a count of 0 hasn't moved past the base at all.
+fn ended_generation(rec: &Record, starts: u64) -> u64 {
+    rec.epoch_generation_base + starts.min(epoch_allowance(rec))
+}
+
+/// The job shape, plus the epoch invariants the translations lean on.
+/// The allowance check is what keeps a corrupt base from reaching
+/// `clamp(1, 0)`, so it runs at load and at every save alike.
+fn validate_record(rec: &Record) -> Result<(), String> {
+    validate_job(&rec.job)?;
+    let last = rec.job.attempts.last();
+    let pending_ok = rec.resubmit.is_none()
+        || (rec.job.state == "queued"
+            && rec.cluster.is_none()
+            && rec.job.evictions < MAX_EVICTIONS
+            && last.is_some_and(|a| {
+                a.generation == rec.epoch_generation_base && a.outcome.as_deref() == Some("evicted")
+            }));
+    if rec.epoch >= u64::MAX - 1
+        || rec.epoch_generation_base > last.map_or(0, |a| a.generation)
+        || epoch_allowance(rec) == 0
+        || !pending_ok
+    {
+        return Err(format!(
+            "corrupt-record: {} epoch {} base {} allowance {} resubmit {:?} state {} cluster {:?} evictions {}",
+            rec.job.id,
+            rec.epoch,
+            rec.epoch_generation_base,
+            epoch_allowance(rec),
+            rec.resubmit,
+            rec.job.state,
+            rec.cluster,
+            rec.job.evictions
+        ));
+    }
+    Ok(())
 }
 
 /// What the wrapper reports back. Untrusted: every field is checked
@@ -197,12 +294,28 @@ struct WrapperResult {
 /// The transferred job envelope: the record and coordinator caps.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Transfer {
-    schema: String,
-    job: Job,
-    log_cap_bytes: u64,
-    upload_quota_bytes: u64,
-    upload_quota_files: u32,
+pub(crate) struct Transfer {
+    pub(crate) schema: String,
+    pub(crate) job: Job,
+    pub(crate) log_cap_bytes: u64,
+    pub(crate) upload_quota_bytes: u64,
+    pub(crate) upload_quota_files: u32,
+    /// Local starts this epoch may take, when earlier epochs consumed
+    /// part of `max_attempts`. Absent means the whole spec, which is
+    /// what an initial submit (and an older coordinator) writes; an
+    /// older wrapper refuses this field whole, so the coordinator and
+    /// the wrapper move together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_starts: Option<u64>,
+}
+
+/// A tool call that produced no answer. Only `condor_submit` looks
+/// at `spawned`, because it's the one caller where the difference
+/// decides anything: a process that never spawned provably submitted
+/// nothing, while a timeout after the spawn may have landed a job.
+struct ToolError {
+    message: String,
+    spawned: bool,
 }
 
 /// The HTCondor backend: a coordinator state directory plus the
@@ -293,7 +406,7 @@ impl HtCondorScheduler {
                 std::fs::read_to_string(&p).map_err(|e| corrupt(e.to_string()))?
             };
             let rec: Record = serde_json::from_str(&text).map_err(|e| corrupt(e.to_string()))?;
-            validate_job(&rec.job)?;
+            validate_record(&rec)?;
             if p.file_stem().is_none_or(|s| s != rec.job.id.as_str()) {
                 return Err(format!(
                     "corrupt-record: {} holds {}",
@@ -322,7 +435,7 @@ impl HtCondorScheduler {
         Ok(out)
     }
     fn save(&self, rec: &Record) -> Result<(), String> {
-        validate_job(&rec.job)?;
+        validate_record(rec)?;
         atomic_write(
             &self
                 .cfg
@@ -350,6 +463,7 @@ impl HtCondorScheduler {
             cwd,
             Duration::from_secs(self.cfg.command_timeout_secs),
         )
+        .map_err(|e| e.message)
     }
     fn tool_within(
         &self,
@@ -357,7 +471,7 @@ impl HtCondorScheduler {
         args: &[String],
         cwd: Option<&Path>,
         bound: Duration,
-    ) -> Result<(bool, String, String), String> {
+    ) -> Result<(bool, String, String), ToolError> {
         use std::os::unix::process::CommandExt;
         let bin = self
             .cfg
@@ -381,9 +495,10 @@ impl HtCondorScheduler {
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("scheduler-unavailable: {name} ({}): {e}", bin.display()))?;
+        let mut child = cmd.spawn().map_err(|e| ToolError {
+            message: format!("scheduler-unavailable: {name} ({}): {e}", bin.display()),
+            spawned: false,
+        })?;
         // The governor's `run_capped` shape: nonblocking pipes pumped
         // here, never reader threads joined for EOF. A helper that
         // inherits stdout and outlives the leader can delay neither
@@ -433,13 +548,18 @@ impl HtCondorScheduler {
                     while Instant::now() < reap && !matches!(child.try_wait(), Ok(Some(_))) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    return Err(format!(
-                        "scheduler-timeout: {name} past {}ms",
-                        bound.as_millis()
-                    ));
+                    return Err(ToolError {
+                        message: format!("scheduler-timeout: {name} past {}ms", bound.as_millis()),
+                        spawned: true,
+                    });
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(e) => return Err(format!("scheduler-unavailable: {name}: {e}")),
+                Err(e) => {
+                    return Err(ToolError {
+                        message: format!("scheduler-unavailable: {name}: {e}"),
+                        spawned: true,
+                    })
+                }
             }
         };
         // Only bytes already in the pipes, not a wait for EOF.
@@ -473,7 +593,9 @@ impl HtCondorScheduler {
         bound: Duration,
         deadline: Option<Instant>,
     ) -> Result<Vec<Value>, String> {
-        let (ok, stdout, stderr) = self.tool_within(name, args, None, bound)?;
+        let (ok, stdout, stderr) = self
+            .tool_within(name, args, None, bound)
+            .map_err(|e| e.message)?;
         // The one parse is of capped (16 MiB) output and cannot be
         // interrupted, so the deadline is checked on both sides of
         // it rather than sold as bounding it from inside.
@@ -523,59 +645,230 @@ struct WorkerView {
     not_ready: Vec<(String, Vec<String>)>,
 }
 
-/// Why one node's ads don't make it ready, in the operator's words.
-fn not_ready_reasons(ads: &[&Value], tier: Option<&str>, staleness: Option<u64>) -> Vec<String> {
-    let mut out = Vec::new();
-    // Classic CCB is the pool shape the templates generate, so a
-    // ready ad carries a CCB contact on a private network, not just
-    // an address. Any ad of the node may carry it: dynamic slots and
-    // the partitionable slot share the startd's command socket.
-    if !ads.iter().any(|a| {
-        a["MyAddress"]
-            .as_str()
-            .is_some_and(|m| m.contains("CCBID=") && m.contains("PrivNet="))
-    }) {
-        out.push("no-ccb-address".into());
-    }
-    if !ads
-        .iter()
-        .any(|a| a["PartitionableSlot"].as_bool() == Some(true))
-    {
-        out.push("no-partitionable-slot".into());
-    }
-    if tier.is_none() {
-        out.push("no-data-tier".into());
-    }
-    // A dead capacity cron and a stale ad both read as a negotiator
-    // that won't match. Five minutes clears the cron period, the
-    // update interval, negotiation, and ordinary clock skew.
-    let now = crate::now_ms() / 1000;
-    let fresh = |key: &str, bound: u64| {
-        ads.iter().any(|a| {
-            a[key]
-                .as_u64()
-                .is_some_and(|t| t + bound >= now && t <= now + 30)
-        })
-    };
-    if let Some(bound) = staleness {
-        if !fresh("FarmCapacityObserved", bound) {
-            out.push("stale-capacity".into());
+/// One integer a capacity ad must carry; absent or fractional is
+/// not a zero the reader may invent.
+fn ad_num(ad: &Value, key: &str) -> Option<u64> {
+    ad[key].as_u64()
+}
+
+fn fresh_stamp(t: Option<u64>, bound: u64, now: u64) -> bool {
+    t.is_some_and(|t| t.saturating_add(bound) >= now && t <= now.saturating_add(30))
+}
+
+fn has_ccb(ad: &Value) -> bool {
+    ad["MyAddress"]
+        .as_str()
+        .is_some_and(|m| m.contains("CCBID=") && m.contains("PrivNet="))
+}
+
+/// Why one node's partitionable ads don't make it ready, foreground
+/// and background apart and in the operator's words. The split is
+/// the point: a vetoed background suppresses the soak record while
+/// the foreground stays claimable, and a temporarily full worker
+/// still fits statically. Dynamic slots judge nothing here, since a
+/// claimed one can't lend the partitionable slot its address, its
+/// cap, or a fresh stamp.
+fn not_ready_reasons(
+    fg: Option<&Value>,
+    bg: Option<&Value>,
+    background_present: bool,
+    tier: Option<&str>,
+    staleness: Option<u64>,
+    now: u64,
+) -> (Vec<String>, Vec<String>) {
+    let mut foreground = Vec::new();
+    match fg {
+        None => foreground.push("no-partitionable-slot".into()),
+        Some(a) => {
+            // Classic CCB is the pool shape the templates generate,
+            // so a ready ad carries a CCB contact on a private
+            // network, not just an address.
+            if !has_ccb(a) {
+                foreground.push("no-ccb-address".into());
+            }
+            if tier.is_none() {
+                foreground.push("no-data-tier".into());
+            }
+            // A dead capacity cron and a stale ad both read as a
+            // negotiator that won't match. Five minutes clears the
+            // cron period, the update interval, negotiation, and
+            // ordinary clock skew.
+            if let Some(bound) = staleness {
+                if !fresh_stamp(ad_num(a, "FarmCapacityObserved"), bound, now) {
+                    foreground.push("stale-capacity".into());
+                }
+            }
+            if a["FarmVetoed"].as_bool() == Some(true) {
+                foreground.push("vetoed".into());
+            }
+            if !fresh_stamp(ad_num(a, "LastHeardFrom"), 300, now) {
+                foreground.push("stale-ad".into());
+            }
         }
-        if ads
-            .iter()
-            .filter(|a| a["PartitionableSlot"].as_bool() == Some(true))
-            .all(|a| a["FarmVetoed"].as_bool() == Some(true))
-            && ads
+    }
+    if fg.is_none() && tier.is_none() {
+        foreground.push("no-data-tier".into());
+    }
+    let mut background = Vec::new();
+    if background_present {
+        match bg {
+            None => background.push("background-no-slot".into()),
+            Some(a) => {
+                if !has_ccb(a) {
+                    background.push("background-no-ccb".into());
+                }
+                let cap = ad_num(a, "FarmSoakMemoryCapBytes").filter(|n| *n > 0);
+                if cap.is_none() {
+                    background.push("background-no-cap".into());
+                } else if cap
+                    .zip(ad_num(a, "FarmBaseMemoryBytes"))
+                    .is_some_and(|(cap, base)| cap > base)
+                {
+                    background.push("background-cap-over-base".into());
+                }
+                if a["FarmVetoed"].as_bool() == Some(true) {
+                    background.push("background-vetoed".into());
+                }
+                if !fresh_stamp(ad_num(a, "LastHeardFrom"), 300, now) {
+                    background.push("stale-background".into());
+                }
+                if let Some(bound) = staleness {
+                    if !fresh_stamp(ad_num(a, "FarmCapacityObserved"), bound, now) {
+                        background.push("background-stale-capacity".into());
+                    }
+                }
+                // Factors judge admission, so a missing or torn one
+                // suppresses the soak record rather than clamping
+                // into a discount nobody chose.
+                if [
+                    "FarmForegroundCpuMilli",
+                    "FarmForegroundMemoryMilli",
+                    "FarmBackgroundMemoryMilli",
+                ]
                 .iter()
-                .any(|a| a["PartitionableSlot"].as_bool() == Some(true))
-        {
-            out.push("vetoed".into());
+                .any(|k| ad_num(a, k).is_none_or(|n| !(1000..=4000).contains(&n)))
+                {
+                    background.push("background-bad-factors".into());
+                }
+                if ad_num(a, "FarmBackgroundConcurrency").is_none_or(|n| !(1..=1024).contains(&n)) {
+                    background.push("background-bad-concurrency".into());
+                }
+                if ad_num(a, "FarmDeclaredMemoryBytes").is_none()
+                    || ad_num(a, "FarmDeclaredBackgroundBytes").is_none()
+                {
+                    background.push("background-bad-capacity".into());
+                }
+            }
         }
     }
-    if !fresh("LastHeardFrom", 300) {
-        out.push("stale-ad".into());
+    (foreground, background)
+}
+
+/// The governed numbers one foreground capacity ad carries, judged
+/// whole. `None` is a named not-ready node, never a record with the
+/// governor quietly dropped, because that record would fit as an
+/// ungoverned box.
+struct Band {
+    governor: GovernorAd,
+    max_cpu: u64,
+    max_memory: u64,
+    base_cpu: u64,
+    base_memory: u64,
+    disk: u64,
+    slots: u64,
+    declared_cpu: u64,
+    declared_memory: u64,
+    declared_background: u64,
+    declared_disk: u64,
+}
+
+fn governed_band(ad: &Value, staleness: Option<u64>, now: u64) -> Option<Band> {
+    let preset = ad["FarmPreset"].as_str()?;
+    let band = ad["FarmBand"].as_str()?;
+    let source = ad["FarmBandSource"].as_str()?;
+    let disk_quota = ad["FarmDiskQuota"].as_str()?;
+    let observed = ad_num(ad, "FarmBandObservedAt")?;
+    let cpu = ad_num(ad, "FarmBandCpuMillicores")?;
+    let memory = ad_num(ad, "FarmBandMemoryBytes")?;
+    let max_cpu = ad_num(ad, "FarmBandMaxCpuMillicores")?;
+    let max_memory = ad_num(ad, "FarmBandMaxMemoryBytes")?;
+    let base_cpu = ad_num(ad, "FarmBaseCpuMillicores")?;
+    let base_memory = ad_num(ad, "FarmBaseMemoryBytes")?;
+    let disk = ad_num(ad, "FarmEnvelopeDiskBytes")?;
+    let slots = ad_num(ad, "FarmSlots")?;
+    let declared_cpu = ad_num(ad, "FarmDeclaredCpuMillicores")?;
+    let declared_memory = ad_num(ad, "FarmDeclaredMemoryBytes")?;
+    let declared_background = ad_num(ad, "FarmDeclaredBackgroundBytes")?;
+    let declared_disk = ad_num(ad, "FarmDeclaredDiskBytes")?;
+    let cpu_percent = ad_num(ad, "FarmCpuPercent")?;
+    let memory_percent = ad_num(ad, "FarmMemoryPercent")?;
+    let external = ad_num(ad, "FarmExternalCpuPercent")?;
+    let shedding = ad["FarmMemoryShedding"].as_bool()?;
+    let fg_cpu_milli = ad_num(ad, "FarmForegroundCpuMilli")?;
+    let fg_memory_milli = ad_num(ad, "FarmForegroundMemoryMilli")?;
+    if !matches!(preset, "dedicated" | "desktop" | "server" | "devserver")
+        || !matches!(band, "active" | "ramping" | "ceiling")
+        || !matches!(source, "governor" | "fallback")
+        || !matches!(disk_quota, "none" | "ext4-image")
+        || !fresh_stamp(Some(observed), staleness.unwrap_or(300), now)
+        || cpu_percent > 100
+        || memory_percent > 100
+        || external > 100
+        || !(1..=100_000_000).contains(&base_cpu)
+        || base_memory == 0
+        || base_memory > 1 << 55
+        || max_cpu == 0
+        || max_cpu > base_cpu
+        || max_memory == 0
+        || max_memory > base_memory
+        || cpu > max_cpu
+        || memory > max_memory
+        || disk == 0
+        || disk > 1 << 55
+        || !(1..=256).contains(&slots)
+        || declared_cpu > 100_000_000
+        || declared_memory > 1 << 55
+        || declared_background > 1 << 55
+        || declared_disk > 1 << 55
+        || !(1000..=4000).contains(&fg_cpu_milli)
+        || !(1000..=4000).contains(&fg_memory_milli)
+    {
+        return None;
     }
-    out
+    Some(Band {
+        governor: GovernorAd {
+            profile: preset.into(),
+            // The band alone, rather than probe detail the ad
+            // deliberately doesn't carry. Presence stays unknown
+            // for the same reason.
+            state: band.into(),
+            presence: "unknown".into(),
+            source: "unknown".into(),
+            cpu_percent,
+            memory_percent,
+            envelope_cpu_millicores: cpu,
+            envelope_memory_bytes: memory,
+            frozen: cpu == 0,
+            memory_shedding: shedding,
+            external_cpu_percent: external,
+            disk_quota: disk_quota.into(),
+            reason: "capacity ad".into(),
+            band_source: Some(source.into()),
+            band_observed_secs: Some(observed),
+            foreground_cpu_milli: fg_cpu_milli,
+            foreground_memory_milli: fg_memory_milli,
+        },
+        max_cpu,
+        max_memory,
+        base_cpu,
+        base_memory,
+        disk,
+        slots,
+        declared_cpu,
+        declared_memory,
+        declared_background,
+        declared_disk,
+    })
 }
 
 impl HtCondorScheduler {
@@ -592,10 +885,14 @@ impl HtCondorScheduler {
     /// share one); more than one root, or any missing or unparseable
     /// `Name`, drops the node and names it ambiguous instead -- a
     /// filter, not authentication, since an inflated ad under the
-    /// real root still wins. Partitionable slots then collapse to one
-    /// record per node: totals from the largest ad, free from the
-    /// largest unclaimed one, running from claimed dynamic slots —
-    /// an operator view, not matchmaking's input.
+    /// real root still claims its node. Exactly one foreground
+    /// partitionable ad and at most one background one then build
+    /// the record, with claimed dynamic slots counted and nothing
+    /// else read from them: biggest-ad-wins let collector order pick
+    /// a dynamic slot's profiles and a claimed slot's memory.
+    /// More than one of either, or two that disagree about the
+    /// node, is ambiguous rather than a record that picks. It's an
+    /// operator view, not matchmaking's input.
     fn workers(&self) -> Result<WorkerView, String> {
         self.workers_within(None)
     }
@@ -615,7 +912,7 @@ impl HtCondorScheduler {
             &[
                 "-json".into(),
                 "-attributes".into(),
-                "Name,FarmNode,FarmProfiles,FarmLabels,FarmDataTier,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
+                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmLabels,FarmDataTier,FarmGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
             ],
             bound,
             deadline,
@@ -638,12 +935,12 @@ impl HtCondorScheduler {
         for node in nodes {
             health::check_deadline(deadline, "parsing ads")?;
             let mine = &by_node[&node];
-            // Exactly one ad root, before biggest-ad-wins. An
+            // Exactly one ad root, before anything is believed. An
             // unparseable `Name` counts against the node rather
             // than being ignored: dropping the malformed ad alone
             // would show the honest box beside a claimant the
             // operator never hears about.
-            let mut root: Option<&str> = None;
+            let mut roots: std::collections::HashSet<&str> = Default::default();
             let mut ambiguous = false;
             for ad in mine {
                 health::check_deadline(deadline, "parsing ads")?;
@@ -653,7 +950,9 @@ impl HtCondorScheduler {
                     .filter(|(slot, root)| !slot.is_empty() && !root.is_empty())
                     .map(|(_, root)| root)
                 {
-                    Some(r) if root.is_none_or(|seen| seen == r) => root = Some(r),
+                    Some(r) => {
+                        roots.insert(r);
+                    }
                     _ => ambiguous = true,
                 }
             }
@@ -676,50 +975,124 @@ impl HtCondorScheduler {
                     _ => {}
                 }
             }
+            // Foreground plus its -bg startd, and nothing else.
+            if roots.len() > 2
+                || roots.iter().filter(|r| !r.contains("-bg.")).count() > 1
+                || roots.iter().filter(|r| r.contains("-bg.")).count() > 1
+                || mine.iter().any(|a| {
+                    let placement = a["FarmPlacement"].as_str();
+                    let bg = placement == Some("background");
+                    let name = a["Name"].as_str().unwrap_or("");
+                    (!a["FarmPlacement"].is_null()
+                        && !matches!(placement, Some("foreground" | "background")))
+                        || (bg != name.contains("-bg.") && a["FarmPlacement"].is_string())
+                })
+            {
+                ambiguous = true;
+            }
             if ambiguous {
                 ambiguous_nodes.push(node);
                 continue;
             }
             let tier = tier.flatten();
-            let reasons = not_ready_reasons(mine, tier, self.cfg.capacity_staleness_secs);
-            if !reasons.is_empty() {
-                not_ready.push((node.clone(), reasons));
-            }
-            // Totals and free come from the primary slot type. The
-            // backfill partitionable slot shadows the same resources,
-            // so letting its leftover win would promise the host
-            // twice; claimed dynamic slots of either type are running
-            // work and count. Ads with no type are the older single
-            // slot shape and stay primary.
-            let primary: Vec<&&Value> = mine
-                .iter()
-                .filter(|a| a["SlotTypeId"].as_u64().is_none_or(|t| t == 1))
-                .collect();
-            let primary = if primary.is_empty() {
-                mine.iter().collect::<Vec<_>>()
-            } else {
-                primary
+            // One primary partitionable ad per placement. The
+            // backfill partitionable slot (type 2) shadows the same
+            // resources, so it builds nothing here; ads with no type
+            // are the older single-slot shape and stay primary.
+            // Claimed dynamic slots of either type are running work.
+            let partitionable = |background: bool| {
+                mine.iter()
+                    .copied()
+                    .filter(|a| {
+                        (a["FarmPlacement"].as_str() == Some("background")) == background
+                            && a["PartitionableSlot"].as_bool() == Some(true)
+                            && a["SlotTypeId"].as_u64().is_none_or(|t| t == 1)
+                    })
+                    .collect::<Vec<_>>()
             };
-            let (mut biggest, mut free, mut running) = (*primary[0], None, 0u64);
-            for ad in mine {
-                if ad["State"].as_str() == Some("Claimed") {
-                    running += 1;
-                }
+            let foreground_ads = partitionable(false);
+            let background_ads = partitionable(true);
+            if foreground_ads.len() > 1 || background_ads.len() > 1 {
+                ambiguous_nodes.push(node);
+                continue;
             }
-            for ad in primary {
-                health::check_deadline(deadline, "parsing ads")?;
-                if ad_u64(ad, &["TotalCpus", "Cpus"]) >= ad_u64(biggest, &["TotalCpus", "Cpus"]) {
-                    biggest = ad;
-                }
-                if ad["State"].as_str() != Some("Claimed")
-                    && free.is_none_or(|f| ad_u64(ad, &["Cpus"]) >= ad_u64(f, &["Cpus"]))
+            let fg = foreground_ads.first().copied();
+            let bg = background_ads.first().copied();
+            // Static identity must agree, or the node is ambiguous.
+            // Dynamic terms deliberately don't: the two capacity
+            // crons run on their own clocks, so a band or a declared
+            // snapshot caught mid-change is readiness. Stable fact
+            // fields sit between those, judged below as a background
+            // reason rather than dropped.
+            if let (Some(fg), Some(bg)) = (fg, bg) {
+                if ["FarmProfiles", "FarmLabels", "FarmGoverned"]
+                    .iter()
+                    .any(|k| fg[*k] != bg[*k])
                 {
-                    free = Some(*ad);
+                    ambiguous_nodes.push(node);
+                    continue;
                 }
             }
-            let cpus = ad_u64(biggest, &["TotalCpus", "Cpus"]).clamp(1, 100_000);
+            let now = crate::now_ms() / 1000;
+            // A cap on the foreground ad promises a background
+            // startd, so one that never advertised is a named reason
+            // rather than a ready node with no background at all.
+            let background_present = mine
+                .iter()
+                .any(|a| a["FarmPlacement"].as_str() == Some("background"))
+                || fg.is_some_and(|a| ad_num(a, "FarmSoakMemoryCapBytes").is_some_and(|n| n > 0));
+            let (mut fg_reasons, mut bg_reasons) = not_ready_reasons(
+                fg,
+                bg,
+                background_present,
+                tier,
+                self.cfg.capacity_staleness_secs,
+                now,
+            );
+            // The stable fact fields shouldn't skew between crons.
+            // Where they do, the soak record would mix the
+            // background's cap and factors with the foreground's
+            // base, so that record is what goes, with the foreground
+            // claimable and the node named.
+            if let (Some(fg), Some(bg)) = (fg, bg) {
+                if [
+                    "FarmGovernorSchema",
+                    "FarmPreset",
+                    "FarmBaseCpuMillicores",
+                    "FarmBaseMemoryBytes",
+                    "FarmBandMaxCpuMillicores",
+                    "FarmBandMaxMemoryBytes",
+                    "FarmSlots",
+                    "FarmEnvelopeDiskBytes",
+                    "FarmDiskQuota",
+                    "FarmForegroundCpuMilli",
+                    "FarmForegroundMemoryMilli",
+                    "FarmBackgroundMemoryMilli",
+                    "FarmBackgroundConcurrency",
+                    "FarmSoakMemoryCapBytes",
+                ]
+                .iter()
+                .any(|k| fg[*k] != bg[*k])
+                {
+                    bg_reasons.push("background-cron-disagreement".into());
+                }
+            }
+            let Some(fg) = fg else {
+                fg_reasons.extend(bg_reasons);
+                not_ready.push((node, fg_reasons));
+                continue;
+            };
+            let claimed = |background: bool| {
+                mine.iter()
+                    .filter(|a| {
+                        (a["FarmPlacement"].as_str() == Some("background")) == background
+                            && a["State"].as_str() == Some("Claimed")
+                    })
+                    .count() as u64
+            };
             let mut profiles: Vec<ProfileAd> = Vec::new();
-            for tok in biggest["FarmProfiles"]
+            let mut profile_ambiguous = false;
+            for tok in fg["FarmProfiles"]
                 .as_str()
                 .unwrap_or("")
                 .split(',')
@@ -729,36 +1102,52 @@ impl HtCondorScheduler {
                 if profiles.len() > 64 {
                     break; // past a record's cap; validation drops it
                 }
-                let parts: Vec<&str> = tok.split(':').collect();
-                if parts.len() != 3
+                let mut parts: Vec<&str> = tok.split(':').collect();
+                if parts.len() == 3 {
+                    parts.insert(2, "foreground");
+                }
+                if !matches!(parts.len(), 3 | 4)
                     || !safe_id(parts[0])
                     || !CLASSES.contains(&parts[1])
-                    || !NETWORKS.contains(&parts[2])
+                    || !matches!(parts[2], "foreground" | "background")
+                    || !NETWORKS.contains(&parts[3])
                 {
                     continue;
                 }
-                match profiles
-                    .iter_mut()
-                    .find(|p| p.name == parts[0] && p.network == parts[2])
-                {
+                // Grouped by name alone: two records with one name
+                // used to vanish in validation, where a network
+                // disagreement is ambiguity the operator should see,
+                // the way a tier disagreement already reads.
+                match profiles.iter_mut().find(|p| p.name == parts[0]) {
+                    Some(p) if p.network != parts[3] => profile_ambiguous = true,
                     Some(p) => {
                         if !p.classes.iter().any(|c| c == parts[1]) {
-                            p.classes.push(parts[1].to_string());
+                            p.classes.push(parts[1].into());
+                        }
+                        if !p.placements.iter().any(|c| c == parts[2]) {
+                            p.placements.push(parts[2].into());
+                        }
+                        let tok = format!("{}:{}", parts[1], parts[2]);
+                        if !p.tokens.contains(&tok) {
+                            p.tokens.push(tok);
                         }
                     }
                     None => profiles.push(ProfileAd {
                         name: parts[0].into(),
                         classes: vec![parts[1].into()],
-                        network: parts[2].into(),
-                        // Startd tokens carry no limits policy, and
-                        // this backend refuses wall-timeout-only at
-                        // both its surfaces, so cgroup is what it runs.
+                        placements: vec![parts[2].into()],
+                        network: parts[3].into(),
                         limits: executor::LIMITS_CGROUP.into(),
+                        tokens: vec![format!("{}:{}", parts[1], parts[2])],
                     }),
                 }
             }
+            if profile_ambiguous {
+                ambiguous_nodes.push(node);
+                continue;
+            }
             let mut labels = Vec::new();
-            for l in biggest["FarmLabels"].as_str().unwrap_or("").split(',') {
+            for l in fg["FarmLabels"].as_str().unwrap_or("").split(',') {
                 health::check_deadline(deadline, "parsing ads")?;
                 if labels.len() > 64 {
                     break; // past a record's cap; validation drops it
@@ -767,40 +1156,168 @@ impl HtCondorScheduler {
                     labels.push(l.to_string());
                 }
             }
-            let mem = |a: &Value| ad_u64(a, &["TotalMemory", "Memory"]).saturating_mul(1024 * 1024);
-            let disk = |a: &Value| ad_u64(a, &["TotalDisk", "Disk"]).saturating_mul(1024);
+            // A governed ad is judged whole. Refusing a bad band by
+            // dropping only the governor would leave a box that fits
+            // as ungoverned, which is the open direction.
+            let band = if fg["FarmGoverned"].as_bool() != Some(true)
+                && fg["FarmGovernorSchema"].is_null()
+            {
+                None
+            } else {
+                match (ad_num(fg, "FarmGovernorSchema") == Some(1))
+                    .then(|| governed_band(fg, self.cfg.capacity_staleness_secs, now))
+                    .flatten()
+                {
+                    Some(band) => Some(band),
+                    None => {
+                        fg_reasons.push("bad-governor-ad".into());
+                        fg_reasons.extend(bg_reasons);
+                        not_ready.push((node, fg_reasons));
+                        continue;
+                    }
+                }
+            };
+            let running_fg = claimed(false);
+            let (
+                slots,
+                cpus,
+                memory_bytes,
+                disk_bytes,
+                free_cpus,
+                free_memory_bytes,
+                free_disk_bytes,
+                cpu_millicores,
+                free_cpu_millicores,
+                governor,
+                soak,
+            ) = match &band {
+                Some(band) => {
+                    // Ceiling totals in bytes and millicores, exactly
+                    // as the reference advertisement builds them. The
+                    // template's MiB truncation used to put a 100%
+                    // band over a non-MiB base above the ad's memory,
+                    // and validation dropped the node silently.
+                    let declared = band
+                        .declared_memory
+                        .saturating_add(band.declared_background);
+                    let free_milli = band
+                        .governor
+                        .envelope_cpu_millicores
+                        .saturating_sub(band.declared_cpu)
+                        .min(band.max_cpu);
+                    // Any background reason suppresses the soak
+                    // record. Static fit then refuses background work
+                    // by name, while a temporarily full foreground
+                    // still fits statically.
+                    let soak = bg.filter(|_| bg_reasons.is_empty()).map(|a| {
+                        let cap = ad_num(a, "FarmSoakMemoryCapBytes").unwrap_or(0);
+                        let declared_memory = ad_num(a, "FarmDeclaredMemoryBytes").unwrap_or(0);
+                        let declared_background =
+                            ad_num(a, "FarmDeclaredBackgroundBytes").unwrap_or(0);
+                        let concurrency = ad_num(a, "FarmBackgroundConcurrency").unwrap_or(1);
+                        SoakAd {
+                            memory_cap_bytes: cap,
+                            static_cpu_millicores: band.base_cpu,
+                            static_memory_bytes: band.base_memory,
+                            running: claimed(true).min(concurrency),
+                            free_memory_bytes: cap.saturating_sub(declared_background).min(
+                                band.base_memory.saturating_sub(
+                                    declared_memory.saturating_add(declared_background),
+                                ),
+                            ),
+                            concurrency,
+                            foreground_cpu_milli: ad_num(a, "FarmForegroundCpuMilli")
+                                .unwrap_or(1000),
+                            foreground_memory_milli: ad_num(a, "FarmForegroundMemoryMilli")
+                                .unwrap_or(1000),
+                            background_memory_milli: ad_num(a, "FarmBackgroundMemoryMilli")
+                                .unwrap_or(1000),
+                        }
+                    });
+                    (
+                        band.slots,
+                        band.max_cpu.div_ceil(1000),
+                        band.max_memory,
+                        band.disk,
+                        free_milli / 1000,
+                        band.governor
+                            .envelope_memory_bytes
+                            .saturating_sub(band.declared_memory)
+                            .min(band.base_memory.saturating_sub(declared))
+                            .min(band.max_memory),
+                        band.disk.saturating_sub(band.declared_disk),
+                        band.max_cpu,
+                        free_milli,
+                        Some(band.governor.clone()),
+                        soak,
+                    )
+                }
+                None => {
+                    let cpus = ad_u64(fg, &["TotalCpus", "Cpus"]).clamp(1, 100_000);
+                    let memory = ad_u64(fg, &["TotalMemory", "Memory"])
+                        .saturating_mul(1024 * 1024)
+                        .min(1 << 55);
+                    let disk = ad_u64(fg, &["TotalDisk", "Disk"])
+                        .saturating_mul(1024)
+                        .min(1 << 55);
+                    (
+                        ad_num(fg, "FarmSlots")
+                            .filter(|n| (1..=256).contains(n))
+                            .unwrap_or_else(|| cpus.min(256)),
+                        cpus,
+                        memory,
+                        disk,
+                        ad_u64(fg, &["Cpus"]).min(cpus),
+                        ad_u64(fg, &["Memory"])
+                            .saturating_mul(1024 * 1024)
+                            .min(memory),
+                        ad_u64(fg, &["Disk"]).saturating_mul(1024).min(disk),
+                        0,
+                        0,
+                        None,
+                        None,
+                    )
+                }
+            };
+            let running = running_fg.min(slots);
+            let free_capacity = if band.is_some() {
+                free_cpu_millicores > 0
+            } else {
+                free_cpus > 0
+            };
+            // Ready and free, never free alone: the node whose
+            // shared port hadn't bound had eight free CPUs in its ad
+            // and no way for the negotiator to reach it. Foreground
+            // reasons alone decide it, since the background's own
+            // reasons already suppressed its record above.
+            let can_claim = fg_reasons.is_empty() && running < slots && free_capacity;
+            let mut reasons = fg_reasons;
+            reasons.extend(bg_reasons);
+            if !reasons.is_empty() {
+                not_ready.push((node.clone(), reasons));
+            }
             let rec = WorkerRecord {
                 id: node.clone(),
-                last_seen_ms: ad_u64(biggest, &["LastHeardFrom"])
-                    .saturating_mul(1000)
-                    .max(1),
+                last_seen_ms: ad_u64(fg, &["LastHeardFrom"]).saturating_mul(1000).max(1),
                 ad: Advertisement {
                     labels,
                     profiles,
                     allowed_submitters: vec![],
-                    slots: cpus.min(256),
+                    slots,
                     cpus,
-                    memory_bytes: mem(biggest).min(1 << 55),
-                    disk_bytes: disk(biggest).min(1 << 55),
-                    free_cpus: free.map_or(0, |a| ad_u64(a, &["Cpus"])).min(cpus),
-                    free_memory_bytes: free
-                        .map_or(0, |a| ad_u64(a, &["Memory"]).saturating_mul(1024 * 1024))
-                        .min(mem(biggest)),
-                    free_disk_bytes: free
-                        .map_or(0, |a| ad_u64(a, &["Disk"]).saturating_mul(1024))
-                        .min(disk(biggest).max(1)),
-                    running: running.min(cpus.min(256)),
-                    vetoed: false,
-                    // Ready and free, never free alone: the node
-                    // whose shared port hadn't bound had eight free
-                    // CPUs in its ad and no way for the negotiator
-                    // to reach it.
-                    can_claim: not_ready.iter().all(|(n, _)| n != &node)
-                        && free.is_some_and(|a| ad_u64(a, &["Cpus"]) > 0),
-                    cpu_millicores: 0,
-                    free_cpu_millicores: 0,
-                    governor: None,
+                    memory_bytes,
+                    disk_bytes,
+                    free_cpus,
+                    free_memory_bytes,
+                    free_disk_bytes,
+                    running,
+                    vetoed: fg["FarmVetoed"].as_bool() == Some(true),
+                    can_claim,
+                    cpu_millicores,
+                    free_cpu_millicores,
+                    governor,
                     data_tier: tier.map(String::from),
+                    soak,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.
@@ -912,7 +1429,13 @@ impl HtCondorScheduler {
                 Some(
                     records
                         .iter()
-                        .filter(|r| !r.job.terminal() && r.cluster.is_none())
+                        // A pending intent that hasn't started isn't an
+                        // unconfirmed submission; a Started one is.
+                        .filter(|r| {
+                            !r.job.terminal()
+                                && r.cluster.is_none()
+                                && r.resubmit != Some(Resubmit::NotStarted)
+                        })
                         .count() as u64,
                 ),
             ),
@@ -929,14 +1452,37 @@ impl HtCondorScheduler {
         })
     }
 
-    fn submit_text(&self, job: &Job, input_bytes: u64) -> String {
+    pub(crate) fn submit_text(
+        &self,
+        job: &Job,
+        input_bytes: u64,
+        epoch: u64,
+        allowance: u64,
+    ) -> String {
         let (s, r) = (&job.spec, &job.spec.resources);
-        let mut reqs = vec![format!(
-            "member(\"{}\", split(FarmProfiles, \",\"))",
-            profile_token(&s.profile, &s.class, &s.network)
-        )];
+        // A pre-placement node carries only the three-part token, and
+        // the reader accepts it as foreground, so a new foreground job
+        // accepts either spelling. Background has no legacy spelling.
+        let exact = profile_token(
+            &s.profile,
+            &s.class,
+            if s.background() {
+                "background"
+            } else {
+                "foreground"
+            },
+            &s.network,
+        );
+        let mut reqs = vec![if s.background() {
+            format!("member(\"{exact}\", split(FarmProfiles ?: \"\", \",\"))")
+        } else {
+            format!(
+                "(member(\"{exact}\", split(FarmProfiles ?: \"\", \",\")) || member(\"{}:{}:{}\", split(FarmProfiles ?: \"\", \",\")))",
+                s.profile, s.class, s.network
+            )
+        }];
         for l in &s.requirements {
-            reqs.push(format!("member(\"{l}\", split(FarmLabels, \",\"))"));
+            reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
         // Unconditional: the inventory is non-empty at load.
         let set: Vec<String> = self
@@ -961,7 +1507,9 @@ impl HtCondorScheduler {
         // A static slot refuses while p-slot leftovers and dynamic
         // reuse both keep working.
         reqs.push("(PartitionableSlot =?= True || DynamicSlot =?= True)".into());
-        let disk_kb = if r.disk_bytes > 0 {
+        let disk_kb = if s.background() {
+            1024
+        } else if r.disk_bytes > 0 {
             r.disk_bytes.div_ceil(1024)
         } else {
             (self.cfg.upload_quota_bytes + self.cfg.log_cap_bytes + input_bytes + (64 << 20))
@@ -991,8 +1539,9 @@ impl HtCondorScheduler {
              periodic_remove = (NumJobStarts > {})\n\
              job_machine_attrs = FarmNode\n\
              job_machine_attrs_history_length = 5\n\
-             +FarmdJobId = \"{}\"\n\
-             +FarmClass = \"{}\"\n\
+             +FarmdJobId = \"{}\"\n+FarmdEpoch = {}\n\
+             +FarmClass = \"{}\"\n+FarmPlacement = \"{}\"\n\
+             +FarmCpuMillicores = {}\n+FarmMemoryBytes = {}\n+FarmDiskBytes = {}\n\
              +FarmClassification = \"{}\"\n{}\
              queue 1\n",
             if input_bytes > 0 {
@@ -1002,8 +1551,21 @@ impl HtCondorScheduler {
             },
             // Partitionable slots are whole CPUs; the container still
             // gets the exact fractional quota from the record.
-            r.millicores().div_ceil(1000).max(1),
-            r.memory_bytes.div_ceil(1024 * 1024).max(64),
+            if s.background() {
+                1
+            } else {
+                r.millicores().div_ceil(1000).max(1)
+            },
+            // Background memory is decoupled like its CPUs and disk:
+            // the slot figure is bookkeeping, and START judging the
+            // exact FarmMemoryBytes against the fact's cap is the only
+            // memory bound. Raw carving put a ceiling below the cap
+            // itself on any node whose cap passed the slot.
+            if s.background() {
+                128
+            } else {
+                r.memory_bytes.div_ceil(1024 * 1024).max(64)
+            },
             reqs.join(" && "),
             // The supported spelling, not a hand-written
             // on_exit_remove: the manual (26.1.0 automatic job
@@ -1013,20 +1575,36 @@ impl HtCondorScheduler {
             // -- has incremented when OnExitRemove evaluates, so
             // a >= bound would be a guessed off-by-one and an
             // ExitCode clause meets its undefined signal case.
-            // Restarts are attempts minus the first start (spec
-            // validation keeps max_attempts >= 1); periodic_remove
-            // and the wrapper stay backstops, not the policy.
-            s.max_attempts.saturating_sub(1),
-            s.max_attempts,
+            // Restarts are this epoch's allowance minus its first
+            // start, never a fresh max_attempts: earlier epochs
+            // consumed the rest, and a periodic-remove race can still
+            // produce an extra start, but the wrapper runs nothing
+            // past the allowance. periodic_remove and the wrapper stay
+            // backstops, not the policy.
+            allowance.saturating_sub(1),
+            allowance,
             job.id,
+            epoch,
             s.class,
+            if s.background() {
+                "background"
+            } else {
+                &s.placement
+            },
+            r.millicores(),
+            r.memory_bytes,
+            priced_disk(
+                r.disk_bytes,
+                self.cfg.upload_quota_bytes,
+                self.cfg.log_cap_bytes
+            ),
             s.classification,
             // Custody gets 180s in the launcher and the client
             // waits 240, so a 60s vacate would hard-kill slow
             // removals back into missing-result holds. 300s aligns
             // the clocks; the cost is primary latency when custody
             // is genuinely slow, over an envelope held either way.
-            if s.class == "backfill" {
+            if s.background() || matches!(s.class.as_str(), "backfill" | "soak") {
                 "job_max_vacate_time = 300\nmax_job_retirement_time = 0\n"
             } else {
                 ""
@@ -1035,19 +1613,30 @@ impl HtCondorScheduler {
     }
 }
 
-fn profile_token(profile: &str, class: &str, network: &str) -> String {
-    format!("{profile}:{class}:{network}")
+/// Disk as admission prices it, in the job ad and the launcher
+/// alike. The raw declaration is zero for a zero-disk job, so START
+/// judging it would match work onto a custody-bound node.
+pub(crate) fn priced_disk(disk: u64, upload: u64, log_cap: u64) -> u64 {
+    disk.max(
+        upload
+            .saturating_add(log_cap.clamp(1, 64 << 20))
+            .saturating_add(64 << 20),
+    )
+}
+
+fn profile_token(profile: &str, class: &str, placement: &str, network: &str) -> String {
+    format!("{profile}:{class}:{placement}:{network}")
 }
 
 /// The class and classification a slot type admits, shared by `attrs`
 /// and the generated pool so a hand-wired box is bilateral too. The
 /// pool adds its fresh-capacity terms on top; these alone are the
 /// boundary, and a preference in `Rank` would not be.
-pub(crate) fn start_clauses(class_backfill: bool, tier: &str) -> String {
-    let class = if class_backfill {
-        "TARGET.FarmClass =?= \"backfill\""
-    } else {
-        "member(TARGET.FarmClass, {\"ci\", \"benchmark\", \"batch\"})"
+pub(crate) fn start_clauses(slot: &str, tier: &str) -> String {
+    let class = match slot {
+        "backfill" => "(TARGET.FarmPlacement ?: \"foreground\") =?= \"foreground\" && TARGET.FarmClass =?= \"backfill\"",
+        "background" => "TARGET.FarmPlacement =?= \"background\" && member(TARGET.FarmClass, {\"ci\", \"batch\", \"backfill\", \"soak\"})",
+        _ => "(TARGET.FarmPlacement ?: \"foreground\") =?= \"foreground\" && member(TARGET.FarmClass, {\"ci\", \"benchmark\", \"batch\"})",
     };
     let classification = if tier == "internal" {
         "member(TARGET.FarmClassification, {\"internal-only\", \"external-approved\"})"
@@ -1143,7 +1732,9 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
     // After the profile refusals, as in the wrapper: an identity
     // requires a governor, so the governor speaking first would
     // report the wrong name for the shape actually configured.
-    if cfg.governor.is_some() {
+    if cfg.governor.is_some()
+        && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() != Ok("disposable")
+    {
         return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; a governed box runs no HTCondor job, so it advertises none either".into());
     }
     if let Some((name, _)) = cfg.profiles.iter().find(|(_, p)| p.cpuset) {
@@ -1151,28 +1742,55 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
             "cpuset-scheduler-unproven: profile {name} pins CPUs and no allocated set reaches the wrapper; advertising it would match jobs only to burn their attempts"
         ));
     }
-    if cfg.labels.iter().any(|l| !safe_id(l)) {
+    if cfg.labels.iter().any(|l| !lowercase_id(l)) || cfg.profiles.keys().any(|n| !lowercase_id(n))
+    {
         return Err(format!(
             "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
             cfg.labels
         ));
     }
-    let mut tokens = Vec::new();
-    for (name, p) in &cfg.profiles {
-        for class in &p.classes {
-            tokens.push(profile_token(name, class, &p.network));
-        }
-    }
+    // The pool's own START, capacity terms included, or a hand-wired
+    // box is bilateral only about class and classification while a
+    // vetoed, stale, or full one keeps matching. The operator still
+    // owes the capacity cron that publishes those terms, since this
+    // verb doesn't know where farmd lives on the box.
     Ok(format!(
-        "FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels\nSLOT_TYPE_1_START = {}\nSLOT_TYPE_2_START = {}\n",
-        tokens.join(","),
-        cfg.labels.join(","),
-        start_clauses(false, tier),
-        start_clauses(true, tier)
+        "{}# Publish the capacity terms with a 30s startd cron running:\n#   farmd htcondor capacity-ad --config WORKER.json   (drop the cron job name first)\nSLOT_TYPE_1_START = {}\nSLOT_TYPE_2_START = {}\n# STARTD_CRON_JOBLIST = FARMD_CAPACITY\n# STARTD_CRON_FARMD_CAPACITY_PERIOD = 30\n# STARTD_CRON_FARMD_CAPACITY_MODE = Periodic\n# STARTD_CRON_AUTOPUBLISH = If_Changed\n# STARTD_CRON_FARMD_CAPACITY_RECONFIG = False\n# STARTD_CRON_FARMD_CAPACITY_KILL = True\n",
+        node_attrs(cfg, node, tier),
+        crate::pool::start_expr("primary", tier, 120, cfg.governor.is_some()),
+        crate::pool::start_expr("backfill", tier, 120, cfg.governor.is_some())
     ))
 }
 
-fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
+/// Static node attributes without START. The pool check owns refusals;
+/// rendering stays separate so governed template text can be tested
+/// while governed execution remains refused.
+pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
+    let tokens: Vec<String> = cfg
+        .profiles
+        .iter()
+        .flat_map(|(name, p)| {
+            p.classes.iter().flat_map(move |c| {
+                let mut v: Vec<_> = p
+                    .placements
+                    .iter()
+                    .map(|pl| profile_token(name, c, pl, &p.network))
+                    .collect();
+                if p.placements.iter().any(|x| x == "foreground") {
+                    v.push(format!("{name}:{c}:{}", p.network));
+                }
+                v
+            })
+        })
+        .collect();
+    // Governed identity is static, never a cron attribute that can
+    // vanish: a governed node whose fact doesn't resolve must read
+    // not-ready, not as an ordinary ungoverned box.
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement\n",
+        tokens.join(","), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
+}
+
+pub(crate) fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = Vec::new();
     f.take(cap + 1).read_to_end(&mut b).ok()?;
@@ -1185,7 +1803,10 @@ fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
 /// needs one, so a record this returned from can never fail
 /// validation for having none.
 fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
-    let generation = generation.clamp(1, job.spec.max_attempts.max(1));
+    // Callers pass a global generation, already translated and
+    // clamped against the epoch's allowance. Clamping again here
+    // against max_attempts would fold a later epoch's starts back
+    // onto the attempts they followed.
     // Attempts never go backwards: a lagging ad (output transfer
     // before the schedd counts the ended start) must not close the
     // live attempt it merely has not caught up with. A *closed* last
@@ -1243,11 +1864,13 @@ fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
 /// generation when nothing records it yet, so its box is kept and
 /// the next real start opens cleanly. Ordinary polling hits that
 /// window routinely; without this it wedged the record permanently.
-fn rollback_past_ended(job: &mut Job, starts: u64) {
-    if starts == 0 {
+fn rollback_past_ended(job: &mut Job, ended: u64, base: u64) {
+    // A count that hasn't moved past the base says nothing about this
+    // epoch, which keeps an idle poll at zero starts closing the open
+    // attempt instead of draining it.
+    if ended <= base {
         return;
     }
-    let ended = starts.min(job.spec.max_attempts.max(1));
     let Some(at) = job.attempts.iter().position(|a| a.generation > ended) else {
         return;
     };
@@ -1353,7 +1976,10 @@ impl ScheddAds {
             at.map(|v| v.iter().map(|i| &self.ads[*i]).collect())
                 .unwrap_or_default()
         };
-        let mine = pick(self.by_id.get(&rec.job.id));
+        let mine: Vec<_> = pick(self.by_id.get(&rec.job.id))
+            .into_iter()
+            .filter(|a| a["FarmdEpoch"].as_u64().unwrap_or(0) == rec.epoch)
+            .collect();
         if mine.len() > 1 {
             // Both jobs write one spool, whichever one the record
             // names, so there's no honest winner to pick here.
@@ -1383,13 +2009,21 @@ impl ScheddAds {
         };
         let at = pick(self.by_cluster.get(&(cluster, rec.proc_id)));
         match at.as_slice() {
-            [ad] if ad["FarmdJobId"].as_str() == Some(rec.job.id.as_str()) => Ok(ScheddJob::Ad {
-                ad: (*ad).clone(),
-                adopt: None,
-            }),
+            // The epoch too, not just the id: a retained cluster from
+            // an earlier epoch sitting at the recorded address isn't
+            // this record's job, and reconciling it quietly would
+            // judge the new epoch by the old one's starts.
+            [ad] if ad["FarmdJobId"].as_str() == Some(rec.job.id.as_str())
+                && ad["FarmdEpoch"].as_u64().unwrap_or(0) == rec.epoch =>
+            {
+                Ok(ScheddJob::Ad {
+                    ad: (*ad).clone(),
+                    adopt: None,
+                })
+            }
             [ad] => Err(format!(
-                "scheduler-protocol: schedd ad for {} names {:?}",
-                rec.job.id, ad["FarmdJobId"]
+                "scheduler-protocol: schedd ad for {} names {:?} epoch {:?}, record epoch {}",
+                rec.job.id, ad["FarmdJobId"], ad["FarmdEpoch"], rec.epoch
             )),
             [] if mine.is_empty() => Ok(ScheddJob::Gone),
             [] => Err(format!(
@@ -1448,7 +2082,7 @@ impl HtCondorScheduler {
             constraint,
             "-json".into(),
             "-attributes".into(),
-            "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId".into(),
+            "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId,FarmdEpoch".into(),
         ]);
         Ok(ScheddAds::new(
             records
@@ -1680,6 +2314,26 @@ impl HtCondorScheduler {
                     .all(|o| rec.job.spec.outputs.contains(o))
                 && unique(&r.missing_outputs)
         })
+        .map(|mut r| {
+            // The wrapper counts local starts; 0 is unknown and
+            // stays 0, and the rest translate unclamped, so an extra
+            // start still reads as exhaustion instead of folding onto
+            // the last allowed attempt. The upload intent moves with
+            // the result, which is what keeps the fence in
+            // promote_upload comparing the same generation.
+            let global = |local: u64| {
+                if local == 0 {
+                    0
+                } else {
+                    rec.epoch_generation_base.saturating_add(local)
+                }
+            };
+            r.generation = global(r.generation);
+            if let Some(u) = &mut r.upload {
+                u.generation = global(u.generation);
+            }
+            r
+        })
     }
 
     /// Keep the wrapper's timings on the attempt they measured, once
@@ -1734,11 +2388,17 @@ impl HtCondorScheduler {
     /// A completed schedd job becomes a farmd terminal record, from
     /// the wrapper result in quarantine plus the ad. No result is
     /// could-not-run by name (wrapper absent or dead), never success.
-    fn finish(&self, rec: &mut Record, ad: &Value, worker: &str) {
+    /// Returns whether the job needs resubmitting, rather than leaving
+    /// reconcile to infer it from `queued` and a nonzero eviction
+    /// count; the eviction ceiling lives here too, since this is where
+    /// the outcome gets closed.
+    fn finish(&self, rec: &mut Record, ad: &Value, worker: &str) -> bool {
         let now = now_ms();
         let starts = ad_u64(ad, &["NumJobStarts"]).max(1);
-        rollback_past_ended(&mut rec.job, starts);
-        ensure_attempt(&mut rec.job, starts, worker, now);
+        let (allowance, base) = (epoch_allowance(rec), rec.epoch_generation_base);
+        let (ended, current) = (ended_generation(rec, starts), ad_generation(rec, starts));
+        rollback_past_ended(&mut rec.job, ended, base);
+        ensure_attempt(&mut rec.job, current, worker, now);
         rec.job.state = "running".into();
         let spool = self.spool(&rec.job.id);
         let log =
@@ -1766,7 +2426,7 @@ impl HtCondorScheduler {
             rec.job.missing_outputs = rec.job.spec.outputs.clone();
             close_attempt(&mut rec.job, "could_not_run", &reason);
             rec.job.updated_ms = now;
-            return;
+            return false;
         };
         // Generation is the schedd's count, not the wrapper's claim.
         let generation = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
@@ -1794,17 +2454,18 @@ impl HtCondorScheduler {
         // Only this start's own timings: an extra start ran nothing,
         // and a spool result for another generation measured that
         // attempt, not this one.
-        let timings = if starts <= rec.job.spec.max_attempts && r.generation == generation {
+        let timings = if starts <= allowance && r.generation == generation {
             r.timings.clone()
         } else {
             None
         };
-        if starts > rec.job.spec.max_attempts {
+        if starts > allowance {
             // periodic_remove only evaluates periodically, so the
-            // wrapper is the bound (it runs nothing past the max);
-            // no upload from an extra start is honoured either.
+            // wrapper is the bound (it runs nothing past the epoch's
+            // allowance); no upload from an extra start is honoured
+            // either.
             reason = format!(
-                "attempts-exhausted: {starts} starts, max_attempts {}",
+                "attempts-exhausted: {starts} starts in this epoch, allowance {allowance} of max_attempts {}",
                 rec.job.spec.max_attempts
             );
             outcome = "could_not_run".into();
@@ -1861,16 +2522,62 @@ impl HtCondorScheduler {
             // An abort nobody asked for is a failure, not a cancel.
             outcome = "failed".into();
         }
-        rec.job.state = outcome.clone();
+        // A reclaim counts only as this start's own could-not-run,
+        // within the allowance: a stale or extra start carrying the
+        // same text is missing or exhausted above, never an eviction
+        // somebody else's generation earned.
+        let reclaim = outcome == "could_not_run"
+            && r.generation == generation
+            && starts <= allowance
+            && reason.starts_with("background-reclaim:")
+            && rec.job.spec.background()
+            && !rec.job.cancel_requested
+            && !reason.contains("custody-unproven");
+        let mut resubmit = false;
+        if reclaim {
+            rec.job.evictions = rec.job.evictions.saturating_add(1);
+            if rec.job.evictions < MAX_EVICTIONS {
+                outcome = "evicted".into();
+                resubmit = true;
+            } else {
+                // The shared validator won't accept an evicted attempt
+                // under a terminal state, and the attempt the reclaim
+                // hit always had allowance left, so counting it as
+                // could-not-run can't pass max_attempts.
+                reason = format!(
+                    "evictions-exhausted: {} evicted starts, ceiling {MAX_EVICTIONS}; {}",
+                    rec.job.evictions,
+                    truncate_str(&reason, 3500)
+                );
+                missing = rec.job.spec.outputs.clone();
+                exit_code = None;
+            }
+        }
+        rec.job.state = if outcome == "evicted" {
+            "queued".into()
+        } else {
+            outcome.clone()
+        };
         rec.job.exit_code = exit_code;
         rec.job.missing_outputs = missing;
         rec.job.result_reason = Some(truncate_str(&reason, 4000));
         close_attempt(&mut rec.job, &outcome, &reason);
+        if outcome == "evicted" {
+            // Only the newest reclaim stays, as the reference server
+            // keeps it: the shared validator allows one evicted
+            // attempt, so a second eviction couldn't even save beside
+            // the first. The count above is what keeps livelock
+            // visible.
+            rec.job
+                .attempts
+                .retain(|a| a.generation == generation || a.outcome.as_deref() != Some("evicted"));
+        }
         // After the close, and judged on the final outcome: an upload
         // refusal turns success into failure without un-running the
         // payload, while an open attempt may carry no timings at all.
         Self::keep_timings(&mut rec.job, timings, &outcome);
         rec.job.updated_ms = now;
+        resubmit
     }
 
     /// Join one record with the ad fetched for it and persist the
@@ -1902,11 +2609,20 @@ impl HtCondorScheduler {
                 })
             }
             ScheddJob::Unconfirmed => {
+                // A pending intent the caller will drive once the lock
+                // drops; anything else stays named unconfirmed.
                 return Ok(Reconciled {
-                    explain: format!(
-                        "queued: submission not confirmed ({})",
-                        unconfirmed_reason(rec)
-                    ),
+                    explain: if rec.resubmit == Some(Resubmit::NotStarted) {
+                        format!(
+                            "queued; scheduler-resubmit-pending: {}",
+                            unconfirmed_reason(rec)
+                        )
+                    } else {
+                        format!(
+                            "queued: submission not confirmed ({})",
+                            unconfirmed_reason(rec)
+                        )
+                    },
                     reconciled: true,
                 })
             }
@@ -1918,6 +2634,7 @@ impl HtCondorScheduler {
                     rec.cluster = Some(cluster);
                     rec.proc_id = proc_id;
                     rec.submit_error = None;
+                    rec.resubmit = None;
                     self.save(rec)?;
                 }
                 ad
@@ -1935,7 +2652,8 @@ impl HtCondorScheduler {
                 rec.job.state = "cancelled".into();
                 rec.job.result_reason = Some("cancelled before claim".into());
             } else {
-                ensure_attempt(&mut rec.job, 1, "unknown-worker", now);
+                let first = rec.epoch_generation_base + 1;
+                ensure_attempt(&mut rec.job, first, "unknown-worker", now);
                 rec.job.state = "could_not_run".into();
                 rec.job.result_reason =
                     Some("scheduler-job-gone: removed outside farmd, no result".into());
@@ -1975,7 +2693,20 @@ impl HtCondorScheduler {
         let mut explain = match status {
             // Completed.
             4 => {
-                self.finish(rec, &ad, &worker);
+                if self.finish(rec, &ad, &worker) {
+                    // The intent, and nothing else. The save below
+                    // makes the new epoch durable before any caller can
+                    // reach the tool, and a failed save propagates
+                    // without submitting anything; the verb that holds
+                    // no lock by then is the one that drives it.
+                    rec.epoch += 1;
+                    rec.epoch_generation_base = rec.job.attempts.last().map_or(0, |a| a.generation);
+                    rec.cluster = None;
+                    rec.proc_id = 0;
+                    rec.submit_error = None;
+                    rec.upload = None;
+                    rec.resubmit = Some(Resubmit::NotStarted);
+                }
                 format!(
                     "{}: {}",
                     rec.job.state,
@@ -1985,9 +2716,12 @@ impl HtCondorScheduler {
             // Removed.
             3 => {
                 if starts > 0 {
-                    rollback_past_ended(&mut rec.job, starts);
-                    ensure_attempt(&mut rec.job, starts, &worker, now);
-                    if !rec.job.cancel_requested && starts > rec.job.spec.max_attempts {
+                    let (allowance, base) = (epoch_allowance(rec), rec.epoch_generation_base);
+                    let (ended, current) =
+                        (ended_generation(rec, starts), ad_generation(rec, starts));
+                    rollback_past_ended(&mut rec.job, ended, base);
+                    ensure_attempt(&mut rec.job, current, &worker, now);
+                    if !rec.job.cancel_requested && starts > allowance {
                         // periodic_remove won its race (#3068
                         // htcondor-setup-retry): the extra start ran
                         // nothing, so this is exhaustion, not a
@@ -1995,7 +2729,7 @@ impl HtCondorScheduler {
                         // indistinguishable from an operator condor_rm
                         // and stays aborted below; never retry one.
                         let reason = format!(
-                            "attempts-exhausted: {starts} starts, max_attempts {}",
+                            "attempts-exhausted: {starts} starts in this epoch, allowance {allowance} of max_attempts {}",
                             rec.job.spec.max_attempts
                         );
                         rec.job.state = "could_not_run".into();
@@ -2024,22 +2758,21 @@ impl HtCondorScheduler {
             5 => {
                 let why = truncate_str(&clean_text(ad["HoldReason"].as_str().unwrap_or("")), 500);
                 if starts > 0 {
-                    rollback_past_ended(&mut rec.job, starts);
+                    // Explanations name the global generation, since
+                    // that's the one in the record.
+                    let base = rec.epoch_generation_base;
+                    let (ended, current) =
+                        (ended_generation(rec, starts), ad_generation(rec, starts));
+                    rollback_past_ended(&mut rec.job, ended, base);
                     if rec.job.attempts.last().is_some_and(|a| a.outcome.is_some())
-                        && (starts as usize).min(rec.job.spec.max_attempts as usize)
-                            <= rec
-                                .job
-                                .attempts
-                                .last()
-                                .map(|a| a.generation as usize)
-                                .unwrap_or(0)
+                        && ended <= rec.job.attempts.last().map(|a| a.generation).unwrap_or(0)
                     {
                         rec.job.state = "queued".into();
-                        format!("queued; held after generation {starts} ended: {why}")
+                        format!("queued; held after generation {current} ended: {why}")
                     } else {
-                        ensure_attempt(&mut rec.job, starts, &worker, now);
+                        ensure_attempt(&mut rec.job, current, &worker, now);
                         rec.job.state = "running".into();
-                        format!("running on {worker} generation {starts}; held: {why}")
+                        format!("running on {worker} generation {current}; held: {why}")
                     }
                 } else if rec.job.cancel_requested {
                     cancelled_before_claim(&mut rec.job);
@@ -2058,11 +2791,14 @@ impl HtCondorScheduler {
             // it, so never guess upwards: the ended count, kept
             // monotonic by ensure_attempt, and completion settles it.
             2 | 6 | 7 => {
-                let generation = if status == 6 {
-                    starts.max(1)
-                } else {
-                    starts.saturating_add(1)
-                };
+                let generation = ad_generation(
+                    rec,
+                    if status == 6 {
+                        starts.max(1)
+                    } else {
+                        starts.saturating_add(1)
+                    },
+                );
                 // A missed idle poll must not rename a transferred
                 // setup fault a lost lease: ingest the ended start
                 // before ensure_attempt closes what is left.
@@ -2082,17 +2818,13 @@ impl HtCondorScheduler {
             // Idle (including an eviction back to the queue), and
             // anything unrecognised, which is not progress.
             _ => {
-                rollback_past_ended(&mut rec.job, starts);
+                let base = rec.epoch_generation_base;
+                let (ended, current) = (ended_generation(rec, starts), ad_generation(rec, starts));
+                rollback_past_ended(&mut rec.job, ended, base);
                 // A start nobody polled live still ended: record it
                 // before judging it, unless it is already closed.
-                if starts > 0
-                    && rec
-                        .job
-                        .attempts
-                        .last()
-                        .is_none_or(|a| a.generation < starts.min(rec.job.spec.max_attempts.max(1)))
-                {
-                    ensure_attempt(&mut rec.job, starts, &worker, now);
+                if starts > 0 && rec.job.attempts.last().is_none_or(|a| a.generation < ended) {
+                    ensure_attempt(&mut rec.job, current, &worker, now);
                 }
                 if rec.job.attempts.iter().any(|a| a.outcome.is_none()) && !self.ingest_ended(rec) {
                     close_attempt(
@@ -2144,16 +2876,44 @@ impl HtCondorScheduler {
     /// can record why it failed instead of leaving a blank reason.
     fn write_spool(&self, rec: &Record, input_blob: &[u8]) -> Result<PathBuf, String> {
         validate_job(&rec.job)?;
+        // The one path both submits share, so a pre-existing
+        // mixed-case record can't match through member on resubmit
+        // and burn a start the wrapper refuses.
+        if !lowercase_id(&rec.job.spec.profile)
+            || rec.job.spec.requirements.iter().any(|l| !lowercase_id(l))
+        {
+            return Err("backend-unsupported-label: Condor matching ignores case".into());
+        }
         let spool = self.spool(&rec.job.id);
         std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
+        // A fresh transfer view, never a clone of the record: the
+        // wrapper refuses any envelope with attempts, so a resubmitted
+        // job would run nothing if its history rode along. Identity
+        // and spec stay untouched, and an initial submit is already
+        // fresh, which leaves one path serving both.
+        let allowance = epoch_allowance(rec);
+        let mut job = rec.job.clone();
+        job.state = "queued".into();
+        job.attempts = vec![];
+        job.cancel_requested = false;
+        job.log_bytes = 0;
+        job.log_truncated = false;
+        job.artifacts = vec![];
+        job.missing_outputs = vec![];
+        job.stale_rejections = vec![];
+        job.result_reason = None;
+        job.exit_code = None;
+        job.progress = None;
+        job.evictions = 0;
         atomic_write(
             &spool.join("farmd-job.json"),
             serde_json::to_string_pretty(&Transfer {
                 schema: TRANSFER_SCHEMA.into(),
-                job: rec.job.clone(),
+                job,
                 log_cap_bytes: self.cfg.log_cap_bytes,
                 upload_quota_bytes: self.cfg.upload_quota_bytes,
                 upload_quota_files: self.cfg.upload_quota_files,
+                max_starts: (allowance < rec.job.spec.max_attempts).then_some(allowance),
             })
             .unwrap()
             .as_bytes(),
@@ -2177,18 +2937,200 @@ impl HtCondorScheduler {
         }
         atomic_write(
             &spool.join("job.sub"),
-            self.submit_text(&rec.job, input_blob.len() as u64)
+            self.submit_text(&rec.job, input_blob.len() as u64, rec.epoch, allowance)
                 .as_bytes(),
         )?;
         Ok(spool)
     }
+
+    /// The spool a resubmission may submit from. The input has to
+    /// prove itself first: the spool bundle only counts if it hashes
+    /// to the spec's blob, the CAS object the initial submit wrote is
+    /// the fallback, and a job neither copy verifies fails by name
+    /// rather than running on whatever bytes survived.
+    ///
+    /// This runs under the transaction lock, hashing included. That's
+    /// bounded local I/O rather than a command timeout, which is why
+    /// it's acceptable here and worth revisiting only if a large
+    /// bundle ever shows up in a lock wait.
+    fn prepare_resubmit(&self, rec: &Record) -> Result<PathBuf, String> {
+        let input = match &rec.job.spec.input.blob_sha256 {
+            None => Vec::new(),
+            Some(sha) => {
+                let verified = |path: &Path| {
+                    read_cap(path, BLOB_CAP)
+                        .filter(|b| b.len() as u64 <= BLOB_CAP && sha256_hex(b) == *sha)
+                };
+                verified(&self.spool(&rec.job.id).join("farmd-input.bundle"))
+                    .or_else(|| verified(&self.cfg.state_dir.join("cas/objects").join(sha)))
+                    .ok_or_else(|| {
+                        format!(
+                            "resubmit-input-unverified: neither the spool bundle nor CAS object {sha} hashes to the recorded input; nothing was submitted"
+                        )
+                    })?
+            }
+        };
+        let spool = self
+            .write_spool(rec, &input)
+            .map_err(|e| format!("spool: {}", truncate_str(&clean_text(e.trim()), 500)))?;
+        // Always before the Started marker, and not optional: a stale
+        // reclaim result translates into the new epoch's first
+        // generation and would be ingested as its own.
+        for name in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+            match std::fs::remove_file(spool.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("spool: removing stale {name}: {e}")),
+            }
+        }
+        Ok(spool)
+    }
+
+    /// One `condor_submit`, shared by the initial submit and every
+    /// resubmission so the parse and the refusal names can't drift.
+    /// Cluster 0 isn't a job, and the reason is never empty.
+    fn condor_submit(&self, spool: &Path) -> SubmitOutcome {
+        let mut args = self.schedd_args();
+        args.extend(["-terse".into(), "job.sub".into()]);
+        let submitted = self.tool_within(
+            "condor_submit",
+            &args,
+            Some(spool),
+            Duration::from_secs(self.cfg.command_timeout_secs),
+        );
+        match submitted {
+            Err(e) if !e.spawned => SubmitOutcome::NotStarted(e.message),
+            Err(e) => SubmitOutcome::Unconfirmed(e.message),
+            Ok((ok, out, err)) => {
+                let parsed = ok.then(|| {
+                    out.split(|c: char| !c.is_ascii_digit() && c != '.')
+                        .find_map(|t| {
+                            let (c, p) = t.split_once('.')?;
+                            let (c, p) = (c.parse::<u64>().ok()?, p.parse::<u64>().ok()?);
+                            (c > 0).then_some((c, p))
+                        })
+                });
+                match parsed.flatten() {
+                    Some((cluster, proc_id)) => SubmitOutcome::Submitted(cluster, proc_id),
+                    None => {
+                        let why = truncate_str(&clean_text(format!("{out} {err}").trim()), 500);
+                        SubmitOutcome::Unconfirmed(if why.trim().is_empty() {
+                            format!(
+                                "condor_submit {} without naming a job",
+                                if ok { "answered" } else { "failed" }
+                            )
+                        } else {
+                            why
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drive one recorded resubmission, in three short lock windows
+    /// with the tool outside all of them. `Ok(None)` means the record
+    /// moved under us -- another verb claimed, adopted, or cancelled
+    /// it -- and this caller hasn't touched it since. A job whose
+    /// spool won't prepare comes back as its own explanation rather
+    /// than an error, so one broken spool can't fail a whole queue.
+    fn drive_resubmit(&self, id: &str, epoch: u64, base: u64) -> Result<Option<String>, String> {
+        let spool = {
+            let _lock = self.lock()?;
+            let mut rec = self.find(self.records()?, id)?;
+            if rec.epoch != epoch
+                || rec.epoch_generation_base != base
+                || rec.resubmit != Some(Resubmit::NotStarted)
+                || rec.cluster.is_some()
+            {
+                return Ok(None);
+            }
+            match self.prepare_resubmit(&rec) {
+                Ok(spool) => {
+                    rec.resubmit = Some(Resubmit::Started);
+                    rec.submit_error = None;
+                    rec.job.updated_ms = now_ms();
+                    self.save(&rec)?;
+                    spool
+                }
+                Err(why) => {
+                    rec.submit_error = Some(why.clone());
+                    rec.job.updated_ms = now_ms();
+                    self.save(&rec)?;
+                    return Ok(Some(format!("queued; scheduler-resubmit-pending: {why}")));
+                }
+            }
+        };
+        let outcome = self.condor_submit(&spool);
+        let _lock = self.lock()?;
+        let mut rec = self.find(self.records()?, id)?;
+        if rec.epoch != epoch
+            || rec.epoch_generation_base != base
+            || rec.resubmit != Some(Resubmit::Started)
+            || rec.cluster.is_some()
+        {
+            // A concurrent read already adopted the cluster, or
+            // settled something newer. Either answer beats ours.
+            return Ok(None);
+        }
+        let explain = match outcome {
+            SubmitOutcome::Submitted(cluster, proc_id) => {
+                rec.cluster = Some(cluster);
+                rec.proc_id = proc_id;
+                rec.resubmit = None;
+                rec.submit_error = None;
+                format!(
+                    "queued: resubmitted after eviction (epoch {epoch}); waiting for a matching worker"
+                )
+            }
+            SubmitOutcome::NotStarted(why) => {
+                rec.resubmit = Some(Resubmit::NotStarted);
+                rec.submit_error = Some(why.clone());
+                format!("queued; scheduler-resubmit-pending: {why}")
+            }
+            SubmitOutcome::Unconfirmed(why) => {
+                // The phase stays Started for good. A later read
+                // adopts the job if it landed, and names it
+                // unconfirmed if it didn't.
+                rec.submit_error = Some(why.clone());
+                format!("queued: submission not confirmed ({why})")
+            }
+        };
+        rec.job.updated_ms = now_ms();
+        self.save(&rec)?;
+        Ok(Some(explain))
+    }
+}
+
+/// What one `condor_submit` proved.
+enum SubmitOutcome {
+    Submitted(u64, u64),
+    /// The process never spawned, so nothing was submitted.
+    NotStarted(String),
+    /// It spawned and named no job: a refusal, a timeout, or an
+    /// answer farmd couldn't parse, which absence can't tell apart.
+    Unconfirmed(String),
+}
+
+/// The intent a verb may drive: only one it actually reconciled, so a
+/// record that changed during the query waits for the next read rather
+/// than submitting against ads nobody fetched for it.
+fn pending_resubmit(rec: &Record, done: &Reconciled) -> Option<(String, u64, u64)> {
+    (done.reconciled && rec.resubmit == Some(Resubmit::NotStarted) && rec.cluster.is_none())
+        .then(|| (rec.job.id.clone(), rec.epoch, rec.epoch_generation_base))
 }
 
 /// Why an unconfirmed record got that way, as recorded at the time.
 fn unconfirmed_reason(rec: &Record) -> &str {
-    rec.submit_error
-        .as_deref()
-        .unwrap_or("no schedd job recorded")
+    rec.submit_error.as_deref().unwrap_or(match rec.resubmit {
+        // A crash between the marker and the answer leaves no error
+        // text, and the marker itself is the reason nobody retries.
+        Some(Resubmit::Started) => {
+            "condor_submit started for this epoch and its outcome wasn't recorded; farmd won't resubmit it automatically"
+        }
+        Some(Resubmit::NotStarted) => "the resubmission hasn't started yet",
+        None => "no schedd job recorded",
+    })
 }
 
 impl Scheduler for HtCondorScheduler {
@@ -2205,7 +3147,16 @@ impl Scheduler for HtCondorScheduler {
         if spec.resources.exclusive {
             return Err("backend-unsupported-exclusive: whole-worker jobs have no partitionable-slot expression in this cut".into());
         }
-        if let Some(l) = spec.requirements.iter().find(|l| !safe_id(l)) {
+        // ClassAd member ignores case where the wrapper doesn't, so
+        // Condor profiles and labels are lowercase. Stored records
+        // and the reference worker keep their old shape.
+        if !lowercase_id(&spec.profile) {
+            return Err(format!(
+                "backend-unsupported-label: profile {:?} (Condor matching ignores case)",
+                spec.profile
+            ));
+        }
+        if let Some(l) = spec.requirements.iter().find(|l| !lowercase_id(l)) {
             return Err(format!(
                 "backend-unsupported-label: {l:?} (startd attributes carry safe ids only)"
             ));
@@ -2235,7 +3186,7 @@ impl Scheduler for HtCondorScheduler {
             Some(_) => (ScheddAds::default(), None),
             None => (ScheddAds::default(), Some(self.workers()?)),
         };
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let mut all = self.records()?;
         if let Some(r) = all.iter_mut().find(|r| mine(r)) {
             if r.job.body_sha256 != body_sha256 {
@@ -2250,7 +3201,33 @@ impl Scheduler for HtCondorScheduler {
                 // returned duplicate success for a job that might not
                 // exist. Adoption reconciles the job that did land.
                 let done = self.reconcile(r, &fetched)?;
-                if r.cluster.is_none() {
+                if let Some((id, epoch, base)) = pending_resubmit(r, &done) {
+                    // A recorded intent that provably hasn't started is
+                    // the one unconfirmed shape a repeat may act on.
+                    // The tool runs with no lock held, and the answer
+                    // comes from the record as it stands afterwards.
+                    drop(lock);
+                    let _ = self.drive_resubmit(&id, epoch, base)?;
+                    let rec = self.find(self.records()?, &id)?;
+                    if rec.cluster.is_some() || rec.job.terminal() {
+                        return Ok(json!({"job": rec.job, "duplicate": true}));
+                    }
+                    return Err(if rec.resubmit == Some(Resubmit::NotStarted) {
+                        format!(
+                            "scheduler-resubmit-pending: {} is recorded and its resubmission hasn't started ({}); the next reconciling read retries it",
+                            rec.job.id,
+                            unconfirmed_reason(&rec)
+                        )
+                    } else {
+                        format!(
+                            "scheduler-submit-unconfirmed: {} is recorded but no schedd job carries FarmdJobId {} ({}); farmd won't resubmit it, because absence now doesn't prove it never ran -- check the schedd, and submit under a new idempotency key if the work should run again",
+                            rec.job.id,
+                            rec.job.id,
+                            unconfirmed_reason(&rec)
+                        )
+                    });
+                }
+                if r.cluster.is_none() && !r.job.terminal() {
                     // Zero matches is not proof the job never ran. It
                     // may have run and been purged, its transaction
                     // may not have landed yet, or the config may now
@@ -2356,12 +3333,16 @@ impl Scheduler for HtCondorScheduler {
                 result_reason: None,
                 exit_code: None,
                 progress: None,
+                evictions: 0,
             },
             cluster: None,
             proc_id: 0,
             submit_error: None,
             upload: None,
             cancel_tombstone: false,
+            epoch: 0,
+            epoch_generation_base: 0,
+            resubmit: None,
         };
         self.save(&rec)?;
         // A spool failure is an unconfirmed submission with a reason,
@@ -2380,33 +3361,17 @@ impl Scheduler for HtCondorScheduler {
                 ));
             }
         };
-        let mut args = self.schedd_args();
-        args.extend(["-terse".into(), "job.sub".into()]);
-        let submitted = self.tool("condor_submit", &args, Some(&spool));
-        let parsed = submitted.as_ref().ok().and_then(|(ok, out, _)| {
-            if !ok {
-                return None;
-            }
-            out.split(|c: char| !c.is_ascii_digit() && c != '.')
-                .find_map(|t| {
-                    let (c, p) = t.split_once('.')?;
-                    Some((c.parse::<u64>().ok()?, p.parse::<u64>().ok()?))
-                })
-        });
-        match parsed {
-            Some((cluster, proc_id)) => {
+        // An initial submit keeps no intent, so a spawn failure is
+        // unconfirmed here exactly as a refusal is. Only a recorded
+        // resubmission carries the marker that makes retrying safe.
+        match self.condor_submit(&spool) {
+            SubmitOutcome::Submitted(cluster, proc_id) => {
                 rec.cluster = Some(cluster);
                 rec.proc_id = proc_id;
                 self.save(&rec)?;
                 Ok(json!({"job": rec.job, "duplicate": false, "workers_registered": workers.len()}))
             }
-            None => {
-                let why = match &submitted {
-                    Ok((_, out, err)) => {
-                        truncate_str(&clean_text(format!("{out} {err}").trim()), 500)
-                    }
-                    Err(e) => e.clone(),
-                };
+            SubmitOutcome::NotStarted(why) | SubmitOutcome::Unconfirmed(why) => {
                 rec.submit_error = Some(why.clone());
                 self.save(&rec)?;
                 Err(format!(
@@ -2418,9 +3383,19 @@ impl Scheduler for HtCondorScheduler {
     }
     fn status(&self, job_id: &str) -> Result<Value, String> {
         let fetched = self.fetch_job(job_id)?;
-        let _lock = self.lock()?;
-        let mut rec = self.find(self.records()?, job_id)?;
-        let explain = self.reconcile(&mut rec, &fetched)?.explain;
+        let (mut rec, mut explain, pending) = {
+            let _lock = self.lock()?;
+            let mut rec = self.find(self.records()?, job_id)?;
+            let done = self.reconcile(&mut rec, &fetched)?;
+            let pending = pending_resubmit(&rec, &done);
+            (rec, done.explain, pending)
+        };
+        if let Some((id, epoch, base)) = pending {
+            if let Some(driven) = self.drive_resubmit(&id, epoch, base)? {
+                explain = driven;
+            }
+            rec = self.find(self.records()?, job_id)?;
+        }
         Ok(json!({"job": rec.job, "explain": explain}))
     }
     fn queue(&self) -> Result<Value, String> {
@@ -2431,8 +3406,8 @@ impl Scheduler for HtCondorScheduler {
             .filter(|r| r.job.submitter == self.cfg.submitter && !r.job.terminal())
             .collect();
         let fetched = self.fetch_ads(&needed)?;
-        let _lock = self.lock()?;
-        let mut records: Vec<Record> = self
+        let lock = self.lock()?;
+        let records: Vec<Record> = self
             .records()?
             .into_iter()
             .filter(|r| r.job.submitter == self.cfg.submitter)
@@ -2443,9 +3418,25 @@ impl Scheduler for HtCondorScheduler {
         for rec in records.iter().filter(|r| !r.job.terminal()) {
             fetched.classify(rec)?;
         }
+        // Everything reconciles under the lock first, and only then
+        // does any tool run. Queue latency still grows with evictions,
+        // but the lock doesn't, and one job's resubmission can't hold
+        // the other verbs through a command timeout.
+        let mut reconciled = Vec::new();
+        for mut rec in records {
+            let done = self.reconcile(&mut rec, &fetched)?;
+            let pending = pending_resubmit(&rec, &done);
+            reconciled.push((rec, done.explain, pending));
+        }
+        drop(lock);
         let mut jobs = Vec::new();
-        for rec in records.iter_mut() {
-            let mut explain = self.reconcile(rec, &fetched)?.explain;
+        for (mut rec, mut explain, pending) in reconciled {
+            if let Some((id, epoch, base)) = pending {
+                if let Some(driven) = self.drive_resubmit(&id, epoch, base)? {
+                    explain = driven;
+                }
+                rec = self.find(self.records()?, &id)?;
+            }
             if rec.job.state == "queued" && !view.not_ready.is_empty() {
                 explain += &format!(
                     "; not ready: {}",
@@ -2486,10 +3477,26 @@ impl Scheduler for HtCondorScheduler {
                 rec.job.id
             ));
         }
+        if rec.resubmit == Some(Resubmit::NotStarted) {
+            // Cancel doesn't drive. This intent provably hasn't
+            // started and no cluster will ever come from it, so the
+            // job ends here under the lock instead of being
+            // resubmitted just to remove it.
+            rec.resubmit = None;
+            rec.submit_error = None;
+            rec.cancel_tombstone = false;
+            rec.job.cancel_requested = true;
+            rec.job.state = "cancelled".into();
+            rec.job.result_reason = Some("cancelled before resubmission".into());
+            rec.job.updated_ms = now_ms();
+            self.save(&rec)?;
+            return Ok(json!({"job": rec.job}));
+        }
         if rec.cluster.is_none() {
             // Nothing carries the FarmdJobId now, which doesn't prove
-            // condor_submit never landed one. Calling it cancelled
-            // would terminally hide a job that may still appear.
+            // condor_submit never landed one, and a Started marker
+            // says the tool ran. Calling it cancelled would terminally
+            // hide a job that may still appear.
             return Err(format!(
                 "scheduler-submit-unconfirmed: {} has no recorded schedd job to cancel and none carries FarmdJobId {} ({}); check the schedd before treating it as gone",
                 rec.job.id,
@@ -2500,10 +3507,10 @@ impl Scheduler for HtCondorScheduler {
         let idle = (rec.job.state == "queued").then(|| rec.job.attempts.clone());
         rec.cancel_tombstone = true;
         self.save(&rec)?;
-        // The one tool call still under the lock, deliberately: it's a
-        // mutation of the job this record just reconciled, and it's
-        // bounded by one command timeout rather than one per job.
-        // condor_submit stays there for the same reason.
+        // The one reconcile-adjacent tool call still under the lock,
+        // deliberately: it's a mutation of the job this record just
+        // reconciled, and it's bounded by one command timeout rather
+        // than one per job. A resubmission never runs here.
         if let Some(cluster) = rec.cluster {
             let mut args = self.schedd_args();
             args.push(format!("{cluster}.{}", rec.proc_id));
@@ -2611,7 +3618,7 @@ extern "C" fn on_signal(_: i32) {
 
 /// This start's generation from the starter's `.job.ad`, or zero
 /// when the count can't be proven.
-fn job_generation(scratch: &Path) -> u64 {
+pub(crate) fn job_generation(scratch: &Path) -> u64 {
     read_cap(&scratch.join(".job.ad"), 1 << 20)
         .filter(|b| b.len() <= 1 << 20)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -2626,6 +3633,179 @@ fn job_generation(scratch: &Path) -> u64 {
             }
         })
         .unwrap_or(0)
+}
+
+/// The transfer, parsed once with the wrapper's shape. The launcher
+/// calls this before reclaim, declaration, or a cgroup, and the
+/// wrapper calls it again as a second process; neither reads a
+/// `Value` with defaults, because a missing quota or a garbage
+/// placement isn't a zero or a foreground job.
+pub(crate) fn read_transfer(scratch: &Path) -> Result<Transfer, String> {
+    let envelope = read_cap(&scratch.join("farmd-job.json"), 1 << 20)
+        .filter(|b| b.len() <= 1 << 20)
+        .ok_or("farmd-job.json: missing or over 1 MiB")?;
+    let transfer: Transfer =
+        serde_json::from_slice(&envelope).map_err(|e| format!("farmd-job.json: {e}"))?;
+    if transfer.schema != TRANSFER_SCHEMA {
+        return Err(format!("bad-transfer: schema {:?}", transfer.schema));
+    }
+    validate_job(&transfer.job)?;
+    Ok(transfer)
+}
+
+/// Whether a parseable transfer may start at this generation. Kept
+/// apart from the parse, because the wrapper owes a written
+/// `could_not_run` for these and an early error for the rest.
+pub(crate) fn validate_transfer_start(t: &Transfer, generation: u64) -> Result<(), String> {
+    let (transfer, job) = (t, &t.job);
+    // The envelope is not farmd-authenticated (pool WRITE policy is,
+    // see HTCONDOR.md), so its caps and shape are re-bounded here:
+    // an unbounded quota must not size this box's RAM, and only a
+    // fresh queued record is a job at all.
+    if job.state != "queued"
+        || !job.attempts.is_empty()
+        || job.cancel_requested
+        || !(1..=BLOB_CAP).contains(&transfer.upload_quota_bytes)
+        || !(1..=64).contains(&transfer.upload_quota_files)
+        || transfer
+            .max_starts
+            .is_some_and(|n| !(1..=job.spec.max_attempts).contains(&n))
+    {
+        return Err(format!(
+            "bad-transfer: state {} attempts {} upload quota {} bytes {} files max_starts {:?} max_attempts {}",
+            job.state,
+            job.attempts.len(),
+            transfer.upload_quota_bytes,
+            transfer.upload_quota_files,
+            transfer.max_starts,
+            job.spec.max_attempts
+        ));
+    }
+    if generation == 0 {
+        return Err(
+            "job-starts-unknown: .job.ad has no single NumJobStarts count of prior starts; nothing runs".into(),
+        );
+    }
+    // The epoch's remaining starts, not a fresh max_attempts: this is
+    // the same allowance the submit file's max_retries and
+    // periodic_remove carry, judged again here because a
+    // periodic-remove race can still hand this box an extra start.
+    let max_starts = transfer.max_starts.unwrap_or(job.spec.max_attempts);
+    if generation > max_starts {
+        return Err(format!(
+            "attempts-exhausted: start {}, max_starts {} of max_attempts {}; nothing runs",
+            generation, max_starts, job.spec.max_attempts
+        ));
+    }
+    Ok(())
+}
+
+/// This box's own config, judged before anything is displaced. The
+/// launcher holds the same fresh config the wrapper will, so a tier,
+/// veto, profile, label, or executor refusal shouldn't wait until
+/// background work has already been reclaimed for it.
+pub(crate) fn wrapper_admission<'a>(
+    cfg: &'a worker::WorkerConfig,
+    job: &Job,
+) -> Result<&'a worker::Profile, String> {
+    if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref())
+        || job.spec.classification == "undecided"
+    {
+        // A drift backstop, not the gate: Requirements and START
+        // judged this before the starter moved a byte, and by here
+        // the bytes have travelled. It still runs nothing.
+        return Err(format!(
+            "data-tier-refused: {} content may not run on a {} worker; the bilateral match should never have sent it here",
+            job.spec.classification,
+            cfg.data_tier.as_deref().unwrap_or("tierless")
+        ));
+    }
+    if job.spec.resources.exclusive {
+        // Submit refuses this too, but a hand-edited transfer meets
+        // the same name here rather than running alone.
+        return Err("backend-unsupported-exclusive: whole-worker jobs have no partitionable-slot expression in this cut".into());
+    }
+    if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
+        return Err("vetoed: the local veto file exists".into());
+    }
+    // Ads are claims and config changes after matching: every term is
+    // rechecked here, against this box's own config.
+    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
+        format!(
+            "profile-absent: {} is not configured here",
+            job.spec.profile
+        )
+    })?;
+    if !profile.executor.devices.is_empty() {
+        return Err(format!(
+            "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
+            job.spec.profile
+        ));
+    }
+    if profile.executor.identity.is_some() || profile.executor.build_mount {
+        return Err(format!(
+            "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper",
+            job.spec.profile
+        ));
+    }
+    if !profile.executor.empty_mounts.is_empty() {
+        return Err(format!(
+            "empty-mount-scheduler-unproven: profile {} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in this wrapper",
+            job.spec.profile
+        ));
+    }
+    // Before seccomp, as in the attributes: delegation requires it.
+    if profile.executor.delegated_cgroup {
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.seccomp == "unconfined" {
+        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.unmask_proc {
+        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.systempaths_unconfined {
+        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.wall_timeout_only() {
+        return Err(format!("limits-scheduler-unproven: profile {} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, and an uncapped container isn't proven in this wrapper", job.spec.profile));
+    }
+    // After the profile's own refusals, deliberately: an identity
+    // requires a governor, so checking the governor first would make
+    // the identity refusal above unreachable and report the wrong
+    // name for the shape the operator actually configured.
+    if cfg.governor.is_some()
+        && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() != Ok("disposable")
+    {
+        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
+    }
+    let r = &job.spec.resources;
+    if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))
+        || !profile.classes.contains(&job.spec.class)
+        || !profile.placements.iter().any(|x| {
+            x == if job.spec.background() {
+                "background"
+            } else {
+                "foreground"
+            }
+        })
+        || profile.network != job.spec.network
+        || !job.spec.requirements.iter().all(|l| cfg.labels.contains(l))
+        || r.millicores() > cfg.millicores()
+        || r.memory_bytes > cfg.memory_bytes
+        || r.disk_bytes > cfg.disk_bytes
+    {
+        return Err(format!(
+            "admission-refused: profile {} class {} network {} needs {} millicores {} memory_bytes {} disk_bytes labels {:?}; this box configures classes {:?} network {} {} millicores",
+            job.spec.profile, job.spec.class, job.spec.network, r.millicores(),
+            r.memory_bytes, r.disk_bytes, job.spec.requirements, profile.classes,
+            profile.network, cfg.millicores()
+        ));
+    }
+    if profile.cpuset {
+        return Err("cpuset-scheduler-unproven: no allocated CPU set reaches the wrapper in this cut; quota and thread caps only".into());
+    }
+    Ok(profile)
 }
 
 /// A launcher refusal, answered exactly as a wrapper admission
@@ -2643,10 +3823,7 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
         format!("[farmd could-not-run] {reason}\n").as_bytes(),
     );
     let _ = atomic_write(&scratch.join("farmd-upload.bin"), b"");
-    let transfer = read_cap(&scratch.join("farmd-job.json"), 1 << 20)
-        .filter(|b| b.len() <= 1 << 20)
-        .and_then(|b| serde_json::from_slice::<Transfer>(&b).ok())
-        .filter(|t| t.schema == TRANSFER_SCHEMA && validate_job(&t.job).is_ok());
+    let transfer = read_transfer(scratch).ok();
     match transfer {
         Some(t) => {
             let result = WrapperResult {
@@ -2669,6 +3846,10 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
             COULD_NOT_RUN_EXIT
         }
         None => {
+            // Nothing spawned, said explicitly, as an early wrapper
+            // error says it: an empty result alone looks exactly like
+            // a panic inside custody.
+            let _ = atomic_write(&scratch.join("farmd-nothing-spawned"), b"");
             let _ = atomic_write(&scratch.join("farmd-result.json"), b"");
             1
         }
@@ -2744,15 +3925,7 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
     // the 25.0.15 demo merely defaulted) -- so this start is the
     // proven prior count plus one, and zero is evidence, not a gap.
     let generation = job_generation(&scratch);
-    let envelope = read_cap(&scratch.join("farmd-job.json"), 1 << 20)
-        .filter(|b| b.len() <= 1 << 20)
-        .ok_or("farmd-job.json: missing or over 1 MiB")?;
-    let transfer: Transfer =
-        serde_json::from_slice(&envelope).map_err(|e| format!("farmd-job.json: {e}"))?;
-    if transfer.schema != TRANSFER_SCHEMA {
-        return Err(format!("bad-transfer: schema {:?}", transfer.schema));
-    }
-    validate_job(&transfer.job)?;
+    let transfer = read_transfer(&scratch)?;
     let (job, cap) = (&transfer.job, transfer.log_cap_bytes.clamp(1, 64 << 20));
     let mut result = WrapperResult {
         schema: RESULT_SCHEMA.into(),
@@ -2815,119 +3988,9 @@ fn wrapper_run(
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let job = &transfer.job;
-    // The envelope is not farmd-authenticated (pool WRITE policy is,
-    // see HTCONDOR.md), so its caps and shape are re-bounded here:
-    // an unbounded quota must not size this box's RAM, and only a
-    // fresh queued record is a job at all.
-    if job.state != "queued"
-        || !job.attempts.is_empty()
-        || job.cancel_requested
-        || !(1..=BLOB_CAP).contains(&transfer.upload_quota_bytes)
-        || !(1..=64).contains(&transfer.upload_quota_files)
-    {
-        return Err(format!(
-            "bad-transfer: state {} attempts {} upload quota {} bytes {} files",
-            job.state,
-            job.attempts.len(),
-            transfer.upload_quota_bytes,
-            transfer.upload_quota_files
-        ));
-    }
-    if result.generation == 0 {
-        return Err(
-            "job-starts-unknown: .job.ad has no single NumJobStarts count of prior starts; nothing runs".into(),
-        );
-    }
-    if result.generation > job.spec.max_attempts {
-        return Err(format!(
-            "attempts-exhausted: start {}, max_attempts {}; nothing runs",
-            result.generation, job.spec.max_attempts
-        ));
-    }
+    validate_transfer_start(transfer, result.generation)?;
     let cfg = worker::load_config(worker_config)?;
-    if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref())
-        || job.spec.classification == "undecided"
-    {
-        // A drift backstop, not the gate: Requirements and START
-        // judged this before the starter moved a byte, and by here
-        // the bytes have travelled. It still runs nothing.
-        return Err(format!(
-            "data-tier-refused: {} content may not run on a {} worker; the bilateral match should never have sent it here",
-            job.spec.classification,
-            cfg.data_tier.as_deref().unwrap_or("tierless")
-        ));
-    }
-    if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
-        return Err("vetoed: the local veto file exists".into());
-    }
-    // Ads are claims and config changes after matching: every term is
-    // rechecked here, against this box's own config.
-    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
-        format!(
-            "profile-absent: {} is not configured here",
-            job.spec.profile
-        )
-    })?;
-    if !profile.executor.devices.is_empty() {
-        return Err(format!(
-            "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
-            job.spec.profile
-        ));
-    }
-    if profile.executor.identity.is_some() || profile.executor.build_mount {
-        return Err(format!(
-            "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper",
-            job.spec.profile
-        ));
-    }
-    if !profile.executor.empty_mounts.is_empty() {
-        return Err(format!(
-            "empty-mount-scheduler-unproven: profile {} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in this wrapper",
-            job.spec.profile
-        ));
-    }
-    // Before seccomp, as in the attributes: delegation requires it.
-    if profile.executor.delegated_cgroup {
-        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
-    }
-    if profile.executor.seccomp == "unconfined" {
-        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
-    }
-    if profile.executor.unmask_proc {
-        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven in this wrapper", job.spec.profile));
-    }
-    if profile.executor.systempaths_unconfined {
-        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile));
-    }
-    if profile.executor.wall_timeout_only() {
-        return Err(format!("limits-scheduler-unproven: profile {} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, and an uncapped container isn't proven in this wrapper", job.spec.profile));
-    }
-    // After the profile's own refusals, deliberately: an identity
-    // requires a governor, so checking the governor first would make
-    // the identity refusal above unreachable and report the wrong
-    // name for the shape the operator actually configured.
-    if cfg.governor.is_some() {
-        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
-    }
-    let r = &job.spec.resources;
-    if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))
-        || !profile.classes.contains(&job.spec.class)
-        || profile.network != job.spec.network
-        || !job.spec.requirements.iter().all(|l| cfg.labels.contains(l))
-        || r.millicores() > cfg.millicores()
-        || r.memory_bytes > cfg.memory_bytes
-        || r.disk_bytes > cfg.disk_bytes
-    {
-        return Err(format!(
-            "admission-refused: profile {} class {} network {} needs {} millicores {} memory_bytes {} disk_bytes labels {:?}; this box configures classes {:?} network {} {} millicores",
-            job.spec.profile, job.spec.class, job.spec.network, r.millicores(),
-            r.memory_bytes, r.disk_bytes, job.spec.requirements, profile.classes,
-            profile.network, cfg.millicores()
-        ));
-    }
-    if profile.cpuset {
-        return Err("cpuset-scheduler-unproven: no allocated CPU set reaches the wrapper in this cut; quota and thread caps only".into());
-    }
+    let profile = wrapper_admission(&cfg, job)?;
     let attempt = scratch.join("farmd-attempt");
     let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -2991,6 +4054,18 @@ fn wrapper_run(
     let log_path = scratch.join("farmd-job.log");
     let (log_file, log_stop, drain) = worker::capped_log(&log_path, cap)?;
     let log_stdout = log_file.try_clone().map_err(|e| e.to_string())?;
+    // Only a governed box takes a leaf. An ungoverned launcher that
+    // inherited one from its environment mustn't run work inside a
+    // cgroup nobody created for it.
+    let governed = cfg
+        .governor
+        .as_ref()
+        .and_then(|_| std::env::var_os("FARMD_JOB_LEAF"))
+        .map(|leaf| executor::GovernedJob {
+            leaf: leaf.into(),
+            generation: job_generation(scratch),
+            exe: std::env::current_exe().unwrap_or_default(),
+        });
     let plan = executor::plan(
         &profile.executor,
         &profile.argv,
@@ -3002,8 +4077,7 @@ fn wrapper_run(
         },
         &profile.network,
         None,
-        // A governed config refused above, whole.
-        None,
+        governed.as_ref(),
     )
     .inspect_err(|_| {
         log_stop.store(true, Ordering::SeqCst);
@@ -3024,8 +4098,12 @@ fn wrapper_run(
         .stderr(log_file)
         .process_group(0);
     unsafe {
-        cmd.pre_exec(|| {
+        let soak = job.spec.background();
+        cmd.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if soak && libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -3162,7 +4240,17 @@ fn wrapper_run(
     // second route around the quota.
     // A signalled attempt owes custody, not outputs. Collecting
     // here would spend the setup bound inside the eviction grace.
-    if outcome == "aborted" {
+    if outcome == "aborted" || SIGNALLED.load(Ordering::SeqCst) {
+        // A signal after success still owes custody, not a collection
+        // that spends the setup bound and turns success into a generic
+        // could-not-run when the launcher's grace ends.
+        if outcome != "aborted" {
+            result.outcome = "aborted".into();
+            result.reason = truncate_str(
+                &format!("{}; signalled before collection", result.reason),
+                4000,
+            );
+        }
         result.missing_outputs = job.spec.outputs.clone();
         if !scratch.join("farmd-upload.bin").exists() {
             atomic_write(&scratch.join("farmd-upload.bin"), b"")?;
@@ -3228,7 +4316,9 @@ fn wrapper_run(
         Err(e) => {
             result.missing_outputs = job.spec.outputs.clone();
             result.reason = truncate_str(&format!("{}; {e}", result.reason), 4000);
-            if result.outcome == "succeeded" {
+            if SIGNALLED.load(Ordering::SeqCst) {
+                result.outcome = "aborted".into();
+            } else if result.outcome == "succeeded" {
                 result.outcome = "failed".into();
             }
         }
@@ -3321,5 +4411,105 @@ mod tests {
         cancelled_before_claim(&mut job);
         assert_eq!(job.state, "aborted");
         validate_job(&job).unwrap();
+    }
+    #[test]
+    fn stale_partitionable_background_cannot_hide() {
+        // Only the partitionable ad is judged, so a claimed dynamic
+        // slot's fresh address and cap can't lend it readiness. The
+        // foreground beside it keeps its own empty reason set.
+        let now = 1_700_000_000;
+        let fg = json!({"PartitionableSlot":true,"LastHeardFrom":now,
+            "MyAddress":"CCBID=x PrivNet=y","FarmCapacityObserved":now});
+        let bg = json!({"FarmPlacement":"background","PartitionableSlot":true,
+            "LastHeardFrom":now-1000,"FarmVetoed":true});
+        let (foreground, background) =
+            not_ready_reasons(Some(&fg), Some(&bg), true, Some("internal"), Some(120), now);
+        assert!(foreground.is_empty(), "{foreground:?}");
+        assert!(
+            background.contains(&"stale-background".to_string())
+                && background.contains(&"background-vetoed".to_string())
+                && background.contains(&"background-no-cap".to_string())
+                && background.contains(&"background-bad-factors".to_string()),
+            "{background:?}"
+        );
+        // A future stamp is no fresher than a stale one, in either
+        // placement, and the arithmetic can't overflow into fresh.
+        assert!(!fresh_stamp(Some(now + 31), 120, now));
+        assert!(fresh_stamp(Some(now + 30), 120, now));
+        assert!(!fresh_stamp(Some(u64::MAX), 120, now));
+        assert!(!fresh_stamp(None, 120, now));
+    }
+    #[test]
+    fn a_governed_band_is_judged_whole() {
+        let now = 1_700_000_000;
+        let valid = json!({"FarmGovernorSchema":1,"FarmPreset":"dedicated",
+            "FarmBand":"ceiling","FarmBandSource":"fallback",
+            "FarmBandCpuMillicores":7000,"FarmBandMemoryBytes":8000,
+            "FarmBandMaxCpuMillicores":9000,"FarmBandMaxMemoryBytes":10000,
+            "FarmBandObservedAt":now,"FarmCpuPercent":0,"FarmMemoryPercent":0,
+            "FarmBaseCpuMillicores":10000,"FarmBaseMemoryBytes":11000,
+            "FarmDeclaredCpuMillicores":1000,"FarmDeclaredMemoryBytes":2000,
+            "FarmDeclaredBackgroundBytes":3000,"FarmDeclaredDiskBytes":4000,
+            "FarmEnvelopeDiskBytes":12000,"FarmSlots":3,
+            "FarmMemoryShedding":true,"FarmExternalCpuPercent":3,
+            "FarmDiskQuota":"ext4-image","FarmForegroundCpuMilli":1250,
+            "FarmForegroundMemoryMilli":1500});
+        let band = governed_band(&valid, Some(120), now).unwrap();
+        // Distinct current, maximum, and observed numbers, and the
+        // fallback's zeroed percentages stay labelled fallback.
+        assert_eq!(band.governor.envelope_cpu_millicores, 7000);
+        assert_eq!((band.max_cpu, band.max_memory), (9000, 10000));
+        assert_eq!(band.governor.band_observed_secs, Some(now));
+        assert_eq!(band.governor.band_source.as_deref(), Some("fallback"));
+        assert_eq!(
+            (band.governor.cpu_percent, band.governor.memory_percent),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                band.governor.profile.as_str(),
+                band.governor.state.as_str(),
+                band.governor.presence.as_str()
+            ),
+            ("dedicated", "ceiling", "unknown")
+        );
+        assert!(band.governor.memory_shedding);
+        assert_eq!(
+            (
+                band.governor.foreground_cpu_milli,
+                band.governor.foreground_memory_milli
+            ),
+            (1250, 1500)
+        );
+        for mutate in [
+            |a: &mut Value| a["FarmBandSource"] = json!("probe"),
+            |a: &mut Value| {
+                a.as_object_mut().unwrap().remove("FarmBandObservedAt");
+            },
+            |a: &mut Value| a["FarmBandObservedAt"] = json!(1_700_000_031u64),
+            |a: &mut Value| a["FarmBandObservedAt"] = json!(1_699_999_879u64),
+            |a: &mut Value| a["FarmPreset"] = json!("garbage"),
+            |a: &mut Value| a["FarmBand"] = json!("foreground"),
+            |a: &mut Value| a["FarmBandMaxMemoryBytes"] = json!(11001),
+            |a: &mut Value| a["FarmSlots"] = json!(0),
+            |a: &mut Value| a["FarmForegroundCpuMilli"] = json!(4001),
+            |a: &mut Value| a["FarmForegroundMemoryMilli"] = json!(999),
+            |a: &mut Value| {
+                a.as_object_mut()
+                    .unwrap()
+                    .remove("FarmForegroundCpuMilli")
+                    .unwrap();
+            },
+            |a: &mut Value| {
+                a.as_object_mut()
+                    .unwrap()
+                    .remove("FarmDeclaredMemoryBytes")
+                    .unwrap();
+            },
+        ] {
+            let mut a = valid.clone();
+            mutate(&mut a);
+            assert!(governed_band(&a, Some(120), now).is_none(), "{a}");
+        }
     }
 }
