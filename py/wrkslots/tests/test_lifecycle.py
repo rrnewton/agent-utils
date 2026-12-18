@@ -18188,27 +18188,369 @@ def test_agent_reclaim_archives_locally_when_remote_transport_is_unavailable(
     assert git(restored, "show", f"{salvage_commit}:untracked.txt").stdout == "untracked work\n"
 
 
-def test_unavailable_transport_without_archive_root_retains_the_slot(
+def test_proxy_403_removes_a_submodule_slot_on_verified_default_bundles(
     tmp_path: Path,
 ) -> None:
+    """#3323 wrkslots-offline-removal: the bundle, not a flag, is the proof.
+
+    An ordinary remove bundled the superproject and then refused on
+    the submodule's ls-remote, because local archiving wanted an
+    explicit --salvage-archive-root. Slots at the cap stayed put
+    though every checkout could be bundled and verified locally.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    add_recursive_submodules(tmp_path, project, repository)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    (tree / "component" / "dirty.txt").write_text("component dirty\n")
+    (tree / "component" / "leaf" / "dirty.txt").write_text("leaf dirty\n")
+    (tree / "dirty.txt").write_text("top dirty\n")
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+
+    removed = raw_command_with_census_authority_stub(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        env=deny_network_transport(tmp_path, CONNECT_DENIED))
+
+    assert removed.returncode == 0, removed.stderr
+    assert removed.stderr.count("using verified local archive") == 3
+    assert not tree.exists() and active_slots(project) == []
+    receipts = [
+        json.loads(path.read_text())
+        for path in control_directory(project).rglob("receipt.json")]
+    assert len(receipts) == 3
+    for receipt in receipts:
+        assert receipt["verification"]["exact_ref"]
+        bundle = Path(receipt["archive_root"]) / receipt["bundle"]
+        assert bundle.is_file()
+        listed = git(tmp_path, "bundle", "list-heads", str(bundle)).stdout
+        assert receipt["salvage_commit"] in listed
+        restored = tmp_path / ("r-" + receipt["checkout"].replace("/", "-"))
+        git(tmp_path, "clone", "-q", "--bare", str(bundle), str(restored))
+        assert git(restored, "show",
+                   f"{receipt['salvage_commit']}:dirty.txt").stdout.endswith("dirty\n")
+    # The lifecycle record keeps why publication couldn't be judged.
+    assert "CONNECT tunnel failed, response 403" in (
+        control_directory(project) / "ARCHIVED.testhost.json").read_text()
+
+
+@pytest.mark.parametrize("damage", ["absent", "tampered", "stale", "none"])
+def test_offline_recovery_replaces_a_lost_bundle_and_refuses_new_work(
+    tmp_path: Path, damage: str
+) -> None:
+    """Recovery, not a plain rerun, is where a damaged bundle gets judged.
+
+    A finish journal blocks remove outright, so only recover can show
+    this. A shared bundle that's gone or no longer matches its record
+    is replaced with a verified complete bundle of the slot's own
+    (#1153), carrying the outage with it; work added after salvage
+    refuses, because no bundle covers it.
+    """
+
+    project, tree, _remote, _archive_root = prepare_refused_salvage(tmp_path)
+    env = deny_network_transport(tmp_path, CONNECT_DENIED)
+    interrupted = raw_command_with_census_authority_stub(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        env={**env, "WRKSLOTS_TEST_INTERRUPT": "after-finish-journal"})
+    assert interrupted.returncode == 86, interrupted.stderr
+    bundles = [path for path in control_directory(project).rglob("repository.bundle")]
+    assert bundles
+    if damage == "absent":
+        for bundle in bundles:
+            bundle.unlink()
+    elif damage == "tampered":
+        for bundle in bundles:
+            bundle.chmod(0o644)
+            bundle.write_bytes(b"not a bundle")
+    elif damage == "stale":
+        (tree / "after-salvage.txt").write_text("new work\n")
+
+    recovered = raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-pid", str(os.getpid()),
+        "--coordinator-authorized", env=env)
+
+    if damage == "stale":
+        assert recovered.returncode == 3, recovered.stderr
+        assert "changed after salvage" in recovered.stderr
+        return
+    assert recovered.returncode == 0, recovered.stderr
+    archived = json.loads(
+        (control_directory(project) / "ARCHIVED.testhost.json").read_text())
+    receipt = archived["records"][0]["salvage"][0]
+    assert "CONNECT tunnel failed, response 403" in receipt["remote_failure"]
+    restored = tmp_path / "restored"
+    git(tmp_path, "clone", "-q", "--bare", receipt["archive_bundle"], str(restored))
+    assert git(restored, "show",
+               f"{receipt['salvage_commit']}:local.txt").stdout == "must survive\n"
+
+
+def test_declared_private_history_archives_offline(tmp_path: Path) -> None:
+    """#3323: the offline receipt keeps the private-history reason.
+
+    Without it, deletion re-derives the checkout without the private
+    tips' parents and refuses its own bundle as a changed checkout.
+    """
+
+    project, tree, component = _dead_owner_slot_with_declared_component(tmp_path)
+    private = _leaf_private_branch_and_tag(component)
+    removed = raw_command_with_census_authority_stub(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--archive-private-history",
+        "--coordinator-authorized",
+        env=deny_network_transport(tmp_path, CONNECT_DENIED))
+
+    assert removed.returncode == 0, removed.stderr
+    assert not tree.exists()
+    archived = json.loads(
+        (control_directory(project) / "ARCHIVED.testhost.json").read_text())
+    receipt = next(item for item in archived["records"][0]["salvage"]
+                   if item["checkout"] == "product/component")
+    assert receipt["archive_reason"] == "private-history-kept"
+    assert "CONNECT tunnel failed" in receipt["remote_failure"]
+    restored = tmp_path / "restored-component"
+    git(tmp_path, "clone", "-q", "--bare", receipt["archive_bundle"], str(restored))
+    for commit in private:
+        assert git(restored, "merge-base", "--is-ancestor", commit,
+                   receipt["salvage_commit"], check=False).returncode == 0
+
+
+def test_replaced_private_bundle_survives_a_second_interruption(tmp_path: Path) -> None:
+    """The replacement keeps private-history-kept, or recover wedges itself."""
+
+    project, tree, component = _dead_owner_slot_with_declared_component(tmp_path)
+    private = _leaf_private_branch_and_tag(component)
+    exclude = Path(git(component, "rev-parse", "--path-format=absolute",
+                       "--git-path", "info/exclude").stdout.strip())
+    exclude.write_text("secret.log\n")
+    (component / "secret.log").write_text("ignored but archived\n")
+    env = deny_network_transport(tmp_path, CONNECT_DENIED)
+    interrupted = raw_command_with_census_authority_stub(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--archive-private-history", "--archive-ignored",
+        "--coordinator-authorized",
+        env={**env, "WRKSLOTS_TEST_INTERRUPT": "after-finish-journal"})
+    assert interrupted.returncode == 86, interrupted.stderr
+    receipts = [json.loads(path.read_text())
+                for path in control_directory(project).rglob("receipt.json")]
+    target = next(item for item in receipts if item["checkout"] == "product/component")
+    (Path(target["archive_root"]) / target["bundle"]).unlink()
+    first = raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-pid", str(os.getpid()),
+        "--coordinator-authorized",
+        env={**env, "WRKSLOTS_TEST_INTERRUPT": "after-lost-proof-salvage-journaled"})
+    assert first.returncode == 86, first.stderr
+
+    second = raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-pid", str(os.getpid()),
+        "--coordinator-authorized", env=env)
+
+    assert second.returncode == 0, second.stderr
+    assert not tree.exists()
+    archived = json.loads(
+        (control_directory(project) / "ARCHIVED.testhost.json").read_text())
+    receipt = next(item for item in archived["records"][0]["salvage"]
+                   if item["checkout"] == "product/component")
+    assert receipt["archive_reason"] == "private-history-kept"
+    # The ignored tar is still named, not orphaned beside the record.
+    tar = (Path(receipt["ignored_archive"].get("archive_root", receipt["archive_root"]))
+           / receipt["ignored_archive"]["path"])
+    assert receipt["ignored_files"] and tar.is_file()
+    assert "CONNECT tunnel failed" in receipt["remote_failure"]
+    restored = tmp_path / "restored-private"
+    git(tmp_path, "clone", "-q", "--bare", receipt["archive_bundle"], str(restored))
+    for commit in private:
+        assert git(restored, "merge-base", "--is-ancestor", commit,
+                   receipt["salvage_commit"], check=False).returncode == 0
+
+
+def test_replacement_strips_every_proof_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lost tag proof leaves no proof field behind, sidecar included."""
+
+    project, repository, _remote, source = published_submodule_project(tmp_path)
+    pinned = pin_component_off_every_branch(repository, source, tag="v1")
+    finished_dead_slot(project, repository, "slot01", "codex-1")
+    real_salvage = wrkslots._salvage_agent_slot
+
+    def unexpanded_writer(*args: object, **kwargs: object) -> object:
+        receipts = real_salvage(*args, **kwargs)  # type: ignore[arg-type]
+        for receipt in receipts:
+            if str(receipt["checkout"]).endswith("/component"):
+                refs = [f"refs/heads/r{n}" for n in range(99)]
+                canonical = json.dumps(refs, ensure_ascii=True,
+                                       separators=(",", ":")).encode()
+                digest = hashlib.sha256(canonical).hexdigest()
+                side = control_directory(project) / "containing-refs"
+                side.mkdir(exist_ok=True)
+                (side / f"{digest}.json").write_bytes(canonical + b"\n")
+                receipt["containing_remote_refs_sidecar"] = {
+                    "path": f"containing-refs/{digest}.json",
+                    "sha256": digest, "count": 99}
+                receipt["future_checkout_evidence"] = {"kept": True}
+        return receipts
+
+    monkeypatch.setattr(wrkslots, "_salvage_agent_slot", unexpanded_writer)
+    original_interrupt = wrkslots._interrupt_for_test
+    broken: list[str] = []
+
+    def break_the_proof(point: str) -> None:
+        if point == "after-path-fence" and not broken:
+            git(source, "push", "origin", "--delete", "v1")
+            memo = wrkslots._REMOTE_CONTAINMENT_MEMO.get()
+            assert memo is not None
+            memo.clear()
+            broken.append(point)
+        original_interrupt(point)
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", break_the_proof)
+    returncode, stderr = single_remove(project, "slot01")
+    assert returncode == 0, stderr
+    receipt = salvage_receipts(project, "slot01")["component"]
+    assert not ({"publication_proof", "gitlinks", "containing_remote_tags",
+                 "containing_remote_refs_sidecar", "evidence", "proof_mirror"}
+                & set(receipt))
+    assert receipt["containing_remote_refs"] == []
+    assert receipt["future_checkout_evidence"] == {"kept": True}
+    assert receipt["salvage_commit"] == pinned
+
+
+def test_replaced_drift_bundle_survives_a_second_interruption(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The drifted checkout's own bundle isn't shared today; the replacement is correct if it ever is.
+
+    The stub shares the drift bundle, which is the only way replacement
+    can see one. The on-disk replacement receipt must carry the drift
+    shape, or the next recovery refuses its own journal.
+    """
+
+    project, _repository, _remote, tree, _head = _drifted_dead_owner_slot(
+        tmp_path, "branch")
+    real_archive = wrkslots._archive_salvage_locally
+
+    def shared_drift(*args: object, **kwargs: object) -> object:
+        if kwargs.get("drift") is not None and "shared" not in kwargs:
+            kwargs["shared"] = True
+        return real_archive(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_archive_salvage_locally", shared_drift)
+    stops = {"after-finish-journal"}
+
+    def interrupt(point: str) -> None:
+        if point in stops:
+            raise KeyboardInterrupt(point)
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        single_remove(project, "slot01", "--archive-drifted-checkouts",
+                      "--coordinator-authorized")
+    bundles = [path for path in control_directory(project).rglob("repository.bundle")]
+    assert bundles
+    for bundle in bundles:
+        bundle.unlink()
+    stops.clear()
+    stops.add("after-lost-proof-salvage-journaled")
+
+    def recover() -> int:
+        return wrkslots.main([
+            "--project-root", str(project), "recover", "--coordinator-pid",
+            str(os.getpid()), "--coordinator-authorized"])
+
+    with pytest.raises(KeyboardInterrupt):
+        recover()
+    stops.clear()
+    assert recover() == 0
+    assert not tree.exists()
+    receipt = salvage_receipts(project, "slot01")["superproject"]
+    assert receipt["archive_reason"] == "recorded-checkout-drift"
+    assert receipt["recorded_checkout_drift"]["observed_branch"]  # type: ignore[index]
+
+
+
+def _flaky_proxy(tmp_path: Path, mode: str) -> dict[str, str]:
+    """Push gets a CONNECT 403; flap then takes the remote down entirely."""
+
+    directory = tmp_path / "flap-proxy"
+    directory.mkdir(exist_ok=True)
+    down = directory / "down"
+    wrapper = directory / "with-proxy"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        '[ -z "${GIT_CONFIG_COUNT+set}" ] || exit 99\n'
+        'case " $* " in *" push "*)\n'
+        + (f"  : > {shlex.quote(str(down))}\n" if mode == "flap" else "")
+        + f"  printf \"%s\\n\" {shlex.quote(CONNECT_DENIED)} >&2; exit 128;;\n"
+        "esac\n"
+        + (f'if [ -e {shlex.quote(str(down))} ]; then case " $* " in *remote.git*) '
+           f"printf \"%s\\n\" {shlex.quote(CONNECT_DENIED)} >&2; exit 128;; esac; fi\n"
+           if mode == "flap" else "")
+        + 'exec "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return {"PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"}
+
+
+@pytest.mark.parametrize(
+    "case", ["flap-noflag", "pushonly-noflag", "pushonly-explicit"])
+def test_push_transport_failure_keeps_the_explicit_root_contract(
+    tmp_path: Path, case: str
+) -> None:
+    """An approved root archives a push that refuses for any reason.
+
+    Only the no-flag route has to prove the outage repeats, so a
+    flaky transport doesn't refuse an operator who already chose
+    local custody.
+    """
+
     project, tree, _remote, archive_root = prepare_refused_salvage(tmp_path)
+    env = _flaky_proxy(tmp_path, "flap" if case.startswith("flap") else "pushonly")
+    flags = (["--salvage-archive-root", str(archive_root)]
+             if case.endswith("explicit") else [])
+    removed = raw_command_with_census_authority_stub(
+        project, "remove", "slot01", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", *flags, env=env)
 
-    refused = raw_command_with_census_authority_stub(
-        project,
-        "remove",
-        "slot01",
-        "--coordinator-pid",
-        str(os.getpid()),
-        "--expected-generation",
-        "1",
-        env=deny_network_transport(tmp_path, CONNECT_DENIED),
-    )
+    if case == "pushonly-noflag":
+        assert removed.returncode == 3 and tree.is_dir()
+        assert "answered when asked again without redirects after its " \
+            "transport failure" in removed.stderr
+    else:
+        assert removed.returncode == 0, removed.stderr
+        assert not tree.exists()
+        archived = json.loads(
+            (control_directory(project) / "ARCHIVED.testhost.json").read_text())
+        receipt = archived["records"][0]["salvage"][0]
+        if case.endswith("explicit"):
+            assert Path(receipt["archive_bundle"]).is_relative_to(archive_root)
+        restored = tmp_path / "restored-push"
+        git(tmp_path, "clone", "-q", "--bare", str(_remote), str(restored))
+        git(restored, "fetch", "-q", receipt["archive_bundle"],
+            f"{receipt['archive_ref']}:refs/heads/restored")
+        assert git(restored, "show",
+                   f"{receipt['salvage_commit']}:local.txt").stdout == "must survive\n"
 
-    assert refused.returncode == 3
-    assert "CONNECT tunnel failed, response 403" in refused.stderr
-    assert tree.is_dir()
-    assert len(active_slots(project)) == 1
-    assert list(archive_root.iterdir()) == []
+
+def test_retire_pending_removes_offline(tmp_path: Path) -> None:
+    """#3323 scope: retire-pending is how slots at the cap get cleaned.
+
+    It runs the same salvage under the same coordinator guards, so a
+    refusing proxy doesn't leave the queue stuck.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    commit_task(repository, checkout(project), "codex/task")
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+
+    result = raw_command_with_census_authority_stub(
+        project, "retire-pending", "--limit", "1", "--coordinator-pid",
+        str(os.getpid()), "--include-expired-unhanded", "--format", "json",
+        env=deny_network_transport(tmp_path, CONNECT_DENIED))
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout[result.stdout.index("{"):])
+    assert [item["slot"] for item in payload["removed"]] == ["slot01"]
 
 
 @pytest.mark.parametrize(
@@ -33647,7 +33989,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.17.2\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.17.3\ncommit ")
 
     repaired = _repair(project)
 

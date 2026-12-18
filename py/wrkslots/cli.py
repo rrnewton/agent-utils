@@ -31098,7 +31098,7 @@ class _GitVcs:
                 return exc
         raise Refusal(
             f"remote {remote!r} answered when asked again without redirects after its "
-            "fetch failed; preserve the checkout and rerun remove"
+            "transport failure; preserve the checkout and rerun remove"
         )
 
     def remote_url_sha256(self, checkout: Path, remote: str) -> str:
@@ -49327,14 +49327,32 @@ def _salvage_one_checkout(
             shallow=facts.shallow is not None,
         )
     except _RemoteTransportUnavailable as exc:
-        if archive_root is None or facts.shallow is not None:
+        if facts.shallow is not None:
             raise
         # With no connection there is no remote answer to publish to or to
-        # trust, so archive locally. The outage must repeat when the recorded
+        # trust, so archive locally (#3323 wrkslots-offline-removal). An
+        # explicit --salvage-archive-root isn't what makes that safe: the
+        # bundle is, and the default root beside the registry is where
+        # every other local archive already goes. Requiring the flag meant
+        # an ordinary remove refused on a proxy 403 even after it had
+        # bundled the superproject, because only the submodule still
+        # needed the network. The outage must repeat when the recorded
         # URL is asked again without redirects, which also rechecks the
         # recorded remote binding. Every other fetch refusal, including
         # authentication, host identity, and inventory disagreement, still
-        # refuses, and so does a remote that answers the second time.
+        # refuses, and so does a remote that answers the second time. The
+        # receipt names the verified bundle and keeps the transport
+        # failure, and deletion re-verifies that exact bundle against the
+        # current checkout. A changed checkout refuses; a shared bundle
+        # that's missing or no longer matches its record is replaced with
+        # a verified complete bundle of the slot's own before deletion,
+        # so nothing is deleted on damaged bytes (#1153). This routine
+        # serves remove, remove-agent-batch, retire-pending and the
+        # pre-lock pregather, and all of them take this route. The three
+        # removals run the full guards under a coordinator, which matters
+        # because retire-pending is how slots at the cap get cleaned; the
+        # pregather only bundles early on the same terms, and the locked
+        # removal still runs every guard.
         vcs.confirm_remote_unreachable(
             path,
             checkout.remote,
@@ -49350,9 +49368,10 @@ def _salvage_one_checkout(
             checkout,
             path,
             facts,
-            archive_root,
+            archive_root or _default_salvage_archive_root(config),
             exc,
             vcs,
+            archive_reason=never_push_reason if never_push else None,
             shared=True,
         )
     vcs.assert_remote_authority(path, checkout.remote, facts.remote_authority)
@@ -49442,8 +49461,15 @@ def _salvage_one_checkout(
             salvage_push_remotes=config.salvage_push_remotes,
         )
     except Refusal as exc:
-        if archive_root is None:
+        if archive_root is None and not isinstance(exc, _RemoteTransportUnavailable):
             raise
+        if archive_root is None and isinstance(exc, _RemoteTransportUnavailable):
+            # An explicit root is the operator approving local custody for
+            # a push that refuses for any reason, so only the no-flag route
+            # has to prove the outage repeats.
+            vcs.confirm_remote_unreachable(
+                path, checkout.remote, facts.remote_authority,
+                network_authority=facts.network_authority)
         vcs.assert_remote_authority(path, checkout.remote, facts.remote_authority)
         return _archive_salvage_locally(
             config,
@@ -49453,7 +49479,7 @@ def _salvage_one_checkout(
             checkout,
             path,
             facts,
-            archive_root,
+            archive_root or _default_salvage_archive_root(config),
             exc,
             vcs,
             shared=True,
@@ -51758,6 +51784,7 @@ def _replace_lost_salvage_receipt(
         if str(stale_receipt) == receipt.get("archive_receipt"):
             with contextlib.suppress(FileNotFoundError):
                 stale_receipt.unlink()
+    recorded_failure = receipt.get("remote_failure")
     replacement = _archive_salvage_locally(
         config,
         record.machine,
@@ -51767,9 +51794,21 @@ def _replace_lost_salvage_receipt(
         path,
         facts,
         archive_root,
-        None,
+        Refusal(recorded_failure) if isinstance(recorded_failure, str) else None,
         vcs,
-        archive_reason=_PUBLICATION_LOST_ARCHIVE_REASON,
+        # A private-history or drift receipt keeps its reason and its
+        # shape, or the recheck re-derives a different checkout and a
+        # second interruption wedges recover on its own journal. The
+        # drifted checkout's own bundle isn't shared today, though its
+        # submodule's reason already arrives; passing the verified
+        # drift through keeps the replacement correct on its own terms.
+        drift=_checkout_drift_from_receipt(receipt),
+        archive_reason=(
+            _PRIVATE_HISTORY_ARCHIVE_REASON
+            if receipt.get("archive_reason") == _PRIVATE_HISTORY_ARCHIVE_REASON
+            else _CHECKOUT_DRIFT_ARCHIVE_REASON
+            if receipt.get("archive_reason") == _CHECKOUT_DRIFT_ARCHIVE_REASON
+            else _PUBLICATION_LOST_ARCHIVE_REASON),
         allow_thin=False,
     )
     entries = [
@@ -51779,9 +51818,28 @@ def _replace_lost_salvage_receipt(
     names = [entry.get("checkout") for entry in entries]
     if names.count(checkout.name) != 1:
         raise StateError(f"finish journal names checkout {checkout.name} other than once")
-    if "ref_inventory" in receipt:
-        # The refs found before the fence still describe what is deleted (#1256).
-        replacement["ref_inventory"] = receipt["ref_inventory"]
+    # The replacement owns only the bundle and the proof it replaces.
+    # Everything else in the old receipt describes the checkout this
+    # recheck has just verified unchanged -- ignored files and their
+    # tar, the ref inventory, dropped and counted private history,
+    # drift, the outage -- so it carries over as a whole rather than
+    # field by field. Carrying fields one at a time wedged recovery
+    # twice, once on the private reason and once on ignored files,
+    # because a second interruption rechecks against this receipt.
+    bundle_owned = {
+        "checkout", "source_head", "salvage_commit", "status_sha256",
+        "disposition", "remote_ref", "containing_remote_refs",
+        "containing_remote_tags", "containing_remote_refs_sidecar",
+        "publication_proof", "gitlinks",
+        "evidence", "proof_mirror", "archive_root", "archive_receipt",
+        "archive_receipt_sha256", "archive_bundle", "archive_bundle_sha256",
+        "archive_bundle_bytes", "archive_ref", "complete_history",
+        "thin_bundle", "destination", "shared_bundle", "bundle_reused",
+        "superseded_archive", "archive_reason", "remote_failure",
+    }
+    for key, value in receipt.items():
+        if key not in bundle_owned:
+            replacement[key] = value
     entries[names.index(checkout.name)] = replacement
     journal["salvage"] = entries
     _write_journal(config, journal, journal_path=journal_path)
@@ -126701,7 +126759,9 @@ wrkslots manages durable agent and validation worktree slots.
        --coordinator-pid "$CURRENT_COORDINATOR_PID" --expected-generation 1
 
    Add `--salvage-archive-root "$HOME/temp/agent_checkouts"` to that remove command to enable
-   this fallback for a refused push.
+   this fallback for a refused push. A proxy or connection failure doesn't need the flag: once
+   the outage repeats without redirects, each checkout is bundled under the control directory
+   and deletion re-verifies that exact bundle.
 
 If a create or removal is interrupted, preserve all paths and run:
 
@@ -129451,8 +129511,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "and path checks to agree. Agent slots are salvaged first: to their recorded remote "
             "when it is listed in salvage_push_remotes, otherwise to a verified local bundle under "
             "the control directory (or --salvage-archive-root). For an allowed remote, an "
-            "explicit --salvage-archive-root permits a verified local bundle only when remote "
-            "preservation refuses. Salvage never stages a HANDOFF* file. Validate slots skip "
+            "explicit --salvage-archive-root permits a verified local bundle when remote "
+            "preservation refuses, and a transport outage that repeats without redirects "
+            "archives under the control directory even without the flag. Salvage never stages a HANDOFF* file. Validate slots skip "
             "salvage. Eden (Sapling) checkouts are salvaged only on the coordinator-authorized "
             "dead-owner path: --coordinator-authorized with the exact owner generation proven "
             "dead, the heartbeat TTL expired, and registered liveness dead or an attested stop; "
@@ -129574,7 +129635,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "operator-approved existing directory outside the managed project, owned by the "
             "current user and not group/world writable; after the remote salvage push refuses, "
             "preserve each commit as a self-contained, read-back-verified Git bundle beneath "
-            "this root before removal (default: disabled). A remote not listed in "
+            "this root before removal. A transport outage archives beneath the control "
+            "directory when this is absent. A remote not listed in "
             "salvage_push_remotes is never pushed to: its bundle goes beneath this root, or "
             "beneath the control directory when this is absent"
         ),

@@ -28,3 +28,7 @@ Extend transport-unavailable handling to removal when a verified local bundle al
 # Notes
 
 Found while retiring released slots on devbig030. Vt-2858, vt-2858-viewer and vt-2864 were audit-deletable twice, clean and released, with patch-equivalent commits.
+
+## Resolution in progress
+
+[galaxy mu-shadow] Local archiving already existed, but only behind an explicit `--salvage-archive-root`. A transport failure now uses the default root beside the registry after the outage repeats without redirects, and deletion re-verifies the exact bundle against the current checkout. Authentication, host identity, inventory disagreement, a shallow checkout, and a remote that answers when asked again still refuse.
