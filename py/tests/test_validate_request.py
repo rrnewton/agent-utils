@@ -25,7 +25,7 @@ def _entry(**changes: object) -> dict[str, object]:
         "environment": {"modelled": {}, "present": [], "invalid": [],
                         "validate_env": {"keys": [], "values_sha256": None}},
         "identity": {"head_sha": SHA, "tree_at_start": "c" * 40,
-                     "base_ref_sha": None, "merge_base_sha": None},
+                     "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40},
         "head_tree_sha": "c" * 40,
         "spool_facts": {"recognised_validate": True, "effective_base": "origin/main",
                         "effective_base_ref_sha": "b" * 40,
@@ -91,3 +91,28 @@ def test_reruns_preflight_and_free_text(tmp_path: Path) -> None:
     assert result["entries"] == 3 and result["translated"] == 2
     assert result["refusals"] == {"unsupported-command": 1}
     assert vr.main(["report", str(tmp_path)]) == 0
+
+
+def test_identity_disagreement_refuses() -> None:
+    cases = [
+        _entry(spool_facts={"recognised_validate": True,
+                            "effective_base_ref_sha": "e" * 40}),
+        _entry(spool_facts={"recognised_validate": True,
+                            "effective_merge_base_sha": "e" * 40}),
+        _entry(receipt={"identity": {"head_sha": SHA, "tree_at_start": "c" * 40,
+                                     "base_ref_sha": "e" * 40}}),
+        _entry(receipt={"identity": {"head_sha": "e" * 40}}),
+        _entry(ledger_row={"head_sha": "e" * 40}),
+        _entry(ledger_row={"base_ref_sha": "e" * 40}),
+    ]
+    for entry in cases:
+        with pytest.raises(vr.Refusal, match="identity-disagreement"):
+            vr.translate(entry)
+    agreeing = _entry(receipt={"identity": {
+        "head_sha": SHA, "tree_at_start": "c" * 40,
+        "base_ref_sha": "b" * 40, "merge_base_sha": "d" * 40}})
+    assert vr.translate(agreeing)["identity"]["merge_base_sha"] == "d" * 40  # type: ignore[index]
+    old = _entry(identity={"head_sha": SHA, "tree_at_start": "c" * 40,
+                           "base_ref_sha": None, "merge_base_sha": None})
+    with pytest.raises(vr.Refusal, match="identity-unbound"):
+        vr.translate(old)
