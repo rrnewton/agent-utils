@@ -440,6 +440,13 @@ pub struct ValidateRequest {
     pub stop_after_preflight: bool,
 }
 
+fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(d)
+}
 /// Closed producer plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -451,6 +458,7 @@ pub struct ValidatePlan {
     /// Base.
     pub base: String,
     /// Changed paths.
+    #[serde(deserialize_with = "required_option")]
     pub changed_paths: Option<Vec<String>>,
     /// Contract.
     pub all_contract: bool,
@@ -484,6 +492,7 @@ pub struct ValidateGroup {
     /// Reason.
     pub reason: String,
     /// Because.
+    #[serde(deserialize_with = "required_option")]
     pub because: Option<String>,
 }
 /// Component row.
@@ -493,6 +502,7 @@ pub struct ValidateComponent {
     /// Name.
     pub name: String,
     /// Because.
+    #[serde(deserialize_with = "required_option")]
     pub because: Option<String>,
 }
 /// Producer options.
@@ -502,6 +512,7 @@ pub struct ValidatePlanOptions {
     /// All.
     pub all: bool,
     /// Groups.
+    #[serde(deserialize_with = "required_option")]
     pub groups: Option<Vec<String>>,
     /// Keep going.
     pub keep_going: bool,
@@ -530,6 +541,7 @@ pub struct ValidateCross {
     /// Filtered.
     pub filtered: bool,
     /// Note.
+    #[serde(deserialize_with = "required_option")]
     pub note: Option<String>,
     /// Components.
     pub components: Vec<String>,
