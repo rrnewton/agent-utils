@@ -17,9 +17,9 @@ Validate envelopes require the fingerprint, and the wrapper checks it
 against its recomputation. The advertisement set is mode kind, leased
 eligibility, fingerprint, and image digest together or none, on both
 surfaces; reload invalidates it before new matches. Pair identity
-hashes fingerprint, target ceiling, and cache mode, not checkout
+hashes submitter, repository, fingerprint, target ceiling, and cache mode, not checkout
 tree, because a warm pair should survive ordinary tree movement.
 Custody records the tree and previous attempt separately, and unknown
 custody discards the target. Drill eligibility keys on fingerprint
-and shape, receipts name warm or fresh, and tests need golden
+and shape, receipts name warm or fresh. Remaining work is executor configuration, the collector, probe nodes, and lease wiring; tests need golden
 fingerprints, refusals, replaced images, and broken custody.
