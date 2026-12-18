@@ -3926,7 +3926,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#2623`: a device read has no segments to step, but its first chunk still goes back.
     if (playing !== null && !playing.segments) {
       if (delta < 0 && playing.chunk === 0) return goBackToPrevious();
-      return delta > 0 ? goForwardOnTrail() : false;
+      if (delta <= 0 || playing.kind === "document") return false;
+      if (goForwardOnTrail()) return true;
+      rememberFinished(playing.parts, undefined, playing.chunk);
+      const next = deps.nextAfterRead ? deps.nextAfterRead(playing.parts) : null;
+      endReadGoingOn(next !== null);
+      setReadState("ready");
+      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts);
+      return true;
     }
     if (playing === null || !playing.segments) return false;
     // `#2266`: on a document the thin arrows step visible chunks — one

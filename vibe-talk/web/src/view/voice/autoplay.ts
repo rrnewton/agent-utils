@@ -342,7 +342,12 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
       deps.read(row, true);
     },
     dismissTurn: clearTurn,
-    readStarted: clearTurn,
+    readStarted() {
+      clearTurn();
+      // `#3325`: a fresh or autoplay read ends Back's redo. Otherwise Next
+      // at its end could revert a persistent reverse sweep to stale work.
+      forward.length = 0;
+    },
     halt(id) {
       halted = id;
     },

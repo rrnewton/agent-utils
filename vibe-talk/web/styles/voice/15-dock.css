@@ -394,8 +394,7 @@
   font: inherit;
   font-size: 0.8rem;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: visible;
 }
 
 .read-steer-toggle[aria-pressed="true"] {
@@ -426,9 +425,9 @@
   opacity: 0.45;
 }
 
-/* `#821`. A read of one block draws its strip for React alone: no arrows, count or blocks. `#886 voice-page-autoplay`:
-   and Autoplay at the left, in its box, without the grip. */
-#read-steer[data-react-only] #read-steer-row > :not(#read-react):not(#read-steer-balance),
+/* `#3325`: one chunk still needs Back and Next to move between messages.
+   Only the group arrows, count and timeline have nothing to say. */
+#read-steer[data-react-only] #read-steer-row > :not(#read-react):not(#read-steer-balance):not(#read-prev):not(#read-next),
 #read-steer[data-react-only] #read-steer-grip,
 #read-steer[data-react-only] #read-timeline {
   display: none;
@@ -533,7 +532,7 @@
 /* `#828`. A narrow window with a mouse: the row shrinks as a phone's does (below), never wrapping. */
 @media (max-width: 30rem) {
   #read-steer-row {
-    --read-react-width: 3rem;
+    --read-react-width: 3.6rem;
   }
 
   #read-react {
@@ -626,7 +625,7 @@
   }
 
   #read-steer-row {
-    --read-react-width: 3rem;
+    --read-react-width: 3.6rem;
   }
 
   #read-react {

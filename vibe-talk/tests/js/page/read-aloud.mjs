@@ -1740,6 +1740,42 @@ const SECTIONED_HTML = "<h2>Done</h2>\n<p>The run finished.</p>\n<p>The budget l
 const SECTIONED_KINDS = ["heading", "paragraph", "paragraph", "heading", "paragraph"].map((kind) => ({ kind, spoken: true }));
 const SECTIONED_CONTENT = "## Done\n\nThe run finished.\n\nThe budget landed.\n\n## Open\n\nThe rewrite is a draft.";
 
+test("`#3325 vibe-talk-reader-direction`: one chunk keeps Back and Next, and reverse wins over a stale redo", async () => {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "1"]]));
+  await signIn(page);
+  const ids = ["1000000000000000011", "1000000000000000012", "1000000000000000013"];
+  const rows = await inReadingMode(page, ids.map((id, at) => message({ id, author_id: `100000000000000002${at}`,
+    content: `message ${at + 1}`, timestamp: `2026-08-19T05:3${at}:00.000Z` })));
+  await rows[1].dispatch("click", {});
+  await page.settle();
+  assert.ok(page.el("read-steer").hasAttribute("data-react-only"), "the premise isn't a one-chunk read");
+  assert.match(CSS_CODE, /#read-steer\[data-react-only\] #read-steer-row > :not\(#read-react\):not\(#read-steer-balance\):not\(#read-prev\):not\(#read-next\)/,
+    "a one-chunk controller hides Back or Next");
+  assert.doesNotMatch(cssBlock(".read-steer-toggle"), /text-overflow:\s*ellipsis/, "the Auto arrow can be ellipsized away");
+  await page.el("read-next").click();
+  await page.settle();
+  assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[1]], "Next didn't mark the one chunk read");
+  assert.deepEqual(readAloudMessages(page), [ids[1], ids[2]], "Next didn't move to the next message");
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(readAloudMessages(page).at(-1), ids[1], "Back didn't return from a one-chunk read");
+
+  // A redo left by Back belongs to that walk. Starting elsewhere ends it, so
+  // Next at the end follows reverse instead of jumping forward to stale work.
+  const reverse = await trailRead("reverse");
+  await reverse.rows[2].dispatch("click", {});
+  await reverse.page.settle();
+  await finishFromStrip(reverse.page);
+  assert.deepEqual(streamedMessages(reverse.page), [reverse.ids[2], reverse.ids[1]]);
+  await reverse.page.el("read-prev").click();
+  await reverse.page.settle();
+  await reverse.rows[0].dispatch("click", {});
+  await reverse.page.settle();
+  await finishFromStrip(reverse.page);
+  assert.equal(streamedMessages(reverse.page).at(-1), reverse.ids[0],
+    "reverse reverted to a stale forward redo");
+});
+
 test("`#2624 vibe-talk-nested-chunk-navigator`: four arrows, each a 44px target with its own name, the fat pair jumping groups and the thin pair stepping chunks", () => {
   for (const [id, label, weight] of [["read-section-prev", "Previous group", "fat"], ["read-section-next", "Next group", "fat"],
     ["read-prev", "Previous chunk", "thin"], ["read-next", "Next chunk", "thin"]]) {

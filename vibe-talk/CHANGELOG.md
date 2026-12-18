@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.13 — 2026-12-18
+
+A one-chunk read keeps Back and Next beside Auto and React, reverse autoplay no longer reverts through a stale redo, and the phone Auto button has room to show ↓ or ↑ (#3325).
+
 ## 0.11.12 — 2026-12-18
 
 The Discuss question box now disables with Send while the model thinks, so text typed during the wait can't be cleared when the answer lands (#3319).
