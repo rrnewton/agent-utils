@@ -1102,12 +1102,9 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || (v.kind == "shadow-gate"
                 && !v.stop_after_preflight
                 && !v.preflight_failed_steps.is_empty())
-            || v.plan.as_ref().is_some_and(|p| {
-                p.mode != "path"
-                    || p.schema
-                        .as_deref()
-                        .is_some_and(|x| x != "agent-utils-validate-plan/v1")
-            })
+            || v.plan
+                .as_ref()
+                .is_some_and(|p| p.mode != "path" || p.schema != "agent-utils-validate-plan/v1")
             || v.pinned.validate_env.keys.iter().any(|k| {
                 ![
                     "AGENT_UTILS_NPM",
@@ -2338,13 +2335,26 @@ mod tests {
             v.plan = Some(ValidatePlan {
                 schema: "agent-utils-validate-plan/v1".into(),
                 mode: "path".into(),
-                base: None,
+                base: "github/main".into(),
                 changed_paths: None,
-                all_contract: None,
-                options: Default::default(),
+                all_contract: false,
+                options: ValidatePlanOptions {
+                    all: false,
+                    groups: None,
+                    keep_going: true,
+                    cross_all: false,
+                    cross_differentials: false,
+                    include_disabled: false,
+                    cross_in_main_phase: false,
+                },
                 groups: vec![],
                 components: vec![],
-                cross: None,
+                cross: ValidateCross {
+                    filtered: false,
+                    note: None,
+                    components: vec![],
+                    shared_trigger: false,
+                },
                 phases: ValidatePhases {
                     main: vec![],
                     gate_exclusive: vec!["a.step".into()],
