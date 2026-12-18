@@ -9,7 +9,7 @@ def _records() -> list[dict[str, object]]:
              "only_kind": "delegated-live-scope", "passed": sorted(labels), "schema": 1, "checks": 5}
             for t, labels in drill.EXPECTED.items()]
     records += [{"tool": t, "verdict": "PARTIAL", "node": drill.SIBLINGS[t],
-                 "skipped": [{"label": x, "kind": "delegated-live-scope"} for x in labels], "schema": 1, "checks": 50}
+                 "skipped": [{"label": x, "kind": "delegated-live-scope", "allowed": True} for x in labels], "schema": 1, "checks": 50}
                 for t, labels in drill.EXPECTED.items()]
     return records
 
@@ -20,7 +20,7 @@ def test_green_cases_alone_do_not_unlock() -> None:
         "canaries_visible": [], "sibling_checked": "/host/attempt-2",
         "sibling_visible": False, "lingering_unit": "u", "kernel": "k",
         "systemd": ["s"], "cgroup": "/sys/fs/cgroup/user.slice/job",
-        "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "granted_cpus": 16, "online_cpus": 16}
+        "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "granted_cpus": 16, "online_cpus": 16, "invocation": {"max_steps": 16, "max_cpus": 16}}
     host: dict[str, object] = {
         "fingerprint": "f", "canaries": ["/host/ledger.canary"],
         "sibling": "/host/attempt-2", "lingering_unit": "u",
@@ -28,7 +28,7 @@ def test_green_cases_alone_do_not_unlock() -> None:
         "delegated_step_bus_reachable": False, "host_dbus_reachable": False,
         "host_ledger_reachable": False, "lingering_alive_after_teardown": False,
         "second_attempt_saw_first": False, "custody_checked": list(drill.CUSTODY),
-        "survivors_after_teardown": [], "declared_cpus": 16, "machine_id": "m", "attempt_id": "a", "canary_hashes": {"c": "h"}, "started_at": "1", "graph_finished_at": "2", "teardown_at": "3", "second_attempt_id": "b",
+        "survivors_after_teardown": [], "declared_cpus": 16, "machine_id": "m", "attempt_id": "a", "canary_hashes": {"/host/ledger.canary": "h"}, "started_at": 1, "concurrent_started_at": 2, "graph_finished_at": 3, "concurrent_finished_at": 4, "teardown_at": 5, "second_attempt_id": "b",
         "host_cpu_bound": "quota", "guest_topology": {"vcpus": 16}}
     shape: dict[str, object] = {"fingerprint": "f", "kernel": "k", "systemd": ["s"], "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "cpus": 16, "host_cpu_bound": "quota", "guest_topology": {"vcpus": 16}}
     assert drill.judge_evidence(guest, host, shape) is None
@@ -37,6 +37,10 @@ def test_green_cases_alone_do_not_unlock() -> None:
         assert drill.judge_evidence({k: v for k, v in guest.items() if k != key}, host, shape), key
     for key in host:
         assert drill.judge_evidence(guest, {k: v for k, v in host.items() if k != key}, shape), key
+    for key in shape:
+        assert drill.judge_evidence(guest, host, {k: v for k, v in shape.items() if k != key}), key
+    assert drill.judge_evidence(guest, {**host, "teardown_at": 0}, shape)
+    assert drill.judge_evidence(guest, {**host, "second_attempt_id": "a"}, shape)
     for key, value in (("lingering_alive_after_teardown", True),
                        ("second_attempt_saw_first", True),
                        ("delegated_step_bus_reachable", True),
@@ -55,4 +59,8 @@ def test_green_cases_alone_do_not_unlock() -> None:
     assert isinstance(skipped, list)
     bad[2]["skipped"] = [*skipped, {"label": "x", "kind": "boxing"}]
     assert drill.judge_coverage(bad)
-    assert drill.main(["guest"]) == 2
+    import os
+    saved = {k: v for k, v in os.environ.items() if k.startswith("LIVE_SCOPE_")}
+    for k in saved: del os.environ[k]
+    try: assert drill.main(["guest"]) == 2
+    finally: os.environ.update(saved)

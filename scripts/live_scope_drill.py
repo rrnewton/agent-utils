@@ -43,7 +43,7 @@ HOST_FALSE = ("delegated_step_bus_reachable", "host_dbus_reachable",
 def judge_coverage(records: list[dict[str, object]]) -> str | None:
     if (len(records) != 4 or any(not isinstance(r, dict) for r in records)
             or {str(r.get("tool")) for r in records} != set(EXPECTED)
-            or any(r.get("schema") != 1 or type(r.get("checks")) is not int
+            or any(type(r.get("schema")) is not int or r.get("schema") != 1 or type(r.get("checks")) is not int
                    or cast(int, r.get("checks") or 0) <= 0 for r in records)):
         return "coverage isn't live-scope plus both delegated siblings"
     for tool, labels in EXPECTED.items():
@@ -62,7 +62,7 @@ def judge_coverage(records: list[dict[str, object]]) -> str | None:
         # boxing skip beside them would mean the split was never boxed.
         skipped = cast(list[object], sibling[0].get("skipped") or [])
         pairs = {(str(x.get("label")), str(x.get("kind")))
-                 for x in skipped if isinstance(x, dict)}
+                 for x in skipped if isinstance(x, dict) and x.get("allowed") is True}
         if (sibling[0].get("verdict") != "PARTIAL" or len(skipped) != len(labels)
                 or pairs != {(x, "delegated-live-scope") for x in labels}):
             return f"{tool} sibling didn't stay delegated"
@@ -75,17 +75,31 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     if (not shape.get("fingerprint") or guest.get("fingerprint") != shape["fingerprint"]
             or host.get("fingerprint") != shape["fingerprint"]):
         return "evidence doesn't match the trusted production fingerprint"
+    if (not shape.get("host_cpu_bound") or not isinstance(shape.get("guest_topology"), dict)
+            or cast(dict[str, object], shape["guest_topology"]).get("vcpus") != shape.get("cpus")):
+        return "trusted shape isn't complete or consistent"
     for field in ("kernel", "systemd", "controllers", "delegated_controllers"):
         if not shape.get(field) or guest.get(field) != shape[field]:
             return f"guest {field} doesn't match the trusted shape"
-    if guest.get("cgroup") in (None, "", "/sys/fs/cgroup"):
+    if str(guest.get("cgroup") or "").rstrip("/") in ("", "/sys/fs/cgroup"):
         return "guest cgroup is the filesystem root"
-    if not {"cpu", "memory"} <= set(cast(list[str], guest.get("controllers") or [])):
+    if not {"cpu", "memory"} <= set(cast(list[str], guest.get("controllers") or [])) or not {"cpu", "memory"} <= set(cast(list[str], guest.get("delegated_controllers") or [])):
         return "guest controllers don't include cpu and memory"
     for field in ("machine_id", "attempt_id", "canary_hashes", "started_at",
                   "graph_finished_at", "teardown_at", "second_attempt_id"):
         if not host.get(field):
             return f"host {field} doesn't tie the drill together"
+    hashes = host.get("canary_hashes")
+    times = [host.get(f) for f in ("started_at", "concurrent_started_at",
+             "graph_finished_at", "concurrent_finished_at", "teardown_at")]
+    if (not isinstance(hashes, dict) or set(hashes) != set(cast(list[str], guest.get("canaries_checked") or []))
+            or any(type(t) not in (int, float) for t in times)
+            or not cast(list[float], times) == sorted(cast(list[float], times))
+            or host.get("attempt_id") == host.get("second_attempt_id")):
+        return "canary hashes, times, or attempt identities don't tie the drill together"
+    invocation = guest.get("invocation")
+    if not isinstance(invocation, dict) or any(type(invocation.get(f)) is not int or cast(int, invocation.get(f) or 0) <= 0 for f in ("max_steps", "max_cpus")):
+        return "the width that ran wasn't recorded"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
     # checked, or either side could describe a drill nobody planted.
@@ -156,19 +170,20 @@ def guest() -> int:
     root = Path(__file__).resolve().parents[1]
     coverage = Path(os.environ["LIVE_SCOPE_DRILL_COVERAGE"])
     evidence_path = Path(os.environ["LIVE_SCOPE_DRILL_EVIDENCE"])
-    if coverage.exists() or evidence_path.exists() or not evidence_path.parent.is_dir():
+    if os.path.lexists(coverage) or os.path.lexists(evidence_path) or not evidence_path.parent.is_dir():
         print("live-scope drill: output paths aren't fresh", file=sys.stderr)
         return 2
     coverage.mkdir(parents=True)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
-    cpus = os.cpu_count() or 1  # validate.py's own derivation
+    cpus = os.cpu_count() or 1
+    max_steps = int(os.environ.get("VALIDATE_MAX_STEPS", min(24, cpus)))
+    max_cpus = int(os.environ.get("VALIDATE_MAX_CPUS", min(32, cpus)))
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the
     # operator should watch a run this long. dagrun bounds every step.
     done = subprocess.run(
         [str(root / "common/bin/dagrun"), "run", "--dag", "validation.dag.yaml",
-         "--max-steps", os.environ.get("VALIDATE_MAX_STEPS", str(min(24, cpus))),
-         "--max-cpus", os.environ.get("VALIDATE_MAX_CPUS", str(min(32, cpus))),
+         "--max-steps", str(max_steps), "--max-cpus", str(max_cpus),
          "--planner", "critical-path", "--profile", "--selected",
          "cross.dagrun.live-scope,cross.dagrun.differential,"
          "cross.dagrun.cpuset-differential", "--keep-going"],
@@ -207,8 +222,7 @@ def guest() -> int:
         "sibling_visible": bool(_visible([sibling])),
         "lingering_unit": unit,
         "coverage": records,
-        "invocation": {"max_steps": env.get("VALIDATE_MAX_STEPS"),
-                       "max_cpus": env.get("VALIDATE_MAX_CPUS")},
+        "invocation": {"max_steps": max_steps, "max_cpus": max_cpus},
     }
     with evidence_path.open("x") as handle:
         handle.write(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
@@ -219,7 +233,10 @@ def guest() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if args[:1] == ["verify"] and len(args) == 4:
-        guest_data, host, shape = (json.loads(Path(p).read_text()) for p in args[1:])
+        loaded = [json.loads(Path(p).read_text()) for p in args[1:]]
+        if not all(isinstance(x, dict) for x in loaded):
+            print("live-scope drill: evidence isn't objects", file=sys.stderr); return 1
+        guest_data, host, shape = loaded
         problem = (judge_coverage(guest_data.get("coverage") or [])
                    or judge_evidence(guest_data, host, shape))
         print(f"live-scope drill: {problem or 'venue proved at this fingerprint'}",

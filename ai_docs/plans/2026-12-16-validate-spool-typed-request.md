@@ -427,11 +427,15 @@ The machine executor owns the host collector and the per-step bus
 stripping, since dagrun steps inherit the outer environment today.
 Stripping the variables isn't the claim, though, since the socket
 keeps its well-known path for a step running as the same user; the
-executor slice gives delegated steps a mount namespace without the
-guest user-bus socket, while live-scope alone keeps it, and an
-in-guest delegated probe records whether the socket answered. That
-mechanism and the host collector are named executor work; no window
-opens before they exist. Its evidence schema is the one `live_scope_drill.py
+dagrun feature in both editions masks the guest user-bus socket for
+every step except live-scope in production too, since ordinary steps
+could otherwise escape their caps and a drill-only namespace would
+prove a venue nobody runs. The executor owns the collector and an
+in-guest probe; no window opens before they exist. Farmd accepts
+only evidence its collector created and is the one calling verify.
+Production scratch and host settings can change paths and widths, so
+the executor invocation mirrors the wrapper rather than this driver
+claiming placement equivalence on its own. Its evidence schema is the one `live_scope_drill.py
 verify` judges: guest coverage and facts beside host fingerprint,
 teardown, reachability, CPU bound, and concurrent-attempt facts.
 The judge compares both sides with a trusted production shape supplied by farmd, rather than letting them echo each other. The guest refuses to
