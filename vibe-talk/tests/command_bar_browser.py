@@ -401,8 +401,9 @@ def action_menu(browser: Browser, url: str, width: int, height: int, touch: bool
     press(page, "#todo-filter", touch)
     page.wait_for_timeout(300)
     now = menu_state(page)
-    check(now["open"] is False and now["mode"] != mode_before,
-          f"{where}: Show/Fold read in the menu did not cycle and close it: {now}")
+    check(now["open"] is True and now["mode"] != mode_before,
+          f"{where}: Show/Fold read did not cycle with the menu open: {now}")
+    page.keyboard.press("Escape")
     page.focus("#scroll-area")
     page.keyboard.press("h")
     page.wait_for_timeout(150)

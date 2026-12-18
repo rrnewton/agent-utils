@@ -544,6 +544,7 @@ def tap_read_mode(page: Page, touch: bool) -> None:
                            " const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }",
                            timeout=10_000)
     tap(page, "#todo-filter", touch)
+    page.keyboard.press("Escape")
 
 
 def walk(page: Page, touch: bool, size: str, shots: Path | None, collapsed: dict[str, float]) -> list[str]:

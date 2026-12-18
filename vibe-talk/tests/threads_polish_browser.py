@@ -157,8 +157,10 @@ def arguments() -> argparse.Namespace:
 
 def cycle_read_mode(page: Page) -> None:
     """`#1355 phone-bar-discuss-slot`: Show/Fold read in the hamburger menu."""
-    page.click("#action-menu-open")
+    if page.locator("#action-menu").is_hidden():
+        page.click("#action-menu-open")
     page.click("#todo-filter")
+    page.keyboard.press("Escape")
 
 
 def main() -> int:
@@ -656,6 +658,8 @@ def read_mode_walk(desk: Desk, api: PolishApi) -> None:
     found = read_mode(desk)
     desk.check(found["lines"] == [] and found["cards"] == [REPLICA, CANARY, RUNNER], f"a tap on the line did not open it: {found}")
     page.focus("#side-scroll")
+    # `#3326`: the opened run is mixed, so h folds fully before it shows.
+    page.keyboard.press("h")
     page.keyboard.press("h")
     desk.wait_for(f"() => document.getElementById('todo-filter').getAttribute('data-read-mode') === 'show' "
                   f"&& {READ_CARDS_JOIN_JS} === '{REPLICA},{CANARY},{RUNNER}'", "Show read did not bring every card back")

@@ -1141,8 +1141,8 @@ def react_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool, recognition:
     desk.check(isinstance(react, dict), f"react: React is not offered while the read is paused: {layout}")
     arrows = [one for one in layout["arrows"] if one]
     if voice == "device":
-        # A read of one block draws no arrows: its strip stands for React alone.
-        desk.check(not arrows, f"react, device: a one-block read's strip draws arrows: {layout}")
+        # `#3325`: one block keeps Back and Next between messages.
+        desk.check(len(arrows) == 2, f"react, device: a one-block read lost Back or Next: {layout}")
         # `#886 voice-page-autoplay`: Autoplay stays at its left, React at its right edge.
         desk.check(isinstance(layout["autoplay"], dict) and isinstance(layout["row"], dict)
                    and layout["row"]["right"] - react["right"] <= 1 and layout["autoplay"]["left"] - layout["row"]["left"] <= 1,

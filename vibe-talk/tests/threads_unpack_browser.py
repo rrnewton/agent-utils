@@ -568,6 +568,7 @@ def parity(chromium: BrowserType, args: argparse.Namespace, label: str, width: i
     rows = lit(desk)
     desk.check(len(rows) == 1 and rows[0]["run"] == "head", f"the mouse did not light the run line: {rows}")
     desk.shot("4-run-lit")
+    page.locator(head).focus()
     page.keyboard.press("Enter")
     desk.wait_for(f"() => document.querySelector('{head}') === null", "Enter on the run line did not open it")
     desk.check(page.locator(head).count() == 0, "Enter on the run line did not open it")
@@ -602,8 +603,10 @@ def perf(chromium: BrowserType, args: argparse.Namespace) -> str:
 
 def cycle_read_mode(page: Page) -> None:
     """`#1355 phone-bar-discuss-slot`: Show/Fold read in the hamburger menu."""
-    page.click("#action-menu-open")
+    if page.locator("#action-menu").is_hidden():
+        page.click("#action-menu-open")
     page.click("#todo-filter")
+    page.keyboard.press("Escape")
 
 
 def main() -> int:
