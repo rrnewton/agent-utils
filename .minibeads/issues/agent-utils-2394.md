@@ -49,3 +49,7 @@ The other `run` cases in the comparator (`run:missing-command`, `run:separator-r
 
 - Found by cl-shardcap while doing #2388 gate-full-partial-delegated-live-scope, which added `_scratch_core_ledger` and used it for the three live cpuset cases.
 - Related: #2388; #28 delegated-cpuset.
+
+[galaxy mu-shadow] The missing-executable case now carries a scratch
+ledger, pinned by fake engines recording both calls. I didn't run the
+live differential while the gate owned heavy work.

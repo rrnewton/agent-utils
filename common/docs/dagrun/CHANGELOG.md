@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.2] - 2026-12-18
+
+### Fixed
+
+- The Python `cpu.stat` parser keeps the good lines around a malformed one, exactly as the Rust parser does, and every reserving cross case carries a scratch core ledger (#2394, #2516).
+
 ## [0.21.1] - 2026-12-16
 
 ### Changed
