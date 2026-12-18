@@ -21,8 +21,9 @@ The rules here are the ones a caller can rely on:
   have reached still applies as a floor, so a declined step is modelled at the LARGER of its
   authored hint and that floor. "We do not know the peak" and "we know the peak is at least X"
   are different states and must not collapse into "we know nothing".
-* The profile column keeps ``cap_is_learned`` for store compatibility. It proves only
-  that the hint derived a cap from a baseline, the fact journals call ``cap_from_baseline``.
+* The profile column ``cap_is_learned`` means a baseline-derived cap or a floor a
+  zero-test raise installed. The journal's ``cap_from_baseline`` stays literal and
+  means the baseline alone, so the two predicates differ deliberately.
 * ``hard_mem_max_bytes`` is never touched. An explicit hard cap is an instruction, not a guess.
 
 Every estimate carries its own provenance — the sample counts by verdict, the percentile, the

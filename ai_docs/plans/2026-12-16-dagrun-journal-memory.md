@@ -36,7 +36,8 @@ and a mixed record helps nobody.
 can't prove that: an authored baseline and one history raised look alike. It
 describes the hint alone, so `"true"` can honestly sit beside `"max"`, an
 unboxed step, or an ancestor's tighter read-back ceiling. The profile store
-keeps `cap_is_learned` for compatibility, with the same predicate.
+keeps `cap_is_learned`, which #2339 widened to a baseline or a learned floor,
+so it no longer means the same thing as this journal field.
 
 ## Both editions, one contract
 
