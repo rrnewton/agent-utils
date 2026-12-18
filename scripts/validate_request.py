@@ -233,6 +233,9 @@ def _rerun_request(entry: Mapping[str, object], command: list[str]) -> dict[str,
             r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(entry.get("rescues_run_id"))):
         raise Refusal("rerun-rescues-nothing")
     request = _common(entry)
+    modelled = _dict(_dict(request.get("pinned")).get("environment"))
+    if modelled.get("AGENT_UTILS_INCLUDE_DISABLED") == "1" or modelled.get("AGENT_UTILS_CROSS_DIFFERENTIALS") == "1":
+        raise Refusal("timing-opt-in")
     request.update({
         "kind": "shadow-rerun",
         "rescues_run_id": entry.get("rescues_run_id"),

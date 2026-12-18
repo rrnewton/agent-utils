@@ -966,6 +966,31 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                         ]
                     || v.options.get("cross_differentials") != Some(&false)
                     || v.options.get("include_disabled") != Some(&false)))
+            || v.pinned.environment.iter().any(|(k, x)| match k.as_str() {
+                "GATE_MEMORY_CLASS" => !["heavy", "light"].contains(&x.as_str()),
+                k if k.starts_with("AGENT_UTILS_") => !["0", "1"].contains(&x.as_str()),
+                _ => x
+                    .parse::<f64>()
+                    .map_or(true, |n| !(0.0 < n && n <= 100000.0)),
+            })
+            || v.pinned.validate_env.keys.len() > 3
+            || v.pinned
+                .validate_env
+                .values_sha256
+                .as_deref()
+                .is_some_and(|x| !sha256_id(x))
+            || v.pinned.validate_env.keys.is_empty()
+                != v.pinned.validate_env.values_sha256.is_none()
+            || v.admission
+                .priority_reason
+                .as_ref()
+                .is_some_and(|x| !sha256_id(&x.sha256) || !bounded(&x.class, 64))
+            || !bounded(&v.admission.priority, 64)
+            || (v.kind == "shadow-gate"
+                && !v.stop_after_preflight
+                && !v.preflight_failed_steps.is_empty())
+            || v.plan.as_ref().is_some_and(|p| p["mode"] != "path")
+            || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
             return Err(bad("validate request fields"));
