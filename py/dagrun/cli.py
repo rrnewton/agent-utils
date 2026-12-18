@@ -1401,7 +1401,7 @@ def _apply_memory_feedback(
     told something untrue by omission.
     """
     if not enabled:
-        return apply_zero_test_raises(cfg, load_memory_admissions(feedback_dir) if feedback_dir else {}, ceiling)
+        return cfg  # disabled feedback reads no store
     baselines = {step.tag: step.hint.rss_baseline_bytes for step in authored.steps}
     if feedback_dir is None:
         # Nothing to undo: with the reader off, the plan never learned a baseline either.

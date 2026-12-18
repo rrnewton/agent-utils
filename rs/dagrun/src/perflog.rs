@@ -89,7 +89,7 @@ pub const CSV_COLUMNS: [&str; 15] = [
 ///   They sit beside `peak_bytes` (`memory.peak`), which also counts reclaimable page cache.
 ///   Blank means not measured (unboxed, no readable sample, or a step that ended before its
 ///   first reading); it is never written as zero for that case.
-pub const STEP_PROFILE_COLUMNS: [&str; 64] = [
+pub const STEP_PROFILE_COLUMNS: [&str; 65] = [
     "timestamp",
     "machine_id",
     "container_class",
@@ -156,6 +156,7 @@ pub const STEP_PROFILE_COLUMNS: [&str; 64] = [
     "mem_sample_interval_ms",
     "data_outputs",
     "tests_completed",
+    "cap_is_learned",
 ];
 
 /// Stable columns for an opt-in per-step CPU/thread/memory time series.
