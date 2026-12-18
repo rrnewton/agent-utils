@@ -181,8 +181,8 @@ or "the translator is behind".
 
 Eligibility runs here and again on the worker. The tree must be clean and
 committed, the selection landing-shaped, the gate-exclusive phase empty, and
-live-scope present only when the request is pinned to a profile
-fingerprint whose live-scope drill passed at that exact machine shape.
+no ineligible step present, except live-scope under a passed drill at
+the pinned profile fingerprint and exact machine shape.
 A rerun selecting the node follows the same rule, and deleting it from
 a static list never unlocks it for other profiles. Checking twice matters
 because a stale or edited request shouldn't be able to talk its way in, and
@@ -417,22 +417,24 @@ field hasn't earned itself yet.
 
 ### The drill, prepared
 
-`scripts/live_scope_drill.py` is the exact driver, and it refuses
-without a coordinator release in its environment and with any skip
-allowance set. It pins the skip and delegation environment unset, then runs the
-node through the validation graph with dependencies included, since
-placement is half the proof. One coverage record per tool must name
-the node, verdict `OK`, no skips, and the seven labels in order.
+`scripts/live_scope_drill.py` is the guest driver and evidence judge.
+It refuses without its accidental-run guard, pins skip and delegation
+markers unset, and runs live-scope beside both delegated siblings
+through the graph. Four coverage records must prove the split, with
+sorted labels, positive checks, and no other skip kind.
 
 The machine executor owns the host collector and the per-step bus
 stripping, since dagrun steps inherit the outer environment today.
 Stripping the variables isn't the claim, though, since the socket
 keeps its well-known path for a step running as the same user; the
-collector probes it from a delegated placement and records whether
-it answered. Its evidence schema is the one `live_scope_drill.py
+executor slice gives delegated steps a mount namespace without the
+guest user-bus socket, while live-scope alone keeps it, and an
+in-guest delegated probe records whether the socket answered. That
+mechanism and the host collector are named executor work; no window
+opens before they exist. Its evidence schema is the one `live_scope_drill.py
 verify` judges: guest coverage and facts beside host fingerprint,
 teardown, reachability, CPU bound, and concurrent-attempt facts.
-The judge won't pass either side vacuously. The guest refuses to
+The judge compares both sides with a trusted production shape supplied by farmd, rather than letting them echo each other. The guest refuses to
 start without planted canaries and a named concurrent attempt and
 checks both around the graph, while the host has to name those same
 canaries, attempt, and lingering unit, show the lingering unit

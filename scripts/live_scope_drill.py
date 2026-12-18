@@ -41,7 +41,10 @@ HOST_FALSE = ("delegated_step_bus_reachable", "host_dbus_reachable",
 
 
 def judge_coverage(records: list[dict[str, object]]) -> str | None:
-    if len(records) != 4 or {str(r.get("tool")) for r in records} != set(EXPECTED):
+    if (len(records) != 4 or any(not isinstance(r, dict) for r in records)
+            or {str(r.get("tool")) for r in records} != set(EXPECTED)
+            or any(r.get("schema") != 1 or type(r.get("checks")) is not int
+                   or cast(int, r.get("checks") or 0) <= 0 for r in records)):
         return "coverage isn't live-scope plus both delegated siblings"
     for tool, labels in EXPECTED.items():
         live = [r for r in records if r.get("tool") == tool
@@ -66,10 +69,23 @@ def judge_coverage(records: list[dict[str, object]]) -> str | None:
     return None
 
 
-def judge_evidence(guest: dict[str, object], host: dict[str, object]) -> str | None:
+def judge_evidence(guest: dict[str, object], host: dict[str, object],
+                   shape: dict[str, object]) -> str | None:
     """Containment, not just green cases: every claim needs both sides."""
-    if guest.get("fingerprint") != host.get("fingerprint") or not guest.get("fingerprint"):
-        return "fingerprint doesn't match the declared production shape"
+    if (not shape.get("fingerprint") or guest.get("fingerprint") != shape["fingerprint"]
+            or host.get("fingerprint") != shape["fingerprint"]):
+        return "evidence doesn't match the trusted production fingerprint"
+    for field in ("kernel", "systemd", "controllers", "delegated_controllers"):
+        if not shape.get(field) or guest.get(field) != shape[field]:
+            return f"guest {field} doesn't match the trusted shape"
+    if guest.get("cgroup") in (None, "", "/sys/fs/cgroup"):
+        return "guest cgroup is the filesystem root"
+    if not {"cpu", "memory"} <= set(cast(list[str], guest.get("controllers") or [])):
+        return "guest controllers don't include cpu and memory"
+    for field in ("machine_id", "attempt_id", "canary_hashes", "started_at",
+                  "graph_finished_at", "teardown_at", "second_attempt_id"):
+        if not host.get(field):
+            return f"host {field} doesn't tie the drill together"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
     # checked, or either side could describe a drill nobody planted.
@@ -91,14 +107,12 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object]) -> str | N
             or host.get("survivors_after_teardown") != []):
         return "teardown custody wasn't checked whole, or something survived"
     declared = host.get("declared_cpus")
-    if (type(declared) is not int or not declared or not host.get("host_cpu_bound")
-            or not host.get("guest_topology")
+    if (type(declared) is not int or declared < 8 or declared != shape.get("cpus")
+            or host.get("host_cpu_bound") != shape.get("host_cpu_bound")
+            or host.get("guest_topology") != shape.get("guest_topology")
             or guest.get("granted_cpus") != declared
             or guest.get("online_cpus") != declared):
         return "host CPU bound, guest topology, or the declared CPUs weren't proved"
-    for field in ("cgroup", "controllers", "kernel", "systemd"):
-        if not guest.get(field):
-            return f"guest {field} wasn't recorded"
     return None
 
 
@@ -117,7 +131,7 @@ def _own_cgroup() -> Path:
     for line in Path("/proc/self/cgroup").read_text().splitlines():
         if line.startswith("0::"):
             return Path("/sys/fs/cgroup") / line[3:].lstrip("/")
-    return Path("/sys/fs/cgroup")
+    return Path("/sys/fs/cgroup")  # judge refuses this fallback
 
 
 def guest() -> int:
@@ -141,7 +155,11 @@ def guest() -> int:
         return 2 if not canaries else 1
     root = Path(__file__).resolve().parents[1]
     coverage = Path(os.environ["LIVE_SCOPE_DRILL_COVERAGE"])
-    coverage.mkdir(parents=True, exist_ok=False)
+    evidence_path = Path(os.environ["LIVE_SCOPE_DRILL_EVIDENCE"])
+    if coverage.exists() or evidence_path.exists() or not evidence_path.parent.is_dir():
+        print("live-scope drill: output paths aren't fresh", file=sys.stderr)
+        return 2
+    coverage.mkdir(parents=True)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
     cpus = os.cpu_count() or 1  # validate.py's own derivation
     # No driver timeout and no capture: dependencies precede the nodes,
@@ -189,8 +207,10 @@ def guest() -> int:
         "sibling_visible": bool(_visible([sibling])),
         "lingering_unit": unit,
         "coverage": records,
+        "invocation": {"max_steps": env.get("VALIDATE_MAX_STEPS"),
+                       "max_cpus": env.get("VALIDATE_MAX_CPUS")},
     }
-    with Path(os.environ["LIVE_SCOPE_DRILL_EVIDENCE"]).open("x") as handle:
+    with evidence_path.open("x") as handle:
         handle.write(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     print("live-scope drill: guest evidence written; sampling isn't unlocked")
     return 0
@@ -198,9 +218,10 @@ def guest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
-    if args[:1] == ["verify"] and len(args) == 3:
-        guest_data, host = (json.loads(Path(p).read_text()) for p in args[1:])
-        problem = judge_coverage(guest_data.get("coverage") or []) or judge_evidence(guest_data, host)
+    if args[:1] == ["verify"] and len(args) == 4:
+        guest_data, host, shape = (json.loads(Path(p).read_text()) for p in args[1:])
+        problem = (judge_coverage(guest_data.get("coverage") or [])
+                   or judge_evidence(guest_data, host, shape))
         print(f"live-scope drill: {problem or 'venue proved at this fingerprint'}",
               file=sys.stderr if problem else sys.stdout)
         return 1 if problem else 0
