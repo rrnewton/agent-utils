@@ -58,3 +58,11 @@ Filed by `cl-redaudit` (number pre-assigned by the coordinator, 2026-11-28), fro
 - In the gate, `rust.chat-subscription.slack` passed 201 of 201 cases, the quarantined case among them reported `ok`.
 - The "quarantined until 2026-12-05 (#2477)" line does not appear in gate logs: libtest captures `eprintln!` output from passing tests, so it is visible only with `--nocapture`.
 - This fix should make the line visible: `load_quarantined` should write it with `std::io::stderr().write_all`, which libtest does not capture. If the quarantine is gone by then, the helper goes with it.
+
+## Partial fix through #1025 (2026-12-18)
+
+The barrier-controlled test from #1025 landed first, because the
+quarantine above had expired and main was running the 1 s racy case
+in gates again. This issue stays open for what that change did not
+prove: a write-began marker and elapsed assertion, the sibling
+deadline cases, and 20/20 runs at recorded load1 >= 237.

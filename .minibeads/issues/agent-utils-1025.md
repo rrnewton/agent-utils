@@ -51,6 +51,7 @@ Backlog item reported 2026-11-07; not to be fixed by the reporting
 lane. Failing outputs are quoted in the description; do not treat a
 single passing run as evidence either way.
 
-[spacecraft-preview] Closed: six-second lookup and write against a
-ten-second deadline leave seconds of margin on both sides, and the expired
-quarantine helper is gone. Three passes at load about 29 to 43; clippy clean.
+[spacecraft-preview] Closed: the lookup is barrier-held twelve seconds
+after it demonstrably starts, then the write needs twelve more against
+twenty. Ten passes under load, a fresh-deadline mutation failed, the full
+directory suite passed 20, and clippy is clean.

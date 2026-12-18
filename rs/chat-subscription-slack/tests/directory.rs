@@ -23,12 +23,12 @@ while [ "${1#--}" != "$1" ]; do shift; done
 case "$1 $2" in
   "slack.user describe")
     if [ -f "$FAKE_SLACK_DIR/author-slow" ]; then sleep 0.45; fi
-    if [ -f "$FAKE_SLACK_DIR/author-shared" ]; then sleep 6; fi
+    if [ -f "$FAKE_SLACK_DIR/author-shared" ]; then touch "$FAKE_SLACK_DIR/lookup-started"; while [ ! -f "$FAKE_SLACK_DIR/release-lookup" ]; do sleep 0.05; done; fi
     if [ -f "$FAKE_SLACK_DIR/author-timeout" ]; then sleep 1.2; fi
     cat "$FAKE_SLACK_DIR/resolve.json" ;;
   "slack.reaction add")
     if [ -f "$FAKE_SLACK_DIR/reaction-slow" ]; then sleep 0.65; fi
-    if [ -f "$FAKE_SLACK_DIR/reaction-shared" ]; then sleep 6; fi
+    if [ -f "$FAKE_SLACK_DIR/reaction-shared" ]; then sleep 12; fi
     printf '%s\n' "$*" >> "$FAKE_SLACK_DIR/reactions.log"
     printf '%s\n' '{"status":"success","data":{"changed":true}}' ;;
   "slack.message send")
@@ -305,22 +305,34 @@ fn rejection_lookup_and_write_share_one_deadline_even_through_the_warm_wrapper()
         "resolve.json",
         &json!({"data": {"user_id": MEMBER1, "is_bot": false}}),
     );
-    // #1025: six seconds each against ten leaves seconds of load margin
-    // on both sides; a fresh write deadline would finish, a shared one
-    // kills the write after it began.
+    // #1025: the lookup is barrier-held for twelve seconds after it
+    // demonstrably starts, then the write needs twelve more against a
+    // twenty-second deadline. A fresh write deadline would finish.
     fs::write(root.join("author-shared"), "").unwrap();
     fs::write(root.join("reaction-shared"), "").unwrap();
     let mut args = arguments(&root);
     for arg in &mut args {
         if arg.starts_with("--timeout-ms=") {
-            *arg = "--timeout-ms=10000".to_owned();
+            *arg = "--timeout-ms=20000".to_owned();
         }
     }
     args.push(format!(
         "--warm-socket=/tmp/slack-rejection-deadline-unused-{}.sock",
         std::process::id()
     ));
-    let response = run(&root, &args, &rejection_request(MEMBER1));
+    let request = rejection_request(MEMBER1);
+    let runner = {
+        let root = root.clone();
+        std::thread::spawn(move || run(&root, &args, &request))
+    };
+    let backstop = std::time::Instant::now() + Duration::from_secs(600);
+    while !root.join("lookup-started").exists() {
+        assert!(std::time::Instant::now() < backstop, "lookup never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_secs(12));
+    fs::write(root.join("release-lookup"), "").unwrap();
+    let response = runner.join().unwrap();
     assert_eq!(response["ok"], json!(false), "{response}");
     assert_eq!(response["error"]["code"], json!("transport_timeout"));
     // A write began, so the client conservatively reports an unknown outcome.
