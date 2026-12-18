@@ -467,3 +467,8 @@ it or not. Execution waits for a legal heavy window and the
 coordinator's release.
 
 The advertisement audit in `2026-12-18-farmd-advertisement-audit.md` governs the order: the dark request can land under universal refusal, while fingerprints wait for a producer and wrapper agreement.
+
+The executor owns `LIVE_SCOPE_DRILL_SCRATCH_ROOT`. It presets distinct
+scratch paths strictly under that resolved root, and the guest refuses
+an empty, relative, filesystem-root, or escaping value before creating
+any output.
