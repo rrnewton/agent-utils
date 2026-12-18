@@ -1210,6 +1210,10 @@ pub const TRUSTED_UNPROVEN: &str = "trusted-scheduler-unproven: the schema, gran
 mod tests {
     use super::*;
 
+    /// A named mutation table: each entry breaks one thing, and the
+    /// test expects the refusal to keep that entry's name.
+    type Mutations<T> = Vec<(&'static str, Box<dyn Fn(&mut T)>)>;
+
     const NOW: u64 = 1_800_000_000_000;
     const IMAGE: &str = "registry.example/tools@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -1332,7 +1336,7 @@ mod tests {
         // The case that proves WRITE alone isn't authority, once per
         // field group a hand-edited envelope might touch. A narrower
         // encoding would let one of these through silently.
-        let mutations: Vec<(&str, Box<dyn Fn(&mut SubmitBody)>)> = vec![
+        let mutations: Mutations<SubmitBody> = vec![
             (
                 "command",
                 Box::new(|s| s.arbitrary.as_mut().unwrap().command.argv[1] = "-r".into()),
@@ -1408,7 +1412,7 @@ mod tests {
         s.resources.disk_bytes = 8 << 30;
         s.timeout_secs = 3_600;
         verify(&s, &signed(&s), NOW).unwrap();
-        let cases: Vec<(&str, Box<dyn Fn(&mut SubmitBody)>)> = vec![
+        let cases: Mutations<SubmitBody> = vec![
             ("class", Box::new(|s| s.class = "benchmark".into())),
             (
                 "classification",
@@ -1488,7 +1492,7 @@ mod tests {
 
     #[test]
     fn the_schema_bounds_keep_their_names() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut SubmitBody)>)> = vec![
+        let cases: Mutations<SubmitBody> = vec![
             (
                 "image-not-digest-pinned",
                 Box::new(|s| s.arbitrary.as_mut().unwrap().image = "reg/tools:latest".into()),
@@ -1660,7 +1664,7 @@ mod tests {
     #[test]
     fn a_trusted_block_refuses_its_widenings_at_load() {
         validate_jobs(&config(trusted_jobs(), Some("internal"))).unwrap();
-        let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        let cases: Mutations<serde_json::Value> = vec![
             (
                 "authority-key-absent",
                 Box::new(|j| {
