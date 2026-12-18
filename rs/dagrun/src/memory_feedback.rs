@@ -381,7 +381,7 @@ pub fn memory_admission_from_rows(
 
 /// Whether a row proves this step's own cap killed it before one test.
 ///
-/// Proof-grade, unlike a reporting predicate whose unknown answer is true. `oom_kill`
+/// Local-counter evidence, unlike a reporting predicate whose unknown answer is true. `oom_kill`
 /// can belong to an ancestor or the host, and the applied cap is the tightest in force,
 /// so a peak at that cap proves nothing about whose limit it was. A local `max`, `oom`,
 /// or `oom_group_kill` counter must have fired, a kill counter must be present, and the
@@ -571,6 +571,24 @@ pub fn apply_memory_admissions(
     admissions: &BTreeMap<String, MemoryAdmission>,
     authored_baselines: Option<&BTreeMap<String, Option<i64>>>,
 ) -> DagConfig {
+    apply_memory_admissions_with_raise(cfg, admissions, authored_baselines, None)
+}
+
+/// The one eligibility the raise, the estimate exemption, and the report share.
+fn raise_eligible(step: &Step, admission: Option<&MemoryAdmission>, ceiling: Option<i64>) -> bool {
+    ceiling.is_some_and(|n| n > 0)
+        && admission.is_some_and(|a| a.zero_test_oom_cap_bytes.is_some_and(|n| n > 0))
+        && step.skip_reason.is_none()
+        && !step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0)
+}
+
+/// [`apply_memory_admissions`], exempting only steps a following raise will touch.
+pub fn apply_memory_admissions_with_raise(
+    cfg: &DagConfig,
+    admissions: &BTreeMap<String, MemoryAdmission>,
+    authored_baselines: Option<&BTreeMap<String, Option<i64>>>,
+    raise_ceiling: Option<i64>,
+) -> DagConfig {
     let steps: Vec<Step> = cfg
         .steps
         .iter()
@@ -580,7 +598,7 @@ pub fn apply_memory_admissions(
             }
             let tag = step.tag();
             let admission = admissions.get(&tag);
-            if admission.is_some_and(|a| a.zero_test_oom_cap_bytes.is_some()) {
+            if raise_eligible(step, admission, raise_ceiling) {
                 // The raise handles this step as an installed-cap floor; an estimate
                 // or decline floor would let sizing scale the killed cap again.
                 return step.clone();
@@ -631,7 +649,7 @@ pub fn zero_test_cap_floor(killed: i64, ceiling: i64) -> i64 {
 /// The baseline doesn't move at all. The killed cap was the installed, width-scaled
 /// number, so deriving a baseline from it would let sizing apply the width multiple
 /// again and one kill would claim the ceiling. Sizing instead installs
-/// `min(ceiling, max(current cap, 1.5x killed cap))`. `authored_baselines` is accepted
+/// `min(ceiling, max(current cap, 1.5x killed cap))`, so the ceiling bounds the whole installed cap, not only the learned part. `authored_baselines` is accepted
 /// for call-site symmetry and deliberately unused, since nothing rewrites a baseline.
 ///
 /// The store's largest qualifying kill is a permanent floor while that store is retained.
@@ -658,7 +676,7 @@ pub fn apply_zero_test_raises(
             else {
                 return step.clone();
             };
-            if step.skip_reason.is_some() || step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0) {
+            if !raise_eligible(step, admissions.get(&step.tag()), Some(ceiling)) {
                 return step.clone();
             }
             let mut out = step.clone();
@@ -685,7 +703,15 @@ pub fn memory_admission_line(
     admission: &MemoryAdmission,
     authored: Option<i64>,
 ) -> String {
-    memory_admission_line_final(prog, admission, authored, None, "--profile-memory-feedback")
+    memory_admission_line_final(
+        prog,
+        admission,
+        authored,
+        None,
+        "--profile-memory-feedback",
+        None,
+        false,
+    )
 }
 
 /// [`memory_admission_line`] judged after raises, so a raised step can't read as untouched.
@@ -695,6 +721,8 @@ pub fn memory_admission_line_final(
     authored: Option<i64>,
     final_step: Option<&Step>,
     flag: &str,
+    raise_ceiling: Option<i64>,
+    raise_only: bool,
 ) -> String {
     let floor = admission.proven_floor_bytes();
     let raised = final_step.and_then(|step| {
@@ -709,7 +737,26 @@ pub fn memory_admission_line_final(
             _ => None,
         }
     });
-    let verdict = if let Some(raised) = raised {
+    let inert = final_step.and_then(|step| {
+        if admission.zero_test_oom_cap_bytes.is_none()
+            || step.hint.learned_cap_floor_bytes.is_some()
+        {
+            None
+        } else if step.skip_reason.is_some() {
+            Some("the step is skipped")
+        } else if step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0) {
+            Some("the step has a hard cap")
+        } else if raise_ceiling.is_none_or(|n| n <= 0) {
+            Some("no learned_mem_cap_ceiling_bytes is configured")
+        } else {
+            None
+        }
+    });
+    let mut verdict = if let Some(reason) =
+        inert.filter(|_| raise_only || final_step.is_some_and(|step| step.skip_reason.is_some()))
+    {
+        format!("zero-test evidence inert: {reason}")
+    } else if let Some(raised) = raised {
         raised
     } else {
         match admission.rss_baseline_bytes {
@@ -722,6 +769,11 @@ pub fn memory_admission_line_final(
             },
         }
     };
+    if let Some(reason) = inert {
+        if !verdict.starts_with("zero-test evidence inert") {
+            verdict.push_str(&format!("; zero-test raise inert: {reason}"));
+        }
+    }
     format!(
         "{prog}: {flag}: {}: {verdict} [{} uncensored, {} censored, \
          {} unprovenanced of {}; {}]",
@@ -1559,7 +1611,12 @@ mod tests {
         cfg.mem_cap_factor = 1.25;
         let baselines = BTreeMap::from([("g.x".to_string(), step.hint.rss_baseline_bytes)]);
         let out = apply_zero_test_raises(
-            &apply_memory_admissions(&cfg, &admissions, Some(&baselines)),
+            &apply_memory_admissions_with_raise(
+                &cfg,
+                &admissions,
+                Some(&baselines),
+                Some(64 * GIB),
+            ),
             &admissions,
             Some(64 * GIB),
             None,
@@ -1601,5 +1658,8 @@ mod tests {
         skipped.skip_reason = Some(crate::model::IntentionalSkipReason::EmptyManifestBucket);
         let out = apply_zero_test_raises(&cfg_of(vec![skipped]), &admissions, Some(64 * GIB), None);
         assert_eq!(out.steps[0].hint.learned_cap_floor_bytes, None);
+        // No ceiling: the exemption doesn't fire, so the decline floor lands.
+        let out = apply_memory_admissions(&cfg, &admissions, Some(&baselines));
+        assert_eq!(out.steps[0].hint.rss_baseline_bytes, Some(16 * GIB));
     }
 }

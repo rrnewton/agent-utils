@@ -1433,14 +1433,14 @@ def _apply_memory_feedback(
         return cfg if raise_only else apply_memory_admissions(cfg, {}, baselines)
     configured = cfg.learned_mem_cap_ceiling_bytes
     bound = min(configured, ceiling) if configured is not None and ceiling is not None else configured
-    base = cfg if raise_only else apply_memory_admissions(cfg, admissions, baselines)
+    base = cfg if raise_only else apply_memory_admissions(cfg, admissions, baselines, bound)
     result = apply_zero_test_raises(base, admissions, bound, baselines)
     final = {step.tag: step for step in result.steps}
     for tag in sorted(final.keys() & admissions.keys()):
         if raise_only and not admissions[tag].zero_test_oom_cap_bytes:
             continue
         print(
-            _memory_admission_line(admissions[tag], baselines.get(tag), final[tag], flag),
+            _memory_admission_line(admissions[tag], baselines.get(tag), final[tag], flag, bound, raise_only),
             file=sys.stderr,
         )
     return result
@@ -1451,6 +1451,8 @@ def _memory_admission_line(
     authored: int | None,
     final: Step | None = None,
     flag: str = "--profile-memory-feedback",
+    raise_ceiling: int | None = None,
+    raise_only: bool = False,
 ) -> str:
     """One human-readable line stating the decision AND the evidence behind it.
 
@@ -1460,7 +1462,21 @@ def _memory_admission_line(
     retaining a larger ordinary estimate while claiming the authored value had been restored.
     """
     floor = admission.proven_floor_bytes()
+    inert = None
     if (
+        final is not None
+        and admission.zero_test_oom_cap_bytes
+        and not final.hint.learned_cap_floor_bytes
+    ):
+        if final.skip_reason is not None:
+            inert = "the step is skipped"
+        elif (final.hint.hard_mem_max_bytes or 0) > 0:
+            inert = "the step has a hard cap"
+        elif not raise_ceiling:
+            inert = "no learned_mem_cap_ceiling_bytes is configured"
+    if inert is not None and (raise_only or (final is not None and final.skip_reason is not None)):
+        verdict = f"zero-test evidence inert: {inert}"
+    elif (
         final is not None
         and admission.zero_test_oom_cap_bytes
         and final.hint.learned_cap_ceiling_bytes
@@ -1476,6 +1492,8 @@ def _memory_admission_line(
         verdict = f"no estimate; rss_baseline_bytes={floor}, the proven floor"
     else:
         verdict = "keeping the authored hint"
+    if inert is not None and not verdict.startswith("zero-test evidence inert"):
+        verdict += f"; zero-test raise inert: {inert}"
     return (
         f"{PROG}: {flag}: {admission.step}: {verdict} "
         f"[{admission.uncensored_samples} uncensored, {admission.censored_samples} censored, "

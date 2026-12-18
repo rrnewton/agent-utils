@@ -50,8 +50,9 @@ use crate::estimates::{
 };
 use crate::io::{dag_from_json, dag_from_path, dag_to_json, dag_to_yaml, DagJsonError};
 use crate::memory_feedback::{
-    apply_memory_admissions, apply_zero_test_raises, load_memory_admissions,
-    memory_admission_line_final, DEFAULT_MARGIN_PCT, DEFAULT_MIN_UNCENSORED_SAMPLES,
+    apply_memory_admissions, apply_memory_admissions_with_raise, apply_zero_test_raises,
+    load_memory_admissions, memory_admission_line_final, DEFAULT_MARGIN_PCT,
+    DEFAULT_MIN_UNCENSORED_SAMPLES,
 };
 pub use dagrun_model::select::{
     apply_passthrough_args, select_steps_by_labels, select_steps_by_tags, ARGS_PLACEHOLDER,
@@ -2309,7 +2310,7 @@ fn apply_memory_feedback(
     let base = if raise_only {
         cfg.clone()
     } else {
-        apply_memory_admissions(cfg, &admissions, Some(&baselines))
+        apply_memory_admissions_with_raise(cfg, &admissions, Some(&baselines), bound)
     };
     let result = apply_zero_test_raises(&base, &admissions, bound, Some(&baselines));
     let mut steps: Vec<_> = result.steps.iter().collect();
@@ -2327,6 +2328,8 @@ fn apply_memory_feedback(
                     baselines.get(&step.tag()).copied().flatten(),
                     Some(step),
                     flag,
+                    bound,
+                    raise_only,
                 )
             );
         }

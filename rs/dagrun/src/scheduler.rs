@@ -5070,7 +5070,8 @@ fn run_step(ctx: StepCtx) {
     row.insert(
         "cap_is_learned".into(),
         (!matches!(step.hint.hard_mem_max_bytes, Some(n) if n > 0)
-            && matches!(step.hint.rss_baseline_bytes, Some(n) if n > 0))
+            && (matches!(step.hint.rss_baseline_bytes, Some(n) if n > 0)
+                || matches!(step.hint.learned_cap_floor_bytes, Some(n) if n > 0)))
         .to_string(),
     );
     // memory.events counters, which need no subtraction to be per-step deltas (the child cgroup

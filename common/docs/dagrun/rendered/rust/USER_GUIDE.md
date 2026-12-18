@@ -475,7 +475,7 @@ kill looks like a peak at the tightest cap in force — gets an installed-cap
 floor of 1.5× the killed cap, bounded by the graph's
 `learned_mem_cap_ceiling_bytes`. The baseline doesn't move, because the killed
 cap was already width-scaled, and this flag never lowers or estimates a
-baseline for any step.
+baseline for any step, though the ceiling bounds the whole installed cap of a step with qualifying evidence, not only the learned part.
 
 The journal carries the same provenance, because a hard kill destroys the
 profile flush and leaves the journal as the only record of the step. A boxed

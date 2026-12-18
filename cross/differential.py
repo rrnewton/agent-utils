@@ -7131,6 +7131,9 @@ def _memory_feedback_zero_test_ceiling_binds_width(
             "memory_events_oom,memory_events_oom_kill,memory_events_oom_group_kill,"
             "tests_completed,cap_is_learned,oom_kills,ok,returncode\n"
             "g.wide,17179869184,17179869184,0,1,0,1,0,0,true,1,false,137\n"
+            # Quiet step: five uncensored 1 GiB peaks. Full feedback would
+            # lower its 40 GiB cap below the raise, so raise-only is visible.
+            + "g.quiet,1073741824,10737418240,0,0,0,0,0,1,false,0,true,0\n" * 5
         )
     dag_path = os.path.join(tmp, "zero-test-dag.json")
     with open(dag_path, "w", encoding="utf-8") as fh:
@@ -7139,13 +7142,15 @@ def _memory_feedback_zero_test_ceiling_binds_width(
             "mem_cap_floor_bytes": 1,
             "steps": [{"group": "g", "job": "wide", "cmd": "true", "hint": {
                 "rss_baseline_bytes": 1717986918, "classification": "cpu-bound",
-                "preferred_inner_jobs": 32}}],
+                "preferred_inner_jobs": 32}},
+                {"group": "g", "job": "quiet", "cmd": "true", "deps": ["g.wide"],
+                 "hint": {"rss_baseline_bytes": 34359738368}}],
         }))
     args = ("run", "--dag", dag_path, "--perf-dir", store, "--no-profile",
             "--unsafe-no-cgroups", "-q", "--max-mem", "400G", "--zero-test-memory-raises")
     outcomes = {name: run(engine, args, extra) for name, engine in (("py", py), ("rs", rs))}
     wanted = ("zero-test OOM at 17179869184; installed cap floor 25769803776",
-              "worst-case 25769803776 bytes")
+              "worst-case 42949672960 bytes")
     if any(o.returncode != 0 or any(w not in o.stderr for w in wanted)
            for o in outcomes.values()):
         rep.bad("memory-feedback/zero-test-ceiling-binds-width",
