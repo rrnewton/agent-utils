@@ -2760,6 +2760,9 @@ class Runner:
                 )
             )
 
+        cap_is_learned_value = not (
+            step.hint.hard_mem_max_bytes is not None and step.hint.hard_mem_max_bytes > 0
+        ) and (step.hint.rss_baseline_bytes is not None and step.hint.rss_baseline_bytes > 0)
         with self.lock:
             self._retire(step)
             self.step_profile_rows.append(row)
@@ -2827,20 +2830,13 @@ class Runner:
                 # would mint the same kill. The profile row above stays ok=False, so
                 # the sample stays censored and the next learned cap rises. An OOM
                 # at an authored hard cap still fails through the normal path.
-                cap_is_learned = not (
-                    step.hint.hard_mem_max_bytes is not None
-                    and step.hint.hard_mem_max_bytes > 0
-                ) and (
-                    step.hint.rss_baseline_bytes is not None
-                    and step.hint.rss_baseline_bytes > 0
-                )
                 # #2207: NO_RESULT only when the step delivered no failure
                 # signal of its own. A real exit failure, a timeout, or a
                 # structured failure stays FAILED (named OOM-killed by the
                 # failure-reason precedence) and trips the failure path, so
                 # dependents skip because of it and the run fails.
                 if (
-                    classify_memory_cap_oom(memory_events, cap_is_learned=cap_is_learned)
+                    classify_memory_cap_oom(memory_events, cap_is_learned=cap_is_learned_value)
                     is CapOomVerdict.NO_RESULT
                     and not independent_failure_signal(
                         returncode,
@@ -3014,6 +3010,7 @@ class Runner:
             # the same readings the profile row above used. Absent when unmeasured; the
             # requested cap never stands in for a readback that didn't happen.
             fields.extend(_memory_journal_fields(applied_memory_max, memory_events))
+            fields.append(("cap_from_baseline", str(cap_is_learned_value).lower()))
             load_end = self._load_sample()
             _note_load1(load_end)
             load_snapshot = load_tracker.snapshot()

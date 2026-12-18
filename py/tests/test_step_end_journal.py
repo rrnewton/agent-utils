@@ -529,3 +529,20 @@ def test_peer_cancellation_survives_a_later_deadline_in_the_same_run(tmp_path: P
     assert peer_failure_index < timeout_index < peer_end_index, (
         "peer failure, real deadline, delayed peer completion must occur in that order"
     )
+
+def test_baseline_flag_does_not_claim_the_ancestor_cap(tmp_path: Path) -> None:
+    record = _step_end(tmp_path / "ancestor", _FullCounters(), cpu_timeout=30,
+                       hint=ResourceHint(rss_baseline_bytes=4 * 1024**3))
+    assert record["cap_from_baseline"] == "true"
+    assert record["memory_max_bytes"] == "2147483648"  # tighter ancestor readback
+    hard = _step_end(tmp_path / "hard", _FullCounters(), cpu_timeout=30,
+                     hint=ResourceHint(hard_mem_max_bytes=4 * 1024**3,
+                                       rss_baseline_bytes=4 * 1024**3))
+    assert hard["cap_from_baseline"] == "false"
+    unboxed = _step_end(tmp_path / "unboxed2", NoopCgroups(), cpu_timeout=0)
+    assert unboxed["cap_from_baseline"] == "false"
+    # The flag describes the hint, not an installed cap: unboxed still says true.
+    baseline = _step_end(tmp_path / "unboxed3", NoopCgroups(), cpu_timeout=0,
+                         hint=ResourceHint(rss_baseline_bytes=4 * 1024**3))
+    assert baseline["cap_from_baseline"] == "true"
+    assert "memory_max_bytes" not in baseline

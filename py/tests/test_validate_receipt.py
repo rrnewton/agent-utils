@@ -119,6 +119,8 @@ def _journal(root: Path, outcomes: dict[str, bool] | None = None) -> Path:
             "event": "step_end", "step": tag, "ok": ok, "aborted": "false",
             "timed_out": "false", "cpu_timed_out": "false",
             "tests_started": "1", "tests_completed": "1",
+            "memory_peak_bytes": "100", "memory_max_bytes": "200",
+            "cap_from_baseline": "true", "memory_events_max": "3",
         }))
         (root / f"{tag}.log").write_text("output\n", encoding="utf-8")
     (root / "journal.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -370,3 +372,46 @@ def test_truncation_refuses_and_context_filling_copies(tmp_path: Path) -> None:
     vr.compare_receipts(local, shadow, cohort="burn-in-1",
                         allowlist_id="allow-1", normalisation_id="norm-1")
     assert json.dumps(local, sort_keys=True) == before
+
+
+def test_receipt_steps_carry_learned_caps(tmp_path: Path) -> None:
+    receipt = _receipt(tmp_path, "local", "local")
+    steps = receipt["steps"]
+    assert isinstance(steps, dict)
+    step = steps["a.step"]
+    assert isinstance(step, dict)
+    assert step["cap_from_baseline"] is True
+    assert step["peak_bytes"] == 100
+    assert step["memory_events"] == {"max": 3}
+    assert step["memory_max_bytes"] == "200"
+
+
+def test_memory_field_shapes_are_exact() -> None:
+    def fields(**event: object) -> tuple[dict[str, object], list[str]]:
+        reasons: list[str] = []
+        return vr._memory_fields(event, "a.step", reasons), reasons
+
+    absent, reasons = fields()
+    assert not reasons
+    assert absent == {"peak_bytes": None, "memory_max_bytes": None,
+                      "cap_from_baseline": None, "memory_events": {}}
+    # "max" beside true is coherent: the flag describes the hint, not a cap.
+    unbounded, reasons = fields(memory_max_bytes="max", cap_from_baseline="true",
+                                memory_peak_bytes="0", memory_events_max="0")
+    assert not reasons
+    assert unbounded["memory_max_bytes"] == "max"
+    assert unbounded["cap_from_baseline"] is True
+    assert unbounded["peak_bytes"] == 0 and unbounded["memory_events"] == {"max": 0}
+    false, reasons = fields(cap_from_baseline="false", memory_max_bytes="0")
+    assert not reasons and false["cap_from_baseline"] is False
+    for event in (
+        {"memory_max_bytes": 200}, {"memory_max_bytes": "\u00b2"},
+        {"memory_max_bytes": "0200"}, {"memory_max_bytes": {"x": 1}},
+        {"memory_max_bytes": True}, {"memory_max_bytes": "-1"},
+        {"memory_peak_bytes": "-1"}, {"memory_peak_bytes": "garbage"},
+        {"memory_peak_bytes": "\u00b2"}, {"memory_peak_bytes": True},
+        {"memory_peak_bytes": "0100"}, {"memory_events_max": "x"},
+        {"cap_from_baseline": "yes"}, {"cap_from_baseline": True},
+    ):
+        _got, reasons = fields(**event)
+        assert reasons, event
