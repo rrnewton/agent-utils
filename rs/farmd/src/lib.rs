@@ -2140,6 +2140,59 @@ mod tests {
         assert!(validate_spec(&spec, false)
             .unwrap_err()
             .starts_with("validate-not-enabled"));
+        // Neighbours get the same judgement as the fields beside them.
+        let clean = spec.clone();
+        let mut hostile: Vec<SubmitBody> = Vec::new();
+        for keys in [
+            vec!["AGENT_UTILS_NPM".into(), "AGENT_UTILS_NPM".into()],
+            vec!["INVENTED".into()],
+        ] {
+            let mut x = clean.clone();
+            let env = &mut x.validate.as_mut().unwrap().pinned.validate_env;
+            env.keys = keys;
+            env.values_sha256 = Some("e".repeat(64));
+            hostile.push(x);
+        }
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().pinned.local_preflight_skip = Some(ValidateFreeText {
+            class: "raw words".into(),
+            sha256: "nope".into(),
+        });
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.wait_timeout = Some(-1.0);
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.granted_cpus = Some(100001);
+        hostile.push(x);
+        let mut x = clean.clone();
+        x.validate.as_mut().unwrap().admission.priority = "x".repeat(500);
+        hostile.push(x);
+        let mut x = clean.clone();
+        {
+            let v = x.validate.as_mut().unwrap();
+            v.kind = "shadow-gate".into();
+            v.rescues_run_id = None;
+            v.selected_steps.clear();
+            v.selection = Some("path".into());
+            v.options = [
+                ("cross_all", false),
+                ("cross_differentials", false),
+                ("include_disabled", false),
+                ("keep_going", true),
+            ]
+            .into_iter()
+            .map(|(k, b)| (k.into(), b))
+            .collect();
+            v.plan = Some(serde_json::json!({"mode": "path", "argv": ["x"],
+              "phases": {"gate_exclusive": ["a.step"]}}));
+        }
+        hostile.push(x);
+        for x in hostile {
+            assert!(!validate_spec(&x, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled"));
+        }
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(validate_spec(&spec, false).is_err());
     }

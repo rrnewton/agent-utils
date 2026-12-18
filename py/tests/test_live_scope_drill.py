@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import live_scope_drill as drill  # noqa: E402
+import pytest
 
 def _records() -> list[dict[str, object]]:
     records: list[dict[str, object]] = [{"tool": t, "verdict": "OK", "skipped": [], "node": "cross.dagrun.live-scope",
@@ -79,3 +80,27 @@ def test_malformed_and_insane_evidence_refuses() -> None:
     bad = _records(); bad[0]["passed"] = 5
     assert drill.judge_coverage(bad)
     assert drill.judge_coverage(5)
+
+def test_degenerate_scratch_roots_refuse_before_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    mp = monkeypatch
+    base = {
+        "LIVE_SCOPE_DRILL_RELEASED": "coordinator",
+        "LIVE_SCOPE_DRILL_CANARIES": str(tmp_path / "canary"),
+        "LIVE_SCOPE_DRILL_SIBLING": str(tmp_path / "sibling"),
+        "LIVE_SCOPE_DRILL_COVERAGE": str(tmp_path / "coverage"),
+        "LIVE_SCOPE_DRILL_EVIDENCE": str(tmp_path / "evidence.json"),
+        "LIVE_SCOPE_DRILL_FINGERPRINT": "f",
+        "GIT_CONFIG_NOSYSTEM": "1", "AGENTCTL_LAYOUT_AUTO_MIGRATE": "0",
+    }
+    scratch = ("GIT_CONFIG_GLOBAL", "AGENTCTL_REGISTRY", "PYTEST_DEBUG_TEMPROOT",
+               "DAGRUN_NO_RESULT_FILE", "AGENT_UTILS_CASE_TIMING_DIR")
+    for root in ("", "relative", "/"):
+        for key in list(os.environ):
+            if key.startswith(("LIVE_SCOPE_", "VALIDATE_", "BOX_", "DAGRUN_", "AGENT_UTILS_")):
+                mp.delenv(key, raising=False)
+        for key, value in base.items(): mp.setenv(key, value)
+        for key in scratch: mp.setenv(key, str(tmp_path / key.lower()))
+        if root: mp.setenv("LIVE_SCOPE_DRILL_SCRATCH_ROOT", root)
+        assert drill.main(["guest"]) == 2
+        assert not (tmp_path / "coverage").exists()
