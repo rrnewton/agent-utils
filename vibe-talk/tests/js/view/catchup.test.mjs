@@ -3737,5 +3737,6 @@ test("catchup: Send acknowledges at once while the model thinks (#3319)", async 
     release(); await flush();
     assert.equal(fx.els["discuss-send"].disabled, false);
     assert.equal(fx.els["discuss-send"].textContent, "Send");
+    assert.equal(box.disabled, false);
   } finally { fx.restore(); }
 });

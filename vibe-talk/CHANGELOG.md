@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.12 — 2026-12-18
+
+The Discuss question box now disables with Send while the model thinks, so text typed during the wait can't be cleared when the answer lands (#3319).
+
 ## 0.11.11 — 2026-12-18
 
 A scroll correction deferred through a fling now clamps at the end the reader reached. It had replayed an old delta by inventing thousands of pixels of room past the rows, which also hid the next arrival's count (#3322).

@@ -2372,7 +2372,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const send = deps.byId("discuss-send") as HTMLButtonElement;
     send.disabled = true;
     send.textContent = "Sending…";
-    
+    box.disabled = true;
     sayStatus("Sending your question…");
     const latest = maybe("discuss-latest");
     if (latest !== null) {
@@ -2385,7 +2385,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     void deps.catchupFollowup(scope.channelId, scope, text).then(
       () => {
         setPending(false);
-        send.disabled = false; send.textContent = "Send"; 
+        send.disabled = false; send.textContent = "Send"; box.disabled = false;
         if (asked !== generation || !isOpen()) return;
         box.value = "";
         deps.onFollowupCleared?.(scope);
@@ -2394,7 +2394,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false);
-        send.disabled = false; send.textContent = "Send"; 
+        send.disabled = false; send.textContent = "Send"; box.disabled = false;
         if (asked !== generation || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
