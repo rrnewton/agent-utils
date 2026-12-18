@@ -445,8 +445,7 @@ pub struct ValidateRequest {
 #[serde(deny_unknown_fields)]
 pub struct ValidatePlan {
     /// Schema.
-    #[serde(default)]
-    pub schema: Option<String>,
+    pub schema: String,
     /// Mode.
     pub mode: String,
     /// Base.
@@ -551,7 +550,7 @@ pub struct ValidateCross {
     pub components: Vec<String>,
     /// Shared trigger.
     #[serde(default)]
-    pub shared_trigger: Option<String>,
+    pub shared_trigger: bool,
 }
 /// Plan phases.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2313,7 +2312,7 @@ mod tests {
             .map(|(k, b)| (k.into(), b))
             .collect();
             v.plan = Some(ValidatePlan {
-                schema: None,
+                schema: "agent-utils-validate-plan/v1".into(),
                 mode: "path".into(),
                 base: None,
                 changed_paths: None,
@@ -2338,7 +2337,7 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
-        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": null}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"schema": "agent-utils-validate-plan/v1", "mode": "path", "base": "github/main", "changed_paths": ["x.rs"], "all_contract": false, "options": {"all": false, "groups": null, "keep_going": true, "cross_all": false, "cross_differentials": false, "include_disabled": false, "cross_in_main_phase": false}, "groups": [], "components": [], "cross": {"filtered": false, "note": null, "components": [], "shared_trigger": false}, "phases": {"gate_exclusive": [], "main": ["a.step"]}, "dropped_steps": [{"step": "b.step", "reason": "cross-filtered"}], "expected_cross_nodes": [], "expected_timing_gates": [], "resources": []}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
         spec.validate = Some(serde_json::from_str(gate).unwrap());
         assert!(validate_spec(&spec, false)
             .unwrap_err()
