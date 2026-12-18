@@ -347,6 +347,13 @@ _MAX_FORMER_NAMES = 4096
 ANCHOR_RULE = 2
 #: Seconds ``stop`` waits for a Muse runtime it asked to exit before closing its pane.
 _HARNESS_END_GRACE = 10.0
+#: Seconds ``stop`` waits, after closing a Claude Code pane, for the pinned
+#: harness and every writer of its session to exit (#3194
+#: headless-session-writers), as the Rust edition's ``CLAUDE_EXIT_WAIT``.
+#: The native process runs in its own systemd scope and catches the hangup
+#: the pane close sends, so an idle TUI doing graceful cleanup held its
+#: session well past twenty seconds in the incident this fixes.
+_CLAUDE_EXIT_WAIT = 60.0
 _KIND = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _BRACKETED_PASTE_START = "\x1b[200~"
@@ -632,6 +639,24 @@ def _session_bindings(record: AgentRecord) -> list[str]:
         if value and "\0" not in value and value not in values:
             values.append(value)
     return values
+
+
+def _sessions_with_writers(record: AgentRecord) -> list[str]:
+    """Every session whose writers ``stop`` waits for (#3194): the census,
+    plus the conversation the recorded arguments select when the census
+    missed it. A launch can carry ``--session-id`` in its arguments before
+    any capture fills a census field, and that is exactly the session a
+    lingering native process still names. Arguments that select nothing
+    usable add nothing, because stop judges no replay here.
+    """
+    sessions = _session_bindings(record)
+    try:
+        selected = launch_spec.argv_conversation(record.harness, record.arguments)
+    except AgentDeliveryError:
+        selected = None
+    if selected and "\0" not in selected and selected not in sessions:
+        sessions.append(selected)
+    return sessions
 
 
 def _one_recorded_session(record: AgentRecord) -> str | None:
@@ -11608,6 +11633,21 @@ class ManagedAgents:
             if record.harness == "muse" and identity is not None:
                 harness_ended = self.client.end_harness(identity, _HARNESS_END_GRACE)
             self.client.close_pane(record.pane_id)
+            # Closing the pane isn't a death certificate for Claude Code
+            # (#3194 headless-session-writers): the launcher sat in the
+            # pane's group while the native process ran in its own systemd
+            # scope, caught the hangup, and held ``--session-id`` through a
+            # headless start made 125 ms later, whose wrapper then refused a
+            # second writer five times. Wait a bounded time for the pinned
+            # harness and the session's writers, and report what the kernel
+            # proves as ``harness_exited``, the way the Muse path above does.
+            # Nothing pinned and no session named proves nothing, so that
+            # stop keeps saying nothing.
+            if record.harness == "claude":
+                sessions = _sessions_with_writers(record)
+                if identity is not None or sessions:
+                    harness_ended = self.client.wait_harness_exit(
+                        identity, sessions, _CLAUDE_EXIT_WAIT)
             try:
                 tab_closed = not any(pane.tab_id == record.tab_id for pane in self.client.panes())
             except HerdrRunError:

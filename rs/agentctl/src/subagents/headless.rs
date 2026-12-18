@@ -66,6 +66,13 @@ const STOP_ASK_WAIT: Duration = Duration::from_secs(60);
 /// (#2742): minutes, not a startup deadline. [`wait_for_control_socket`] returns
 /// on the socket answering or on the wrapper exiting; this only bounds a hang.
 const CONTROL_SOCKET_BACKSTOP: Duration = Duration::from_secs(300);
+/// How long a headless start waits, before any record or unit exists, for
+/// the writers of a resumed session to exit (#3194
+/// headless-session-writers). Brief on purpose: long enough for a Claude
+/// Code the pane close is still ending, short enough that a session
+/// somebody is legitimately running refuses by name instead of parking
+/// the caller. `stop` waits longer, since ending the session is its job.
+const RESUMED_SESSION_WAIT: Duration = Duration::from_secs(30);
 
 /// The bounded, masked tail of the log at `path`, for naming a dead wrapper:
 /// only the last bytes are read, decoded lossily, and kept within the harness
@@ -116,13 +123,49 @@ fn text_tail(text: &str, empty: &str) -> String {
 }
 
 /// The bounded, masked journal tail of `unit`, for naming a dead wrapper.
-fn journal_tail(unit: &str) -> String {
-    let text = std::process::Command::new("journalctl")
+fn journal_tail(unit: &str, agent_directory: &Path) -> String {
+    match std::process::Command::new("journalctl")
         .args(["--user", "-u", unit, "--no-pager", "-n", "50", "-o", "cat"])
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    text_tail(&text, "(no journal lines)")
+    {
+        Ok(out) => journal_tail_text(
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+            agent_directory,
+        ),
+        Err(error) => journal_tail_text(
+            "",
+            &format!("journalctl could not run: {error}"),
+            agent_directory,
+        ),
+    }
+}
+
+/// One journalctl answer as the operator sees it (#3194
+/// headless-session-writers). Its stderr is kept, because on a host whose
+/// journal isn't readable by the user whose units write to it, that
+/// permission error is the whole answer and stdout alone reads as an empty
+/// journal. With no journal lines, the refusal the wrapper recorded in
+/// `agent_directory` stands in: it's the reason the unit died, in the one
+/// place the operator can always read.
+fn journal_tail_text(stdout: &str, stderr: &str, agent_directory: &Path) -> String {
+    let stderr = text_tail(stderr, "");
+    let stderr = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!("\njournalctl said: {stderr}")
+    };
+    if stdout.lines().any(|line| !line.trim().is_empty()) {
+        return format!("{}{stderr}", text_tail(stdout, "(no journal lines)"));
+    }
+    match wrapper::recorded_refusal(agent_directory) {
+        Some(reason) => format!(
+            "(no journal lines){stderr}\nthe wrapper recorded its refusal in {}: {}",
+            agent_directory.join(wrapper::REFUSAL_FILE).display(),
+            text_tail(&reason, "(an empty refusal)")
+        ),
+        None => format!("(no journal lines){stderr}"),
+    }
 }
 
 /// Whether the detached wrapper `child` has exited, named with its log tail.
@@ -190,7 +233,7 @@ fn shown_value<'a>(shown: &'a [(String, String)], key: &str) -> &'a str {
 }
 
 /// Whether the systemd wrapper `unit` has exited before opening its socket.
-fn systemd_wrapper_exit(unit: &str) -> Option<String> {
+fn systemd_wrapper_exit(unit: &str, agent_directory: &Path) -> Option<String> {
     let shown = systemd_show(unit);
     let named = systemd_exit(
         unit,
@@ -198,7 +241,10 @@ fn systemd_wrapper_exit(unit: &str) -> Option<String> {
         shown_value(&shown, "Result"),
         shown_value(&shown, "ExecMainStatus"),
     )?;
-    Some(format!("{named}; journal tail:\n{}", journal_tail(unit)))
+    Some(format!(
+        "{named}; journal tail:\n{}",
+        journal_tail(unit, agent_directory)
+    ))
 }
 
 /// The pid a systemd wrapper's answer must come from: the unit's current
@@ -868,17 +914,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &profiles,
             )?;
         }
-        let session = match options.session {
-            Some(session) if adapter.valid_session_id(&session) => session.to_ascii_lowercase(),
+        let (session, resumed) = match options.session {
+            Some(session) if adapter.valid_session_id(&session) => {
+                (session.to_ascii_lowercase(), true)
+            }
             Some(session) => {
                 return Err(fail(format!(
                     "--resume for a headless agent takes a session UUID, not {session:?}"
                 )))
             }
-            None => adapter
-                .new_input_id()
-                .map_err(|error| fail(format!("make a session ID: {error}")))?,
+            None => (
+                adapter
+                    .new_input_id()
+                    .map_err(|error| fail(format!("make a session ID: {error}")))?,
+                false,
+            ),
         };
+        if resumed {
+            // #3194 headless-session-writers: the wrapper's second-writer
+            // guard, applied before it can cost anything. A conversion made
+            // 125 ms after `stop` once wrote a record and a unit for a
+            // session the old Claude Code still held, and the unit burned
+            // its whole start limit refusing. Wait briefly for the writers
+            // to exit, then refuse by name with their pids and programs,
+            // with no record, directory or unit written. The writers aren't
+            // signalled: a legitimate interactive session looks exactly
+            // like a lingering one, and `stop` is the command that owns
+            // ending one. A fresh session needs none of this, since nobody
+            // can be writing a UUID this call just minted.
+            let wait = self.writer_wait(RESUMED_SESSION_WAIT);
+            let writers = wrapper::wait_for_session_clear(&session, wait);
+            if !writers.is_empty() {
+                return Err(refused(format!(
+                    "process(es) {} already run session {session} after waiting {} s; \
+                     refusing to register {agent_name:?} headless on it, and nothing was \
+                     written. Stop the agent running that session (or exit it), then start \
+                     again; agentctl didn't signal those processes, because one of them \
+                     may be a session somebody is using",
+                    wrapper::describe_writers(&writers),
+                    wait.as_secs()
+                )));
+            }
+        }
         let mut arguments = Vec::new();
         if let Some(model) = options.model.as_deref() {
             arguments.extend(["--model".to_owned(), model.to_owned()]);
@@ -1086,7 +1163,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let unit = file.display().to_string();
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["enable", "--now", &unit])?;
-        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let directory = self.directory(agent_name)?;
+        let socket = hcontrol::socket_path(&directory);
         let pid_unit = unit.clone();
         let answer = wait_for_control_socket(
             &socket,
@@ -1094,7 +1172,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &format!("stop it with systemctl --user stop {unit}"),
             move || systemd_expected_pid(&pid_unit),
             CONTROL_SOCKET_BACKSTOP,
-            || systemd_wrapper_exit(&unit),
+            || systemd_wrapper_exit(&unit, &directory),
         )?;
         Ok(answer["wrapper_pid"]
             .as_u64()
@@ -1127,7 +1205,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// turnover and handback) to open its control socket (#2742): a start
     /// that reports success before the wrapper can be spoken to is no start.
     fn wait_for_unit_wrapper(&self, agent_name: &str, unit: &str) -> Result<()> {
-        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let directory = self.directory(agent_name)?;
+        let socket = hcontrol::socket_path(&directory);
         let owned = unit.to_owned();
         wait_for_control_socket(
             &socket,
@@ -1135,7 +1214,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &format!("stop it with systemctl --user stop {unit}"),
             move || systemd_expected_pid(&owned),
             CONTROL_SOCKET_BACKSTOP,
-            || systemd_wrapper_exit(unit),
+            || systemd_wrapper_exit(unit, &directory),
         )?;
         Ok(())
     }
@@ -3143,6 +3222,56 @@ mod tests {
         assert!(!tail.contains("cr3tvalue"), "{tail}");
         assert!(tail.contains("last line"), "{tail}");
         assert_eq!(text_tail("", "(no journal lines)"), "(no journal lines)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_journal_keeps_its_stderr_and_the_recorded_refusal() {
+        // #3194 headless-session-writers: journalctl answered "No journal
+        // files were opened due to insufficient permissions" on stderr,
+        // the tail kept stdout alone, and the operator saw "(no journal
+        // lines)" for a unit that had refused five times.
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-journal-refusal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let denied = "No journal files were opened due to insufficient permissions.\n";
+        // Nothing recorded yet: the permission error still reaches the
+        // operator instead of an empty journal.
+        let tail = journal_tail_text("", denied, &dir);
+        assert!(tail.contains("(no journal lines)"), "{tail}");
+        assert!(tail.contains("insufficient permissions"), "{tail}");
+        fs::write(
+            dir.join(wrapper::REFUSAL_FILE),
+            json!({
+                "schema": "agentctl-headless-refusal/v1",
+                "reason": "process(es) 4073365 (claude) already run Claude Code on session \
+                           87014219-4d69-4ba0-9eff-4890f8947392 of lead; refusing a second writer",
+                "writers": [{"pid": 4073365, "program": "claude"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tail = journal_tail_text("", denied, &dir);
+        assert!(tail.contains("insufficient permissions"), "{tail}");
+        assert!(
+            tail.contains("4073365 (claude)")
+                && tail.contains("refusing a second writer")
+                && tail.contains(wrapper::REFUSAL_FILE),
+            "{tail}"
+        );
+        // A readable journal is the fuller record and stands on its own,
+        // with journalctl's stderr still beside it.
+        let tail = journal_tail_text("wrapper starting\nboom\n", "a warning\n", &dir);
+        assert!(tail.contains("boom"), "{tail}");
+        assert!(tail.contains("journalctl said: a warning"), "{tail}");
+        assert!(!tail.contains("second writer"), "{tail}");
+        // Damage at the refusal's path is no refusal, never a reason
+        // invented from its bytes.
+        fs::write(dir.join(wrapper::REFUSAL_FILE), "{not json").unwrap();
+        let tail = journal_tail_text("", denied, &dir);
+        assert!(tail.contains("insufficient permissions"), "{tail}");
+        assert!(!tail.contains("not json"), "{tail}");
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

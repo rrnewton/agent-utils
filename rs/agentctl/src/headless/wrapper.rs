@@ -81,6 +81,11 @@ pub const LOCK_FILE: &str = "headless.lock";
 pub const EXIT_LOCKED: i32 = 75;
 /// File in the agent directory naming the running harness process.
 pub const HARNESS_FILE: &str = "harness.json";
+/// File in the agent directory holding the last start guard's refusal (#3194
+/// headless-session-writers): a unit's wrapper prints its reason to a
+/// journal the unit's own user may not be able to read, so stderr alone is
+/// no log at all. A start that passes every guard clears it.
+pub const REFUSAL_FILE: &str = "headless-refusal.json";
 
 /// How the wrapper runs one agent.
 #[derive(Clone, Debug)]
@@ -3864,17 +3869,30 @@ pub fn end_processes(pids: &[u32], grace: Duration) {
     }
 }
 
-/// Whether `argv` runs Claude Code on `session`: the session ID right after `--resume`, `-r` or
-/// `--session-id`, or joined to them with `=`.
+/// Whether `argv` runs a harness on `session`: the session ID right after `--resume`, `-r`,
+/// `--session-id` or Pi's `--session`, or joined to them with `=`.
 #[must_use]
 pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
-    argv.windows(2)
-        .any(|pair| matches!(pair[0], "--resume" | "-r" | "--session-id") && pair[1] == session)
-        || argv.iter().any(|argument| {
-            ["--resume=", "--session-id="]
-                .iter()
-                .any(|flag| argument.strip_prefix(flag) == Some(session))
-        })
+    argv.windows(2).any(|pair| {
+        matches!(pair[0], "--resume" | "-r" | "--session-id" | "--session") && pair[1] == session
+    }) || argv.iter().any(|argument| {
+        ["--resume=", "--session-id=", "--session="]
+            .iter()
+            .any(|flag| argument.strip_prefix(flag) == Some(session))
+    })
+}
+
+/// One process running Claude Code on a session, with the program its
+/// command line names. The program is what tells an operator whether the
+/// writer is the harness they just stopped or something else that merely
+/// names the session (#3194 headless-session-writers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionWriter {
+    /// Process id.
+    pub pid: u32,
+    /// The command line's first word, bounded and without control
+    /// characters, so a writer cannot forge extra lines in a report.
+    pub program: String,
 }
 
 /// Every process of this user other than this one that runs Claude Code on `session`, read
@@ -3883,6 +3901,15 @@ pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
 /// interactive takeover.
 #[must_use]
 pub fn session_processes(session: &str) -> Vec<u32> {
+    session_writers(session)
+        .into_iter()
+        .map(|writer| writer.pid)
+        .collect()
+}
+
+/// [`session_processes`], keeping each writer's program for the report.
+#[must_use]
+pub fn session_writers(session: &str) -> Vec<SessionWriter> {
     let own = std::process::id();
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -3896,19 +3923,26 @@ pub fn session_processes(session: &str) -> Vec<u32> {
         else {
             continue;
         };
-        if pid != own && process_runs_session(pid, session) {
-            found.push(pid);
+        if pid != own {
+            if let Some(writer) = process_writer(pid, session) {
+                found.push(writer);
+            }
         }
     }
+    found.sort_by_key(|writer| writer.pid);
     found
 }
 
 /// Whether process `pid` runs Claude Code on `session` ([`argv_names_session`]).
 #[must_use]
 pub fn process_runs_session(pid: u32, session: &str) -> bool {
-    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return false;
-    };
+    process_writer(pid, session).is_some()
+}
+
+/// Process `pid` as a writer of `session`, when its command line runs
+/// Claude Code on it ([`argv_names_session`]).
+fn process_writer(pid: u32, session: &str) -> Option<SessionWriter> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     // A zombie has an empty command line and writes nothing.
     let argv: Vec<&str> = cmdline
         .split(|byte| *byte == 0)
@@ -3921,7 +3955,119 @@ pub fn process_runs_session(pid: u32, session: &str) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("agentctl"))
     });
-    !agentctl && argv_names_session(&argv, session)
+    (!agentctl && argv_names_session(&argv, session)).then(|| SessionWriter {
+        pid,
+        program: program_name(argv.first().copied().unwrap_or_default()),
+    })
+}
+
+/// One program word as a report may carry it: bounded, no control
+/// characters, and never empty.
+fn program_name(program: &str) -> String {
+    let name: String = program
+        .chars()
+        .map(|letter| if letter.is_control() { '?' } else { letter })
+        .take(256)
+        .collect();
+    if name.is_empty() {
+        "unknown".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The program process `pid` names in its command line, `unknown` when it
+/// cannot be read.
+#[must_use]
+pub fn process_program(pid: u64) -> String {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return "unknown".to_owned();
+    };
+    let first = cmdline
+        .split(|byte| *byte == 0)
+        .next()
+        .and_then(|part| std::str::from_utf8(part).ok())
+        .unwrap_or_default();
+    program_name(first)
+}
+
+/// Writers as a report names them: `1234 (claude), 5678 (sh)`.
+#[must_use]
+pub fn describe_writers(writers: &[SessionWriter]) -> String {
+    writers
+        .iter()
+        .map(|writer| format!("{} ({})", writer.pid, writer.program))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Probe until `clear` accepts what stands or `wait` passes, then answer
+/// the last probe. This is handback's wait shape without its signals: the
+/// first probe runs at once, so a clear session costs one scan, and the
+/// wait ends on the event rather than on a sleep budget.
+pub(crate) fn poll_until<T>(
+    wait: Duration,
+    mut probe: impl FnMut() -> T,
+    clear: impl Fn(&T) -> bool,
+) -> T {
+    let started = Instant::now();
+    loop {
+        let standing = probe();
+        if clear(&standing) || started.elapsed() >= wait {
+            return standing;
+        }
+        thread::sleep(Duration::from_millis(200).min(wait.saturating_sub(started.elapsed())));
+    }
+}
+
+/// The writers of `session` still standing after waiting up to `wait` for
+/// them to exit. Nothing is signalled: a legitimate interactive session
+/// looks exactly like a lingering one (#3194 headless-session-writers).
+#[must_use]
+pub fn wait_for_session_clear(session: &str, wait: Duration) -> Vec<SessionWriter> {
+    poll_until(
+        wait,
+        || session_writers(session),
+        |writers| writers.is_empty(),
+    )
+}
+
+/// Record a start guard's refusal in the agent directory, beside printing
+/// it, and answer [`EXIT_LOCKED`]. The file is the copy an operator can
+/// always read; a write that fails is named on stderr and changes no exit.
+fn refuse_locked(config: &WrapperConfig, reason: &str, writers: &[SessionWriter]) -> i32 {
+    eprintln!("agentctl run-headless: {reason}");
+    let document = json!({
+        "schema": "agentctl-headless-refusal/v1",
+        "at": unix_seconds(),
+        "pid": std::process::id(),
+        "agent": config.agent,
+        "reason": reason,
+        "writers": writers.iter().map(|writer| {
+            json!({"pid": writer.pid, "program": writer.program})
+        }).collect::<Vec<_>>(),
+    });
+    if let Err(error) = atomic_json(&config.agent_directory.join(REFUSAL_FILE), &document) {
+        eprintln!(
+            "agentctl run-headless: the refusal could not be recorded in {}: {error}",
+            config.agent_directory.display()
+        );
+    }
+    EXIT_LOCKED
+}
+
+/// The last start guard's recorded refusal in `agent_directory`, when one
+/// stands there in the shape [`refuse_locked`] wrote.
+#[must_use]
+pub fn recorded_refusal(agent_directory: &Path) -> Option<String> {
+    let document = agent_queue::fsio::read_json(&agent_directory.join(REFUSAL_FILE)).ok()?;
+    if document["schema"] != "agentctl-headless-refusal/v1" {
+        return None;
+    }
+    document["reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned)
 }
 
 /// What `status` reports about the leftover writers this wrapper ends when its harness exits:
@@ -4171,27 +4317,49 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         return Err(fail("the harness command is empty"));
     }
     let Some(lock) = try_lock(&config.agent_directory)? else {
-        eprintln!(
-            "agentctl run-headless: another wrapper already serves {}; refusing to start a second harness",
-            config.agent
-        );
-        return Ok(EXIT_LOCKED);
+        return Ok(refuse_locked(
+            &config,
+            &format!(
+                "another wrapper already serves {}; refusing to start a second harness",
+                config.agent
+            ),
+            &[],
+        ));
     };
     if let Some(pid) = live_previous_harness(&config.agent_directory) {
-        eprintln!(
-            "agentctl run-headless: the harness a previous wrapper of {} started (pid {pid}) is still running; stop it before starting another on the same session",
-            config.agent
-        );
-        return Ok(EXIT_LOCKED);
+        let writers: Vec<SessionWriter> = u32::try_from(pid)
+            .map(|pid| {
+                vec![SessionWriter {
+                    pid,
+                    program: process_program(u64::from(pid)),
+                }]
+            })
+            .unwrap_or_default();
+        return Ok(refuse_locked(
+            &config,
+            &format!(
+                "the harness a previous wrapper of {} started (pid {pid}) is still running; stop it before starting another on the same session",
+                config.agent
+            ),
+            &writers,
+        ));
     }
-    let writers = session_processes(&config.session);
+    let writers = session_writers(&config.session);
     if !writers.is_empty() {
-        eprintln!(
-            "agentctl run-headless: process(es) {writers:?} already run Claude Code on session {} of {}; refusing a second writer",
-            config.session, config.agent
-        );
-        return Ok(EXIT_LOCKED);
+        return Ok(refuse_locked(
+            &config,
+            &format!(
+                "process(es) {} already run Claude Code on session {} of {}; refusing a second writer",
+                describe_writers(&writers),
+                config.session,
+                config.agent
+            ),
+            &writers,
+        ));
     }
+    // Every guard passed, so no earlier refusal is the latest word on this
+    // agent: a later failure must not be explained by a stale one (#3194).
+    let _ = std::fs::remove_file(config.agent_directory.join(REFUSAL_FILE));
     let queue_root = config.agent_directory.join("queue");
     let directories = prepare(&queue_root)?;
     queue::prepare_lane(&queue_root, &directories.inbox_v2)?;

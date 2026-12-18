@@ -7,6 +7,29 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.41.1] - 2026-12-17
+
+### Fixed
+
+- Converting an interactive Claude Code lane to headless no longer races
+  the process `stop` never waited for (#3194 headless-session-writers).
+  Closing a pane isn't a death certificate: the native process runs in
+  its own systemd scope, catches the hangup, and held `--session-id`
+  through a headless start made 125 ms later, whose wrapper refused a
+  second writer five times and burned the unit's whole start limit.
+  `stop` now waits up to a minute after the close for the pinned harness
+  and every writer of the sessions the record names, and reports what
+  the kernel proves as `harness_exited`, in both editions. A headless
+  start resuming a session preflights the same writers before any
+  record, directory or unit exists, waits briefly, and then refuses by
+  name with each writer's pid and program, signalling nothing, because
+  a session somebody is legitimately using looks exactly like a
+  lingering one. A wrapper guard that still refuses records the reason
+  in `headless-refusal.json` beside the record, and the failed start
+  falls back to that file while keeping journalctl's stderr, so a host
+  whose journal isn't readable by the unit's own user no longer answers
+  "(no journal lines)". Codex and unknown TUIs keep the stop they had.
+
 ## [0.41.0] - 2026-12-17
 
 ### Added

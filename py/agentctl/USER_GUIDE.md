@@ -5805,6 +5805,28 @@ wrapper refuses to start while a harness an earlier wrapper started still lives.
 SIGTERM or `agentctl stop` closes the harness's input, waits up to 60 s for it to
 finish, and exits 0; a wrapper that exits on an error ends its harness too.
 
+Converting an interactive Claude Code lane to headless is still stop, then
+start on the same session, and the two commands now meet in the middle
+(#3194 headless-session-writers). Closing a pane isn't a death certificate:
+the launcher can sit in the pane's group while the native process runs in its
+own systemd scope, catches the hangup, and holds `--session-id` through
+graceful cleanup well past twenty seconds. `stop` therefore waits up to a
+minute after the close for the pinned harness and every writer of its
+session, and reports `harness_exited` with what the kernel proved, the way it
+already did for Muse. A start that resumes a session (`--resume UUID`, either
+headless harness) preflights the same writers before it writes a record or a
+unit: it waits briefly for them to exit, then refuses by name with each
+writer's pid and program. It doesn't signal them, because a session somebody
+is legitimately using looks exactly like a lingering one; `stop` is the
+command that owns ending one. If a wrapper's own start guard still refuses —
+another wrapper holds the lock, a previous harness lives, or a second writer
+appeared after the preflight — the reason also lands in
+`REGISTRY/agents/NAME/headless-refusal.json`, writers included, and the failed
+start falls back to that file when the journal gives it no lines, keeping
+journalctl's own stderr beside it. On a host whose journal isn't readable by
+the user whose units write to it, that's the difference between a reason and
+"(no journal lines)".
+
 A control timeout is a verdict (#3045 headless-control-stale-requests). A
 request the wrapper's loop has not taken up when its wait ends is cancelled
 and answered `not_run`, retryable, so a stale hold, console line, approval

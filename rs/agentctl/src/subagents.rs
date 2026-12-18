@@ -931,6 +931,14 @@ enum BootOverride {
 
 /// How long `stop` waits for a Muse runtime it asked to exit before closing its pane.
 const HARNESS_END_GRACE: Duration = Duration::from_secs(10);
+/// How long `stop` waits, after closing a Claude Code pane, for the pinned
+/// harness and every writer of its session to exit (#3194
+/// headless-session-writers). The native process runs in its own systemd
+/// scope and catches the hangup the pane close sends, so an idle TUI doing
+/// graceful cleanup held its session well past twenty seconds in the
+/// incident this fixes; handback's default minute is the same magnitude
+/// for the same process. A harness that exits promptly costs one scan.
+const CLAUDE_EXIT_WAIT: Duration = Duration::from_secs(60);
 
 fn valid_name_history(history: &[NameHistoryEntry]) -> bool {
     let mut journals = BTreeSet::new();
@@ -2188,6 +2196,41 @@ pub trait ManagedApi: AgentApi {
     ) -> crate::error::Result<bool> {
         Ok(crate::client::end_process_tree(identity, timeout))
     }
+    /// Wait up to `timeout` for a closed pane's Claude Code to be gone: the
+    /// pinned process `identity`, when one was pinned, and every writer of
+    /// `sessions` ([`crate::headless::wrapper::session_writers`], the rule
+    /// the headless wrapper's own guard applies). Returns whether the
+    /// kernel proves them all exited (#3194 headless-session-writers): a
+    /// pinned generation the kernel cannot judge is never reported exited,
+    /// though it doesn't hold the wait open on its own. Nothing is
+    /// signalled, because the pane close already asked, and a writer
+    /// elsewhere on the host may belong to someone else. The pinned process
+    /// and `/proc` are this host's whatever backend held the pane, as
+    /// [`Self::end_harness`]'s default already assumes.
+    fn wait_harness_exit(
+        &self,
+        identity: Option<&CustomProcessIdentity>,
+        sessions: &[String],
+        timeout: Duration,
+    ) -> bool {
+        let standing = crate::headless::wrapper::poll_until(
+            timeout,
+            || {
+                (
+                    identity.map(agent_queue::identity::liveness),
+                    sessions
+                        .iter()
+                        .flat_map(|session| crate::headless::wrapper::session_writers(session))
+                        .collect::<Vec<_>>(),
+                )
+            },
+            |(pinned, writers)| *pinned != Some(ProcessLiveness::Alive) && writers.is_empty(),
+        );
+        standing
+            .0
+            .is_none_or(|pinned| pinned == ProcessLiveness::Dead)
+            && standing.1.is_empty()
+    }
     /// Capture the exact process generation of the shell Herdr owns for a pane.
     fn pane_shell_identity(&self, _pane: &str) -> crate::error::Result<CustomProcessIdentity> {
         Err(crate::error::AdapterError::unavailable(
@@ -3416,6 +3459,23 @@ impl AgentRecord {
             }
         }
         values
+    }
+
+    /// Every session whose writers `stop` waits for (#3194
+    /// headless-session-writers): the census, plus the conversation the
+    /// recorded arguments select when the census missed it. A launch can
+    /// carry `--session-id` in its arguments before any capture fills a
+    /// census field, and that is exactly the session a lingering native
+    /// process still names. Arguments that select nothing usable add
+    /// nothing, because stop judges no replay here.
+    fn sessions_with_writers(&self) -> Vec<String> {
+        let mut sessions = self.recorded_session_values();
+        if let Ok(Some(selected)) = launch_spec::argv_conversation(&self.harness, &self.arguments) {
+            if valid_metadata_text(&selected) && !sessions.contains(&selected) {
+                sessions.push(selected);
+            }
+        }
+        sessions
     }
 
     /// The one recorded session, refusing a conflicting census (#2731).
@@ -9468,6 +9528,10 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     /// account a test host happens to run under.
     #[cfg(test)]
     chat_skill_user_directories: Option<Vec<(&'static str, PathBuf)>>,
+    /// How long the session-writer waits (#3194) run in a test, when it
+    /// says: a writer that never exits then costs a probe, not a minute.
+    #[cfg(test)]
+    writer_wait_override: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -9574,7 +9638,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             caller_ancestry: Some(None),
             #[cfg(test)]
             chat_skill_user_directories: None,
+            #[cfg(test)]
+            writer_wait_override: None,
         })
+    }
+
+    /// `declared` as a session-writer wait runs it (#3194), or the shorter
+    /// wait a test asked for.
+    fn writer_wait(&self, declared: Duration) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = self.writer_wait_override {
+            return wait;
+        }
+        declared
     }
 
     /// Note a chat delivery whose outcome must not be retried as
@@ -25798,6 +25874,29 @@ its drain would also type, so it was not queued",
             // A human can add a pane after the membership snapshot. Target the recorded
             // pane, never the whole tab; a newly added sibling must remain untouched.
             self.client.close_pane(pane_id)?;
+            // Closing the pane isn't a death certificate for Claude Code
+            // (#3194 headless-session-writers): the launcher sat in the
+            // pane's group while the native process ran in its own systemd
+            // scope, caught the hangup, and held `--session-id` through a
+            // headless start made 125 ms later, whose wrapper then refused
+            // a second writer five times. Wait a bounded time for the
+            // pinned harness and the session's writers, and report what
+            // the kernel proves as `harness_exited`, the way the Muse path
+            // above does. Nothing pinned and no session named proves
+            // nothing, so that stop keeps saying nothing.
+            if record.harness == "claude" {
+                let identity = record
+                    .harness_anchor()
+                    .or(record.custom_process_identity.as_ref());
+                let sessions = record.sessions_with_writers();
+                if identity.is_some() || !sessions.is_empty() {
+                    harness_ended = Some(self.client.wait_harness_exit(
+                        identity,
+                        &sessions,
+                        self.writer_wait(CLAUDE_EXIT_WAIT),
+                    ));
+                }
+            }
         }
         if owned.is_empty() {
             native_session_warning = self.last_chance_native_session(&mut record, None);
@@ -37792,6 +37891,8 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
     /// Resume recovery, immutable planning, exact publication and crash reconciliation.
     mod revive;
     mod session_follow;
+    /// Interactive-to-headless conversion beside a lingering session writer (#3194).
+    mod session_writers;
     /// Drafts Muse left unsent: agentctl's own submitted, anyone else's refused (#720).
     mod stale_draft;
     /// Trusted stop refusals and generation-bound recovery advice.

@@ -1350,6 +1350,66 @@ def _argv_session(harness: str, argv: Sequence[str]) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+def _argv_names_session(argv: Sequence[str], session: str) -> bool:
+    """Whether ``argv`` runs Claude Code on ``session``, as the Rust
+    wrapper's ``argv_names_session`` judges it: the session id right after
+    ``--resume``, ``-r``, ``--session-id`` or Pi's ``--session``, or joined
+    to them with ``=``.
+    """
+    return any(
+        flag in ("--resume", "-r", "--session-id", "--session") and value == session
+        for flag, value in zip(argv, argv[1:])
+    ) or any(
+        argument.startswith(prefix) and argument[len(prefix):] == session
+        for argument in argv
+        for prefix in ("--resume=", "--session-id=", "--session=")
+    )
+
+
+def _session_writers(session: str) -> list[tuple[int, str]]:
+    """Every process other than this one running Claude Code on ``session``,
+    as ``(pid, program)``, from ``/proc/PID/cmdline`` (#3194
+    headless-session-writers). This mirrors the Rust wrapper's
+    ``session_writers`` rule exactly, agentctl's own commands included in
+    the exclusion, because a stop that waited on a different rule than the
+    wrapper refuses on would report a session clear that the wrapper then
+    refuses. The broader live-holder scan in ``subagents`` is no substitute:
+    it counts an environment or an open file naming the session, which is
+    right for retiring a dead record and wrong here.
+    """
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    found: list[tuple[int, str]] = []
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as stream:
+                cmdline = stream.read()
+        except OSError:
+            continue
+        argv: list[str] = []
+        for part in cmdline.split(b"\0"):
+            try:
+                argv.append(part.decode())
+            except UnicodeDecodeError:
+                continue
+        # agentctl's own commands can name a session (`start --resume`)
+        # without running it.
+        if argv and os.path.basename(argv[0]).startswith("agentctl"):
+            continue
+        if _argv_names_session(argv, session):
+            program = "".join(
+                "?" if ord(letter) < 32 or ord(letter) == 127 else letter
+                for letter in (argv[0] if argv else "")
+            )[:256]
+            found.append((pid, program or "unknown"))
+    return sorted(found)
+
+
 @dataclass(frozen=True)
 class AgentPaneInfo:
     """Identity and readiness fields for one interactive-agent pane."""
@@ -2814,6 +2874,33 @@ class HerdrClient:
             if time.monotonic() - start >= timeout:
                 return False
             time.sleep(0.1)
+
+    def wait_harness_exit(
+        self, identity: CustomProcessIdentity | None,
+        sessions: Sequence[str], timeout: float,
+    ) -> bool:
+        """Wait for a closed pane's Claude Code to be gone (#3194).
+
+        The pinned process, when one was pinned, and every writer of
+        ``sessions`` (``_session_writers``, the rule a headless
+        wrapper's own guard applies) must both clear. The answer is what
+        the kernel proves: a pinned generation it cannot judge is never
+        reported exited, though it does not hold the wait open on its own.
+        Nothing is signalled, because the pane close already asked, and a
+        writer elsewhere on the host may belong to someone else. The first
+        probe runs at once, so a harness that exited promptly costs one
+        scan, and the wait ends on the event rather than a sleep budget.
+        """
+        start = time.monotonic()
+        while True:
+            pinned = None if identity is None else self.process_liveness(identity)
+            writers = [
+                writer for session in sessions
+                for writer in _session_writers(session)
+            ]
+            if (pinned != "alive" and not writers) or time.monotonic() - start >= timeout:
+                return pinned in (None, "dead") and not writers
+            time.sleep(min(0.2, max(0.0, timeout - (time.monotonic() - start))))
 
     def pane_is_idle_shell(self, pane_id: str) -> bool:
         """Prove the pane has returned to Herdr's original shell process group."""

@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -440,6 +442,14 @@ class FakeManagedClient:
     def end_harness(self, identity: CustomProcessIdentity, timeout: float) -> bool:
         self.ended.append(identity)
         return True
+
+    def wait_harness_exit(
+        self, identity: CustomProcessIdentity | None,
+        sessions: tuple[str, ...] | list[str], timeout: float,
+    ) -> bool:
+        # The real wait over the real /proc scan (#3194): the pane is fake,
+        # the session writers a test spawns are not.
+        return HerdrClient().wait_harness_exit(identity, sessions, timeout)
 
     def focus_pane(self, pane_id: str) -> None:
         assert pane_id in self.infos
@@ -2110,8 +2120,120 @@ def test_stop_asks_a_muse_lane_to_exit_before_closing_its_pane(
     assert fake.ended == [fake.custom_identity]
 
     manager.start("plain", cwd=str(tmp_path), harness="claude")
-    assert "harness_exited" not in manager.stop("plain")
+    # Claude Code isn't asked to exit first, but its stop waits after the
+    # close and reports what the kernel proved (#3194): this fake pin is
+    # from another boot and nobody writes its session, so it exited.
+    assert manager.stop("plain")["harness_exited"] is True
     assert fake.ended == [fake.custom_identity]
+
+
+def _session_writer(session: str) -> subprocess.Popen[bytes]:
+    """A real process running Claude Code on ``session``, as a launcher's
+    native child left behind would (#3194): ``sh -c CMD $0 $1 $2`` keeps
+    the extra words in its command line."""
+    from agentctl.client import _session_writers
+    child = subprocess.Popen(
+        ["sh", "-c", "sleep 120; :", "claude", "--session-id", session])
+    deadline = time.monotonic() + 30
+    while child.pid not in [pid for pid, _program in _session_writers(session)]:
+        assert time.monotonic() < deadline, "the writer never named the session"
+        time.sleep(0.02)
+    return child
+
+
+def test_stop_waits_for_a_lingering_claude_writer_and_reports_it_exited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3194 headless-session-writers: the pane closed, the native process
+    # caught the hangup in its own scope and held the session, and stop
+    # archived the record anyway. Here the writer outlives the pane close
+    # and exits only when the test ends it, well after the close, so a stop
+    # that merely looked once would have archived before that.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    record = manager.get("worker")
+    assert record.native_session is not None
+    lingering = _session_writer(str(record.native_session["value"]))
+    directory = manager.registry / "agents" / "worker"
+    waited: list[bool] = []
+
+    def ending() -> None:
+        deadline = time.monotonic() + 30
+        while not fake.closed:
+            assert time.monotonic() < deadline, "stop never closed the pane"
+            time.sleep(0.02)
+        time.sleep(0.4)
+        # Still unarchived long after the close: stop is in its wait.
+        waited.append(directory.exists())
+        lingering.kill()
+        lingering.wait()
+
+    thread = threading.Thread(target=ending)
+    thread.start()
+    stopped = manager.stop("worker")
+    thread.join()
+    assert waited == [True], "stop archived the lane while its session still had a writer"
+    assert stopped["pane_closed"] is True
+    assert stopped["harness_exited"] is True
+
+
+def test_stop_reports_a_claude_writer_that_never_exits_and_signals_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    record = manager.get("worker")
+    assert record.native_session is not None
+    lingering = _session_writer(str(record.native_session["value"]))
+    monkeypatch.setattr(subagents_module, "_CLAUDE_EXIT_WAIT", 0.001)
+    try:
+        stopped = manager.stop("worker")
+        assert stopped["harness_exited"] is False
+        assert lingering.poll() is None, "stop signalled a writer that may belong to someone else"
+        assert fake.ended == [], "Claude Code isn't asked to exit the way Muse is"
+    finally:
+        lingering.kill()
+        lingering.wait()
+
+
+def test_stop_waits_for_the_pinned_harness_even_when_no_writer_names_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A launcher can outlive its pane without naming the session in a form
+    # the scan counts, so the pinned generation is half the proof.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    pinned = subprocess.Popen(["sh", "-c", "sleep 120; :"])
+    monkeypatch.setattr(subagents_module, "_CLAUDE_EXIT_WAIT", 0.001)
+    try:
+        observed = HerdrClient()._process_identity(pinned.pid)
+        assert observed is not None
+        record = manager.get("worker")
+        assert record.pane_id is not None
+        record.harness_identity = observed[0]
+        record.anchor_rule = subagents_module.ANCHOR_RULE
+        manager._save(record)
+        fake.harness_pids[record.pane_id] = pinned.pid
+        assert manager.stop("worker")["harness_exited"] is False
+    finally:
+        pinned.kill()
+        pinned.wait()
+
+
+def test_a_session_only_the_arguments_name_still_counts_its_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    record = manager.get("worker")
+    assert record.native_session is not None
+    session = str(record.native_session["value"])
+    record.native_session = None
+    record.session_agent = record.session_value = None
+    record.resume = record.goal_session_id = None
+    record.set_launch_spec(None)
+    assert subagents_module._session_bindings(record) == []
+    assert subagents_module._sessions_with_writers(record) == [session]
 
 
 def test_unreported_starting_muse_without_identity_is_not_assumed_to_own_idle_shell(

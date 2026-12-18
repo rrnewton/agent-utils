@@ -111,6 +111,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 | Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
+| Stop waits for the harness to exit (#3194) | supported | none | supported | none | supported (Claude, Muse and Pi) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -1856,6 +1857,51 @@ help):
 A `stopping` record from a stop that died before archival takes cases
 2 and 3 on the same proof in both editions (#3050 stopping-recovery).
 That is lifecycle, not harness support: no cell here changes.
+
+### Stop waits for the harness to exit (#3194 headless-session-writers)
+
+Whether `agentctl stop` knows the harness is gone before it archives the
+record, and what a headless start does about a session somebody still
+holds (`rs/agentctl/src/subagents.rs`, `rs/agentctl/src/headless/wrapper.rs`,
+`rs/agentctl/src/subagents/headless.rs`; Python stop in
+`py/agentctl/subagents.py` and `py/agentctl/client.py`).
+
+- **Claude Code**: supported, both editions. After closing the pane, stop
+  waits up to a minute for the pinned harness and every writer of the
+  sessions the record names — the census, plus the conversation its
+  arguments select — to exit, and reports what the kernel proves as
+  `harness_exited`. A writer is judged by the headless wrapper's own
+  rule, the session right after `--resume`, `-r`, `--session-id` or
+  Pi's `--session` in `/proc/PID/cmdline`, because a stop that called a session clear on any
+  other rule would hand the wrapper one it then refuses. Nothing is
+  signalled: the pane close already asked, and a writer elsewhere on the
+  host may belong to someone else. A pinned generation the kernel can't
+  judge is never reported exited, and a record with neither a pin nor a
+  session keeps saying nothing. The dead-record paths are unchanged, as
+  they are for Muse.
+- **Muse**: supported, both editions, and earlier (#920): stop asks the
+  pinned process tree to exit before closing the pane, since Muse
+  records whether its session ended cleanly, and reports the same field.
+- **Codex, unknown TUI**: none. Stop closes the pane and archives, and
+  the result carries no `harness_exited`. Neither has a headless wrapper
+  waiting to refuse a second writer, which is what made the gap matter.
+- **Headless**: supported, Rust only, for the harnesses the wrapper
+  runs (Claude Code, Muse and Pi; the writer census knows Pi's
+  `--session` spelling as well as `--resume` and `--session-id`). A start resuming a session preflights its writers before any
+  record, directory or unit exists: it waits briefly for them to exit,
+  then refuses by name with each writer's pid and program, signalling
+  nothing, because a legitimate interactive session looks exactly like a
+  lingering one. A fresh session skips the scan. When a wrapper's own
+  start guard still refuses — the lock held, a previous harness live, or
+  a second writer — it records the reason, writers included, in
+  `headless-refusal.json` beside the record, and the start's failure
+  falls back to that file while keeping journalctl's stderr. That matters
+  on hosts whose journal isn't readable by the user whose units write to
+  it, where stderr alone is no log at all. A start that passes every
+  guard clears the file, so no stale refusal explains a later failure.
+  The Python edition has no harness-wrapper headless at all, so neither
+  the preflight nor the refusal file has a Python counterpart; its
+  mirrored half is the interactive Claude stop above.
 
 ### Boxed launch (`--slot`, userns)
 

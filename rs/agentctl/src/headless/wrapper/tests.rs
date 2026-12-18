@@ -4511,6 +4511,75 @@ fn a_live_harness_of_an_earlier_wrapper_blocks_a_new_one() {
     .unwrap();
     assert_eq!(code, EXIT_LOCKED);
     assert!(fixture.events().is_empty());
+    // The reason stands in the agent directory too (#3194), where an
+    // operator can read it whatever the journal's permissions say.
+    let refusal = recorded_refusal(&fixture.agent_directory).expect("a recorded refusal");
+    assert!(
+        refusal.contains(&std::process::id().to_string()),
+        "{refusal}"
+    );
+    assert!(refusal.contains("still running"), "{refusal}");
+}
+
+#[test]
+fn a_second_writer_refusal_names_its_writers_in_the_agent_directory() {
+    // #3194 headless-session-writers: the wrapper printed the writer pids
+    // to a journal its own user couldn't read, five times, and the operator
+    // saw "(no journal lines)". The refusal now lands beside the record,
+    // with each writer's pid and program, and a start that passes every
+    // guard clears it.
+    let fixture = Fixture::new("second-writer", "normal");
+    let mut holding = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "sleep 120; :",
+            "claude",
+            "--session-id",
+            &fixture.config.session,
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !process_runs_session(holding.id(), &fixture.config.session) {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never named the session"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let code = run(
+        fixture.config.clone(),
+        Arc::new(AtomicBool::new(false)),
+        &NoHooks,
+    )
+    .unwrap();
+    assert_eq!(code, EXIT_LOCKED);
+    assert!(fixture.events().is_empty());
+    let document =
+        agent_queue::fsio::read_json(&fixture.agent_directory.join(REFUSAL_FILE)).unwrap();
+    assert_eq!(document["schema"], "agentctl-headless-refusal/v1");
+    assert_eq!(
+        document["writers"],
+        json!([{"pid": holding.id(), "program": "sh"}]),
+        "{document}"
+    );
+    let reason = recorded_refusal(&fixture.agent_directory).expect("a recorded refusal");
+    assert!(
+        reason.contains(&format!("{} (sh)", holding.id()))
+            && reason.contains("refusing a second writer"),
+        "{reason}"
+    );
+    assert!(
+        holding.try_wait().unwrap().is_none(),
+        "the guard signalled the writer it refused beside"
+    );
+    let _ = holding.kill();
+    let _ = holding.wait();
+    // A start that gets past the guards leaves no stale refusal behind to
+    // explain some later failure.
+    let handle = fixture.start();
+    assert!(!fixture.agent_directory.join(REFUSAL_FILE).exists());
+    fixture.stop(handle);
 }
 
 #[test]

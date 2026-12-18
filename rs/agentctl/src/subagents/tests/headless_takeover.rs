@@ -158,6 +158,12 @@ fn argv_names_session_needs_the_flag_and_the_exact_id() {
         &["claude", &format!("--resume={id}")],
         id
     ));
+    // Pi resumes with --session, which the headless preflight must see (#3194).
+    assert!(wrapper::argv_names_session(&["pi", "--session", id], id));
+    assert!(wrapper::argv_names_session(
+        &["pi", &format!("--session={id}")],
+        id
+    ));
     assert!(!wrapper::argv_names_session(&["grep", id, "log"], id));
     assert!(!wrapper::argv_names_session(
         &["claude", "--resume", &id[..30]],
