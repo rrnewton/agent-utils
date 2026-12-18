@@ -205,8 +205,9 @@ def guest() -> int:
             or os.environ.get("AGENTCTL_LAYOUT_AUTO_MIGRATE") != "0"):
         print("live-scope drill: executor scratch environment is incomplete", file=sys.stderr)
         return 2
-    root_scratch = Path(os.environ.get("LIVE_SCOPE_DRILL_SCRATCH_ROOT", "/nonexistent")).resolve()
-    if not root_scratch or any(root_scratch not in Path(os.environ[k]).resolve().parents and Path(os.environ[k]).resolve() != Path(root_scratch)
+    raw_root = os.environ.get("LIVE_SCOPE_DRILL_SCRATCH_ROOT", "")
+    root_scratch = Path(raw_root).resolve() if raw_root else Path("/")
+    if not raw_root or not Path(raw_root).is_absolute() or root_scratch == Path("/") or any(root_scratch not in Path(os.environ[k]).resolve().parents and Path(os.environ[k]).resolve() != Path(root_scratch)
                                for k in scratch if k not in ("GIT_CONFIG_NOSYSTEM", "AGENTCTL_LAYOUT_AUTO_MIGRATE")):
         print("live-scope drill: scratch paths escape the executor root", file=sys.stderr)
         return 2

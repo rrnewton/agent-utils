@@ -990,6 +990,39 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 && !v.stop_after_preflight
                 && !v.preflight_failed_steps.is_empty())
             || v.plan.as_ref().is_some_and(|p| p["mode"] != "path")
+            || v.pinned.validate_env.keys.iter().any(|k| {
+                ![
+                    "AGENT_UTILS_NPM",
+                    "AGENT_UTILS_NODE_DIST_URL",
+                    "npm_config_registry",
+                ]
+                .contains(&k.as_str())
+            })
+            || !unique(&v.pinned.validate_env.keys)
+            || [&v.admission.priority_reason, &v.pinned.local_preflight_skip]
+                .iter()
+                .any(|x| {
+                    x.as_ref().is_some_and(|x| {
+                        !sha256_id(&x.sha256)
+                            || !["owner", "lane-reason"].contains(&x.class.as_str())
+                    })
+                })
+            || !["normal", "owner"].contains(&v.admission.priority.as_str())
+            || v.admission
+                .wait_timeout
+                .is_some_and(|n| !n.is_finite() || n < 0.0)
+            || v.admission
+                .memory_need_gib
+                .is_some_and(|n| !n.is_finite() || n < 0.0)
+            || v.admission.granted_cpus.is_some_and(|n| n > 100000)
+            || v.plan.as_ref().is_some_and(|p| {
+                p.get("argv").is_some()
+                    || p.get("credit_class").is_some()
+                    || p["phases"]["gate_exclusive"]
+                        .as_array()
+                        .is_some_and(|x| !x.is_empty())
+            })
+            || (v.stop_after_preflight && v.preflight_failed_steps.is_empty())
             || spec.input.kind != "git-bundle"
             || spec.input.commit.as_deref() != Some(v.identity.head_sha.as_str())
         {
