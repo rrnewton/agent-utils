@@ -20,17 +20,17 @@ def test_green_cases_alone_do_not_unlock() -> None:
         "canaries_visible": [], "sibling_checked": "/host/attempt-2",
         "sibling_visible": False, "lingering_unit": "u", "kernel": "k",
         "systemd": ["s"], "cgroup": "/sys/fs/cgroup/user.slice/job",
-        "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "granted_cpus": 16, "online_cpus": 16, "invocation": {"max_steps": 16, "max_cpus": 16}}
+        "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "granted_cpus": 16, "online_cpus": 16, "invocation": {"max_steps": 16, "max_cpus": 16, "extra_flags": ""}}
     host: dict[str, object] = {
         "fingerprint": "f", "canaries": ["/host/ledger.canary"],
         "sibling": "/host/attempt-2", "lingering_unit": "u",
         "concurrent_attempt_seen": True, "lingering_active_before_teardown": True,
-        "delegated_step_bus_reachable": False, "host_dbus_reachable": False,
+        "delegated_step_bus_reachable": False, "ordinary_step_bus_reachable": False, "host_dbus_reachable": False,
         "host_ledger_reachable": False, "lingering_alive_after_teardown": False,
         "second_attempt_saw_first": False, "custody_checked": list(drill.CUSTODY),
         "survivors_after_teardown": [], "declared_cpus": 16, "machine_id": "m", "attempt_id": "a", "canary_hashes": {"/host/ledger.canary": "h"}, "started_at": 1, "concurrent_started_at": 2, "graph_finished_at": 3, "concurrent_finished_at": 4, "teardown_at": 5, "second_attempt_id": "b",
         "host_cpu_bound": "quota", "guest_topology": {"vcpus": 16}}
-    shape: dict[str, object] = {"fingerprint": "f", "kernel": "k", "systemd": ["s"], "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "cpus": 16, "host_cpu_bound": "quota", "guest_topology": {"vcpus": 16}}
+    shape: dict[str, object] = {"fingerprint": "f", "kernel": "k", "systemd": ["s"], "controllers": ["cpu", "memory"], "delegated_controllers": ["cpu", "memory"], "cpus": 16, "host_cpu_bound": "quota", "guest_topology": {"vcpus": 16}, "invocation": {"max_steps": 16, "max_cpus": 16, "extra_flags": ""}}
     assert drill.judge_evidence(guest, host, shape) is None
     # A missing field is an unrun check, never a falsy pass, on either side.
     for key in guest:

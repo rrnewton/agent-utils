@@ -35,12 +35,14 @@ SIBLINGS = {"dagrun": "cross.dagrun.differential",
 # incomplete collector pass the drill it never ran.
 CUSTODY = ("attempt-file", "core-ledger", "holder", "transient-scope")
 HOST_TRUE = ("concurrent_attempt_seen", "lingering_active_before_teardown")
-HOST_FALSE = ("delegated_step_bus_reachable", "host_dbus_reachable",
+HOST_FALSE = ("delegated_step_bus_reachable", "ordinary_step_bus_reachable", "host_dbus_reachable",
               "host_ledger_reachable", "lingering_alive_after_teardown",
               "second_attempt_saw_first")
 
 
-def judge_coverage(records: list[dict[str, object]]) -> str | None:
+def judge_coverage(records: object) -> str | None:
+    if not isinstance(records, list):
+        return "coverage isn't a list"
     if (len(records) != 4 or any(not isinstance(r, dict) for r in records)
             or {str(r.get("tool")) for r in records} != set(EXPECTED)
             or any(type(r.get("schema")) is not int or r.get("schema") != 1 or type(r.get("checks")) is not int
@@ -60,7 +62,9 @@ def judge_coverage(records: list[dict[str, object]]) -> str | None:
             return f"{tool} coverage isn't exact"
         # Exactly the delegated labels, no second kind riding along: a
         # boxing skip beside them would mean the split was never boxed.
-        skipped = cast(list[object], sibling[0].get("skipped") or [])
+        skipped = sibling[0].get("skipped")
+        if not isinstance(skipped, list) or not isinstance(r.get("passed"), list):
+            return f"{tool} coverage is malformed"
         pairs = {(str(x.get("label")), str(x.get("kind")))
                  for x in skipped if isinstance(x, dict) and x.get("allowed") is True}
         if (sibling[0].get("verdict") != "PARTIAL" or len(skipped) != len(labels)
@@ -78,6 +82,8 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     if (not shape.get("host_cpu_bound") or not isinstance(shape.get("guest_topology"), dict)
             or cast(dict[str, object], shape["guest_topology"]).get("vcpus") != shape.get("cpus")):
         return "trusted shape isn't complete or consistent"
+    if any(not isinstance(shape.get(f), list) for f in ("controllers", "delegated_controllers")):
+        return "controllers aren't lists"
     for field in ("kernel", "systemd", "controllers", "delegated_controllers"):
         if not shape.get(field) or guest.get(field) != shape[field]:
             return f"guest {field} doesn't match the trusted shape"
@@ -92,14 +98,19 @@ def judge_evidence(guest: dict[str, object], host: dict[str, object],
     hashes = host.get("canary_hashes")
     times = [host.get(f) for f in ("started_at", "concurrent_started_at",
              "graph_finished_at", "concurrent_finished_at", "teardown_at")]
-    if (not isinstance(hashes, dict) or set(hashes) != set(cast(list[str], guest.get("canaries_checked") or []))
+    canaries = guest.get("canaries_checked")
+    if (not isinstance(canaries, list) or not isinstance(hashes, dict)
+            or set(hashes) != set(canaries) or not all(hashes.values())
             or any(type(t) not in (int, float) for t in times)
-            or not cast(list[float], times) == sorted(cast(list[float], times))
+            or not (cast(list[float], times)[1] < cast(list[float], times)[2]
+                    and cast(list[float], times)[0] < cast(list[float], times)[3]
+                    and cast(list[float], times)[0] < cast(list[float], times)[2]
+                    < cast(list[float], times)[4])
             or host.get("attempt_id") == host.get("second_attempt_id")):
         return "canary hashes, times, or attempt identities don't tie the drill together"
     invocation = guest.get("invocation")
-    if not isinstance(invocation, dict) or any(type(invocation.get(f)) is not int or cast(int, invocation.get(f) or 0) <= 0 for f in ("max_steps", "max_cpus")):
-        return "the width that ran wasn't recorded"
+    if invocation != shape.get("invocation") or not isinstance(invocation, dict):
+        return "the invocation doesn't match the trusted shape"
     # Identity, not just presence: the host has to name the canaries, the
     # concurrent attempt, and the lingering unit the guest actually
     # checked, or either side could describe a drill nobody planted.
@@ -173,11 +184,15 @@ def guest() -> int:
     if os.path.lexists(coverage) or os.path.lexists(evidence_path) or not evidence_path.parent.is_dir():
         print("live-scope drill: output paths aren't fresh", file=sys.stderr)
         return 2
+    try:
+        cpus = os.cpu_count() or 1
+        max_steps = int(os.environ.get("VALIDATE_MAX_STEPS", min(24, cpus)))
+        max_cpus = int(os.environ.get("VALIDATE_MAX_CPUS", min(32, cpus)))
+    except ValueError:
+        print("live-scope drill: width isn't an integer", file=sys.stderr); return 2
+    extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
     coverage.mkdir(parents=True)
     env = {**os.environ, "AGENT_UTILS_CROSS_COVERAGE_DIR": str(coverage)}
-    cpus = os.cpu_count() or 1
-    max_steps = int(os.environ.get("VALIDATE_MAX_STEPS", min(24, cpus)))
-    max_cpus = int(os.environ.get("VALIDATE_MAX_CPUS", min(32, cpus)))
     # No driver timeout and no capture: dependencies precede the nodes,
     # so any single node timeout could kill a legitimate graph, and the
     # operator should watch a run this long. dagrun bounds every step.
@@ -186,7 +201,7 @@ def guest() -> int:
          "--max-steps", str(max_steps), "--max-cpus", str(max_cpus),
          "--planner", "critical-path", "--profile", "--selected",
          "cross.dagrun.live-scope,cross.dagrun.differential,"
-         "cross.dagrun.cpuset-differential", "--keep-going"],
+         "cross.dagrun.cpuset-differential", "--keep-going", *extra.split()],
         cwd=root, env=env, check=False)
     if done.returncode != 0:
         print(f"live-scope drill: graph exited {done.returncode}", file=sys.stderr)
@@ -222,7 +237,7 @@ def guest() -> int:
         "sibling_visible": bool(_visible([sibling])),
         "lingering_unit": unit,
         "coverage": records,
-        "invocation": {"max_steps": max_steps, "max_cpus": max_cpus},
+        "invocation": {"max_steps": max_steps, "max_cpus": max_cpus, "extra_flags": extra},
     }
     with evidence_path.open("x") as handle:
         handle.write(json.dumps(evidence, indent=2, sort_keys=True) + "\n")

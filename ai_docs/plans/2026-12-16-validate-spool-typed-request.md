@@ -430,8 +430,7 @@ keeps its well-known path for a step running as the same user; the
 dagrun feature in both editions masks the guest user-bus socket for
 every step except live-scope in production too, since ordinary steps
 could otherwise escape their caps and a drill-only namespace would
-prove a venue nobody runs. The executor owns the collector and an
-in-guest probe; no window opens before they exist. Farmd accepts
+prove a venue nobody runs. The executor owns the collector and probes that run as dagrun steps in ordinary and delegated placements in the same graph; no window opens before they exist. Farmd accepts
 only evidence its collector created and is the one calling verify.
 Production scratch and host settings can change paths and widths, so
 the executor invocation mirrors the wrapper rather than this driver
