@@ -361,3 +361,32 @@ put the evidence slices first.
   as an owner answer. It shouldn't become a flag baked into a job template.
 - Where does the sampler run, and whose CPU budget does it spend? The design
   doesn't need the answer, but the sampler slice can't start without it.
+
+## What the first real spool said
+
+A report over 41 real entries translated eleven: nine preflight
+refusals and two reruns. No ordinary gate translated, because all
+fourteen path-shaped gates included `cross.dagrun.live-scope`. That
+step runs seven cases outside the delegated cgroup and needs a live
+user scope with a hard CPU pin, so a venue that could run it would
+have to weaken the containment the shadow is supposed to prove.
+
+The recommendation is therefore a shape decision, not a venue
+search. A shadow gate should name live-scope as an explicitly
+unmeasured step in its typed request and receipt, while the local
+gate remains the authority that measured it. The comparator must
+keep that coverage gap visible and must never read the pair as full
+agreement; credit, if it ever exists, needs its own owner decision
+about whether a local live-scope pass can join a remote remainder.
+Quietly dropping the step from the plan would be worse than refusing
+it, because the recomputed plan would no longer be the plan that ran.
+
+Plans weren't the size problem. Fourteen real plans ran 9.6 to
+26.8 KiB, with at most 82 changed paths. Receipts carried about
+63 of the spool's 63.5 MB, and retention had already dropped five
+entries under a 64 MiB bound that was supposed to keep 500. The
+spool should store each receipt compressed beside its entry, named
+by hash, and bound the two stores separately; raising the byte cap
+would only postpone the same silent shortening of history. No
+modelled or unsupported environment appeared, so an engine-override
+field hasn't earned itself yet.
