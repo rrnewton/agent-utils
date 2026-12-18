@@ -1906,6 +1906,21 @@ def _structured_plan(
         ],
         "cross": cross,
         "phases": {"main": list(phases[0]), "gate_exclusive": list(phases[1])},
+        # Edges and declared data from the same snapshot (#3185), so a
+        # replay or partitioner doesn't reload a graph that may have moved.
+        "graph": {
+            tag: {
+                "after": sorted(dep for dep in (
+                    steps[tag].get("deps") if isinstance(steps[tag].get("deps"), list) else [])
+                    if isinstance(dep, str) and dep in chosen),
+                "resources": _step_resources(steps[tag]),
+                "publishes": steps[tag].get("publishes") or [],
+                "artifact_deps": steps[tag].get("artifact_deps") or [],
+                "write_domains": steps[tag].get("write_domains") or [],
+                "unchosen_after": sorted(dep for dep in (
+                    steps[tag].get("deps") if isinstance(steps[tag].get("deps"), list) else [])
+                    if isinstance(dep, str) and dep not in chosen),
+            } for tag in sorted(chosen)},
         "dropped_steps": dropped,
         "expected_cross_nodes": expected_cross,
         "expected_timing_gates": expected_timing,
