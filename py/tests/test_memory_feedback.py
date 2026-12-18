@@ -808,3 +808,15 @@ def test_asking_for_memory_feedback_with_reading_disabled_says_it_is_inert(
     assert "no estimate is derived" in err
     # And it really did not derive one.
     assert "rss_baseline_bytes=" not in err
+
+
+def test_zero_test_oom_raises_bounded_and_completed_tests_do_not():
+    from dagrun.memory_feedback import memory_admission_from_rows, raised_learned_baseline
+    row=_row("g.x", peak="2000", cap="2000"); row.update(tests_completed="0", memory_events_oom_kill="1", oom_kills="1")
+    a=memory_admission_from_rows([row])["g.x"]
+    assert a.zero_test_oom_cap_bytes == 2000
+    assert raised_learned_baseline(1600,2000,10000,1.25)*1.25 >= 3000
+    assert raised_learned_baseline(1600,2000,2500,1.25) <= 2001
+    assert raised_learned_baseline(2000,2500,2500,1.25) == 2000
+    row["tests_completed"]="1"
+    assert memory_admission_from_rows([row])["g.x"].zero_test_oom_cap_bytes is None

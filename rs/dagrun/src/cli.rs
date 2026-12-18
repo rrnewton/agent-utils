@@ -50,8 +50,8 @@ use crate::estimates::{
 };
 use crate::io::{dag_from_json, dag_from_path, dag_to_json, dag_to_yaml, DagJsonError};
 use crate::memory_feedback::{
-    apply_memory_admissions, load_memory_admissions, memory_admission_line, DEFAULT_MARGIN_PCT,
-    DEFAULT_MIN_UNCENSORED_SAMPLES,
+    apply_memory_admissions, apply_zero_test_raises, load_memory_admissions, memory_admission_line,
+    DEFAULT_MARGIN_PCT, DEFAULT_MIN_UNCENSORED_SAMPLES,
 };
 pub use dagrun_model::select::{
     apply_passthrough_args, select_steps_by_labels, select_steps_by_tags, ARGS_PLACEHOLDER,
@@ -2251,9 +2251,22 @@ fn apply_memory_feedback(
     authored: &DagConfig,
     feedback_dir: Option<&str>,
     enabled: bool,
+    ceiling: Option<i64>,
 ) -> DagConfig {
     if !enabled {
-        return cfg.clone();
+        let admissions = feedback_dir
+            .map(|d| {
+                load_memory_admissions(
+                    std::path::Path::new(d),
+                    None,
+                    None,
+                    DEFAULT_MIN_UNCENSORED_SAMPLES,
+                    DEFAULT_MARGIN_PCT,
+                    None,
+                )
+            })
+            .unwrap_or_default();
+        return apply_zero_test_raises(cfg, &admissions, ceiling);
     }
     let baselines: BTreeMap<String, Option<i64>> = authored
         .steps
@@ -2292,7 +2305,11 @@ fn apply_memory_feedback(
             );
         }
     }
-    apply_memory_admissions(cfg, &admissions, Some(&baselines))
+    apply_zero_test_raises(
+        &apply_memory_admissions(cfg, &admissions, Some(&baselines)),
+        &admissions,
+        ceiling,
+    )
 }
 
 // The directory the plan-time FEEDBACK reader loads the profile store from, or `None` when
@@ -4867,6 +4884,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         cfg,
         feedback_dir.as_deref(),
         a.profile_memory_feedback,
+        effective_max_mem_bytes,
     );
     // Compatibility flag: the SMALL forcing-function caps are already active by default. Reassert
     // the same values so older callers keep working and announce that the flag is now redundant.

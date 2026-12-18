@@ -67,6 +67,7 @@ from dagrun.estimates import (
 from dagrun.memory_feedback import (
     MemoryAdmission,
     apply_memory_admissions,
+    apply_zero_test_raises,
     load_memory_admissions,
 )
 from dagrun.summary import DEFAULT_RESERVOIR_K, Summary
@@ -1376,7 +1377,7 @@ def _resolve_feedback_dir(perf_dir_arg: str | None, no_feedback: bool) -> str | 
 
 
 def _apply_memory_feedback(
-    cfg: DagConfig, authored: DagConfig, feedback_dir: str | None, enabled: bool
+    cfg: DagConfig, authored: DagConfig, feedback_dir: str | None, enabled: bool, ceiling: int | None = None
 ) -> DagConfig:
     """Apply censoring-aware profile memory feedback to ``cfg``, reporting every decision.
 
@@ -1400,7 +1401,7 @@ def _apply_memory_feedback(
     told something untrue by omission.
     """
     if not enabled:
-        return cfg
+        return apply_zero_test_raises(cfg, load_memory_admissions(feedback_dir) if feedback_dir else {}, ceiling)
     baselines = {step.tag: step.hint.rss_baseline_bytes for step in authored.steps}
     if feedback_dir is None:
         # Nothing to undo: with the reader off, the plan never learned a baseline either.
@@ -1421,7 +1422,7 @@ def _apply_memory_feedback(
     tags = {step.tag for step in cfg.steps}
     for tag in sorted(tags & admissions.keys()):
         print(_memory_admission_line(admissions[tag], baselines.get(tag)), file=sys.stderr)
-    return apply_memory_admissions(cfg, admissions, baselines)
+    return apply_zero_test_raises(apply_memory_admissions(cfg, admissions, baselines), admissions, ceiling)
 
 
 def _memory_admission_line(admission: MemoryAdmission, authored: int | None) -> str:
@@ -4586,7 +4587,7 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # is handed the PRE-plan config as well, so a step it declines to estimate goes back to its
     # authored baseline (or a larger proven floor) when this stricter path declines to estimate.
     cfg = _apply_memory_feedback(
-        cfg, authored, feedback_dir, bool(getattr(ns, "profile_memory_feedback", False))
+        cfg, authored, feedback_dir, bool(getattr(ns, "profile_memory_feedback", False)), effective_max_mem_bytes
     )
     # Compatibility flag: the SMALL forcing-function caps are already active by default. Reassert
     # the same values so older callers keep working and announce that the flag is now redundant.

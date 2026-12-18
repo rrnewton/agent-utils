@@ -2730,6 +2730,7 @@ class Runner:
             # Blank means UNKNOWN and the literal "max" means unbounded; they are not the
             # same answer and the writer must not flatten one into the other.
             "memory_max_bytes": "" if applied_memory_max is None else applied_memory_max,
+            "tests_completed": sink.counts().completed,
         }
         # memory.events counters, which need no subtraction to be per-step deltas (the child
         # cgroup lives exactly as long as the step). Left blank wholesale when the file could

@@ -113,6 +113,7 @@ class PeakObservation:
     #: ``returncode``. Such a peak is where the step got to before it died, not where it was
     #: going, so it is censored rather than an observation of demand.
     run_failed: bool = False
+    tests_completed: int | None = None
 
 
 def _blank(value: str | None) -> bool:
@@ -182,6 +183,7 @@ def peak_observation_from_row(row: Mapping[str, str]) -> PeakObservation:
         oom_events=oom_events,
         timed_out=_truthy(row.get("timed_out")) or _truthy(row.get("cpu_timed_out")),
         run_failed=run_failed,
+        tests_completed=_parse_int(row.get("tests_completed")),
     )
     return PeakObservation(
         step=step,
@@ -296,6 +298,7 @@ class MemoryAdmission:
     censored_floor_bytes: int | None
     #: The largest UNCENSORED peak, which the estimate may also not go below.
     observed_peak_bytes: int | None
+    zero_test_oom_cap_bytes: int | None = None
 
     def censoring_excluded_samples(self) -> bool:
         """Whether any sample was withheld from the central estimate because of censoring."""
@@ -408,6 +411,8 @@ def _admission_for_step(
         margin_pct=margin_pct,
         censored_floor_bytes=floor,
         observed_peak_bytes=observed,
+        zero_test_oom_cap_bytes=max((o.applied_cap_bytes for o in observations
+            if o.tests_completed == 0 and (o.oom_kills or 0) > 0 and o.applied_cap_bytes), default=None),
     )
     if not uncensored:
         if censored and not unknown and failed:
@@ -566,3 +571,23 @@ def apply_memory_admissions(
             replace(step, hint=new_hint, deps=list(step.deps), env=dict(step.env))
         )
     return cfg.with_steps(new_steps)
+
+
+def raised_learned_baseline(current: int | None, killed_cap: int, ceiling: int, factor: float) -> int:
+    """Baseline whose cap is 1.5x a zero-test kill, bounded by the run ceiling."""
+    target = min(ceiling, killed_cap * 3 // 2)
+    needed = int(target / factor) + 1 if factor > 0 else target
+    return max(current or 0, needed) if target > killed_cap else (current or needed)
+
+def apply_zero_test_raises(cfg, admissions, ceiling):
+    """Raise only learned caps killed before one test; hard caps never move."""
+    if not ceiling or ceiling <= 0:
+        return cfg
+    steps=[]
+    for step in cfg.steps:
+        a=admissions.get(step.tag)
+        if a is None or not a.zero_test_oom_cap_bytes or step.hint.hard_mem_max_bytes:
+            steps.append(step); continue
+        baseline=raised_learned_baseline(step.hint.rss_baseline_bytes, a.zero_test_oom_cap_bytes, ceiling, cfg.mem_cap_factor)
+        steps.append(replace(step, hint=replace(step.hint, rss_baseline_bytes=baseline, rss_baseline_inner_jobs=None), deps=list(step.deps), env=dict(step.env)))
+    return cfg.with_steps(steps)
