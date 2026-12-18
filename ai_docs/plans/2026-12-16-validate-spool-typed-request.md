@@ -181,7 +181,10 @@ or "the translator is behind".
 
 Eligibility runs here and again on the worker. The tree must be clean and
 committed, the selection landing-shaped, the gate-exclusive phase empty, and
-no step on the frozen ineligible list present. Checking twice matters
+no ineligible step present, except live-scope under a passed drill at
+the pinned profile fingerprint and exact machine shape.
+A rerun selecting the node follows the same rule, and deleting it from
+a static list never unlocks it for other profiles. Checking twice matters
 because a stale or edited request shouldn't be able to talk its way in, and
 the worker checks the plan it recomputed rather than the one it was sent.
 
@@ -253,12 +256,10 @@ also why they can't carry a validate job.
 
 The design therefore adds four things, in this order:
 
-1. **The advertisement carries the fingerprint.** A profile ad gains its
-   profile fingerprint, image digest, snapshot channel, and the snapshot
-   digests that worker holds, beside toolchain versions and the cgroup and
-   namespace facts requirements match on. A held digest is a preference
-   rather than a requirement, because a pin set nobody holds yet has to match
-   somewhere before anything can trigger its provisioning.
+1. **The advertisement carries the fingerprint.** The audit governs
+   the order here: mode kind, leased eligibility, fingerprint, and image
+   digest arrive together once a producer exists, while snapshot channel,
+   held digests, toolchains, and host facts wait for their own producers.
 2. **The request may pin a fingerprint.** A cohort that froze on one profile
    shouldn't drift onto another because an operator edited worker
    configuration, so the typed request carries an optional expected
@@ -341,11 +342,12 @@ put the evidence slices first.
 2. The translator as a library with fixture tests, run against that spool in
    a report-only mode. Unsupported reasons get counted before anything can
    submit.
-3. The advertisement fields in farmd, since the manifest already computes
-   the fingerprint and nothing consumes it.
-4. `SubmitBody.validate` with validation at submit, envelope, and wrapper,
-   refused for every profile mode that exists today. It can land dark: no
-   mode accepts it until the leased checkout does.
+3. `SubmitBody.validate` dark under universal refusal, then the manifest
+   producer and advertisement fields with wrapper agreement. The manifest
+   schema gains a virtual-machine executor, since guest image, kernel, and
+   machine shape don't fit podman or docker.
+4. The leased checkout and disposable-machine executor, gated by the
+   no-skip live-scope drill at the production shape before sampling.
 5. The sampler last, because it's the first piece that can spend somebody
    else's CPU.
 
@@ -361,3 +363,112 @@ put the evidence slices first.
   as an owner answer. It shouldn't become a flag baked into a job template.
 - Where does the sampler run, and whose CPU budget does it spend? The design
   doesn't need the answer, but the sampler slice can't start without it.
+
+## What the first real spool said
+
+A report over 41 real entries translated eleven: nine preflight
+refusals and two reruns. No ordinary gate translated, because all
+fourteen path-shaped gates included `cross.dagrun.live-scope`. That
+step runs seven cases outside the delegated cgroup and needs a live
+user scope with a hard CPU pin.
+
+The venue has to run it. Naming the step unmeasured would sample a
+shape nobody lands, so the profile needs a real user manager, a
+delegated cgroup root, and CPUs it may hard-pin, all inside a
+boundary farmd owns. The cleanest boundary is a disposable virtual
+machine per attempt: the guest boots its own systemd, the job gets
+a delegated root under the guest's user manager, and the seven
+cases start their transient scopes exactly as they do locally. The
+outer run reproduces the local split: delegated nodes carry the
+delegation markers, live-scope carries neither, and only that node
+receives the guest user-bus socket, so siblings can't escape their
+per-step caps into its scopes. All writable state dies with the
+machine; only read-only content-addressed snapshots may mount back.
+Containment comes from the machine rather than from trusting job
+code beside the host's scope machinery, and the profile fingerprint
+carries the guest image, kernel, machine shape, and delegation
+recipe. A container with a host D-Bus socket doesn't qualify,
+because that socket is the host.
+
+Proving the venue comes before sampling it. A disposable drill must
+run the exact live-scope node with no skip allowed, show the scopes
+died with the machine, and show a job can't see the host's core
+ledger, other attempts, or CPUs beyond its declaration. The receipt
+records the guest kernel, systemd version, delegated controllers,
+granted CPUs, and the live-scope record itself. Until that drill
+passes, the translator keeps refusing gates carrying live-scope, and reruns selecting it, by name; it
+doesn't trim the plan to make the count look better.
+
+Plans weren't the size problem. Fourteen real plans ran 9.6 to
+26.8 KiB, with at most 82 changed paths. Receipts carried about
+63 of the spool's 63.5 MB, and retention had already dropped five
+entries under a 64 MiB bound that was supposed to keep 500. The
+spool should store receipts as gzip in a `receipts/` subdirectory,
+named by the existing canonical `receipt_sha256` and verified on
+read. Entries keep 500 and 64 MiB; receipts get 512 MiB of compressed
+bytes, which is evidence rather than a guess, since 32 real receipts
+measured 62.9 MB inline and 7.5 MB compressed. Pruning sorts by an
+entry timestamp field, never modification time, entry eviction takes
+unreferenced receipts, and receipt drops get their own stratum
+counters. An evicted receipt is a named translator refusal, while
+existing inline entries remain readable during migration. No
+modelled or unsupported environment appeared, so an engine-override
+field hasn't earned itself yet.
+
+### The drill, prepared
+
+`scripts/live_scope_drill.py` is the guest driver and evidence judge.
+It refuses without its accidental-run guard, pins skip and delegation
+markers unset, and runs live-scope beside both delegated siblings
+through the graph. Four coverage records must prove the split, with
+sorted labels, positive checks, and no other skip kind.
+
+The machine executor owns the host collector and the per-step bus
+stripping, since dagrun steps inherit the outer environment today.
+Stripping the variables isn't the claim, though, since the socket
+keeps its well-known path for a step running as the same user; the
+dagrun feature in both editions masks the guest user-bus socket for
+every step except live-scope in production too, since ordinary steps
+could otherwise escape their caps and a drill-only namespace would
+prove a venue nobody runs. The executor owns the collector and probes that run as dagrun steps in ordinary and delegated placements in the same graph; no window opens before they exist. Farmd accepts
+only evidence its collector created and is the one calling verify.
+The canonical width is `min(24, cpus)` steps by `min(32, cpus)` CPUs,
+the executor presets scratch and host variables, farmd's shape carries
+that exact invocation, and the worker clamps modelled widths to it. Extra flags are empty:
+the typed request refuses arbitrary argv, so executor options will
+become typed shape fields if a need appears. Its evidence schema is the one `live_scope_drill.py
+verify` judges: guest coverage and facts beside host fingerprint,
+teardown, reachability, CPU bound, and concurrent-attempt facts.
+The judge compares both sides with a trusted production shape supplied by farmd, rather than letting them echo each other. The guest refuses to
+start without planted canaries and a named concurrent attempt and
+checks both around the graph, while the host has to name those same
+canaries, attempt, and lingering unit, show the lingering unit
+still active just before teardown, and arrive with every claim as
+an explicit field, because a missing one is a check nobody ran.
+A pass lives
+in farmd's trusted state keyed by fingerprint and shape, where both
+translator and worker check it; a guest-written file unlocks nothing.
+Old spool entries without a timestamp field migrate by the ledger
+row's finish time. The venue evidence beside those records has to show the guest kernel
+and systemd version, the delegated controllers and granted CPUs, the
+profile fingerprint, and custody after teardown: no transient scope,
+holder, core ledger, or attempt file survives the machine, and a
+second attempt can't see the first. An adversarial lingering scope
+that only teardown can kill, host-ledger canaries, and a concurrent
+second attempt keep those claims from passing vacuously, and the
+host side shows its pin or quota on the machine threads beside the
+guest topology at the production shape. The host side records that no
+host D-Bus socket, core ledger, or CPU beyond the declaration was
+reachable, and the guest's granted and online CPUs both have to equal
+that declaration, since affinity alone wouldn't hide a wider machine.
+The controllers come from the job's own cgroup root rather than the
+filesystem root, which lists everything whether the guest delegated
+it or not. Execution waits for a legal heavy window and the
+coordinator's release.
+
+The advertisement audit in `2026-12-18-farmd-advertisement-audit.md` governs the order: the dark request can land under universal refusal, while fingerprints wait for a producer and wrapper agreement.
+
+The executor owns `LIVE_SCOPE_DRILL_SCRATCH_ROOT`. It presets distinct
+scratch paths strictly under that resolved root, and the guest refuses
+an empty, relative, filesystem-root, or escaping value before creating
+any output.
