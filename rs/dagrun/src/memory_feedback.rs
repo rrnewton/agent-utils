@@ -92,6 +92,7 @@ pub struct PeakObservation {
     pub run_failed: bool,
     /// Completed tests, when the profile recorded them.
     pub tests_completed: Option<i64>,
+    /// Profile-store name for a baseline-derived cap; journals call it `cap_from_baseline`.
     pub cap_is_learned: bool,
     /// `memory.events` `oom_group_kill`, kept distinct because it is itself a local kill.
     pub oom_group_kills: Option<i64>,

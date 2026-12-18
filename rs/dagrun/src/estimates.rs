@@ -3046,6 +3046,7 @@ mod tests {
             cpu_timeout_multiplier: 2.0,
             cpu_timeout_platform: "github-hosted".to_string(),
             write_domain_policy: Default::default(),
+            learned_mem_cap_ceiling_bytes: Some(64 * 1024i64.pow(3)),
         };
         let empty: HashMap<String, StepSamples> = HashMap::new();
         let no_speedups: HashMap<String, StepSpeedup> = HashMap::new();
