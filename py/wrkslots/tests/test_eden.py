@@ -1150,7 +1150,6 @@ def _eden_project(tmp_path: Path) -> Path:
         "heartbeat_ttl_seconds: 60\n"
         "liveness_command: live.py\n"
         f"eden_mount_root: {tmp_path}/eden-mounts\n"
-        # Room above the default instance's fixed reserve (#2313).
         "eden_host_cap: 10\n"
     )
     return root
@@ -1393,32 +1392,34 @@ def test_write_slot_buck_settings_skips_non_buck2_checkouts(tmp_path: Path) -> N
     ) == eden.SLOT_BUCK_SETTINGS
 
 
-def test_eden_create_counts_the_reserve_with_only_unmanaged_instances(
+def test_eden_create_counts_mounted_clones_with_only_unmanaged_instances(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only unmanaged instances run: create proceeds under the cap (#2313).
+    """Only unmanaged instances run: their mounts still hold the cap.
 
     The default instance (home and real-path spellings) and another
-    tool's instance are never invoked; the default counts as the fixed
-    reserve, so at cap reserve+1 the first create fits and the second
-    refuses naming the reserve.
+    tool's instance are never invoked (#2313); the mount table shows
+    three of their checkouts, so at cap 4 the first create fits and
+    the second refuses naming all four.
     """
 
     root = _eden_project(tmp_path)
     config_path = root / ".wrkslots.yml"
     config_path.write_text(
-        config_path.read_text().replace(
-            "eden_host_cap: 10", f"eden_host_cap: {eden.DEFAULT_INSTANCE_RESERVE + 1}"
-        )
+        config_path.read_text().replace("eden_host_cap: 10", "eden_host_cap: 4")
     )
     daemon = _StubEdenDaemon([])
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
     unmanaged_only = _HOST_CMDLINES[:3]
+    table = tuple(
+        _eden_mount(f"/data/users/u/adhoc-{index}", f"0:{400 + index}")
+        for index in range(3)
+    )
     real = wrkslots_cli._eden_cap_report
     monkeypatch.setattr(
         wrkslots_cli,
         "_eden_cap_report",
-        lambda config: real(config, cmdlines=unmanaged_only),
+        lambda config: real(config, cmdlines=unmanaged_only, host_mounts=table),
     )
 
     assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
@@ -1428,7 +1429,7 @@ def test_eden_create_counts_the_reserve_with_only_unmanaged_instances(
         "eden-a"
     ]
     with pytest.raises(
-        wrkslots_cli.Refusal, match="1 outer checkout.*reserved for the default Eden"
+        wrkslots_cli.Refusal, match="4 outer checkout"
     ):
         wrkslots_cli._cmd_create(
             _eden_create_args(root, slot="eden-b", agent="agent-eden-b", task="task-2")
@@ -2765,17 +2766,30 @@ def test_doctor_flags_a_mismatched_eden_mount(
 def test_partition_splits_outer_in_image_and_dedupes_aliases(
     tmp_path: Path,
 ) -> None:
+    """A slot behind a symlinked root is the checkout the table names.
+
+    The kernel lists the mount by its real path and the slot daemon
+    lists the path it was given, so joining the two lexically would
+    count this slot twice -- once in the image, once outer under the
+    alias. Only the managed mount's parent resolves, never the mount
+    point itself, which could hang on a wedged daemon.
+    """
+
     image = tmp_path / "image"
     (image / "s1").mkdir(parents=True)
     alias = tmp_path / "alias"
     alias.symlink_to(image, target_is_directory=True)
-    mounts = (
-        "/host/one",
-        str(image / "s1" / "checkout"),
-        str(alias / "s1" / "checkout"),
+    checkouts = eden.census_checkouts(
+        (
+            eden.HostMount("/host/one", "fuse", "edenfs:", "0:11"),
+            eden.HostMount(
+                str(image / "s1" / "checkout"), "fuse", "edenfs:", "0:12"
+            ),
+        ),
+        ((str(alias / "s1" / "checkout"), "/slots/s1/.eden-state"),),
     )
 
-    outer, in_image = eden.partition_checkouts(mounts, (str(image),))
+    outer, in_image = eden.partition_census(checkouts, (str(image),))
 
     assert outer == ("/host/one",)
     assert in_image == (str(image / "s1" / "checkout"),)
@@ -2864,15 +2878,13 @@ def test_eden_cap_report_counts_both(tmp_path: Path) -> None:
         config, runner=runner, cmdlines=(), known=("/a/.eden-state",)
     )
 
-    # "outer" counts the default instance's fixed reserve (#2313).
     assert report == {
         "cap": 3,
-        "outer": 1 + eden.DEFAULT_INSTANCE_RESERVE,
+        "outer": 1,
         "in_image": 1,
-        "total": 2 + eden.DEFAULT_INSTANCE_RESERVE,
+        "total": 2,
         "outer_mounts": ["/host/one"],
         "in_image_mounts": [f"{image}/s1/checkout"],
-        "default_instance_reserve": eden.DEFAULT_INSTANCE_RESERVE,
         "unmanaged_state_dirs": [],
     }
 
@@ -2884,19 +2896,20 @@ def test_partition_counts_an_outside_mount_by_its_in_image_state_dir(
     state = image / "validate" / "s1" / ".eden-state"
     state.mkdir(parents=True)
     mounts = ("/mounts/validate/s1", "/host/one", "/host/two")
-    state_dirs = {
-        "/mounts/validate/s1": str(state),
-        "/host/one": "/home/u/local/.eden",
-    }
-
-    outer, in_image = eden.partition_checkouts(
-        mounts, (str(image),), state_dirs=state_dirs
+    checkouts = (
+        eden.CensusCheckout(mounts[0], (mounts[0],), str(state)),
+        eden.CensusCheckout(mounts[1], (mounts[1],), "/slots/s2/.eden-state"),
+        eden.CensusCheckout(mounts[2], (mounts[2],)),
     )
+
+    outer, in_image = eden.partition_census(checkouts, (str(image),))
 
     assert in_image == ("/mounts/validate/s1",)
     assert outer == ("/host/one", "/host/two")
-    # Without state dirs the same outside mount is judged by path alone.
-    assert eden.partition_checkouts(mounts, (str(image),)) == (mounts, ())
+    # Without a state dir the same outside mount is judged by path alone.
+    by_path = tuple(eden.CensusCheckout(mount, (mount,)) for mount in mounts)
+    assert eden.partition_census(by_path, (str(image),)) == (mounts, ())
+    assert eden.partition_census(checkouts, ()) == (mounts, ())
 
 
 def test_checkouts_by_state_dir_pairs_and_dedupes() -> None:
@@ -2945,10 +2958,7 @@ def test_eden_cap_report_counts_an_outside_mount_with_slot_state_in_image(
 
     assert report["outer_mounts"] == ["/host/one"]
     assert report["in_image_mounts"] == [outside_mount]
-    reserve = eden.DEFAULT_INSTANCE_RESERVE
-    assert (report["outer"], report["in_image"], report["total"]) == (
-        1 + reserve, 1, 2 + reserve
-    )
+    assert (report["outer"], report["in_image"], report["total"]) == (1, 1, 2)
 
 
 #: Running daemons as a host with the user's default instance shows them:
@@ -2977,8 +2987,7 @@ def test_eden_cap_report_never_invokes_the_default_instance(tmp_path: Path) -> N
 
     assert calls == [("eden", "--config-dir", "/slots/s1/.eden-state", "list")]
     assert report["outer_mounts"] == ["/host/s1"]
-    assert report["outer"] == 1 + eden.DEFAULT_INSTANCE_RESERVE
-    assert report["default_instance_reserve"] == eden.DEFAULT_INSTANCE_RESERVE
+    assert report["outer"] == 1
     assert report["unmanaged_state_dirs"] == [
         "/data/users/u/.eden",
         "/home/u/local/.eden",
@@ -3024,15 +3033,187 @@ def test_known_config_dirs_never_name_the_default_instance(
     assert all(eden.is_managed_state_dir(item) for item in known)
 
 
-def test_cap_counts_the_default_instance_reserve() -> None:
-    reserve = eden.DEFAULT_INSTANCE_RESERVE
-    eden.assert_under_cap((), reserve + 1, (), reserve)
-    eden.assert_under_cap(("/host/one",), reserve + 2, (), reserve)
-    with pytest.raises(eden.EdenError) as caught:
-        eden.assert_under_cap(("/host/one",), reserve + 1, (), reserve)
-    message = str(caught.value)
-    assert f"+ {reserve} reserved for the default Eden instance" in message
-    assert f"at cap {reserve + 1}" in message and "/host/one" in message
+def _eden_mount(
+    point: str, device: str, *, root: str = "/", fstype: str = "fuse",
+    source: str = "edenfs:",
+) -> slotimage.MountEntry:
+    return slotimage.MountEntry(
+        mount_point=Path(point), fstype=fstype, source=source,
+        device=device, root=root,
+    )
+
+
+def test_eden_cap_report_counts_unmanaged_mounted_checkouts(
+    tmp_path: Path,
+) -> None:
+    """Ad-hoc clones count from the mount table, never from a reserve.
+
+    The default instance is still never invoked (#2313): the guarded
+    runner fails any eden call naming it, and the kernel table alone
+    supplies its checkouts. A bind copy shares the superblock device
+    and counts once, a subdirectory bind mints nothing beside its
+    checkout and counts that checkout on its own, a managed mount in
+    both sources counts once, an NFS slot counts through its daemon
+    alone, and a managed checkout that is configured but unmounted
+    still counts.
+    """
+
+    config = _image_config(tmp_path, worktrees_image=None)
+    runner = _fake_runner(
+        {
+            "/slots/s1/.eden-state": (
+                0,
+                "/mounts/agent/s1\n/mounts/agent/nfs-s1\n"
+                "/mounts/agent/gone (not mounted)\n",
+                "",
+            )
+        }
+    )
+    table = (
+        _eden_mount("/home/u/monorepo", "0:101"),
+        _eden_mount("/data/users/u/other-home/monorepo", "0:101"),
+        _eden_mount("/home/u/monorepo/src", "0:101", root="/src"),
+        _eden_mount("/data/users/u/adhoc-clone", "0:102"),
+        _eden_mount("/mounts/agent/s1", "0:103"),
+        # The checkout was unmounted from under this subdirectory bind,
+        # which still pins its superblock.
+        _eden_mount("/host/pinned/src", "0:104", root="/src"),
+        _eden_mount(
+            "/mounts/agent/nfs-s1", "0:105", fstype="nfs4", source="127.0.0.1:/eden"
+        ),
+        _eden_mount("/data", "0:30", fstype="btrfs", source="/dev/md0"),
+    )
+
+    report = wrkslots_cli._eden_cap_report(
+        config, runner=runner, cmdlines=_HOST_CMDLINES, known=(),
+        host_mounts=table,
+    )
+
+    assert sorted(cast("list[str]", report["outer_mounts"])) == [
+        "/data/users/u/adhoc-clone",
+        "/home/u/monorepo",
+        "/host/pinned/src",
+        "/mounts/agent/gone",
+        "/mounts/agent/nfs-s1",
+        "/mounts/agent/s1",
+    ]
+    assert (report["outer"], report["in_image"], report["total"]) == (6, 0, 6)
+    assert "default_instance_reserve" not in report
+
+
+def test_eden_cap_report_counts_stacked_mounts_and_no_image_alias(
+    tmp_path: Path,
+) -> None:
+    """Stacked superblocks are two checkouts; an image bind exempts none."""
+
+    config = _image_config(tmp_path)
+    image = str(config.control / ".slots-image")
+    runner = _fake_runner({})
+    table = (
+        _eden_mount("/host/one", "0:201"),
+        _eden_mount("/host/one", "0:202"),
+        _eden_mount("/host/two", "0:203"),
+        _eden_mount(f"{image}/copy-of-two", "0:203"),
+        _eden_mount(f"{image}/s1/checkout", "0:204"),
+    )
+
+    report = wrkslots_cli._eden_cap_report(
+        config, runner=runner, cmdlines=(), known=(), host_mounts=table
+    )
+
+    assert report["outer"] == 3
+    assert report["in_image_mounts"] == [f"{image}/s1/checkout"]
+
+
+def test_eden_create_refuses_when_adhoc_clones_hold_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hand-made clones alone, no managed checkout: the cap refuses before writing."""
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    daemon = _StubEdenDaemon([])
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_eden_host_mount_table",
+        lambda: tuple(
+            _eden_mount(f"/data/users/u/adhoc-{index}", f"0:{300 + index}")
+            for index in range(config.eden_host_cap)
+        ),
+    )
+
+    with pytest.raises(wrkslots_cli.Refusal, match="host Eden cap reached"):
+        wrkslots_cli._cmd_create(_eden_create_args(root))
+
+    assert not [c for c in daemon.calls if c[3:4] == ("clone",)]
+    assert not list(config.control.glob("CREATE.*.journal"))
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+@pytest.mark.eden_host_mounts
+def test_eden_cap_refuses_when_the_host_table_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable or private mount table is not evidence of room.
+
+    The marker keeps the real reader, so the ``ImageError`` wrapping is
+    what's exercised rather than a stub of the reader itself. Status
+    and doctor report that error in the section instead of refusing
+    the whole command.
+    """
+
+    config = _image_config(tmp_path, worktrees_image=None)
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
+
+    def unreadable(fresh: bool = False) -> list[slotimage.MountEntry]:
+        assert fresh
+        raise slotimage.ImageError("cannot read /proc/self/mountinfo: boom")
+
+    monkeypatch.setattr(slotimage, "verification_table", unreadable)
+    with pytest.raises(eden.EdenError, match="host mount table.*boom"):
+        wrkslots_cli._eden_cap_report(config, runner=_fake_runner({}),
+                                      cmdlines=(), known=())
+    # A slot box sees only its private namespace, so the reader refuses
+    # there instead of undercounting, before it reads anything.
+    monkeypatch.setattr(slotimage, "box_kind", lambda: "slot")
+    with pytest.raises(eden.EdenError, match="slot's box"):
+        wrkslots_cli._eden_host_mount_table()
+    record = _eden_validate_record(config, "/backing/repo")
+    state = wrkslots_cli.ActiveState(
+        machine=config.machine, revision=1, slots=(record,)
+    )
+    section = wrkslots_cli._eden_cap_section(config, [state])
+    assert section is not None and "slot's box" in str(section["error"])
+
+
+def test_fresh_host_table_leaves_no_cache_for_the_clone_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A census before a clone can't answer the checks after it.
+
+    In a coordinator box the host table comes through the user manager
+    and caches, while an Eden daemon mounts outside slotimage's own
+    operations. Keeping the census read would leave the NFS protocol
+    check and the rollback verification looking at a table from before
+    the clone, so every NFS create there would roll itself back.
+    """
+
+    lines = [
+        "1 0 0:1 / / rw shared:1 - btrfs /dev/md0 rw\n",
+        "1 0 0:1 / / rw shared:1 - btrfs /dev/md0 rw\n"
+        "2 1 0:2 / /mounts/agent/s1 rw shared:2 - nfs4 127.0.0.1:/eden rw\n",
+    ]
+    monkeypatch.setattr(slotimage, "box_kind", lambda: "coordinator")
+    monkeypatch.setattr(slotimage, "_HOST_TABLE", [])
+    monkeypatch.setattr(slotimage, "_user_manager_argv", lambda argv: list(argv))
+    monkeypatch.setattr(slotimage, "_run", lambda argv, **_kw: lines.pop(0))
+
+    census = slotimage.verification_table(fresh=True)
+    assert [str(entry.mount_point) for entry in census] == ["/"]
+    after = slotimage.verification_table()
+    assert "/mounts/agent/s1" in [str(entry.mount_point) for entry in after]
+    assert slotimage.verification_table() is after  # the ordinary read still caches
 
 
 def test_slot_view_accepts_an_eden_slot_without_git_directories(
@@ -3291,7 +3472,6 @@ def _eden_project_with_mount(tmp_path: Path) -> tuple[Path, Path]:
         "heartbeat_ttl_seconds: 60\n"
         "liveness_command: live.py\n"
         f"eden_mount_root: {mount_root}\n"
-        # Room above the default instance's fixed reserve (#2313).
         "eden_host_cap: 10\n"
     )
     return root, mount_root
@@ -5937,7 +6117,9 @@ def test_partition_counts_in_image_mount_by_path(tmp_path: Path) -> None:
     image = tmp_path / "ctrl" / ".slots-image"
     mount = image / "eden-mounts" / "agent" / "s1"
     mount.mkdir(parents=True)
-    outer, in_image = eden.partition_checkouts([str(mount)], [str(image)])
+    outer, in_image = eden.partition_census(
+        [eden.CensusCheckout(str(mount), (str(mount),))], [str(image)]
+    )
     assert outer == ()
     assert in_image == (str(mount),)
 

@@ -5,6 +5,30 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.0] - 2026-12-18
+
+### Changed
+
+- The Eden host cap counts the measured host (#3240
+  eden-census-mount-table). The census reads the kernel mount table
+  beside the slot daemons wrkslots manages, so a checkout cloned by
+  hand outside wrkslots holds `eden_host_cap` exactly as a slot does,
+  while the daemons add the NFS slots and configured-but-unmounted
+  checkouts a table can't show. Bind copies of one checkout count
+  once, stacked mounts stay apart, and binding a hand-made outer
+  checkout into an image root doesn't exempt it. No unmanaged
+  instance is invoked and none of its files are read, just as #2313
+  wrkslots-eden-census-skips-owner-default-instance required; the
+  fixed reserve that stood in for it is gone, which also bounds what
+  the census can see, since an unmounted hand-made checkout and a
+  hand-made NFS one both stay invisible. The census fails closed
+  when the host table can't be read or from inside a slot's box, and
+  its fresh read leaves no cache for the checks that run after a
+  clone. Breaking: the `eden` status object drops
+  `default_instance_reserve`, and a cap sized around that reserve now
+  judges the checkouts a host really carries, so some hosts will want
+  `eden_host_cap` set to what they actually mean.
+
 ## [0.17.3] - 2026-12-18
 
 ### Fixed

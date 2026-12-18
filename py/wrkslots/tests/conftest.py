@@ -82,6 +82,29 @@ def idle_validation_run_host(
     monkeypatch.setattr(cli, "_assert_host_process_view", whole_host_process_view)
 
 
+@pytest.fixture(autouse=True)
+def no_host_eden_mounts(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give each in-process test a host with no Eden checkout mounted.
+
+    The host cap census reads the real mount table, so a developer host
+    carrying a dozen checkouts would refuse every stubbed Eden create
+    and bend every cap count. Tests that examine the census supply
+    their own table, through ``host_mounts`` or by replacing this seam,
+    and a test of the reader itself carries the ``eden_host_mounts``
+    marker and stubs the table under it. Child processes get the same
+    host from ``idle_validation_host``.
+    """
+
+    if request.node.get_closest_marker("eden_host_mounts") is not None:
+        return
+    from wrkslots import cli
+    from wrkslots.tests.idle_validation_host import no_eden_mounts
+
+    monkeypatch.setattr(cli, "_eden_host_mount_table", no_eden_mounts)
+
+
 def _pinned_census_users(paths: list[Path]) -> list[str]:
     """Processes whose cwd, root, executable or descriptors lie under ``paths``.
 

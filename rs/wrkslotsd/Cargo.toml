@@ -1,6 +1,6 @@
 [package]
 name = "wrkslotsd"
-version = "0.17.3"
+version = "0.18.0"
 description = "Read-only observer and disposable index for hash-linked slot event logs"
 publish = false
 edition.workspace = true

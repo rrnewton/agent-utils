@@ -41,12 +41,11 @@ HOST_CAP = 3
 #: host cap census (#2313).
 MANAGED_STATE_DIR_NAME = ".eden-state"
 
-#: Outer checkouts assumed for the user's default Eden instance (#2313).
-#: The census never invokes eden against that instance and never reads
-#: its files (the owner's rule: agents never touch it); it counts as
-#: this fixed reserve against the host cap instead, at the owner's
-#: per-host cap for that instance.
-DEFAULT_INSTANCE_RESERVE = 3
+#: The census never invokes eden against the user's default instance
+#: and never reads its files (the owner's rule: agents never touch
+#: it, #2313). It doesn't need to: the kernel mount table lists a FUSE
+#: checkout whatever daemon serves it, so unmanaged clones count as
+#: measured rather than as an assumed reserve.
 
 #: Fixed markers stored in the git-shaped fields of an Eden row. The
 #: live Eden facts (state dir, revision, targets) are always queried
@@ -206,7 +205,10 @@ def checkouts_by_state_dir(
                 f"cannot list Eden checkouts in {config_dir}: "
                 f"{stderr.strip() or stdout.strip() or 'eden list failed'}"
             )
-        for mount in parse_mount_list(stdout):
+        for listed in parse_mount_list(stdout):
+            # A configured but unmounted checkout still counts, under
+            # its own path rather than the rendered suffix.
+            mount = listed.removesuffix(" (not mounted)")
             if mount not in seen:
                 seen.add(mount)
                 pairs.append((mount, config_dir))
@@ -239,49 +241,169 @@ def count_checkouts(runner: Runner, config_dirs: Sequence[str]) -> tuple[str, ..
     return tuple(mount for mount, _state in checkouts_by_state_dir(runner, config_dirs))
 
 
-def partition_checkouts(
-    mounts: Sequence[str],
-    image_roots: Sequence[str],
-    state_dirs: Mapping[str, str] | None = None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Split mounts into (outer, in-image) (#1566).
+@dataclass(frozen=True)
+class HostMount:
+    """One host mount-table row, reduced to what the census needs."""
 
-    A mount counts in-image when its path, or the state dir of the
-    daemon that lists it (``state_dirs[mount]``), lies inside an image
-    root. The state dir is what decides where a checkout's storage
-    lives: since #1730 ``create --eden`` mounts every Eden slot outside
-    the project at ``eden_mount_root`` while the slot's daemon state,
-    overlay and redirection targets stay in the slot, so a path-only
-    test counts every new in-image checkout outer. A mount with no
-    known state dir is judged by its path alone, as before.
+    mount_point: str
+    fstype: str
+    source: str
+    device: str = ""
+    root: str = "/"
 
-    Symlinks are resolved on both sides, so an alias into the image
-    counts in-image and an alias out counts outer; the same checkout
-    reported under two alias spellings counts once. Bind mounts are
-    invisible to path resolution, so callers must pass recorded bind
-    targets as roots; image content bound to an unrecorded host path
-    then still counts outer, which is the conservative direction.
-    Empty ``image_roots`` counts every mount outer.
+
+@dataclass(frozen=True)
+class CensusCheckout:
+    """One checkout the host cap census found, in either source."""
+
+    mount: str
+    aliases: tuple[str, ...] = ()
+    state_dir: str | None = None
+
+
+def mounted_eden_aliases(
+    rows: Sequence[HostMount],
+) -> tuple[tuple[str, ...], ...]:
+    """Alias groups of the mounted Eden checkouts in a host mount table.
+
+    The table is the only census source that sees unmanaged clones
+    without invoking their daemon or reading its files (#2313). Bind
+    and peer copies of one checkout share its superblock device, so
+    they group together however many paths show them; stacked mounts
+    at one point are different superblocks and stay separate. A bind
+    of a subdirectory has a non-``/`` root and mints no checkout
+    while the checkout itself is in the table; on its own, after the
+    checkout was unmounted from under it, the bind still pins the
+    superblock, so it counts that checkout once. A row with no
+    device can't prove it copies another, so it counts alone, which
+    is the conservative direction. Nothing here touches a mount:
+    paths stay lexical, because stat-ing a wedged FUSE mount can hang.
     """
 
-    roots = tuple(os.path.realpath(root) for root in image_roots)
-    states = state_dirs or {}
+    eden_rows = [
+        row
+        for row in rows
+        if row.source == "edenfs:" or row.fstype == "fuse.edenfs"
+    ]
+    whole_devices = {
+        row.device for row in eden_rows if row.root == "/" and row.device
+    }
+    groups: dict[str, list[str]] = {}
+    order: list[str] = []
+    for row in eden_rows:
+        if row.root != "/" and row.device in whole_devices:
+            continue
+        point = os.path.normpath(row.mount_point)
+        key = row.device or f"point:{point}:{len(order)}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        if point not in groups[key]:
+            groups[key].append(point)
+    return tuple(tuple(groups[key]) for key in order)
+
+
+def _managed_mount_spelling(mount: str) -> str:
+    """A managed mount under the spelling the host table uses for it.
+
+    The kernel names a mount by its real path, while a slot daemon
+    lists the path it was given, and the two differ wherever the
+    mount root sits behind a symlinked home or project directory.
+    Comparing them lexically would count every such slot twice. Only
+    the parent resolves here: it's ordinary local storage, whereas
+    resolving the mount point itself would stat the FUSE root, which
+    can hang on a wedged daemon. A mount point that's itself a
+    symlink therefore still counts twice, which refuses early rather
+    than admitting late.
+    """
+
+    point = os.path.normpath(mount)
+    parent, name = os.path.split(point)
+    if not name:
+        return point
+    return os.path.join(os.path.realpath(parent or "/"), name)
+
+
+def census_checkouts(
+    rows: Sequence[HostMount], managed: Sequence[tuple[str, str]]
+) -> tuple[CensusCheckout, ...]:
+    """Every checkout on the host: mounted ones plus managed ones.
+
+    ``managed`` is :func:`checkouts_by_state_dir` output. It still
+    earns its place beside the table, because an NFS-protocol slot
+    doesn't show as ``edenfs:`` and a managed checkout that's
+    configured but unmounted shows nowhere in the table. A managed
+    mount matching an alias joins that checkout and gives it its
+    state dir, with its parent resolved first so a symlinked mount
+    root doesn't count the slot twice. Two kinds of unmanaged
+    checkout stay invisible either way: one that's configured but
+    unmounted, and one mounted over NFS, whose table row carries no
+    Eden marker. Seeing either would mean reading that instance's
+    files or guessing at another tool's NFS mount.
+    """
+
+    checkouts = [
+        CensusCheckout(mount=min(aliases, key=lambda p: (len(p), p)),
+                       aliases=aliases)
+        for aliases in mounted_eden_aliases(rows)
+    ]
+    for mount, state_dir in managed:
+        point = _managed_mount_spelling(mount)
+        for index, checkout in enumerate(checkouts):
+            if checkout.state_dir is None and point in checkout.aliases:
+                checkouts[index] = CensusCheckout(
+                    mount=point, aliases=checkout.aliases,
+                    state_dir=state_dir,
+                )
+                break
+        else:
+            checkouts.append(
+                CensusCheckout(mount=point, aliases=(point,),
+                               state_dir=state_dir)
+            )
+    return tuple(checkouts)
+
+
+def partition_census(
+    checkouts: Sequence[CensusCheckout], image_roots: Sequence[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split census checkouts into (outer, in-image) (#1566).
+
+    A checkout's storage decides: a managed state dir inside an
+    image root puts it in the image wherever it mounts, because
+    ``create --eden`` mounts every slot outside the project while its
+    daemon state stays in the slot (#1730), so a path-only test would
+    count every new in-image checkout outer. Without that, every
+    alias must lie in the image, so binding an outer ad-hoc checkout
+    into an image root can't exempt it. Mount paths compare
+    lexically and are never resolved here, since resolution stats the
+    mount; roots and state dirs are local storage, so both their
+    spellings count. Bind mounts are invisible to path resolution, so
+    callers pass recorded bind targets as roots, and image content
+    bound to an unrecorded host path counts outer, which is the
+    conservative direction. Empty ``image_roots`` counts every
+    checkout outer.
+    """
+
+    roots = tuple(
+        spelling
+        for root in image_roots
+        for spelling in {os.path.normpath(root), os.path.realpath(root)}
+    )
     outer: list[str] = []
     in_image: list[str] = []
-    seen: set[str] = set()
-    for mount in mounts:
-        resolved = os.path.realpath(mount)
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        candidates = [resolved]
-        state = states.get(mount)
-        if state is not None:
-            candidates.append(os.path.realpath(state))
-        if any(is_inside(path, root) for path in candidates for root in roots):
-            in_image.append(mount)
-        else:
-            outer.append(mount)
+    for checkout in checkouts:
+        state = checkout.state_dir
+        by_state = state is not None and any(
+            is_inside(spelling, root)
+            for spelling in {os.path.normpath(state), os.path.realpath(state)}
+            for root in roots
+        )
+        aliases = checkout.aliases or (checkout.mount,)
+        by_path = bool(roots) and all(
+            any(is_inside(alias, root) for root in roots) for alias in aliases
+        )
+        (in_image if by_state or by_path else outer).append(checkout.mount)
     return tuple(outer), tuple(in_image)
 
 
@@ -289,30 +411,23 @@ def assert_under_cap(
     mounts: Sequence[str],
     cap: int = HOST_CAP,
     in_image: Sequence[str] = (),
-    reserve: int = 0,
 ) -> None:
     """Refuse when the host already holds ``cap`` OUTER checkouts.
 
-    ``mounts`` is the outer list; ``in_image`` mounts never count
-    against the cap and are named in the refusal so flooding cannot
-    hide behind them. ``reserve`` outer checkouts are assumed for the
-    user's default Eden instance, which is never queried (#2313).
+    ``mounts`` is the measured outer list, unmanaged clones included;
+    ``in_image`` mounts never count against the cap and are named in
+    the refusal so flooding cannot hide behind them (#1566).
     """
 
-    if len(mounts) + reserve >= cap:
+    if len(mounts) >= cap:
         extra = (
             f"; in-image not counted: {len(in_image)}: " + ", ".join(in_image)
             if in_image
             else ""
         )
-        reserved = (
-            f" + {reserve} reserved for the default Eden instance"
-            if reserve
-            else ""
-        )
         raise EdenError(
-            f"host Eden cap reached: {len(mounts)} outer checkout(s)"
-            f"{reserved} at cap {cap}: " + ", ".join(mounts) + extra
+            f"host Eden cap reached: {len(mounts)} outer checkout(s) "
+            f"at cap {cap}: " + ", ".join(mounts) + extra
         )
 
 

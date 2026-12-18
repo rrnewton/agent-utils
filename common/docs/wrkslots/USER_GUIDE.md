@@ -3916,16 +3916,28 @@ the run book.
 The host cap counts only OUTER Eden checkouts (checkouts inside a
 worktrees image are bounded by the image instead). It is
 `configuration.eden_host_cap` (default 3, minimum 1; count a large
-number as unlimited). The census queries only the daemons wrkslots
-manages (each slot's own `.eden-state` dir, in any project on the
-host) and refuses closed when one of them cannot be queried. It
-never runs eden against the user's default instance, nor reads its
-files: that instance counts as a fixed reserve of 3 outer checkouts
-(reported as `default_instance_reserve` in the `eden` status
-object, inside `outer`), so the default cap of 3 leaves no room:
-raise the cap in your own project's configuration only, never by
-editing another project's. Other daemons wrkslots does not manage
-are named in `unmanaged_state_dirs` and not counted.
+number as unlimited), and it judges the measured host rather than
+wrkslots' own slots: the census reads the kernel mount table, so a
+checkout cloned by hand outside wrkslots holds the cap exactly as a
+slot does. Bind copies of one checkout count once, and the daemons
+wrkslots manages (each slot's own `.eden-state` dir, in any project
+on the host) add the NFS slots and configured-but-unmounted
+checkouts a mount table can't show. The census never runs eden
+against the user's default instance, nor reads its files; unmanaged
+state dirs are named in `unmanaged_state_dirs` while their mounts
+count through the table. The census fails closed when a managed
+daemon can't be queried, when the host table can't be read, and
+inside a slot's box, whose private table would undercount by
+construction: a create refuses, while status and doctor report the
+error in the `eden` object instead of inventing a count.
+Two blind spots remain by design. An unmanaged checkout that's
+unmounted, as everything is right after a reboot, stays invisible
+until its daemon remounts it, and an unmanaged NFS checkout stays
+invisible while it's mounted, because its table row carries no Eden
+marker; seeing either would mean reading that instance's files or
+guessing at another tool's NFS mount. The `eden` status object no
+longer reports a `default_instance_reserve`, since there's no reserve
+left to report.
 
 Restarting dead slot daemons (`wrkslots eden restart-slot-daemons`)
 is a coordinator/restore action, not a lane-shell one. Health is

@@ -622,19 +622,30 @@ def _forget_host_table() -> None:
     _HOST_TABLE = None
 
 
-def verification_table() -> list[MountEntry]:
+def verification_table(fresh: bool = False) -> list[MountEntry]:
     """The mount table that decides whether an image is mounted: the host's.
 
     Outside a box that is this process's own table. In a coordinator box it is
     read in the host namespace through the user manager, because the box's own
     table can keep copies of mounts that are gone on the host (a copy under a
     mount whose propagation the box cut off) and so cannot verify a host-side
-    operation.
+    operation. That read caches while nothing here changes it; ``fresh``
+    re-reads anyway, for a census that must also see mounts another process
+    made since this command started, and it leaves no cache behind. An Eden
+    daemon mounts and unmounts outside this module's own operations, so a
+    census table kept from before a clone would make the protocol check
+    after it answer from a table the clone isn't in.
     """
 
     global _HOST_TABLE
     if box_kind() != "coordinator":
         return mount_table()
+    if fresh:
+        _HOST_TABLE = None
+        cat = shutil.which("cat") or "/bin/cat"
+        return _parse_mount_table(
+            _run(_user_manager_argv([cat, "/proc/self/mountinfo"]))
+        )
     if _HOST_TABLE is None:
         cat = shutil.which("cat") or "/bin/cat"
         text = _run(_user_manager_argv([cat, "/proc/self/mountinfo"]))

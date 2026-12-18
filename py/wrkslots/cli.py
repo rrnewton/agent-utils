@@ -860,7 +860,12 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "request for many agents), used by audit on large registries."
     ),
     "max_active_slots": "Cap on active slots. Absent means uncapped.",
-    "eden_host_cap": "Host-wide Eden checkout cap, counted across every daemon config dir.",
+    "eden_host_cap": (
+        "Host cap on OUTER Eden checkouts (outside the worktrees image), counted "
+        "from the host mount table plus managed slot daemons, so a clone made "
+        "outside wrkslots holds the cap too; in-image checkouts are bounded by "
+        "the image."
+    ),
     "eden_mount_root": (
         "Absolute host-local directory under which Eden checkouts mount, at "
         "<eden_mount_root>/<slot-type>/<slot> (#1730). It must live outside the project "
@@ -1898,8 +1903,8 @@ class Config:
     liveness_command: Path
     liveness_batch_command: Path | None = None
     max_active_slots: int | None = None
-    #: Host-wide Eden checkout cap for Eden slots (#1204); counted across
-    #: every daemon config dir, never just wrkslots rows.
+    #: Host-wide Eden checkout cap for Eden slots (#1204); counted from
+    #: the host mount table plus managed daemons, never just rows.
     eden_host_cap: int = 3
     #: Host-local root for Eden mounts (#1730): checkouts mount at
     #: ``<root>/<slot-type>/<slot>``, outside the project checkout, so
@@ -59538,14 +59543,54 @@ def _eden_image_roots(config: Config) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
+def _eden_host_mount_table() -> tuple[slotimage.MountEntry, ...]:
+    """The host's mount table, fresh, or a refusal to census blind.
+
+    A coordinator box reads it in the host namespace through the user
+    manager (``verification_table``); a slot box sees only its private
+    namespace, so counting there would undercount by construction.
+    An unreadable table raises too: neither is evidence of room.
+    """
+
+    if slotimage.box_kind() == "slot":
+        raise eden.EdenError(
+            "cannot census Eden checkouts from inside a slot's box: "
+            "its mount table is private to it, so the host cap can't "
+            "be judged here; run this outside the box, or from a "
+            "coordinator box"
+        )
+    try:
+        return tuple(slotimage.verification_table(fresh=True))
+    except slotimage.ImageError as exc:
+        raise eden.EdenError(
+            f"cannot read the host mount table for the Eden census: {exc}"
+        ) from exc
+
+
 def _eden_cap_report(
     config: Config,
     runner: eden.Runner | None = None,
     cmdlines: Sequence[str] | None = None,
     known: Sequence[str] | None = None,
+    host_mounts: Sequence[slotimage.MountEntry] | None = None,
 ) -> dict[str, object]:
-    """Outer/in-image Eden checkout counts against the host cap (#1566)."""
+    """Outer/in-image Eden checkout counts against the host cap (#1566).
 
+    The census unions two sources. The host mount table lists a FUSE
+    checkout whatever daemon serves it, so ad-hoc clones count
+    as measured; the managed ``.eden-state`` daemons add NFS slots and
+    configured-but-unmounted checkouts. No unmanaged instance is ever
+    invoked and none of its files are read (#2313), which also bounds
+    the census: an unmanaged checkout that's unmounted, as everything
+    is right after a reboot, stays invisible until its daemon returns,
+    and so does an unmanaged NFS checkout, whose table row carries no
+    Eden marker to tell it from any other NFS mount.
+    """
+
+    # The table first: a slot box or an unreadable table refuses before
+    # the /proc scan and before any daemon is queried.
+    if host_mounts is None:
+        host_mounts = _eden_host_mount_table()
     if runner is None:
         runner = _eden_runner
     if cmdlines is None:
@@ -59562,27 +59607,30 @@ def _eden_cap_report(
         cmdlines = read_cmdlines
     if known is None:
         known = _eden_known_config_dirs(config)
-    # Census only wrkslots-managed instances; the default instance and
-    # other unmanaged ones are never invoked, only named, and the default
-    # counts as a fixed reserve inside "outer" (#2313).
     managed, unmanaged = eden.split_managed_config_dirs(
         eden.discover_config_dirs(cmdlines, known)
     )
     pairs = eden.checkouts_by_state_dir(runner, managed)
-    outer, in_image = eden.partition_checkouts(
-        [mount for mount, _state in pairs],
-        _eden_image_roots(config),
-        state_dirs=dict(pairs),
+    checkouts = eden.census_checkouts(
+        tuple(
+            eden.HostMount(
+                mount_point=str(entry.mount_point), fstype=entry.fstype,
+                source=entry.source, device=entry.device, root=entry.root,
+            )
+            for entry in host_mounts
+        ),
+        pairs,
     )
-    reserve = eden.DEFAULT_INSTANCE_RESERVE
+    outer, in_image = eden.partition_census(
+        checkouts, _eden_image_roots(config)
+    )
     return {
         "cap": config.eden_host_cap,
-        "outer": len(outer) + reserve,
+        "outer": len(outer),
         "in_image": len(in_image),
-        "total": len(outer) + reserve + len(in_image),
+        "total": len(outer) + len(in_image),
         "outer_mounts": list(outer),
         "in_image_mounts": list(in_image),
-        "default_instance_reserve": reserve,
         "unmanaged_state_dirs": list(unmanaged),
     }
 
@@ -59689,8 +59737,7 @@ def _assert_eden_host_cap(config: Config) -> None:
         report = _eden_cap_report(config)
         outer = cast("list[str]", report["outer_mounts"])
         in_image = cast("list[str]", report["in_image_mounts"])
-        reserve = cast("int", report["default_instance_reserve"])
-        eden.assert_under_cap(outer, config.eden_host_cap, in_image, reserve)
+        eden.assert_under_cap(outer, config.eden_host_cap, in_image)
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
 

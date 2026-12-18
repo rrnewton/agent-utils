@@ -1710,7 +1710,8 @@ def _fake_fuse_drill(root: Path) -> Iterator[Drill]:
             encoding="utf-8",
         )
 
-    def table() -> list[slotimage.MountEntry]:
+    def table(fresh: bool = False) -> list[slotimage.MountEntry]:
+        del fresh  # the file is read on every call, so every read is fresh
         rows = cast(list[list[str]], json.loads(table_path.read_text(encoding="utf-8")))
         return [slotimage.MountEntry(Path(row[0]), row[1], row[2]) for row in rows]
 
