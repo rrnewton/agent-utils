@@ -414,7 +414,7 @@ pub struct ValidateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescues_run_id: Option<String>,
     /// Structured plan, absent for reruns and some refusals.
-    pub plan: Option<serde_json::Value>,
+    pub plan: Option<ValidatePlan>,
     /// Rerun steps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_steps: Vec<String>,
@@ -440,6 +440,76 @@ pub struct ValidateRequest {
     pub stop_after_preflight: bool,
 }
 
+/// Closed producer plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePlan {
+    /// Schema.
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// Mode.
+    pub mode: String,
+    /// Base.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Changed paths.
+    #[serde(default)]
+    pub changed_paths: Option<Vec<String>>,
+    /// Contract.
+    #[serde(default)]
+    pub all_contract: Option<serde_json::Value>,
+    /// Options.
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, bool>,
+    /// Groups.
+    #[serde(default)]
+    pub groups: Vec<ValidateNamed>,
+    /// Components.
+    #[serde(default)]
+    pub components: Vec<ValidateNamed>,
+    /// Cross.
+    #[serde(default)]
+    pub cross: Option<serde_json::Value>,
+    /// Phases.
+    pub phases: ValidatePhases,
+    /// Dropped.
+    #[serde(default)]
+    pub dropped_steps: Vec<String>,
+    /// Expected cross.
+    #[serde(default)]
+    pub expected_cross_nodes: Vec<String>,
+    /// Expected timing.
+    #[serde(default)]
+    pub expected_timing_gates: Vec<String>,
+    /// Resources.
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+/// Named plan row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateNamed {
+    /// Name.
+    pub name: String,
+    /// State.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Because.
+    #[serde(default)]
+    pub because: Option<String>,
+}
+/// Plan phases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePhases {
+    /// Main.
+    pub main: Vec<String>,
+    /// Exclusive.
+    pub gate_exclusive: Vec<String>,
+}
 /// Free text as class plus hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -913,7 +983,6 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             ]
             .iter()
             .all(|x| full_oid(x))
-            || v.plan.as_ref().is_some_and(|p| !p.is_object())
             || plan.len() > 1024 * 1024
             || v.pin_set_sha256.as_deref().is_some_and(|x| !sha256_id(x))
             || v.schema != "agent-utils-validate-request/v1"
@@ -989,7 +1058,7 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
             || (v.kind == "shadow-gate"
                 && !v.stop_after_preflight
                 && !v.preflight_failed_steps.is_empty())
-            || v.plan.as_ref().is_some_and(|p| p["mode"] != "path")
+            || v.plan.as_ref().is_some_and(|p| p.mode != "path")
             || v.pinned.validate_env.keys.iter().any(|k| {
                 ![
                     "AGENT_UTILS_NPM",
@@ -1016,42 +1085,13 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 .is_some_and(|n| !n.is_finite() || n < 0.0)
             || v.admission.granted_cpus.is_some_and(|n| n > 100000)
             || v.plan.as_ref().is_some_and(|p| {
-                p.get("argv").is_some()
-                    || p.get("credit_class").is_some()
-                    || p["phases"]["gate_exclusive"]
-                        .as_array()
-                        .is_some_and(|x| !x.is_empty())
+                !p.phases.gate_exclusive.is_empty()
+                    || p.phases
+                        .main
+                        .iter()
+                        .any(|t| !safe_id(t) || t == "cross.dagrun.live-scope")
             })
             || (v.stop_after_preflight && v.preflight_failed_steps.is_empty())
-            || v.plan.as_ref().is_some_and(|p| {
-                let Some(o) = p.as_object() else { return true };
-                o.keys().any(|k| {
-                    ![
-                        "schema",
-                        "mode",
-                        "base",
-                        "changed_paths",
-                        "all_contract",
-                        "options",
-                        "groups",
-                        "components",
-                        "cross",
-                        "phases",
-                        "dropped_steps",
-                        "expected_cross_nodes",
-                        "expected_timing_gates",
-                        "resources",
-                    ]
-                    .contains(&k.as_str())
-                }) || p["phases"]["main"].as_array().map_or(true, |x| {
-                    x.iter().any(|t| {
-                        t.as_str()
-                            .map_or(true, |t| !safe_id(t) || t == "cross.dagrun.live-scope")
-                    })
-                }) || p["phases"]["gate_exclusive"]
-                    .as_array()
-                    .map_or(true, |x| !x.is_empty())
-            })
             || v.admission.wait_timeout.is_some_and(|n| n > 100000.0)
             || v.admission.memory_need_gib.is_some_and(|n| n > 100000.0)
             || spec.input.kind != "git-bundle"
@@ -2215,8 +2255,25 @@ mod tests {
             .into_iter()
             .map(|(k, b)| (k.into(), b))
             .collect();
-            v.plan = Some(serde_json::json!({"mode": "path", "argv": ["x"],
-              "phases": {"gate_exclusive": ["a.step"]}}));
+            v.plan = Some(ValidatePlan {
+                schema: None,
+                mode: "path".into(),
+                base: None,
+                changed_paths: None,
+                all_contract: None,
+                options: Default::default(),
+                groups: vec![],
+                components: vec![],
+                cross: None,
+                phases: ValidatePhases {
+                    main: vec![],
+                    gate_exclusive: vec!["a.step".into()],
+                },
+                dropped_steps: vec![],
+                expected_cross_nodes: vec![],
+                expected_timing_gates: vec![],
+                resources: vec![],
+            });
         }
         hostile.push(x);
         for x in hostile {
@@ -2224,6 +2281,11 @@ mod tests {
                 .unwrap_err()
                 .starts_with("validate-not-enabled"));
         }
+        let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "blob", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"mode": "path", "options": {"keep_going": true}, "phases": {"gate_exclusive": [], "main": ["a.step"]}}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
+        spec.validate = Some(serde_json::from_str(gate).unwrap());
+        assert!(validate_spec(&spec, false)
+            .unwrap_err()
+            .starts_with("validate-not-enabled"));
         spec.validate.as_mut().unwrap().kind = "credited".into();
         assert!(validate_spec(&spec, false).is_err());
     }
