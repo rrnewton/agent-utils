@@ -1227,6 +1227,30 @@ test("the read toggle cycles Show read and Fold read, names each, and keeps it (
   assert.doesNotMatch(CSS_CODE, /\.read-mode-noun\s*\{\s*display:\s*none/, "a desk's dock cuts the name to its first word");
 });
 
+test("`#3326 vibe-talk-fold-read-mixed`: mixed is dotted, one tap folds fully, then two-way, and the menu stays open", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, backlog(6));
+  for (const n of [1, 2, 3]) page.dealtWith.add(bid(n));
+  await reReadChannel(page);
+  const button = page.el("todo-filter");
+  const state = () => [button.getAttribute("data-fold-state"), button.getAttribute("aria-pressed"), page.el("action-menu").hidden];
+  await page.el("action-menu-open").click();
+  assert.deepStrictEqual(state(), ["unfolded", "false", false]);
+  await button.click(); await page.settle();
+  assert.deepStrictEqual(state(), ["folded", "true", false], "folding closed the menu or didn't fold");
+  await readRunLineOf(channelRow(page, bid(1))).click(); await page.settle();
+  assert.deepStrictEqual(state(), ["mixed", "mixed", false], "an opened run isn't mixed");
+  assert.match(cssBlock('#todo-filter[data-fold-state="mixed"]'), /border-style:\s*dotted/, "mixed isn't dotted");
+  await button.click(); await page.settle();
+  assert.deepStrictEqual(state(), ["folded", "true", false], "one tap on mixed didn't fold fully with the menu open");
+  assert.equal(channelRow(page, bid(1)).getAttribute("data-read-run"), "head");
+  await button.click(); await page.settle();
+  assert.deepStrictEqual(state(), ["unfolded", "false", false], "after mixed it isn't a plain two-way toggle");
+  await button.click(); await page.settle();
+  assert.deepStrictEqual(state(), ["folded", "true", false]);
+});
+
 test("`#480 fold-one-message-key`: Shift+O folds one message away, marks it read, and steps above it, to the root", async () => {
   const page = newPage();
   const messages = runThread(page, { read: 2, tail: [["agent", false], ["agent", false]] });

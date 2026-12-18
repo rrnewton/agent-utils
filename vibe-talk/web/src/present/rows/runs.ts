@@ -41,6 +41,8 @@ interface ReadRuns {
   forget(key: string): void;
   /** Forget every opened run: the reader chose another read mode. */
   clear(): void;
+  /** `#3326`: whether any run is opened or peeled. */
+  mixed(): boolean;
   /**
    * Where each row of `rows`, a list's rows in order, goes under Fold read: every run of at least
    * `READ_RUN_MIN_ROWS` rows next to each other that `joins` is a run, its first row the "head" its line
@@ -98,6 +100,7 @@ function createReadRuns(): ReadRuns {
       openedReadRuns.clear();
       peeledReadRuns.clear();
     },
+    mixed: () => [...openedReadRuns.values(), ...peeledReadRuns.values()].some((ids) => ids.size > 0),
     plan<Row>(rows: readonly Row[], key: string, joins: (row: Row) => boolean, idsFor: (row: Row) => string[],
       forcedIds: ReadonlySet<string> = new Set<string>(), isPinned: (id: string) => boolean = () => false,
       unreadOf: (row: Row) => number = () => 0): Map<Row, RunPlace> {

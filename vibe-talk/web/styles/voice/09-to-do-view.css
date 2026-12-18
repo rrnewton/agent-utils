@@ -428,6 +428,14 @@ li[data-labels-below] > .meta > .label-chips {
   color: var(--ink);
 }
 
+/* `#3326`: some runs open is neither on nor off. */
+#todo-filter[data-fold-state="mixed"] {
+  border-color: var(--accent);
+  border-style: dotted;
+  border-width: 2px;
+  color: var(--accent);
+}
+
 
 #side-inbox-note,
 #inbox-note {

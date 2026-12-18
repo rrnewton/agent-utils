@@ -95,7 +95,9 @@ export function mountListControls(deps: ListControlsDependencies): ListControls 
   listen(el("autoplay-toggle"), "click", () => deps.cycleAutoplay());
   // `#820 voice-page-action-menu`. Those are the action menu's items: choosing one closes it, after the
   // item's own act (registered just above), and gives the keys back to its opener rather than to nothing.
-  for (const id of ["expand-all", "collapse-all", "summarise", "reader-toggle", "autoplay-toggle", "discuss-menu-open", "todo-filter"]) {
+  // `#3326`: Fold read isn't in this list; its state is the point, so
+  // tapping it must leave the hamburger menu open.
+  for (const id of ["expand-all", "collapse-all", "summarise", "reader-toggle", "autoplay-toggle", "discuss-menu-open"]) {
     listen(el(id), "click", () => {
       const inside = deps.focusInActionMenu();
       deps.closeActionMenu();

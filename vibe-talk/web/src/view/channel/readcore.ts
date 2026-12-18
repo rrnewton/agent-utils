@@ -350,7 +350,7 @@ export interface TimelineViewDependencies {
   noiseRenderCount(): void;
   foldedOneIds(key: string): Set<string>;
   foldedOnes: Map<string, Set<string>>;
-  readRuns: { plan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>, isPinned?: (id: string) => boolean, unreadOf?: (row: Element) => number): Map<Element, { role: string; count: number; pinned: number; unread: number }>; open(key: string, ids: string[]): void; peel(key: string, ids: string[]): void };
+  readRuns: { plan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>, isPinned?: (id: string) => boolean, unreadOf?: (row: Element) => number): Map<Element, { role: string; count: number; pinned: number; unread: number }>; open(key: string, ids: string[]): void; peel(key: string, ids: string[]): void; mixed(): boolean };
   /** Fold every revealed row back to its head line: a message out of a fold starts collapsed. */
   collapseRevealed(rows: readonly Element[]): void;
   setReadMode(mode: string): void;
@@ -3401,6 +3401,7 @@ function applyReadRuns(): void {
     return (row.getAttribute("data-read-run") || null) !== role ||
       (role === "head" && readRunWords(row) !== foldedRunText(count, unread, runDaysOf(row), pinned));
   });
+  renderReadModeControl();
   if (!changed) return;
   const apply = () => {
     for (const row of rows) {
@@ -3432,6 +3433,7 @@ function openReadRun(row: Element): void {
     readRuns.open(cardRunKey(), runRows.flatMap(cardRunIds));
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     keepSelection();
     return;
   }
@@ -3447,6 +3449,7 @@ function openReadRun(row: Element): void {
   if (thread !== null) {
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     // The block is new rows: the selection, its Tab stop and its focus go to the run's first row's.
     keepSelection();
     return;
@@ -3472,6 +3475,7 @@ function peelReadRun(row: Element, edge: "first" | "last"): void {
     readRuns.peel(cardRunKey(), take.flatMap(cardRunIds));
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     keepSelection();
     return;
   }
@@ -3495,6 +3499,7 @@ function peelReadRun(row: Element, edge: "first" | "last"): void {
   if (thread !== null) {
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     keepSelection();
     return;
   }
@@ -3513,6 +3518,7 @@ function openPinnedRun(row: Element): void {
     readRuns.peel(cardRunKey(), ids);
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     keepSelection();
     return;
   }
@@ -3526,6 +3532,7 @@ function openPinnedRun(row: Element): void {
   if (thread !== null) {
     cardsDrawn.forget();
     renderSideColumn();
+    renderReadModeControl();
     keepSelection();
     return;
   }
@@ -3566,11 +3573,15 @@ function renderReadModeControl() {
     if (icon.hasAttribute("hidden") === mine) icon.toggleAttribute("hidden", !mine);
   }
   // Written only when they change: this runs with every redraw of the controls.
+  const mixed = readRuns.mixed() || (readModes.mode() !== "fold" &&
+    [...foldedOnes.values()].some((ids) => ids.size > 0));
+  const state = mixed ? "mixed" : readModes.mode() === "fold" ? "folded" : "unfolded";
   const said = {
     "data-read-mode": readModes.mode(),
-    "aria-pressed": readModes.mode() === "fold" ? "true" : "false",
+    "data-fold-state": state,
+    "aria-pressed": state === "mixed" ? "mixed" : state === "folded" ? "true" : "false",
     "aria-label": label,
-    title: READ_MODE_TITLES[readModes.mode()],
+    title: mixed ? "Some read runs are open. Tap to fold them all." : READ_MODE_TITLES[readModes.mode()],
   };
   for (const [name, value] of Object.entries(said)) {
     if (button.getAttribute(name) !== value) button.setAttribute(name, value as string);
@@ -3580,7 +3591,11 @@ function renderReadModeControl() {
 /** Is `row` read, by the one rule both read modes share? Every message it stands for has to be. */
 
 function cycleReadMode() {
-  setReadMode(nextReadMode(readModes.mode()));
+  // `#3326`: mixed first becomes fully folded; setReadMode clears opened
+  // and peeled runs even when fold is already the mode.
+  const mixed = readRuns.mixed() || (readModes.mode() !== "fold" &&
+    [...foldedOnes.values()].some((ids) => ids.size > 0));
+  setReadMode(mixed ? "fold" : nextReadMode(readModes.mode()));
 }
 
 /**
