@@ -5723,7 +5723,8 @@ def _spool_run(
           and isinstance(getattr(args, "rescues", None), str)
           and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.rescues)
           and ".." not in args.rescues and not bound.get("base_ref_sha")):
-        _sha = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+        def _sha(value: object) -> bool:
+            return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
         try:
             rescued = json.loads((root / f"{args.rescues}.json").read_text(encoding="utf-8"))
             rescued_id = rescued.get("identity") if isinstance(rescued, dict) else None

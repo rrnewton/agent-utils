@@ -19,13 +19,15 @@ def _tree() -> dict[str, bytes]:
 
 def _hash(tree: dict[str, bytes] | None = None, **changes: str) -> dict[str, object]:
     values = {"chromium_npm": "1148", "chromium_python": "1148", **changes}
-    return pins.pin_set(_tree() if tree is None else tree, **values)  # type: ignore[arg-type]
+    return pins.pin_set(_tree() if tree is None else tree, **values)
 
 
 def test_the_real_tree_hashes_deterministically() -> None:
     first, second = _hash(), _hash(dict(reversed(list(_tree().items()))))
     assert first == second
-    assert [item["name"] for item in first["pins"]] == [  # type: ignore[index]
+    records = first["pins"]
+    assert isinstance(records, list)
+    assert [item["name"] for item in records] == [
         "rs-cargo-lock", "vibe-talk-cargo-lock", "timeline-package",
         "contract-package", "contract-lock", "node",
         "chromium-npm", "chromium-python"]
