@@ -820,3 +820,10 @@ def test_zero_test_oom_raises_bounded_and_completed_tests_do_not():
     assert raised_learned_baseline(2000,2500,2500,1.25) == 2000
     row["tests_completed"]="1"
     assert memory_admission_from_rows([row])["g.x"].zero_test_oom_cap_bytes is None
+
+def test_learned_ceiling_round_trips_and_bounds() -> None:
+    from dagrun.io import dag_from_json, dag_to_json
+    cfg = dag_from_json('{"learned_mem_cap_ceiling_bytes":123,"steps":[]}')
+    assert cfg.learned_mem_cap_ceiling_bytes == 123
+    assert dag_from_json(dag_to_json(cfg)).learned_mem_cap_ceiling_bytes == 123
+    assert dag_from_json('{"steps":[]}').learned_mem_cap_ceiling_bytes is None

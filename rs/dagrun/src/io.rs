@@ -42,9 +42,10 @@ pub const MAX_DAG_INCLUDE_DEPTH: usize = 128;
 pub const MAX_DAG_INCLUDE_INSTANCES: usize = 4096;
 /// Maximum steps after file composition. Context-free parsers retain their existing behavior.
 pub const MAX_DAG_FLATTENED_STEPS: usize = 100_000;
-const GLOBAL_POLICY_KEYS: [&str; 7] = [
+const GLOBAL_POLICY_KEYS: [&str; 8] = [
     "mem_cap_factor",
     "mem_cap_floor_bytes",
+    "learned_mem_cap_ceiling_bytes",
     "outer_mem_safety_factor",
     "default_step_timeout",
     "default_jobs_flag",
@@ -193,6 +194,9 @@ fn same_policy(key: &str, left: &DagConfig, right: &DagConfig) -> bool {
     match key {
         "mem_cap_factor" => left.mem_cap_factor == right.mem_cap_factor,
         "mem_cap_floor_bytes" => left.mem_cap_floor_bytes == right.mem_cap_floor_bytes,
+        "learned_mem_cap_ceiling_bytes" => {
+            left.learned_mem_cap_ceiling_bytes == right.learned_mem_cap_ceiling_bytes
+        }
         "outer_mem_safety_factor" => left.outer_mem_safety_factor == right.outer_mem_safety_factor,
         "default_step_timeout" => left.default_step_timeout == right.default_step_timeout,
         "default_jobs_flag" => left.default_jobs_flag == right.default_jobs_flag,

@@ -1096,6 +1096,7 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
         mem_cap_factor: opt_float(doc, "mem_cap_factor", 1.25)?,
         mem_cap_floor_bytes: opt_int(doc, "mem_cap_floor_bytes", DEFAULT_MEM_CAP_FLOOR)?,
         outer_mem_safety_factor: opt_float(doc, "outer_mem_safety_factor", 1.0)?,
+        learned_mem_cap_ceiling_bytes: opt_int_or_none(doc, "learned_mem_cap_ceiling_bytes")?,
         default_step_timeout,
         default_jobs_flag: opt_str(doc, "default_jobs_flag", DEFAULT_JOBS_FLAG)?,
         default_jobs_env,
@@ -1775,6 +1776,11 @@ pub fn dag_to_json(cfg: &DagConfig) -> String {
         "  \"outer_mem_safety_factor\": {},\n",
         json_float(cfg.outer_mem_safety_factor)
     ));
+    if let Some(ceiling) = cfg.learned_mem_cap_ceiling_bytes {
+        s.push_str(&format!(
+            "  \"learned_mem_cap_ceiling_bytes\": {ceiling},\n"
+        ));
+    }
     if cfg.default_step_timeout != 0 {
         s.push_str(&format!(
             "  \"default_step_timeout\": {},\n",

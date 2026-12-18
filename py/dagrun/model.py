@@ -1118,6 +1118,8 @@ class DagConfig:
     # Lower bound (bytes) on the modeled footprint, so planning and in-run packing never
     # conclude "0 fits". Default 8 GiB.
     mem_cap_floor_bytes: int = 8 * 1024**3
+    # Highest cap feedback may learn. None means no learned raise is authorized.
+    learned_mem_cap_ceiling_bytes: int | None = None
     # Multiplier applied to the modeled peak to leave headroom. 1.0 = no inflation.
     outer_mem_safety_factor: float = 1.0
     # Document-wide wall budget for steps that omit their own. 0 means the document declared
@@ -1187,6 +1189,7 @@ DAG_CONFIG_FIELDS: tuple[str, ...] = (
     "resource_caps",
     "mem_cap_factor",
     "mem_cap_floor_bytes",
+    "learned_mem_cap_ceiling_bytes",
     "outer_mem_safety_factor",
     "default_step_timeout",
     "default_jobs_flag",
@@ -1262,6 +1265,7 @@ def dag_config_carry_diff(frm: DagConfig, to: DagConfig) -> list[str]:
         # dropped, and a report that fires on a config nobody touched is a report nobody reads.
         ("mem_cap_factor", repr(frm.mem_cap_factor), repr(to.mem_cap_factor)),
         ("mem_cap_floor_bytes", frm.mem_cap_floor_bytes, to.mem_cap_floor_bytes),
+        ("learned_mem_cap_ceiling_bytes", _render_opt_int(frm.learned_mem_cap_ceiling_bytes), _render_opt_int(to.learned_mem_cap_ceiling_bytes)),
         (
             "outer_mem_safety_factor",
             repr(frm.outer_mem_safety_factor),
