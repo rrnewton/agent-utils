@@ -88,6 +88,8 @@ pub struct PeakObservation {
     /// Whether the row records a step that FAILED — `ok` explicitly falsy or a non-zero
     /// `returncode`. Such a peak is where the step got to before it died, not where it was going.
     pub run_failed: bool,
+    /// Completed tests, when the profile recorded them.
+    pub tests_completed: Option<i64>,
     /// The verdict.
     pub verdict: Censoring,
 }
@@ -172,6 +174,7 @@ pub fn peak_observation_from_row(row: &HashMap<String, String>) -> PeakObservati
         throttle_events,
         oom_events,
         run_failed,
+        tests_completed: parse_int(cell(row, "tests_completed")),
         verdict,
     }
 }
@@ -288,6 +291,8 @@ pub struct MemoryAdmission {
     pub censored_floor_bytes: Option<i64>,
     /// The largest UNCENSORED peak, which the estimate may also not go below.
     pub observed_peak_bytes: Option<i64>,
+    /// Largest learned cap that killed the step before one test completed.
+    pub zero_test_oom_cap_bytes: Option<i64>,
 }
 
 impl MemoryAdmission {
@@ -417,6 +422,12 @@ fn admission_for_step(
         margin_pct,
         censored_floor_bytes: floor,
         observed_peak_bytes: observed,
+        zero_test_oom_cap_bytes: observations
+            .iter()
+            .filter(|o| o.tests_completed == Some(0) && o.oom_kills.is_some_and(|n| n > 0))
+            .filter_map(|o| o.applied_cap_bytes)
+            .filter(|n| *n > 0)
+            .max(),
     };
     if uncensored.is_empty() {
         let why = if !censored.is_empty() && unknown == 0 && failed > 0 {
@@ -572,6 +583,61 @@ pub fn apply_memory_admissions(
             out.hint.rss_baseline_bytes = baseline;
             // This estimator is width-independent. Clear exact-width provenance from a prior
             // scaling plan so runtime sizing does not mistake this replacement for M(p).
+            out.hint.rss_baseline_inner_jobs = None;
+            out
+        })
+        .collect();
+    cfg.with_steps(steps)
+}
+
+/// Baseline whose cap is 1.5x a zero-test kill, bounded by `ceiling`.
+pub fn raised_learned_baseline(
+    current: Option<i64>,
+    killed: i64,
+    ceiling: i64,
+    factor: f64,
+) -> i64 {
+    let target = ceiling.min(killed.saturating_mul(3) / 2);
+    let needed = if factor > 0.0 {
+        (target as f64 / factor) as i64 + 1
+    } else {
+        target
+    };
+    if target > killed {
+        current.unwrap_or(0).max(needed)
+    } else {
+        current.unwrap_or(needed)
+    }
+}
+/// Raise only learned caps killed before one test; hard caps never move.
+pub fn apply_zero_test_raises(
+    cfg: &DagConfig,
+    admissions: &BTreeMap<String, MemoryAdmission>,
+    ceiling: Option<i64>,
+) -> DagConfig {
+    let Some(ceiling) = ceiling.filter(|n| *n > 0) else {
+        return cfg.clone();
+    };
+    let steps = cfg
+        .steps
+        .iter()
+        .map(|step| {
+            let Some(killed) = admissions
+                .get(&step.tag())
+                .and_then(|a| a.zero_test_oom_cap_bytes)
+            else {
+                return step.clone();
+            };
+            if step.hint.hard_mem_max_bytes.is_some_and(|n| n > 0) {
+                return step.clone();
+            }
+            let mut out = step.clone();
+            out.hint.rss_baseline_bytes = Some(raised_learned_baseline(
+                step.hint.rss_baseline_bytes,
+                killed,
+                ceiling,
+                cfg.mem_cap_factor,
+            ));
             out.hint.rss_baseline_inner_jobs = None;
             out
         })
@@ -1421,5 +1487,25 @@ mod tests {
             Some(7 * GIB)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn zero_test_oom_raises_bounded() {
+        assert!((raised_learned_baseline(Some(1600), 2000, 10000, 1.25) as f64 * 1.25) >= 3000.0);
+        assert!(raised_learned_baseline(Some(1600), 2000, 2500, 1.25) <= 2001);
+        assert_eq!(raised_learned_baseline(Some(2000), 2500, 2500, 1.25), 2000);
+        let mut row = HashMap::new();
+        for (k, v) in [
+            ("step", "g.x"),
+            ("peak_bytes", "2000"),
+            ("memory_max_bytes", "2000"),
+            ("memory_events_oom_kill", "1"),
+            ("tests_completed", "1"),
+        ] {
+            row.insert(k.into(), v.into());
+        }
+        assert_eq!(
+            memory_admission_from_rows(&[row], 5, 25, None)["g.x"].zero_test_oom_cap_bytes,
+            None
+        );
     }
 }
