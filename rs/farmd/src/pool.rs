@@ -462,11 +462,13 @@ fn check(path: &Path) -> Result<Checked, String> {
 /// the hashed load keep `load_config`'s pre-existing shape and put
 /// no byte cap on the operator-owned config itself. A claim is a
 /// runtime claim, honestly labelled: an image deleted a minute
-/// after a pass keeps its token until the next one, and nothing in
-/// the wrapper re-derives it yet. Nothing matches on a claim
-/// either -- no `START` term, no submit requirement, no lease --
-/// so this is advertisement only, in the same shape the reference
-/// worker already sends.
+/// after a pass keeps its token until the next one. A pinned
+/// envelope meets that window safely, because the launcher
+/// re-derives the claim before displacing anything and the wrapper
+/// does it again from its own load, but no submit path pins one
+/// and nothing matches on a claim either -- no `START` term, no
+/// submit requirement, no lease -- so this stays advertisement, in
+/// the same shape the reference worker already sends.
 const MANIFESTS_SCHEMA: &str = "farmd/manifests-fact/v1";
 const MANIFEST_PUBLISH_EVERY: Duration = Duration::from_secs(5 * 60);
 const MANIFEST_CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -2236,6 +2238,35 @@ fn client_gone(stream: &std::os::unix::net::UnixStream) -> bool {
             ))
 }
 
+/// A manifest mismatch as the launcher's answer, where this start
+/// is still the launcher's to answer. A client that went away
+/// during the runtime probe gets `None`, so the caller keeps the
+/// refusal it already owed -- the wait loop's vacated sentence
+/// included -- rather than accounting an eviction as a claim
+/// disagreement. Custody in doubt gets no launcher giveback
+/// either, and for a stronger reason than the accounting: a
+/// retained container record or uncleared spawn risk has to keep
+/// its envelope in `state`, which only the ordinary flow through
+/// admission and the wrapper does. That flow still rewrites the
+/// wrapper's giveback from the state the launcher owns, so the
+/// attempt spends either way and nothing here invents a second
+/// custody path to save a displacement.
+fn manifest_refusal(
+    scratch: &Path,
+    node: &str,
+    risk: &Path,
+    stream: &std::os::unix::net::UnixStream,
+    job: &str,
+    mismatch: Option<(crate::htcondor::Giveback, String)>,
+) -> Option<(i32, String, String, String)> {
+    let (giveback, why) = mismatch?;
+    if client_gone(stream) || custody_held(scratch, risk) {
+        return None;
+    }
+    let rc = crate::htcondor::giveback_scratch(scratch, node, &why, giveback);
+    Some((rc, String::new(), why, job.to_string()))
+}
+
 impl Launcher {
     fn launch(
         &self,
@@ -2283,9 +2314,37 @@ impl Launcher {
         {
             return refuse("scratch outside the execute root".into());
         }
+        let risk = self.socket.with_file_name(format!(
+            "risk-{}",
+            &sha256_hex(scratch.display().to_string().as_bytes())[..16]
+        ));
         let cfg = match worker::load_config(&self.config) {
             Ok(c) => c,
             Err(e) => {
+                // A pinned job whose envelope and start both judge
+                // clean takes its attempt back here: there's no
+                // config to re-derive from, and displacing work for
+                // the wrapper to say the same thing helps nobody.
+                // Anything else keeps the load's own refusal.
+                if let Ok(transfer) = crate::htcondor::read_transfer(&scratch) {
+                    if crate::htcondor::validate_transfer_start(
+                        &transfer,
+                        crate::htcondor::job_generation(&scratch),
+                    )
+                    .is_ok()
+                    {
+                        if let Some(out) = manifest_refusal(
+                            &scratch,
+                            &self.node,
+                            &risk,
+                            stream,
+                            &transfer.job.id,
+                            crate::htcondor::manifest_unavailable(&transfer, &e),
+                        ) {
+                            return out;
+                        }
+                    }
+                }
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &e);
                 return (rc, String::new(), e, String::new());
             }
@@ -2305,21 +2364,39 @@ impl Launcher {
         };
         let job = transfer.job.id.clone();
         let generation = crate::htcondor::job_generation(&scratch);
-        let judged = crate::htcondor::validate_transfer_start(&transfer, generation)
-            .and_then(|()| crate::htcondor::wrapper_admission(&cfg, &transfer.job))
+        // The envelope and the start on their own: a broken pin or
+        // an extra start refuses by its own name, before any claim
+        // check could turn it into a giveback.
+        if let Err(why) = crate::htcondor::validate_transfer_start(&transfer, generation) {
+            let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+            return (rc, String::new(), why, job);
+        }
+        let judged = crate::htcondor::wrapper_admission(&cfg, &transfer.job)
             .and_then(|profile| declared(&transfer, profile));
         let want = match judged {
             Ok(w) => w,
             Err(why) => {
+                // The wrapper's classification, said here so the
+                // attempt doesn't depend on which process met the
+                // drift first: a deleted or grant-edited profile is
+                // the claim gone, while a veto or a tier beside a
+                // claim this box still proves keeps its ordinary
+                // refusal below.
+                if let Some(out) = manifest_refusal(
+                    &scratch,
+                    &self.node,
+                    &risk,
+                    stream,
+                    &job,
+                    crate::htcondor::manifest_mismatch(&cfg, &transfer, &*self.manifests),
+                ) {
+                    return out;
+                }
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
         };
         let timeout_secs = transfer.job.spec.timeout_secs;
-        let risk = self.socket.with_file_name(format!(
-            "risk-{}",
-            &sha256_hex(scratch.display().to_string().as_bytes())[..16]
-        ));
         if risk.exists() {
             // Never cleared for a new attempt at the same scratch:
             // the file is unproven custody, and this scratch keeps
@@ -2342,6 +2419,27 @@ impl Launcher {
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
+        }
+        // The pinned claim, after the bundle and before the wait:
+        // background work shouldn't be reclaimed, and no declaration
+        // or cgroup should stand, for a job this box already knows
+        // it can't prove. This isn't the authority -- the config and
+        // the image store have the whole admission wait to change in,
+        // so the wrapper re-derives the claim from its own load just
+        // before the plan -- but the resolver is the manifest
+        // thread's, so both processes judge the promise the
+        // publisher made rather than a second spelling of it. The
+        // producer's runtime calls carry the executor's own bounds,
+        // and an unpinned job resolves nothing.
+        if let Some(out) = manifest_refusal(
+            &scratch,
+            &self.node,
+            &risk,
+            stream,
+            &job,
+            crate::htcondor::manifest_mismatch(&cfg, &transfer, &*self.manifests),
+        ) {
+            return out;
         }
         // Primary work waits out backfill vacate and soak reclaim,
         // bounded. A Condor refusal still spends a start today; the
@@ -4619,6 +4717,199 @@ mod tests {
         serde_json::from_slice(&b).unwrap()
     }
 
+    #[test]
+    fn a_pinned_mismatch_displaces_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        // The launcher's half of #3146, with the manifest thread's
+        // resolver seam standing in for the runtime and a background
+        // victim already in state. The mismatched candidate is the
+        // case; the matching one beside it is what makes the fixture
+        // able to fail, since it really does mark that victim.
+        let d = dir("manifest-launcher");
+        let root = d.join("execute");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["state_dir"] = json!(d.join("state"));
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        let worker = std::fs::read_to_string(&config).unwrap();
+        let stub = d.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n: > started\necho '{\"reason\":\"stub ran\"}' > farmd-result.json\n: > farmd-upload.bin; echo ran > farmd-job.log\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = d.join("launcher/launcher.sock");
+        let mut launcher = Launcher::new(&config, "ep1", &socket, &root, None).unwrap();
+        launcher.program = stub;
+        let proved = json!({"mode": "hermetic", "leased": false,
+            "fingerprint": "a".repeat(64), "image_digest": "b".repeat(64)});
+        let claim: ManifestAd = serde_json::from_value(proved.clone()).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        launcher.manifests = Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(claim.clone())
+        });
+        let reclaim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg = root.join("bg");
+        let state = Mutex::new(BTreeMap::from([(
+            bg.clone(),
+            Declared {
+                memory: 17179869184,
+                class: "batch".into(),
+                background: true,
+                reclaim: reclaim.clone(),
+                ..Declared::default()
+            },
+        )]));
+        let ask = |scratch: &Path| {
+            let (mut server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .write_all(format!("{}\n", json!({"cwd": scratch})).as_bytes())
+                .unwrap();
+            let out = launcher.launch(&mut server, &root, &state);
+            drop(client);
+            out
+        };
+        let pinned = |scratch: &Path, id: &str, pin: &Value| {
+            envelope(scratch, id, 2, 1 << 30);
+            let mut transfer: Value = serde_json::from_str(
+                &std::fs::read_to_string(scratch.join("farmd-job.json")).unwrap(),
+            )
+            .unwrap();
+            transfer["expected_manifest_claim"] = pin.clone();
+            std::fs::write(scratch.join("farmd-job.json"), transfer.to_string()).unwrap();
+        };
+        let result = |scratch: &Path| -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(scratch.join("farmd-result.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let stale = json!({"mode": "hermetic", "leased": false,
+            "fingerprint": "c".repeat(64), "image_digest": "d".repeat(64)});
+
+        // The candidate fits only once the background work leaves,
+        // and it already disagrees: a typed giveback at exit 0, no
+        // victim marked, no declaration, and the wrapper never ran.
+        let mismatch = root.join("mismatch");
+        pinned(&mismatch, "job-000001", &stale);
+        let (rc, _, why, job) = ask(&mismatch);
+        assert_eq!(rc, 0, "{why}");
+        assert_eq!(job, "job-000001");
+        assert!(
+            why.starts_with("manifest-claim-mismatch: expected check:"),
+            "{why}"
+        );
+        let r = result(&mismatch);
+        assert_eq!(r["outcome"], "could_not_run", "{r}");
+        assert_eq!(r["giveback"]["kind"], "manifest_claim_mismatch", "{r}");
+        assert_eq!(r["giveback"]["observed"], proved, "{r}");
+        assert!(r.get("timings").is_none(), "setup never ran: {r}");
+        assert!(
+            !reclaim.load(std::sync::atomic::Ordering::SeqCst),
+            "background work was reclaimed for a stale claim"
+        );
+        assert_eq!(state.lock().unwrap().len(), 1, "a declaration stood");
+        assert!(!mismatch.join("started").exists());
+
+        // The control: the same shape pinned to the claim this box
+        // proves marks the victim, then runs once the victim's
+        // envelope leaves the way a finished reclaim would leave it.
+        let matching = root.join("matching");
+        pinned(&matching, "job-000002", &proved);
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| ask(&matching));
+            for _ in 0..6000 {
+                if reclaim.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                reclaim.load(std::sync::atomic::Ordering::SeqCst),
+                "the control never displaced anything, so the case above proves nothing"
+            );
+            state.lock().unwrap().remove(&bg);
+            assert_eq!(running.join().unwrap().0, 0);
+        });
+        assert!(matching.join("started").exists());
+        assert!(state.lock().unwrap().is_empty());
+
+        // An unpinned job resolves nothing, a deleted profile and a
+        // config that won't load take the attempt back here rather
+        // than in the wrapper, and custody in doubt keeps the
+        // ordinary flow so its envelope stays in state.
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let dark = root.join("dark");
+        envelope(&dark, "job-000003", 2, 1 << 30);
+        assert_eq!(ask(&dark).0, 0);
+        assert!(dark.join("started").exists());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "ordinary work paid a runtime call"
+        );
+
+        let absent = root.join("absent");
+        pinned(&absent, "job-000004", &stale);
+        let mut transfer: Value =
+            serde_json::from_str(&std::fs::read_to_string(absent.join("farmd-job.json")).unwrap())
+                .unwrap();
+        transfer["job"]["spec"]["profile"] = json!("gone");
+        std::fs::write(absent.join("farmd-job.json"), transfer.to_string()).unwrap();
+        let (rc, _, why, _) = ask(&absent);
+        assert_eq!(rc, 0, "{why}");
+        assert!(why.contains("profile-absent: gone"), "{why}");
+        assert!(result(&absent)["giveback"].get("observed").is_none());
+        assert!(!absent.join("started").exists());
+
+        let torn = root.join("torn");
+        pinned(&torn, "job-000005", &stale);
+        std::fs::write(&config, "{torn").unwrap();
+        let (rc, _, why, _) = ask(&torn);
+        std::fs::write(&config, &worker).unwrap();
+        assert_eq!(rc, 0, "{why}");
+        assert!(why.contains("the worker config won't load:"), "{why}");
+        assert_eq!(result(&torn)["giveback"]["kind"], "manifest_claim_mismatch");
+        assert!(!torn.join("started").exists());
+
+        let held = root.join("held");
+        pinned(&held, "job-000006", &stale);
+        std::fs::create_dir_all(held.join("farmd-attempt")).unwrap();
+        std::fs::write(held.join("farmd-attempt/container.json"), "{}").unwrap();
+        assert_eq!(ask(&held).0, 0);
+        assert!(held.join("started").exists(), "custody lost its flow");
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .contains_key(&held.canonicalize().unwrap()),
+            "the held envelope left state"
+        );
+
+        // A client that went away during the probe gets no launcher
+        // giveback: the caller still owes its vacated refusal.
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(client);
+        assert!(manifest_refusal(
+            &dark,
+            "ep1",
+            &d.join("risk-none"),
+            &server,
+            "job-000003",
+            Some((
+                crate::htcondor::Giveback {
+                    kind: crate::htcondor::GivebackKind::ManifestClaimMismatch,
+                    observed: None,
+                },
+                "manifest-claim-mismatch: x".into()
+            ))
+        )
+        .is_none());
+    }
     #[test]
     fn the_launcher_bounds_what_actually_runs_here() {
         use std::os::unix::fs::PermissionsExt;

@@ -81,3 +81,21 @@ release doesn't bound `FarmManifestsObserved` against `time()` on
 its own. The disposable proof likewise still owes claim reuse and
 partitionable leftovers, timed against both staleness bounds,
 before anyone says the hold works there.
+
+[galaxy mu-pool] The re-derivation is built dark, ahead of matching.
+The envelope and the coordinator record carry the whole expected
+claim in one typed field, copied into every spool so a giveback
+can't return unpinned, and no submit path sets it. The launcher
+judges it before the admission wait, through the manifest thread's
+own resolver, so background work isn't reclaimed for a job the box
+can't prove; the wrapper is the authority and derives it again
+from its single config load just before the executor plan, with a
+deleted image or profile and an unloadable config taking the typed
+giveback while a veto, custody in doubt, an eviction, and a broken
+pin keep their ordinary refusals. The coordinator only accounts a
+giveback its record pinned. What remains is the matching
+requirement itself and the disposable proof -- a real cron beside
+both startds, drift in every term, reuse and leftovers timed
+against both staleness bounds -- and the two gates above still
+bind: no pin in a standing pool until that requirement rides along
+with it.
