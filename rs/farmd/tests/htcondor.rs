@@ -172,6 +172,22 @@ impl Drop for Farm {
     }
 }
 
+/// A real launcher for the length of one fixture. The guard kills
+/// and waits it however the fixture ends, because a panic that
+/// skips an explicit kill leaves the launcher holding cargo's
+/// captured stdout open, and the gate spends its timeout on the
+/// pipe instead of naming the failure. Declared after the `Farm`,
+/// it also drops first, so nothing writes into a directory that's
+/// being removed.
+struct Launcher(std::process::Child);
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Farm {
     fn new(name: &str) -> Farm {
         let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
@@ -3096,15 +3112,17 @@ fn malformed_transfers_do_not_wedge_the_launcher() {
     let root = f.dir.join("execute");
     std::fs::create_dir_all(&root).unwrap();
     let socket = f.dir.join("launcher/launcher.sock");
-    let mut launcher = Command::new(BIN)
-        .args(["htcondor", "launcher", "--config"])
-        .arg(&f.worker)
-        .args(["--node", "ep1", "--socket"])
-        .arg(&socket)
-        .args(["--execute-root"])
-        .arg(&root)
-        .spawn()
-        .unwrap();
+    let _launcher = Launcher(
+        Command::new(BIN)
+            .args(["htcondor", "launcher", "--config"])
+            .arg(&f.worker)
+            .args(["--node", "ep1", "--socket"])
+            .arg(&socket)
+            .args(["--execute-root"])
+            .arg(&root)
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..200 {
         if socket.exists() {
             break;
@@ -3134,8 +3152,6 @@ fn malformed_transfers_do_not_wedge_the_launcher() {
         );
         assert!(root.join(name).join("farmd-nothing-spawned").exists());
     }
-    let _ = launcher.kill();
-    let _ = launcher.wait();
 }
 
 /// Custody through the real launcher and the real wrapper, with a
@@ -5026,6 +5042,58 @@ fn the_wrapper_re_derives_the_whole_pinned_claim() {
         "{result}"
     );
 
+    // A signal owns a start the wrapper was about to give back.
+    // The same digest-only pin that earned a giveback above sits
+    // beside a healthy image here, so the plan after the check can
+    // succeed and the signal check after it is what must answer. A
+    // shell shim in front of the fake runtime TERMs its parent on
+    // this start's first runtime call: admission and a job with no
+    // input make none, so that call is the manifest probe, and the
+    // shell is the wrapper's direct child where a Python launcher
+    // can sit between. Materialisation can't place the
+    // signal here, because `worker::git` notices it and cancels
+    // before the check ever sees the mismatch.
+    clear();
+    let id = submit("signalled");
+    f.pin(&id, &expected);
+    let runtime = f.dir.join("podman");
+    let real_runtime = f.dir.join("podman-real");
+    std::fs::rename(&runtime, &real_runtime).unwrap();
+    std::fs::write(
+        &runtime,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{}' ]; then : > '{}'; kill -TERM \"$PPID\"; fi\nexec '{}' \"$@\"\n",
+            f.dir.join("wrapper-termed").display(),
+            f.dir.join("wrapper-termed").display(),
+            real_runtime.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let code = f.run_wrapper(&id, 0);
+    std::fs::rename(&real_runtime, &runtime).unwrap();
+    assert!(
+        f.dir.join("wrapper-termed").exists(),
+        "the probe never met the shim"
+    );
+    assert_eq!(code, 75, "a signalled start spends its attempt");
+    let result = f.result(&id);
+    assert_eq!(result["outcome"], "could_not_run", "{result}");
+    assert!(result.get("giveback").is_none(), "{result}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("cancelled during setup; nothing spawned"),
+        "{result}"
+    );
+    // Two inspections are what place the signal: the check derived
+    // the mismatch and the plan still ran after it, where an early
+    // cancel would show none and a giveback only one.
+    assert_eq!(f.podman_calls("image inspect"), 2);
+    assert!(!f.dir.join("ran").exists(), "the payload spawned");
+    assert!(!container_record(&id), "the plan's record wasn't discarded");
+
     // A pin spelled unlike a claim, and one on background work, are
     // broken envelopes rather than mismatches: ordinary
     // could-not-run, and no node held for a claim no publisher made.
@@ -5192,15 +5260,17 @@ fn the_wrapper_catches_drift_inside_the_admission_wait() {
     let root = f.dir.join("execute");
     std::fs::create_dir_all(&root).unwrap();
     let socket = f.dir.join("launcher/launcher.sock");
-    let mut launcher = Command::new(BIN)
-        .args(["htcondor", "launcher", "--config"])
-        .arg(&f.worker)
-        .args(["--node", "ep1", "--socket"])
-        .arg(&socket)
-        .args(["--execute-root"])
-        .arg(&root)
-        .spawn()
-        .unwrap();
+    let _launcher = Launcher(
+        Command::new(BIN)
+            .args(["htcondor", "launcher", "--config"])
+            .arg(&f.worker)
+            .args(["--node", "ep1", "--socket"])
+            .arg(&socket)
+            .args(["--execute-root"])
+            .arg(&root)
+            .spawn()
+            .unwrap(),
+    );
     let wait = |what: &str, cond: &dyn Fn() -> bool| {
         for _ in 0..6000 {
             if cond() {
@@ -5299,8 +5369,6 @@ fn the_wrapper_catches_drift_inside_the_admission_wait() {
     assert_eq!(result["timings"]["cache"], "none", "{result}");
     assert!(!f.dir.join("ran").exists(), "the payload spawned");
     assert!(!prim.join("farmd-attempt/container.json").exists());
-    let _ = launcher.kill();
-    let _ = launcher.wait();
 }
 
 #[test]
