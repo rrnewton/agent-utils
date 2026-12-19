@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.9] - 2026-12-19
+
+### Fixed
+
+- The guide no longer gives a successful Eden `umount` an
+  original problem it hasn't got (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal, and no code
+  changed here). A host-table read that spends what a pool had
+  left is just an unreadable table outside supervision, but
+  what that leaves standing depends on the `umount` behind it:
+  the original problem where one failed, and the verification
+  problem (`cannot verify redirection unbind`) where one
+  succeeded, with only the next external call meeting the
+  spent pool either way. The delta review that caught the
+  wording also found the supervised host-table case couldn't
+  tell pid 1's table from this process's own, or a supervised
+  child from the bounded unsupervised one, since every
+  namespace has a root entry and neither child abandoned
+  anything. It now pins the payload the parent sends, the call
+  child it spawns and the path the child's op actually opens,
+  with an unreadable table framed as the `OSError` a direct
+  read would raise and pid 1's real root mount id kept beside
+  those records. The stack still hasn't gated, landed or
+  touched a real daemon.
+
 ## [0.21.8] - 2026-12-19
 
 ### Fixed
