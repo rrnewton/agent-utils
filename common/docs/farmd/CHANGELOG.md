@@ -24,8 +24,10 @@ the change that earns it, with every version copy (manifests, runtime constants,
   cap -- so a stale ad can't be rematched hot and doesn't cost the
   job the rest of the pool. Sixteen givebacks end a job as
   `givebacks-exhausted`. An ordinary `could_not_run` still spends
-  its attempt exactly as before, the background reclaim keeps its
-  proved path, and nothing emits a giveback yet, because the
+  its attempt exactly as before, and custody the launcher owns --
+  a retained record, uncleared spawn risk, a populated job
+  cgroup -- turns either attempt-free shape back into an ordinary
+  refusal on every exit. Nothing emits a giveback yet, because the
   envelope carries no expected claim. The coordinator upgrades
   first, as with the timings field: an older coordinator refuses a
   result carrying the field, and a record carrying holds or a

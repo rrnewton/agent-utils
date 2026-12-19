@@ -4575,6 +4575,16 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
             json!({"giveback": claim.clone(), "exit_code": 1}),
         ),
         ("foreign", "fake9", "x", json!({"giveback": claim.clone()})),
+        // Custody only the wrapper reported. The launcher rewrites
+        // custody it owns before this ever arrives, so this is the
+        // wrapper's own sentence -- the one direction result text
+        // may decide, since it can refuse a giveback but not earn one.
+        (
+            "custody",
+            "ep1",
+            "container-custody-unproven: records retained",
+            json!({"giveback": claim.clone()}),
+        ),
     ];
     for (key, worker, reason, extra) in cases {
         let id = f.submit_attempts(key, "1")["job"]["id"]
@@ -4611,6 +4621,79 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         "{st}"
     );
 
+    // An extra start's giveback isn't the last allowed attempt's
+    // either. The result names generation 1, which is where the
+    // clamped ad generation lands too, so the allowance is the
+    // only fence between this and an attempt-free resubmission.
+    let id = f.submit_attempts("extra-giveback", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cluster = f.cluster(&id);
+    f.giveback_result(&id, 1);
+    f.schedd_cluster(cluster, 4, 2);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("attempts-exhausted: 2 starts in this epoch, allowance 1"),
+        "{st}"
+    );
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+
+    // A giveback ran nothing, so an upload intent beside it is a
+    // shape that says otherwise: the typed field drops and the
+    // ordinary refusal spends the attempt, upload unpromoted.
+    let id = f.submit_attempts("upload-giveback", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cluster = f.cluster(&id);
+    f.could_not_run(
+        &id,
+        1,
+        "ep1",
+        "x",
+        json!({"giveback": claim.clone(),
+               "upload": {"job_id": id, "generation": 1, "worker": "ep1",
+                          "files": [{"path": "out.txt", "sha256": "c".repeat(64),
+                                     "bytes": 1, "executable": false}],
+                          "bundle_sha256": "d".repeat(64), "bundle_bytes": 2}}),
+    );
+    f.schedd_cluster(cluster, 4, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    assert_eq!(st["job"]["artifacts"], json!([]), "{st}");
+
+    // A giveback seen on a requeued poll closes as an ordinary
+    // could-not-run on the same cluster. The wrapper's exit 0 is
+    // supposed to complete the cluster, so one back in the queue
+    // is a start the schedd still owns, and resubmitting beside it
+    // would run the job twice.
+    let id = f.submit_attempts("requeued-giveback", "2")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cluster = f.cluster(&id);
+    let submits = f.submits().len();
+    f.giveback_result(&id, 1);
+    f.schedd_cluster(cluster, 1, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    assert_eq!(f.record(&id)["cluster"], cluster, "{}", f.record(&id));
+    assert!(f.record(&id).get("resubmit").is_none(), "{}", f.record(&id));
+    assert_eq!(
+        f.submits().len(),
+        submits,
+        "a requeued giveback resubmitted"
+    );
+
     // A cancel that reconciles the giveback itself ends the job
     // under the lock, rather than resubmitting it under a hold just
     // to remove it again.
@@ -4627,6 +4710,58 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         f.submits().len(),
         submits,
         "a cancelled giveback resubmitted"
+    );
+
+    // The cancel fence itself is a different race, and the order is
+    // the whole fixture: the tombstone lands while the job runs,
+    // before the cluster completes, so reconcile promotes it on
+    // the completed ad and `finish` judges the giveback with the
+    // cancel already requested. Cancelling afterwards, as above,
+    // reconciles the giveback first and never reaches this.
+    let id = f.submit_attempts("tombstone-giveback", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cluster = f.cluster(&id);
+    let mut rec = f.record(&id);
+    rec["cancel_tombstone"] = json!(true);
+    f.write_record(&id, &rec);
+    let submits = f.submits().len();
+    f.giveback_result(&id, 1);
+    f.schedd_cluster(cluster, 4, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert_eq!(st["job"]["cancel_requested"], true, "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    assert!(f.record(&id).get("resubmit").is_none(), "{}", f.record(&id));
+    assert_eq!(
+        f.submits().len(),
+        submits,
+        "a tombstoned giveback resubmitted"
+    );
+
+    // The holds are the givebacks, node by node, so a record whose
+    // holds don't account for its total doesn't load: the extra
+    // giveback would buy an attempt-free start in the allowance
+    // with no node held for it. Last on this farm, since a corrupt
+    // record refuses every verb that reads the store.
+    let id = f.submit_attempts("corrupt-holds", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.give_back(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["givebacks"], 1, "{st}");
+    let mut rec = f.record(&id);
+    assert_eq!(rec["giveback_holds"].as_array().unwrap().len(), 1, "{rec}");
+    rec["job"]["givebacks"] = json!(2);
+    f.write_record(&id, &rec);
+    let (ok, _, err) = f.cli(&["status", "--job", &id]);
+    assert!(!ok, "a record with unaccounted givebacks loaded");
+    assert!(
+        err.contains("corrupt-record") && err.contains("givebacks 2 holds 1"),
+        "{err}"
     );
 
     // Background work keeps the reclaim and takes no manifest
