@@ -1842,3 +1842,52 @@ fn buck_re_gets_the_gateway_and_no_general_egress() {
     j.mode = "fast".into();
     assert!(j.hash().unwrap_err().starts_with("mode-unknown"));
 }
+
+#[test]
+fn machine_identity_and_credit_refuse() {
+    use farmd::executor::MachineShape;
+    let shape = MachineShape {
+        guest_sha256: "a".repeat(64),
+        kernel_sha256: "b".repeat(64),
+        platform: "linux/amd64".into(),
+        cpus: 16,
+        memory_bytes: 1 << 32,
+        disk_bytes: 1 << 33,
+    };
+    let fp = machine_fingerprint(&shape, &["/bin/true".into()]);
+    type M = fn(&mut MachineShape);
+    let mutations: Vec<M> = vec![
+        |m| m.guest_sha256 = "c".repeat(64),
+        |m| m.kernel_sha256 = "c".repeat(64),
+        |m| m.platform = "linux/arm64".into(),
+        |m| m.cpus = 8,
+        |m| m.memory_bytes = 1 << 31,
+        |m| m.disk_bytes = 1 << 32,
+    ];
+    for mutate in mutations {
+        let mut m = shape.clone();
+        mutate(&mut m);
+        assert_ne!(machine_fingerprint(&m, &["/bin/true".into()]), fp);
+    }
+    assert_ne!(machine_fingerprint(&shape, &["/bin/false".into()]), fp);
+    assert_eq!(machine_invocation(16), (16, 16));
+    assert_eq!(machine_invocation(64), (24, 32));
+    assert_eq!(machine_clamp_width(16, 99), 16);
+    for (executor, mode, network) in [
+        ("machine", "cached", "none"),
+        ("machine", "buck-re", "re-gateway"),
+        ("machin", "hermetic", "none"),
+        ("", "hermetic", "none"),
+    ] {
+        let mut j = job();
+        j.executor = executor.into();
+        j.mode = mode.into();
+        j.network = network.into();
+        assert!(j.hash().is_err(), "{executor} {mode}");
+        assert!(j.earns_full_ci_credit(None).is_err());
+    }
+    let mut j = job();
+    j.executor = "machine".into();
+    assert!(!j.cacheable());
+    assert_ne!(j.hash().unwrap(), job().hash().unwrap());
+}

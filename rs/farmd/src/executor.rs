@@ -5210,4 +5210,50 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn machine_shape_refusals() {
+        let good = Executor {
+            kind: "machine".into(),
+            machine: Some(MachineShape {
+                guest_sha256: "a".repeat(64),
+                kernel_sha256: "b".repeat(64),
+                platform: "linux/amd64".into(),
+                cpus: 8,
+                memory_bytes: 1 << 30,
+                disk_bytes: 1 << 31,
+            }),
+            ..Default::default()
+        };
+        good.validate("m", &["/bin/true".into()]).unwrap();
+        type M = fn(&mut Executor);
+        let bad: Vec<M> = vec![
+            |e| e.machine.as_mut().unwrap().cpus = 7,
+            |e| e.machine.as_mut().unwrap().memory_bytes = 1,
+            |e| e.machine.as_mut().unwrap().disk_bytes = 1,
+            |e| e.machine.as_mut().unwrap().platform = "x y".into(),
+            |e| e.pids = 0,
+            |e| {
+                e.devices.push(DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                })
+            },
+            |e| e.image = Some("img".into()),
+            |e| e.machine = None,
+        ];
+        for mutate in bad {
+            let mut e = good.clone();
+            mutate(&mut e);
+            assert!(e.validate("m", &["/bin/true".into()]).is_err());
+        }
+        let mut host = Executor::default();
+        host.machine = good.machine.clone();
+        assert!(host.validate("h", &["/bin/true".into()]).is_err());
+        assert!(good.validate("m", &["true".into()]).is_err());
+        assert!(!serde_json::to_string(&Executor::default())
+            .unwrap()
+            .contains("machine"));
+        let (lines, healthy) = good.doctor("none", false, false);
+        assert!(!healthy && lines.join(" ").contains("machine-executor-unproven"));
+    }
 }
