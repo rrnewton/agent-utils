@@ -61452,18 +61452,25 @@ def _eden_peer_managed_roots(
 
 
 def _eden_host_mount_entries() -> list[slotimage.MountEntry]:
-    """The host mount table, charged to the removal budget (#3187).
+    """The host mount table, fresh and charged to the budget (#3187).
 
     In a coordinator box the read is an external call through the
     user manager, and under supervision it's a killable child, so
     it takes a clipped timeout like any other call here.  A plain
-    ``/proc`` read still gets charged for the time it took.
+    ``/proc`` read still gets charged for the time it took.  Fresh
+    is what makes the read evidence about now, since the ordinary
+    coordinator-box read caches while nothing in ``slotimage``
+    changes it, and the redirection ``umount`` runs through
+    ``worktreesimage`` rather than forgetting that cache.  A
+    cached table from before the unbind can't prove a mount point
+    absent, and it can just as easily report one the unbind just
+    removed as still mounted.
     """
 
     return _eden_budgeted_external(
         "host mount table",
         slotimage.RUN_TIMEOUT_SECONDS,
-        lambda timeout: slotimage.verification_table(timeout=timeout),
+        lambda timeout: slotimage.verification_table(fresh=True, timeout=timeout),
     )
 
 
@@ -61682,8 +61689,33 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
     taints its scope for exactly that case, and this is the
     unsupervised shape of it.  An ordinary umount failure is a
     command that finished, so the remaining redirections still
-    get their attempt and the caller still sees every problem.
+    get their attempt and the caller still sees every problem
+    that stands.
+
+    A failure the mount table contradicts isn't one of those
+    (#3187).  A mount point doesn't go away when its bind does,
+    and neither caller removes it behind a problem, so an
+    attempt that unmounted something before returning a problem
+    leaves a journal whose retry repeats a finished ``umount``
+    and hears ``not mounted``.  An ordinary partial success
+    reaches that without any timeout, and so does a timed-out
+    helper that eventually succeeds, which is the outcome the
+    operator waits for before rerunning.  The table therefore
+    decides an ordinary failure: a mount point it proves absent
+    is already unbound, while one it still shows, or a table
+    that can't be read, keeps the original problem.  Only the
+    ordinary failure earns that read, since a timeout keeps its
+    rule of no table read in the attempt that timed out and the
+    retry is where the finished helper's work gets recognized.
+    The read is fresh either way, and the budgeted route charges
+    it through ``_eden_host_mount_entries``, so a budget refusal
+    propagates rather than arriving folded into a problem.
     """
+
+    def mount_table() -> list[slotimage.MountEntry]:
+        if _EDEN_REMOVAL_BUDGET.get() is None:
+            return slotimage.verification_table(fresh=True)
+        return _eden_host_mount_entries()
 
     problems: list[str] = []
     forms = _load_eden_redirection_forms(config_dir)
@@ -61724,16 +61756,24 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
             )
             break
         except worktreesimage.WorktreesImageError as exc:
-            problems.append(
-                f"cannot unbind redirection {repo_path} at {derived}: {exc}"
-            )
+            # The command finished, so the table may judge it
+            # (#3187).  An unreadable table proves nothing, and
+            # neither does one still showing the bind, so both
+            # keep this problem.  A budget refusal isn't an
+            # ``ImageError`` and doesn't land here at all.
+            try:
+                absent = not any(
+                    item.mount_point == Path(derived) for item in mount_table()
+                )
+            except slotimage.ImageError:
+                absent = False
+            if not absent:
+                problems.append(
+                    f"cannot unbind redirection {repo_path} at {derived}: {exc}"
+                )
             continue
         try:
-            table = (
-                slotimage.verification_table()
-                if _EDEN_REMOVAL_BUDGET.get() is None
-                else _eden_host_mount_entries()
-            )
+            table = mount_table()
         except slotimage.ImageError as exc:
             problems.append(f"cannot verify redirection unbind: {exc}")
             continue
