@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.18 — 2026-12-18
+
+The rate-limit notice is genuinely page-level now: one surface paints it, a successful refresh clears it, five quiet minutes end the borrowing, and another provider or an offline failure never borrows it (#3331).
+
 ## 0.11.17 — 2026-12-18
 
 One provider rate limit now paints one dated cause across columns and the thread list, instead of a plain refresh failure per view (#3331).

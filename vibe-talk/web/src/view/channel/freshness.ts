@@ -15,6 +15,17 @@ import type { ClockPort, TimerHandle } from "../../ports/index.ts";
  */
 const FRESHNESS_FRESH_DISMISS_MS = 7000;
 
+/**
+ * How long a noted provider ceiling may claim another surface's failure
+ * without a read noting it again, in ms (`#3331 vibe-refresh-one-cause`).
+ * The wire carries no expiry for `provider_rate_limited`, and the polls
+ * that note it run every 45 seconds (the thread list every minute), so
+ * five quiet minutes mean the evidence has stopped, whatever stopped it.
+ * Expiry ends the borrowing only: a column whose own copy is still that
+ * stale copy goes on saying so in its own words.
+ */
+const FRESHNESS_RATE_NOTICE_MS = 300000;
+
 /** The load state, as freshness reads it. */
 export interface FreshnessLoadState {
   freshness: string;
@@ -27,6 +38,7 @@ export interface FreshnessLoadState {
 /** What saying how fresh the rows are asks of the page. */
 export interface FreshnessDependencies {
   readonly clock: ClockPort;
+  now(): number;
   loadState(): FreshnessLoadState;
   side(): boolean;
   el(id: string): HTMLElement;
@@ -69,16 +81,68 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
   let freshArmedFor = "";
   // `#3235`: the exact notice the reader dismissed. A changed notice draws again.
   let dismissed = "";
-  // One provider ceiling, one dated page notice. Columns reference this
-  // instead of painting their own refresh failure for the same cause.
-  let rateNotice: { provider: string; at: number; text: string } | null = null;
-  function noteRateLimit(reason: string | null | undefined, at: number): string {
-    if (reason !== "provider_rate_limited" || !at) return "";
+  // `#3331 vibe-refresh-one-cause`: one provider ceiling, one dated page
+  // notice, painted on one surface. The pill owns it whenever the pill is
+  // on screen; the thread list on its own hides the pill in the stylesheet
+  // (`#281`), so only there does the side line carry it. Everywhere else a
+  // surface the ceiling explains stays quiet instead of painting the same
+  // cause again. A read notes the ceiling in `setChannelFreshness`, never
+  // a render, so a repaint cannot renew evidence nobody read again.
+  let rateNotice: { provider: string; at: number; seenAt: number; state: string; text: string } | null = null;
+  let rateTimer: TimerHandle | null = null;
+
+  function liveRateNotice(): typeof rateNotice {
+    if (!rateNotice) return null;
+    if (rateNotice.provider !== deps.chatServiceOf(deps.selectedChannelId())) return null;
+    return deps.now() - rateNotice.seenAt < FRESHNESS_RATE_NOTICE_MS ? rateNotice : null;
+  }
+
+  function clearRateNotice(): boolean {
+    if (rateTimer !== null) deps.clock.clearTimeout(rateTimer);
+    rateTimer = null;
+    const had = rateNotice !== null;
+    rateNotice = null;
+    return had;
+  }
+
+  function armRateExpiry(delay: number): void {
+    if (rateTimer !== null) deps.clock.clearTimeout(rateTimer);
+    rateTimer = deps.clock.setTimeout(() => {
+      rateTimer = null;
+      if (!rateNotice) return;
+      const left = FRESHNESS_RATE_NOTICE_MS - (deps.now() - rateNotice.seenAt);
+      if (left > 0) { armRateExpiry(left); return; }
+      rateNotice = null;
+      deps.inColumn(deps.mainColumn(), () => renderChannelFreshness());
+      if (deps.sideColumnUp()) renderSideFreshness();
+    }, delay);
+  }
+
+  /**
+   * What a read's freshness does to the page notice: a ceiling notes or
+   * renews it (the same provider keeps the oldest copy either column
+   * holds; another provider, or one noted after expiry, is a new notice),
+   * and anything else ends it. A success therefore clears it, and a newer
+   * cause — a timeout, an offline read, saved rows on a new screen —
+   * replaces it rather than standing under a ceiling that may be gone.
+   * Returns whether the notice changed, which is when the other surface
+   * needs repainting too.
+   */
+  function noteFreshness(state: string, reason: string | null | undefined): boolean {
+    const at = deps.loadState().freshAt;
+    if (reason !== "provider_rate_limited" || !at) return clearRateNotice();
     const provider = deps.chatServiceOf(deps.selectedChannelId());
-    if (!rateNotice || rateNotice.provider !== provider || at < rateNotice.at) {
-      rateNotice = { provider, at, text: `${provider} rate-limited refreshes since ${deps.stamp(at)} · showing the last copy that landed` };
-    }
-    return rateNotice.text;
+    const seenAt = deps.now();
+    const renewing = rateNotice !== null && rateNotice.provider === provider &&
+      seenAt - rateNotice.seenAt < FRESHNESS_RATE_NOTICE_MS;
+    const oldest = renewing && rateNotice ? Math.min(rateNotice.at, at) : at;
+    const worst = renewing && rateNotice?.state === "failed" ? "failed" : state;
+    rateNotice = {
+      provider, at: oldest, seenAt, state: worst,
+      text: `${provider} rate-limited since ${deps.stamp(oldest)} · last copy shown`,
+    };
+    armRateExpiry(FRESHNESS_RATE_NOTICE_MS);
+    return true;
   }
 
   function cancelFreshHide(): void {
@@ -90,7 +154,14 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
   function setChannelFreshness(state: string, staleReason?: string | null): void {
     deps.loadState().freshness = state;
     deps.loadState().staleReason = staleReason ?? null;
+    const noticeChanged = noteFreshness(state, staleReason);
     renderChannelFreshness();
+    // The notice is the page's, so the column that didn't read still needs
+    // its surface repainted: a side ceiling puts the notice on the pill,
+    // and a main success un-quiets a thread list the notice had claimed.
+    if (!noticeChanged) return;
+    if (deps.side()) deps.inColumn(deps.mainColumn(), () => renderChannelFreshness());
+    else if (deps.sideColumnUp()) renderSideFreshness();
   }
 
   /**
@@ -116,11 +187,12 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
       ? `${deps.liveAttached() && deps.liveDelivery() !== "off" ? "Live · updated" : "Updated"} ${at}` +
         (refreshing ? " · refreshing…" : "")
       : "";
-    const text = noteRateLimit(deps.loadState().staleReason, deps.loadState().freshAt)
+    const notice = liveRateNotice();
+    const text = notice?.text
       || deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason) || current;
     if (text !== dismissed) dismissed = "";
     pill.textContent = text;
-    pill.setAttribute("data-state", deps.loadState().freshness);
+    pill.setAttribute("data-state", notice ? notice.state : deps.loadState().freshness);
     // It gives way to a pull at the TOP, which draws in the same place (a pull up at the foot leaves
     // "Offline" or "Refresh failed" standing, `#188 pull-refresh-bottom`), and — since `#197
     // floating-search` put the search glass on the same line — to the open search bar, which grows
@@ -165,18 +237,33 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
     let state = "fresh";
     let text = "";
     if (deps.columnsShown() && deps.sideColumn().mode === "thread") {
-      [state, text] = deps.inColumn(deps.sideColumn(), () =>
-        [deps.loadState().freshness, noteRateLimit(deps.loadState().staleReason, deps.loadState().freshAt)
-          || deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason)]);
+      const [sideState, reason, words] = deps.inColumn(deps.sideColumn(), () =>
+        [deps.loadState().freshness, deps.loadState().staleReason,
+          deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason)] as const);
+      state = sideState;
+      // The pill paints a ceiling this thread shares — the live page
+      // notice, or Main's own stale copy once that notice expired — so
+      // the thread stays quiet rather than saying the same cause twice.
+      // With neither standing, this thread's copy is the only evidence
+      // left, and it says so itself.
+      const shared = reason === "provider_rate_limited" && (liveRateNotice() !== null ||
+        deps.inColumn(deps.mainColumn(), () => deps.loadState().staleReason) === "provider_rate_limited");
+      text = shared ? "" : words;
     } else if (deps.sideColumnUp()) {
       const channel = String(deps.selectedChannelId());
       state = deps.threadListFailure(channel) || "fresh";
-      const at = deps.threadListLandedAt(channel) || deps.inColumn(deps.mainColumn(), () => deps.loadState().freshAt);
+      const landedAt = deps.threadListLandedAt(channel);
+      const at = landedAt || deps.inColumn(deps.mainColumn(), () => deps.loadState().freshAt);
+      // The thread list carries no reason of its own, so a ceiling claims
+      // its failure only on evidence that ties them: the same provider,
+      // noted recently enough (`liveRateNotice`), and no list landing
+      // since the ceiling was noted — a landing after it means this
+      // failure is newer than the evidence. Offline is never a ceiling.
+      const notice = state === "failed" ? liveRateNotice() : null;
+      const tied = notice !== null && landedAt <= notice.seenAt ? notice : null;
       // With no time to give, the state alone, rather than a time nothing was read at.
-      // The thread list carries no reason of its own. When the page already
-      // knows the provider ceiling, it references that notice rather than
-      // inventing a second failure.
-      text = state === "fresh" ? "" : rateNotice ? rateNotice.text
+      text = state === "fresh" ? ""
+        : tied ? (deps.columnsShown() ? "" : tied.text)
         : at ? deps.staleWords(state, at, false, "threads", () => deps.chatServiceOf(deps.selectedChannelId()))
         : state === "offline" ? "Offline" : "Refresh failed";
     }
@@ -198,4 +285,4 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
 }
 
 // What the page and the tests use of it.
-export { FRESHNESS_FRESH_DISMISS_MS };
+export { FRESHNESS_FRESH_DISMISS_MS, FRESHNESS_RATE_NOTICE_MS };
