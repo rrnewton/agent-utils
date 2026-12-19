@@ -1099,10 +1099,15 @@ struct HooksTrustBlock {
 /// lane's private home can make the trust save fail, and Muse then draws
 /// this line in the dialog gap; any other nonblank line stays a near-miss.
 fn hooks_trust_save_failed(text: &str) -> bool {
-    (text.starts_with("runtime capability trust save failed: failed to write settings file at ")
-        && text.contains(".settings.json.lock")
-        && text.contains("read-only file system (os error 30)"))
-        || text == "restart to refresh the hooks, or continue without trusting."
+    let Some(rest) = text.strip_prefix(
+        "runtime capability trust save failed: failed to write settings file at ",
+    ) else { return false };
+    let Some((path, tail)) = rest.split_once(": read-only file system (os error 30).") else {
+        return false;
+    };
+    (path == "~/.config/muse/.settings.json.lock"
+        || (path.starts_with('/') && !path.contains(' ') && path.ends_with("/.config/muse/.settings.json.lock")))
+        && (tail.is_empty() || tail == " restart to refresh the hooks, or continue without trusting.")
 }
 
 fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
@@ -1156,6 +1161,7 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
     // searched for on the screen afterwards (#1949).
     let mut title = None;
     let mut count = None;
+    let mut unknown: Vec<usize> = Vec::new();
     for index in (0..first_option).rev() {
         let text = lines[index].trim().to_ascii_lowercase();
         if text == "review plugin hooks" {
@@ -1167,12 +1173,25 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
                 return None;
             }
             count = Some(shown);
-        } else if !text.is_empty() && !HOOKS_TRUST_BODY.contains(&text.as_str()) && !hooks_trust_save_failed(&text) {
-            return None;
+        } else if !text.is_empty() && !HOOKS_TRUST_BODY.contains(&text.as_str()) {
+            unknown.push(index);
         }
     }
     let title = title?;
     let count = count?;
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        if unknown != (unknown[0]..=unknown[unknown.len() - 1]).collect::<Vec<_>>() {
+            return None;
+        }
+        // Terminal wraps split mid-word without hyphens, so rejoin exactly.
+        let joined: String = unknown.iter().enumerate().map(|(n, i)| {
+            if n == 0 { lines[*i].trim().to_ascii_lowercase() } else { lines[*i].trim_end().to_ascii_lowercase() }
+        }).collect();
+        if !hooks_trust_save_failed(joined.trim()) {
+            return None;
+        }
+    }
     // A turn marker above the title means the text is a quote inside a
     // conversation (a scrolled working lane), not Muse's own dialog.
     if lines[..title].iter().any(|line| {
@@ -5985,7 +6004,7 @@ mod tests {
             ),
             (
                 "save-failed-read-only",
-                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"),
+                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/new\nton/.config/muse/.settings.json.lock: Read-only file system (os error 30). Resta\nrt to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"),
                 (23, 0),
             ),
             (
@@ -6059,6 +6078,9 @@ mod tests {
                 "save-failed-other-error",
                 HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Permission denied (os error 13).\n⟩ 1. Review hooks"),
             ),
+            ("save-failed-repeat", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\nruntime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\n⟩ 1. Review hooks")),
+            ("bare-restart", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks")),
+            ("save-failed-trailing", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). And more.\n⟩ 1. Review hooks")),
             (
                 "internal-tab",
                 HOOKS_TRUST_DIALOG

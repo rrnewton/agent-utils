@@ -395,11 +395,15 @@ def _hooks_trust_save_failed(text: str) -> bool:
     then draws this line in the dialog gap. Only this shape passes, so
     any other nonblank line still makes the dialog a near-miss.
     """
-    return (
-        text.startswith("runtime capability trust save failed: failed to write settings file at ")
-        and ".settings.json.lock" in text
-        and "read-only file system (os error 30)" in text
-    ) or text == "restart to refresh the hooks, or continue without trusting."
+    return _HOOKS_TRUST_SAVE_FAILED.fullmatch(text) is not None
+
+
+_HOOKS_TRUST_SAVE_FAILED = re.compile(
+    r"runtime capability trust save failed: failed to write settings file at "
+    r"(?:~|/[^ ]*)/\.config/muse/\.settings\.json\.lock: "
+    r"read-only file system \(os error 30\)\."
+    r"(?: restart to refresh the hooks, or continue without trusting\.)?"
+)
 
 
 def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
@@ -456,6 +460,7 @@ def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
     # as in Rust: `str.lower` would fold the Kelvin sign to `k`.
     title = None
     count: int | None = None
+    unknown: list[int] = []
     for index in range(first_option - 1, -1, -1):
         text = _ascii_lower(lines[index].strip())
         if text == "review plugin hooks":
@@ -466,10 +471,21 @@ def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
             if count is not None:
                 return None
             count = shown
-        elif text and text not in _HOOKS_TRUST_BODY and not _hooks_trust_save_failed(text):
-            return None
+        elif text and text not in _HOOKS_TRUST_BODY:
+            unknown.append(index)
     if title is None or count is None:
         return None
+    if unknown:
+        # Wraps split mid-word with no hyphen, so rejoin with no separator.
+        # The unknown rows must be contiguous and form exactly one message.
+        rows = sorted(unknown)
+        if rows != list(range(rows[0], rows[-1] + 1)):
+            return None
+        joined = "".join(_ascii_lower(lines[i].strip()) if i == rows[0] else _ascii_lower(lines[i].rstrip()) for i in rows)
+        # Strip only leading dialog indentation on continuation rows is unsafe
+        # mid-word; terminals wrap at column zero, so rstrip above is exact.
+        if not _hooks_trust_save_failed(joined.strip()):
+            return None
     # A turn marker above the title means the text is a quote inside a
     # conversation (a scrolled working lane), not Muse's own dialog.
     if any(
