@@ -1,13 +1,14 @@
 ---
 title: 'wrkslots-eden-dead-owner-salvage: a stopped owner''s Eden slot with untracked or dirty work has no path to removal'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 - eden
 created_at: 2026-12-05T13:18:02+00:00
-updated_at: 2026-12-05T13:18:02+00:00
+updated_at: 2026-12-19T07:30:27+00:00
+closed_at: 2026-12-19T07:30:27+00:00
 ---
 
 # Description
@@ -51,6 +52,8 @@ Design first, then code (the liaison, 2026-12-05): a design note covering enumer
 
 P1. The Git salvage path is the model: temporary-index capture, verified local bundles with receipts, and a still-matches recheck before deletion. Eden needs the Sapling analogue because its working copy and draft store have no Git index or refs to bundle.
 
-Interim safety rule until the related Eden removal fixes are verified in the running wrkslots: no remove or retire on real Eden or daemon slots without a clean listing of the root, and tests for this issue run only on scratch Eden fixtures and scratch registries.
-
 A remove dry-run that previews what salvage would keep is a separate P2 issue and is not part of this change.
+
+Closed on 2026-12-19 because its code has been on main for over a week, not because this stack re-verified it in a running wrkslots. Gated dead-owner salvage with a read-back-verified archive landed as `22d956b50b` with follow-ups, and a half-retired slot finishing came with #3076 eden-validate-remove (`8529124085`). What this issue didn't deliver is just as clear: its design took aggregate lock-hold caps and daemon bounds as inputs and landed neither, so a removal could still hold the locks through slow Sapling and an unbounded daemon. That work moved to #3187 wrkslots-eden-remove-aggregate-timeout, whose stack now implements it, and the interim safety rule lives there alone rather than in three versions here, there and in #2827.
+
+What stayed unproved should stay visible. The evidence is scratch fixtures, stub daemons and real Sapling against repositories the tests built; no real Eden daemon, lazy checkout, site hook or large repository has run through this salvage, and nothing has measured a real removal. A problem a real removal finds is a new issue, not a reason this one should have stayed open as a stale warning nobody could date.

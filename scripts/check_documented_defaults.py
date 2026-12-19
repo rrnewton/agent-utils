@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin documented shell-executor and agent-control numeric defaults to their code constants.
+"""Pin documented shell-executor, agent-control and wrkslots Eden-removal numbers to their code constants.
 
 The guides are shipped artifacts: `py/agentctl/USER_GUIDE.md` is embedded into the agent-control
 crate and included in the wheel, the chat bridge guide `rs/agentctl/src/embedded_chat_userguide.md`
@@ -32,10 +32,14 @@ write small counts as words, and that spelling drifts exactly as easily as a dig
 
 Not covered, deliberately:
 
-* **The other tools' guides.** `dagrun` states numbers in prose too — a two-hundred step ceiling,
+* **Most other tools' guides.** `dagrun` states numbers in prose too — a two-hundred step ceiling,
   an 85%-of-`MemTotal` budget with an 8 GiB margin. They are real drift candidates and each is one
   more row in `PINS`, but they belong to a different tool and a different survey; this landed with
-  `#88 herdr-run-pin-documented-defaults`, which is herdr-run's.
+  `#88 herdr-run-pin-documented-defaults`, which is herdr-run's. The wrkslots guide is no longer
+  wholly outside it: `#3187 wrkslots-eden-remove-aggregate-timeout` pinned every Eden removal
+  pool and per-call cap its retirement section states, and only those numbers, because a caller
+  timeout derived from the pools sits in the same paragraph for the reason the next bullet gives.
+  The rest of that guide still wants its own survey.
 * **Numbers the chat guide derives from the breaker constants.** Its breaker paragraph says a loop
   under the limit can post 480 times an hour, a faster loop trips on its 9th post, one posting
   every 3 seconds trips 24 seconds in, and a tripped loop sends about 96 posts an hour. A pin
@@ -1619,6 +1623,186 @@ PINS: tuple[Pin, ...] = (
                 "rs/agent-teams/src/embedded_userguide.md",
                 r"the\s+body's\s+first\s+(?P<value>[A-Za-z\d,]+)\s+lines",
                 "the preview the agent-teams guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-pre-destructive-seconds",
+        "the Eden removal pre-destructive pool, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_PRE_DESTRUCTIVE_SECONDS = (?P<value>[\d_.]+)$",
+                "the pre-destructive pool",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"\*\*(?P<value>[\d,]+) seconds\*\* of pre-destructive",
+                "the pre-destructive pool the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-destructive-seconds",
+        "the Eden removal destructive reserve, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_DESTRUCTIVE_SECONDS = (?P<value>[\d_.]+)$",
+                "the destructive reserve",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"destructive reserve\s+of \*\*(?P<value>[\d,]+) seconds\*\*",
+                "the destructive reserve the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-locked-seconds",
+        "the Eden removal locked pool, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_LOCKED_SECONDS = (?P<value>[\d_.]+)$",
+                "the locked pool",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"\*\*(?P<value>[\d,]+) seconds\*\* of locked",
+                "the locked pool the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-sapling-call-seconds",
+        "one Eden removal Sapling call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_RUNNER_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
+                "the Sapling per-call cap",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"- Sapling calls get (?P<value>\d+) seconds each\.",
+                "the Sapling cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-probe-call-seconds",
+        "one Eden removal probe call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/eden.py",
+                r"(?m)^INFO_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
+                "the probe per-call cap",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"Eden probes \([^)]*\) get (?P<value>\d+) seconds each\.",
+                "the probe cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-daemon-unit-call-seconds",
+        "one Eden daemon-unit systemctl call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/eden.py",
+                r"(?m)^MANAGER_PROBE_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
+                "the daemon-unit per-call cap",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"daemon unit's `systemctl` calls get (?P<value>\d+) seconds each\.",
+                "the daemon-unit cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-remove-call-seconds",
+        "one `eden remove` call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_REMOVE_SECONDS = (?P<value>[\d_.]+)$",
+                "the eden remove per-call cap",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"`eden remove` gets (?P<value>\d+) seconds",
+                "the eden remove cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-stop-call-seconds",
+        "one `eden stop` call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/cli.py",
+                r"(?m)^_EDEN_STOP_SECONDS = (?P<value>[\d_.]+)$",
+                "the eden stop per-call cap",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"`eden stop` gets (?P<value>\d+) seconds",
+                "the eden stop cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-peer-unmount-call-seconds",
+        "one Eden peer unmount or host mount table call, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/slotimage.py",
+                r"(?m)^RUN_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
+                "the host-command bound peer unmounts clip",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"Peer unmounts and the host mount table get (?P<value>\d+) seconds each\.",
+                "the peer-unmount cap the guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "wrkslots-eden-redirection-unbind-call-seconds",
+        "the Eden redirection unbind, in seconds (#3187)",
+        code=(
+            Site(
+                "py/wrkslots/worktreesimage.py",
+                r"(?m)^_SUDO_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
+                "the sudo bound the redirection unbind clips",
+            ),
+        ),
+        docs=(
+            Site(
+                "common/docs/wrkslots/USER_GUIDE.md",
+                r"The redirection unbind gets (?P<value>\d+) seconds\.",
+                "the redirection-unbind cap the guide states",
             ),
         ),
     ),

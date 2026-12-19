@@ -1,13 +1,14 @@
 ---
 title: 'wrkslots-eden-remove-salvage-holds-global-locks: an unbounded Sapling call in Eden removal holds the registry locks and freezes every slot mutation on the host'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 - eden
 created_at: 2026-12-05T13:58:17+00:00
-updated_at: 2026-12-05T17:30:00+00:00
+updated_at: 2026-12-19T07:30:27+00:00
+closed_at: 2026-12-19T07:30:27+00:00
 ---
 
 # Description
@@ -36,10 +37,12 @@ Nothing else changes in this commit. Lock-free verified salvage, staging with ha
 
 # Notes
 
-P1. Until this lands and is verified in the running wrkslots, no Eden slot is removed or retired on the host: any such remove can freeze every slot mutation behind one stuck Sapling child. The interim rule lifts only when this fix is live and verified.
-
 The guarantee in this issue covers Sapling calls: the `eden` daemon and unit calls under the locks (`eden list`, `redirect list`, `du`, `eden remove` and its stop sequence) stay unbounded exactly as on the base, and a daemon blocked on a fetch can still hold the locks through them. Bounding those belongs to the Eden dead-owner salvage issue.
 
 Named follow-up, carried over from the earlier draft: the create path holds the same locks across unbounded Eden calls (redirection unmount and fixup during Eden create); it is outside this bug's remove scope and gets the same bounded treatment in its own change.
 
 The Eden dead-owner salvage issue builds the lock-free verified salvage this fix deliberately does not attempt: its design takes the review findings from this issue's rounds (staging with hashes and publish by rename, aggregate lock-hold caps, peer-unmount ordering, not-mounted checks, and the bounded-runner kill conditions) as inputs.
+
+Closed on 2026-12-19 for the same reason as #2824 wrkslots-eden-dead-owner-salvage: the freeze fix landed, and leaving this open kept an interim rule in force that nobody could tell was stale. Full-hash comparison, refusing salvage under the locks on every route, and the offline Sapling configuration with its per-call cap arrived in `b947ff8dae` through `d3cb7a068b`. Its own notes above were careful about the limit, and that limit was real: daemon and unit calls under the locks stayed unbounded, and nothing capped the sum of slow calls that each fit their own bound. Aggregate and daemon bounds therefore moved to #3187 wrkslots-eden-remove-aggregate-timeout, which also carries the one current interim rule.
+
+Nothing here claims a running verification. Tests for the fix used scratch fixtures, and the later stack hasn't touched a real daemon or a lazy checkout either. The named create-path follow-up above also remains outside this issue's remove scope. I found no separate issue carrying it, so it now has its own open one, #3190 wrkslots-eden-create-unbounded-locks, rather than living only in this closed issue or being quietly absorbed here. That issue covers more than the redirection unmount and fixup named above, since verifying the create path turned up the host-cap census, the clone and its probes, discovery, the draft capture and the rollback daemon calls running unbounded under the same locks.
