@@ -808,7 +808,7 @@ mod tests {
                 "echo hi",
             ]
         );
-        let wrapped = wrapper().wrap("echo hi", 7, false);
+        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7, false);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
             "{wrapped}"

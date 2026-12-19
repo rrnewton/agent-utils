@@ -21,7 +21,7 @@ pub fn apply_mask(runtime: &str) -> Result<(), String> {
     apply_paths(&masked_paths(runtime))
 }
 fn apply_paths(paths: &[String]) -> Result<(), String> {
-    for path in paths.iter().cloned() {
+    for path in paths {
         if !std::path::Path::new(&path).exists() {
             return Err(format!("bus-masking-absent: {path}"));
         }
