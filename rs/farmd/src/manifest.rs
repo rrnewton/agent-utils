@@ -2880,6 +2880,19 @@ mod producer_tests {
         r.executor.image = Some("img:latest".into());
         cfg.profiles.insert("r".into(), r);
         assert!(manifest_claim(&cfg, "r").is_err());
+        let claims = std::collections::BTreeMap::from([("ci".to_string(), claim.clone())]);
+        let ad = crate::worker::advertise(&cfg, &[], None, &[], &claims);
+        let ci = ad.profiles.iter().find(|x| x.name == "ci").unwrap();
+        assert_eq!(
+            ci.manifest.as_ref().unwrap().fingerprint,
+            "75b3f945247e797de058e2cbe403b6b515910118dea00813d33edd98efe362c5"
+        );
+        assert_eq!(ci.manifest.as_ref().unwrap().image_digest, "b".repeat(64));
+        assert!(ad
+            .profiles
+            .iter()
+            .filter(|x| x.name != "ci")
+            .all(|x| x.manifest.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

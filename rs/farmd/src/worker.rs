@@ -1409,7 +1409,7 @@ pub fn run(
     }
 }
 
-fn advertise(
+pub(crate) fn advertise(
     cfg: &WorkerConfig,
     running: &[RunningJob],
     gov: Option<&Arc<governor::Runtime>>,
