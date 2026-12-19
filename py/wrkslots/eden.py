@@ -57,10 +57,14 @@ EDEN_LANDED_REF = "refs/remotes/eden/main"
 #: Runner: argv -> (return code, stdout, stderr).
 Runner = Callable[[Sequence[str]], tuple[int, str, str]]
 
-#: Bytes runner: argv -> (return code, stdout bytes, stderr text).
 #: Parent content can be binary, so it never travels through the
-#: text runner (#3187).
-BytesRunner = Callable[[Sequence[str]], tuple[int, bytes, str]]
+#: text runner.  A streaming bytes call (#3187): the caller names the size it
+#: already knows before anything spawns, the runner hands stdout to
+#: the sink in chunks and never past that size, and the count it
+#: returns reads one past the size when the command produced more.
+BytesRunner = Callable[
+    [Sequence[str], int, Callable[[bytes], None]], tuple[int, int, str]
+]
 
 
 class EdenError(RuntimeError):

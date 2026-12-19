@@ -58,6 +58,10 @@ from typing import Mapping, Sequence
 from wrkslots import privexec, sandbox
 
 SCHEMA = "wrkslots-slot-image/v1"
+#: The one bound for a host-side command here (#3187).  Callers with
+#: a budget of their own clip this number; none of them invents a
+#: second one that could drift away from it.
+RUN_TIMEOUT_SECONDS = 120.0
 IMAGES_DIRECTORY = "slot-images"
 RECORD_NAME = "IMAGE.json"
 SLOT_IMAGE_NAME = "slot.img"
@@ -72,6 +76,10 @@ REPRESENTATION_RESIDUE = frozenset({"lost+found"})
 #: The state image holds the sandbox's per-slot private $HOME directories
 #: (home_private). /tmp is a fresh tmpfs per launch and is never stored.
 STATE_SUBDIRECTORIES = ("home",)
+
+
+def _wall_now() -> float:
+    return time.monotonic()
 
 
 class ImageError(RuntimeError):
@@ -485,7 +493,10 @@ def admin_program(name: str) -> str:
     return resolve_admin_tool(name) if name in SBIN_ADMIN_TOOLS else name
 
 
-def _run(argv: Sequence[str], *, cwd: Path | None = None, timeout: float = 120.0) -> str:
+def _run(
+    argv: Sequence[str], *, cwd: Path | None = None,
+    timeout: float = RUN_TIMEOUT_SECONDS,
+) -> str:
     refused = privexec.refusal_if_sudo(argv, "slotimage._run")  # #2685
     if refused is not None:
         raise ImageError(refused)
@@ -622,7 +633,9 @@ def _forget_host_table() -> None:
     _HOST_TABLE = None
 
 
-def verification_table(fresh: bool = False) -> list[MountEntry]:
+def verification_table(
+    fresh: bool = False, *, timeout: float | None = None
+) -> list[MountEntry]:
     """The mount table that decides whether an image is mounted: the host's.
 
     Outside a box that is this process's own table. In a coordinator box it is
@@ -639,34 +652,63 @@ def verification_table(fresh: bool = False) -> list[MountEntry]:
 
     global _HOST_TABLE
     if box_kind() != "coordinator":
-        return mount_table()
+        return mount_table(timeout=timeout)
+    # ``timeout`` clips the host read to a caller's budget (#3187);
+    # without one the read keeps ``_run``'s own default.
+    bound = RUN_TIMEOUT_SECONDS if timeout is None else timeout
     if fresh:
         _HOST_TABLE = None
         cat = shutil.which("cat") or "/bin/cat"
         return _parse_mount_table(
-            _run(_user_manager_argv([cat, "/proc/self/mountinfo"]))
+            _run(_user_manager_argv([cat, "/proc/self/mountinfo"]), timeout=bound)
         )
     if _HOST_TABLE is None:
         cat = shutil.which("cat") or "/bin/cat"
-        text = _run(_user_manager_argv([cat, "/proc/self/mountinfo"]))
+        text = _run(
+            _user_manager_argv([cat, "/proc/self/mountinfo"]), timeout=bound
+        )
         _HOST_TABLE = _parse_mount_table(text)
     return _HOST_TABLE
 
 
-def _run_on_host(argv: Sequence[str], *, anchor: Path | None = None, timeout: float = 120.0) -> str:
+def _run_on_host(
+    argv: Sequence[str], *, anchor: Path | None = None,
+    timeout: float = RUN_TIMEOUT_SECONDS,
+) -> str:
+    # One deadline for the whole handoff, retry included (#3187).
+    # Giving the second attempt the full timeout again would let a
+    # first attempt that hangs for nearly its whole allowance
+    # before disconnecting spend that allowance twice, which is
+    # exactly the locked hold a caller's budget was meant to cap.
+    deadline = _wall_now() + timeout
     routed = _via_user_manager(anchor)
     command = _user_manager_argv(argv) if routed else list(argv)
+    disconnected: ImageError | None = None
     try:
         attempts = 2 if routed else 1
         for attempt in range(attempts):
+            remaining = deadline - _wall_now()
+            if remaining <= 0:
+                detail = (
+                    f"; the user systemd manager disconnected first ({disconnected})"
+                    if disconnected is not None
+                    else ""
+                )
+                raise ImageError(
+                    f"{command[0]} failed to run: timed out after "
+                    f"{timeout:g} seconds{detail}; the command did not "
+                    f"run, so nothing was changed"
+                    + (f" ({_BOX_MOUNT_HINT})" if routed else "")
+                )
             try:
-                return _run(command, timeout=timeout)
+                return _run(command, timeout=remaining)
             except ImageError as exc:
                 # A transient user-manager disconnect (#1302) means the
                 # host handoff never ran the command: retry once, then
                 # say plainly that nothing changed.
                 if routed and "Remote peer disconnected" in str(exc):
                     if attempt + 1 < attempts:
+                        disconnected = exc
                         continue
                     raise ImageError(
                         f"host handoff through systemd-run failed: {exc}; the user "
@@ -769,7 +811,10 @@ def _privileged_argv() -> list[str]:
     return [sudo, "-n", "--", os.path.realpath(sys.executable), "-I", str(helper)]
 
 
-def _privileged(operation: str, *arguments: str, anchor: Path | None = None, timeout: float = 120.0) -> str:
+def _privileged(
+    operation: str, *arguments: str, anchor: Path | None = None,
+    timeout: float = RUN_TIMEOUT_SECONDS,
+) -> str:
     """Run one kernel-backend operation through the checking helper as root, in the host namespace."""
 
     return _run_on_host([*_privileged_argv(), operation, *arguments], anchor=anchor, timeout=timeout)
@@ -859,7 +904,9 @@ def _unescape(value: str) -> str:
 MOUNTINFO_BYTES_LIMIT = 64 * 1024 * 1024
 
 
-def mount_table(mountinfo: Path = Path("/proc/self/mountinfo")) -> list[MountEntry]:
+def mount_table(
+    mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
+) -> list[MountEntry]:
     """Parse the calling process's mount table.
 
     Inside a supervise scope (#2392 seat B6) the read runs in a killable child;
@@ -870,7 +917,7 @@ def mount_table(mountinfo: Path = Path("/proc/self/mountinfo")) -> list[MountEnt
 
     try:
         if mountinfo == Path("/proc/self/mountinfo"):
-            text = supervise.read_self_mountinfo(MOUNTINFO_BYTES_LIMIT)
+            text = supervise.read_self_mountinfo(MOUNTINFO_BYTES_LIMIT, timeout=timeout)
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
     except supervise.SupervisedFailure:
