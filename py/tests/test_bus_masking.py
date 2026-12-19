@@ -41,3 +41,11 @@ def test_library_and_pin_refuse(tmp_path,monkeypatch):
     out=tmp_path/"ran";monkeypatch.setenv("DAGRUN_BUS_MASKING","yes")
     r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0)
     assert not r.ok and not out.exists()
+def test_spawn_routes_refuse(tmp_path,monkeypatch):
+    from dagrun import DagConfig,Step
+    from dagrun.scheduler import run_dag_limited
+    for env in [{"DAGRUN_BUS_MASKING":"1"},{"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/nope"},{"DAGRUN_BUS_MASKING":"1","DAGRUN_DELEGATED_UNBOXED":"1"}]:
+        monkeypatch.setattr(os,"environ",{**os.environ,**env})
+        out=tmp_path/"ran"
+        r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
+        assert not r.ok and not out.exists()
