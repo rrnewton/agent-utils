@@ -317,6 +317,18 @@ def _receipt(fixture: _Fixture) -> tuple[Path, dict[str, object]]:
     )
 
 
+def _active_validation(fixture: _Fixture) -> tuple[str, ...]:
+    rows = wrkslots_cli._load_active(fixture.config).slots
+    assert len(rows) == 1 and rows[0].handoff is not None
+    return rows[0].handoff.validation
+
+
+def _archived_validation(fixture: _Fixture) -> list[str]:
+    records = wrkslots_cli._load_archive(fixture.config).records
+    assert len(records) == 1
+    return cast("list[str]", records[0]["validation"])
+
+
 def _rows(receipt: dict[str, object], key: str) -> list[dict[str, object]]:
     return cast("list[dict[str, object]]", receipt[key])
 
@@ -902,8 +914,18 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
     # Clean at the pre-lock enumeration, dirtied inside the locked
     # window (the attested route runs the locked removal): the
     # locked route must refuse, never salvage + verify under the
-    # global locks (#2824 cold review).
-    fixture = _Fixture(tmp_path)
+    # global locks (#2824 cold review). Since #3187 slice 3a the
+    # plan means salvage itself doesn't enumerate again and so
+    # can't see the dirt, which makes this test the proof that the
+    # locked reclaim re-proof still can. The refusal therefore
+    # comes from reclaim, inside the same lock hold and before any
+    # journal, and it names the rerun that salvages the new state.
+    # A checkout the plan doesn't cover still refuses in salvage
+    # with the older wording, which test_eden.py pins. Finish
+    # recorded no handoff here (#3187 review), so the refused
+    # attempt leaves its clean claim durable, and the rerun below
+    # has to replace that claim rather than archive it.
+    fixture = _Fixture(tmp_path, handoff=False)
     (fixture.root / "live.py").write_text(
         "import sys\n"
         "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
@@ -938,16 +960,25 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
         "--attest-note", "in-process subagent; its task returned",
     )
     with pytest.raises(
-        wrkslots_cli.Refusal, match="no Eden salvage runs under the locks"
-    ):
+        wrkslots_cli.Refusal,
+        match="Eden salvage needed for checkout main; the slot is unchanged",
+    ) as caught:
         args.handler(args)  # type: ignore[attr-defined]
+    assert "remedy: rerun remove" in str(caught.value)
     assert dirtied
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
     assert fixture.receipts() == []
     assert salvage_lock_states == []
     assert fixture.mount.is_dir()
     assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
         "eden-a"
     ]
+    # The setup isn't vacuous: that clean line really is durable
+    # now, on a record whose checkout is dirty.
+    assert any(
+        "enumerated clean and accounted before the locks" in line
+        for line in _active_validation(fixture)
+    )
 
     monkeypatch.setattr(wrkslots_cli, "_write_event_file", real_write_event)
     args = fixture.remove_args(
@@ -955,11 +986,166 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
         "--attest-note", "in-process subagent; its task returned",
     )
     assert args.handler(args) == 0  # type: ignore[attr-defined]
-    receipt_path, _receipt_obj = _receipt(fixture)
+    receipt_path, receipt_obj = _receipt(fixture)
     assert (receipt_path.parent / "files" / "notes.txt").read_text() == (
         "locked-window work\n"
     )
     assert salvage_lock_states and not any(salvage_lock_states)
+    # Eden proofs aren't journaled and the archive takes its
+    # validation from the handoff alone, so this line is the only
+    # durable pointer to the preserved files (#3187 review).
+    validation = _archived_validation(fixture)
+    assert any(
+        f"eden salvage archive {receipt_path.parent} "
+        f"digest {receipt_obj['digest']}" in line
+        for line in validation
+    ), validation
+    assert not any("enumerated clean" in line for line in validation)
+
+
+def test_prepared_window_change_refreshes_the_archived_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The unlocked half of the locked-window case (#3187 review):
+    # the prepared route computes its evidence lock-free and writes
+    # it under the locks, so a checkout dirtied between the two
+    # leaves the same durable clean claim behind when reclaim
+    # refuses. Dirtying on the evidence write itself pins that
+    # window, and the ordinary remove really has to take the
+    # prepared route for the test to mean anything.
+    if wrkslots_cli._lsof_executable() is None:
+        pytest.skip("the prepared route needs lsof")
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    prepared: list[bool] = []
+    real_prepare = wrkslots_cli._prepare_retirement_removal
+
+    def recording_prepare(*a: object, **k: object) -> object:
+        result = real_prepare(*a, **k)  # type: ignore[arg-type]
+        prepared.append(result is not None)
+        return result
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_prepare_retirement_removal", recording_prepare
+    )
+    real_write = wrkslots_cli._reclaim_evidence_write
+    dirtied = False
+
+    def dirty_after_evidence(*a: object, **k: object) -> object:
+        nonlocal dirtied
+        result = real_write(*a, **k)  # type: ignore[arg-type]
+        if not dirtied:
+            dirtied = True
+            (fixture.mount / "notes.txt").write_text("prepared-window work\n")
+        return result
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_reclaim_evidence_write", dirty_after_evidence
+    )
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(
+        wrkslots_cli.Refusal,
+        match="Eden salvage needed for checkout main; the slot is unchanged",
+    ):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert prepared == [True] and dirtied
+    assert fixture.receipts() == []
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+    assert any(
+        "enumerated clean and accounted before the locks" in line
+        for line in _active_validation(fixture)
+    )
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    receipt_path, receipt = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == (
+        "prepared-window work\n"
+    )
+    validation = _archived_validation(fixture)
+    assert any(
+        f"eden salvage archive {receipt_path.parent} "
+        f"digest {receipt['digest']}" in line
+        for line in validation
+    ), validation
+    assert not any("enumerated clean" in line for line in validation)
+
+
+def test_a_salvaged_then_changed_checkout_archives_the_new_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The same refresh, one archive later (#3187 review): the first
+    # attempt salvages for real and records that archive, the
+    # checkout changes inside the locked window, and reclaim
+    # refuses on the digest. The rerun salvages the new state, so
+    # the archive has to name the new archive and digest rather
+    # than keep pointing at work that isn't what was preserved.
+    fixture = _Fixture(tmp_path, handoff=False)
+    (fixture.root / "live.py").write_text(
+        "import sys\n"
+        "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
+        "sys.exit(2)\n"
+    )
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "notes.txt").write_text("first state\n")
+    fixture.make_base_public()
+    real_write_event = wrkslots_cli._write_event_file
+    changed = False
+
+    def change_on_reclaim_started(
+        config: object, machine: str, kind: str, payload: object
+    ) -> object:
+        nonlocal changed
+        result = real_write_event(config, machine, kind, payload)  # type: ignore[arg-type]
+        if kind == "reclaim-started" and not changed:
+            changed = True
+            (fixture.mount / "notes.txt").write_text("second state\n")
+        return result
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_write_event_file", change_on_reclaim_started
+    )
+
+    def attested() -> object:
+        return fixture.remove_args(
+            "--coordinator-authorized", "--attest-agent-stopped", "agent-eden-a",
+            "--attest-note", "in-process subagent; its task returned",
+        )
+
+    args = attested()
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="changed after Eden salvage"
+    ):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert changed
+    old_path, old_receipt = _receipt(fixture)
+    assert any(
+        f"digest {old_receipt['digest']}" in line
+        for line in _active_validation(fixture)
+    )
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+
+    monkeypatch.setattr(wrkslots_cli, "_write_event_file", real_write_event)
+    args = attested()
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    receipts = fixture.receipts()
+    assert len(receipts) == 2
+    new_path = next(path for path in receipts if path != old_path)
+    new_receipt = cast(
+        "dict[str, object]", json.loads(new_path.read_text())
+    )
+    assert (new_path.parent / "files" / "notes.txt").read_text() == (
+        "second state\n"
+    )
+    validation = _archived_validation(fixture)
+    assert any(
+        f"eden salvage archive {new_path.parent} "
+        f"digest {new_receipt['digest']}" in line
+        for line in validation
+    ), validation
+    assert not any(str(old_receipt["digest"]) in line for line in validation)
+    assert not any(str(old_path.parent) in line for line in validation)
 
 
 def test_gate_denied_dirty_checkout_persists_no_clean_claim(

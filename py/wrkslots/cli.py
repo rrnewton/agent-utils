@@ -41419,6 +41419,101 @@ class _EdenSalvageProof:
     manifest: _EdenManifest
 
 
+@dataclasses.dataclass(frozen=True)
+class _EdenCheckoutPlan:
+    """What the pre-lock pass established about one checkout (#3187).
+
+    A mounted agent checkout carries its manifest, clean or not, and
+    the salvage proof where the gated path made one; a not-mounted
+    one carries neither, because there was no working copy to
+    enumerate.  There's deliberately no ``gone`` state here: a gone
+    agent checkout still refuses in enumeration, exactly as it did
+    before this plan existed, and validate doesn't get a plan yet
+    (see ``_eden_salvage_before_locks``).  The redirection and
+    ``du`` probes don't ride along either, since nothing reads them
+    before the finish and the finish has to re-probe them anyway,
+    so carrying them would be dead weight that looks like evidence.
+    """
+
+    checkout_name: str
+    mount_state: Literal["mounted", "not-mounted"]
+    manifest: _EdenManifest | None
+    proof: _EdenSalvageProof | None
+    # The enumerated revision for a mounted checkout, and the
+    # recorded head for a not-mounted one, which is all that pass
+    # could read.
+    head: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _EdenRemovalPlan:
+    """One removal's pre-lock Eden readings, in memory only (#3187).
+
+    A clean checkout used to produce no salvage proof, so every
+    later phase enumerated it again; the plan keeps the manifest
+    the pre-lock pass already computed.  It's an optimisation with
+    a safe fallback rather than a new authority: the digest binds
+    it to the exact record that pass read, a checkout it doesn't
+    cover keeps the old code path untouched, and nothing about it
+    reaches the journal.  Recovery therefore has no plan, by
+    construction, and re-derives what it needs from the archives.
+    """
+
+    record_sha256: str
+    checkouts: tuple[_EdenCheckoutPlan, ...]
+
+    def covers(self, record: ActiveRecord) -> bool:
+        return self.record_sha256 == _record_sha256(record)
+
+    def checkout(self, name: str) -> _EdenCheckoutPlan | None:
+        return next(
+            (item for item in self.checkouts if item.checkout_name == name), None
+        )
+
+
+def _eden_plan_covering(
+    plan: _EdenRemovalPlan | None, record: ActiveRecord
+) -> _EdenRemovalPlan | None:
+    """``plan`` where it binds to ``record`` exactly, else None (#3187)."""
+
+    return plan if plan is not None and plan.covers(record) else None
+
+
+def _eden_plan_after_reclaim_evidence(
+    plan: _EdenRemovalPlan | None,
+    record: ActiveRecord,
+    evidence_record: ActiveRecord | None,
+) -> _EdenRemovalPlan | None:
+    """The plan bound to the record reclaim evidence produced (#3187).
+
+    Synthesizing the handoff finish never recorded -- or refreshing
+    one an earlier attempt synthesized -- is the one change this
+    removal makes to its own record between the pre-lock pass and
+    the finish, so a plan that can't follow it would mismatch on
+    exactly the removals that need it most.  The caller passes that
+    write's own record, or None where it wrote nothing; this helper
+    never infers the write from a diff, since any record differing
+    only in ``handoff`` would then rebind, a replaced owner handoff
+    included.  It still checks the evidence record differs from the
+    judged one in the handoff alone, and a plan that didn't cover
+    that record leaves the finish without one.  ``_begin_finish``
+    can still refresh a salvaged checkout's head after this, so the
+    digest names the record the finish receives, not the one the
+    journal ends up carrying.
+    """
+
+    covering = _eden_plan_covering(plan, record)
+    if covering is None or evidence_record is None:
+        return covering
+    if evidence_record != dataclasses.replace(
+        record, handoff=evidence_record.handoff
+    ):
+        return None
+    return dataclasses.replace(
+        covering, record_sha256=_record_sha256(evidence_record)
+    )
+
+
 def _eden_manifest_payload(manifest: _EdenManifest) -> dict[str, object]:
     return {
         "checkout": manifest.checkout_name,
@@ -59599,7 +59694,7 @@ def _eden_salvage_before_locks(
     handoff_writer: ProcessIdentity | None,
     salvage_archive_root: Path | None,
     agent_batch: _AgentRemoveBatchContext | None,
-) -> tuple[_EdenSalvageProof, ...]:
+) -> _EdenRemovalPlan | None:
     """Salvage Eden work lock-free, or refuse before any lock (#2824).
 
     Salvage preserves work the removal would destroy; running it
@@ -59615,30 +59710,63 @@ def _eden_salvage_before_locks(
     resume: this step skips it, and recovery re-derives the proof
     from the archive. A not-mounted checkout likewise falls
     through to the removal sequence.
+
+    The readings come back as a plan (#3187) rather than only the
+    proofs, so the clean manifest this pass computed isn't thrown
+    away. Validate deliberately gets no plan yet. Nothing would
+    consume one while the locked phases still enumerate as they
+    do today -- ``_removal_salvage`` returns immediately for
+    validate -- so probing here would only add daemon calls and
+    move a dirty or down-daemon refusal ahead of the admission,
+    journal and seal checks that own it now, which differ across
+    the plain, batch and private-cleanup routes. The deferral
+    slice has to write that judgement into its unlocked phase
+    anyway, and it should bring the plan with it.
     """
 
     if record is None or record.slot_type != "agent":
-        return ()
+        return None
     eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
     if not eden_checkouts:
-        return ()
+        return None
     for journal_path in _outstanding_journals(config):
         try:
             _path, raw = _load_journal(config, selected_path=journal_path)
         except (Refusal, StateError, OSError):
             continue
         if raw.get("kind") == "finish" and raw.get("slot") == record.slot:
-            return ()
+            return None
+    # Record order throughout, with a not-mounted checkout kept as
+    # its own reading instead of dropped (#3187).  ``manifests``
+    # stays the mounted subset the gate below judges.
+    planned: list[_EdenCheckoutPlan] = []
     manifests: list[tuple[Checkout, _EdenManifest]] = []
     for checkout in eden_checkouts:
         if _eden_not_mounted(config, record, checkout):
+            planned.append(
+                _EdenCheckoutPlan(
+                    checkout_name=checkout.name,
+                    mount_state="not-mounted",
+                    manifest=None,
+                    proof=None,
+                    head=checkout.head,
+                )
+            )
             continue
-        manifests.append(
-            (checkout, _enumerate_eden_manifest(config, record, checkout))
+        manifest = _enumerate_eden_manifest(config, record, checkout)
+        manifests.append((checkout, manifest))
+        planned.append(
+            _EdenCheckoutPlan(
+                checkout_name=checkout.name,
+                mount_state="mounted",
+                manifest=manifest,
+                proof=None,
+                head=manifest.source_revision,
+            )
         )
     needed = [(item, manifest) for item, manifest in manifests if manifest.needed]
     if not needed:
-        return ()
+        return _EdenRemovalPlan(_record_sha256(record), tuple(planned))
     admission = _removal_admission(
         config,
         record,
@@ -59678,15 +59806,24 @@ def _eden_salvage_before_locks(
             "salvage. remedy: finish the slot, or rerun remove on "
             "the gated path once the owner is dead"
         )
-    proofs: list[_EdenSalvageProof] = []
+    proofs: dict[str, _EdenSalvageProof] = {}
     for checkout, manifest in needed:
         proof = _salvage_eden_checkout(
             config, record, checkout, gate=gate,
             archive_root=salvage_archive_root, manifest=manifest,
         )
         if proof is not None:
-            proofs.append(proof)
-    return tuple(proofs)
+            proofs[checkout.name] = proof
+    # A needed checkout salvage somehow left without a proof keeps
+    # that shape, and ``_removal_salvage`` treats it as uncovered
+    # rather than trusting the manifest on its own (#3187).
+    return _EdenRemovalPlan(
+        _record_sha256(record),
+        tuple(
+            dataclasses.replace(item, proof=proofs.get(item.checkout_name))
+            for item in planned
+        ),
+    )
 
 
 #: One slot's Eden removal budget (#3187).  Per-call caps alone
@@ -92601,7 +92738,7 @@ def _removal_salvage(
     archive_drifted: bool,
     archive_private_history: bool,
     ignored_mode: _IgnoredMode = "refuse",
-    eden_proofs: tuple[_EdenSalvageProof, ...] = (),
+    eden_plan: _EdenRemovalPlan | None = None,
     coordinator: ProcessIdentity | None = None,
     coordinator_authorized: bool = False,
     eden_salvage_may_run: bool = True,
@@ -92613,15 +92750,27 @@ def _removal_salvage(
     Eden salvage itself runs only when `eden_salvage_may_run` (the
     lock-free routes: the pre-lock salvage and the prepared
     removal's validation). The locked route passes False: no Eden
-    salvage runs under the global locks, so a checkout that needs
-    salvage there refuses, mirroring the pre-`eden remove`
-    re-check, and a rerun lets the pre-lock salvage preserve it.
-    The Eden evidence states what was actually established per
-    checkout -- a verified archive, an enumerated clean reading,
-    or a not-mounted reading -- and a checkout needing salvage
-    without a proof refuses here, naming the gate denial when the
+    salvage runs under the global locks, so a checkout this pass
+    finds needing salvage there refuses, mirroring the pre-`eden
+    remove` re-check, and a rerun lets the pre-lock salvage
+    preserve it. The Eden evidence states what was actually
+    established per checkout -- a verified archive, an enumerated
+    clean reading, or a not-mounted reading -- and a checkout this
+    pass finds needing salvage without a proof refuses here,
+    naming the gate denial when the
     gate denied it, so persisted evidence never claims a checkout
     was clean when it was not enumerated clean.
+
+    A plan whose digest binds to this record supplies those
+    readings instead of enumerating again (#3187), and a line it
+    feeds says the enumeration ran before the locks, because this
+    evidence is durable and the re-proofs that still run under the
+    locks are what judge the checkout as it stands now.  A plan
+    for another record, a checkout it doesn't name, and a needed
+    manifest without a proof all keep the old path below exactly:
+    a mount probe, an enumeration, and a refusal under the locks
+    when salvage is needed there.  Proofs ride in the plan now, so
+    a mismatched record doesn't get to keep one by name either.
     """
 
     if record.slot_type == "validate":
@@ -92709,8 +92858,15 @@ def _removal_salvage(
         )
         for item in salvage
     )
-    proofs = list(eden_proofs)
     eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
+    plan = _eden_plan_covering(eden_plan, record)
+    proofs = [
+        planned.proof
+        for item in eden_checkouts
+        if plan is not None
+        and (planned := plan.checkout(item.name)) is not None
+        and planned.proof is not None
+    ]
     if eden_checkouts:
         gate: _EdenSalvageGate | None = None
         denial = "no coordinator identity was supplied for Eden salvage"
@@ -92728,6 +92884,23 @@ def _removal_salvage(
         eden_evidence: list[str] = []
         for item in eden_checkouts:
             proof = by_name.get(item.name)
+            planned = None if plan is None else plan.checkout(item.name)
+            if proof is None and planned is not None:
+                if planned.mount_state == "not-mounted":
+                    eden_evidence.append(
+                        f"checkout {item.name}: eden checkout not mounted "
+                        "(eden list, before the locks); no working copy "
+                        "to salvage"
+                    )
+                    continue
+                if planned.manifest is not None and not planned.manifest.needed:
+                    eden_evidence.append(
+                        f"checkout {item.name}: eden checkout enumerated "
+                        "clean and accounted before the locks (no "
+                        "uncommitted entries, no unaccounted drafts, at "
+                        "its recorded revision); no Eden salvage needed"
+                    )
+                    continue
             if proof is None and _eden_not_mounted(config, record, item):
                 eden_evidence.append(
                     f"checkout {item.name}: eden checkout not mounted "
@@ -92793,6 +92966,66 @@ def _removal_salvage(
     return salvage, evidence, tuple(proofs)
 
 
+def _handoff_was_synthesized_by_reclaim(
+    record: ActiveRecord, events: Sequence[Mapping[str, object]]
+) -> bool:
+    """Whether reclaim evidence put this exact handoff on the record.
+
+    The synthesized shape can't answer that on its own: finish and
+    recover-unbound-owner build the same continuation, take their
+    validation from the caller, and allow no limitations, so an
+    owner handoff can look exactly like one reclaim made.  The
+    event log can, because every evidence write goes through
+    ``_write_active_state``, which ensures the log and records the
+    whole record under ``reclaim-evidence-recorded``.  This folds
+    the slot's record events and asks which action last *changed*
+    the handoff to the value the record still carries, rather than
+    matching a generation: a supersession or a heartbeat keeps the
+    handoff while it moves other fields, and neither makes the
+    evidence the owner's.  An imported handoff, one a later action
+    replaced, and one the snapshot can't reach all answer False,
+    so an unproven handoff stays untouched.
+    """
+
+    if record.handoff is None:
+        return False
+    previous: object = None
+    synthesized = False
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if event.get("kind") == "state-imported":
+            active = payload.get("active")
+            slots = active.get("slots") if isinstance(active, Mapping) else None
+            row = next(
+                (
+                    item
+                    for item in slots
+                    if isinstance(item, Mapping)
+                    and item.get("slot") == record.slot
+                ),
+                None,
+            ) if isinstance(slots, list) else None
+            previous = None if row is None else row.get("handoff")
+            synthesized = False
+            continue
+        if (
+            event.get("kind") != "active-state-recorded"
+            or payload.get("slot") != record.slot
+        ):
+            continue
+        row = payload.get("record")
+        handoff = row.get("handoff") if isinstance(row, Mapping) else None
+        if not _json_equal(handoff, previous):
+            previous = handoff
+            synthesized = (
+                handoff is not None
+                and payload.get("action") == "reclaim-evidence-recorded"
+            )
+    return synthesized and _json_equal(previous, _handoff_to_obj(record.handoff))
+
+
 def _reclaim_evidence_write(
     record: ActiveRecord,
     admission: _RemovalAdmission,
@@ -92803,24 +93036,54 @@ def _reclaim_evidence_write(
     evidence: tuple[str, ...],
     stale_image: slotimage.SlotImage | None,
     stale_holders: tuple[_StaleCopyHolders, ...],
+    prior_events: Sequence[Mapping[str, object]],
 ) -> tuple[ActiveRecord, dict[str, object]] | None:
-    """The synthesized handoff a removal records when finish never did."""
+    """The synthesized handoff this attempt's evidence calls for.
 
-    if record.handoff is not None:
-        return None
+    Finish never recorded one, or an earlier refused attempt did
+    and this attempt didn't find the same thing (#3187).  That
+    second case matters because Eden proofs aren't journaled and
+    the archive takes its validation from the handoff alone: a
+    checkout clean before the locks, dirtied meanwhile and salvaged
+    on the rerun would otherwise be archived as clean, with nothing
+    naming the salvage archive, and a salvaged-then-changed one
+    would keep naming the older digest.  Only a handoff the events
+    prove reclaim synthesized refreshes, and only where the new
+    handoff differs apart from its timestamp, so an unchanged
+    rerun writes no event.  Updating ``recorded_at`` is safe:
+    accounting uses it only as a mode flag and never filters
+    candidates by date.  ``prior_events`` is the snapshot the
+    handoff-read check already loaded on each route, which keeps
+    this fold from scanning the log again under the locks.
+    """
+
     continuation = (
         f"wrkslots remove {record.slot} --coordinator-pid <current-coordinator-pid> "
         f"--expected-generation {record.generation}"
     )
-    updated = dataclasses.replace(
-        record,
-        handoff=Handoff(
-            recorded_at=_utc_now(),
-            validation=evidence,
-            limitations=(),
-            continuation=continuation,
-        ),
+    handoff = Handoff(
+        recorded_at=_utc_now(),
+        validation=evidence,
+        limitations=(),
+        continuation=continuation,
     )
+    if record.handoff is not None:
+        existing = record.handoff
+        if (
+            # Reclaim synthesizes none of these, so a handoff
+            # carrying any of them isn't this build's to replace,
+            # whatever the events say about a newer writer.
+            existing.discarded_unaccounted
+            or existing.ignored_files
+            or existing.ignored_archives
+            or existing.ignored_summary is not None
+            or existing.unknown_fields
+            or dataclasses.replace(existing, recorded_at=handoff.recorded_at)
+            == handoff
+            or not _handoff_was_synthesized_by_reclaim(record, prior_events)
+        ):
+            return None
+    updated = dataclasses.replace(record, handoff=handoff)
     payload: dict[str, object] = {
         "actor": _identity_to_obj(coordinator),
         "coordinator_authorized": coordinator_authorized,
@@ -92893,6 +93156,10 @@ class _PreparedRemoval:
     evidence_record: ActiveRecord | None
     evidence_payload: dict[str, object] | None
     eden_salvage: tuple[_EdenSalvageProof, ...] = ()
+    # The pre-lock plan where it covered this record (#3187); a
+    # fallback enumeration in the validation above isn't promoted
+    # into one, so the finish can't mistake it for a pre-lock pass.
+    eden_plan: _EdenRemovalPlan | None = None
 
 
 def _assert_prepared_removal_current(
@@ -92996,7 +93263,7 @@ def _prepare_retirement_removal(
     salvage_archive_root: Path | None,
     wait_deadline: float | None = None,
     owner: ProcessIdentity | None = None,
-    eden_proofs: tuple[_EdenSalvageProof, ...] = (),
+    eden_plan: _EdenRemovalPlan | None = None,
 ) -> _PreparedRemoval | None:
     """Validate and plan one retire-pending candidate with no lock held (#1287).
 
@@ -93191,7 +93458,10 @@ def _prepare_retirement_removal(
         )
         slot_path = _assert_slot_contents(config, record)
         _assert_no_uncommitted_handoffs(config, record, slot_path, _GitVcs())
-        _assert_handoff_read(config, record, slot_path)
+        # Loaded once, lock-free: reclaim evidence folds the same
+        # snapshot below instead of scanning the log again (#3187).
+        prior_events = _load_events(config, record.machine)
+        _assert_handoff_read(config, record, slot_path, events=prior_events)
         if single_refusal is not None:
             raise single_refusal
         if unlocked_refusal is not None:
@@ -93238,7 +93508,7 @@ def _prepare_retirement_removal(
                 if bool(getattr(args, "discard_ignored", False))
                 else "refuse"
             ),
-            eden_proofs=eden_proofs,
+            eden_plan=eden_plan,
             coordinator=coordinator,
             coordinator_authorized=bool(args.coordinator_authorized),
         )
@@ -93251,6 +93521,7 @@ def _prepare_retirement_removal(
             evidence=evidence,
             stale_image=None,
             stale_holders=(),
+            prior_events=prior_events,
         )
         return _PreparedRemoval(
             state=state,
@@ -93264,6 +93535,7 @@ def _prepare_retirement_removal(
             evidence_record=None if evidence_write is None else evidence_write[0],
             evidence_payload=None if evidence_write is None else evidence_write[1],
             eden_salvage=eden_salvage,
+            eden_plan=_eden_plan_covering(eden_plan, record),
         )
     except (_LockBusy, _RetirementDeferred):
         raise
@@ -94160,7 +94432,7 @@ def _cmd_remove_budgeted(
     # behind one Sapling network wait (#2827). Only the gated
     # dead-owner path salvages; the rest refuse here by name.
     with _agent_batch_item_deadline(agent_batch):
-        eden_proofs = _eden_salvage_before_locks(
+        eden_plan = _eden_salvage_before_locks(
             config,
             _preflight_record,
             args,
@@ -94213,7 +94485,7 @@ def _cmd_remove_budgeted(
                 salvage_archive_root=salvage_archive_root,
                 wait_deadline=getattr(args, "_wait_deadline", None),
                 owner=remove_owner,
-                eden_proofs=eden_proofs,
+                eden_plan=eden_plan,
             )
     wait_deadline = getattr(args, "_wait_deadline", None)
     # Queues without the configuration locks (#2833); the SHA gate pins the
@@ -94402,6 +94674,11 @@ def _cmd_remove_budgeted(
                 ),
                 salvage=prepared_removal.salvage,
                 eden_salvage=prepared_removal.eden_salvage,
+                eden_plan=_eden_plan_after_reclaim_evidence(
+                    prepared_removal.eden_plan,
+                    prepared_removal.record,
+                    prepared_removal.evidence_record,
+                ),
                 validate_complete=False,
                 allow_live_validate_owner=admission.live_validate_owner,
                 remove_owner=remove_owner,
@@ -94615,7 +94892,17 @@ def _cmd_remove_budgeted(
                 _enable_stale_copy_discard(config, stale_image)
             slot_path = _assert_slot_contents(config, record)
             _assert_no_uncommitted_handoffs(config, record, slot_path, _GitVcs())
-            _assert_handoff_read(config, record, slot_path)
+            # The snapshot the handoff-read check loads anyway, kept
+            # for reclaim evidence below (#3187): folding it there
+            # must not scan the log a second time under the locks.
+            # Validate has no handoff read and gets none, so the
+            # evidence a validate removal synthesizes isn't refreshed.
+            prior_events = (
+                _load_events(config, record.machine)
+                if record.slot_type == "agent"
+                else ()
+            )
+            _assert_handoff_read(config, record, slot_path, events=prior_events)
             if private_cleanup is not None:
                 if private_cleanup.target.path != slot_path:
                     raise StateError("private cleanup context does not match its slot path")
@@ -94769,15 +95056,18 @@ def _cmd_remove_budgeted(
                     getattr(args, "archive_private_history", False)
                 ),
                 ignored_mode=ignored_mode,
-                eden_proofs=eden_proofs,
+                eden_plan=eden_plan,
                 coordinator=coordinator,
                 coordinator_authorized=bool(args.coordinator_authorized),
                 # Under the locks (#2824 cold review): Eden salvage
-                # ran pre-lock or not at all, so a checkout needing
-                # salvage here refuses instead of salvaging under
-                # the global locks.
+                # ran pre-lock or not at all, so a checkout the plan
+                # doesn't cover and that needs salvage here refuses
+                # instead of salvaging under the global locks.  A
+                # covered checkout that changed since the plan is
+                # the locked reclaim re-proof's to refuse (#3187).
                 eden_salvage_may_run=False,
             )
+            salvaged_record = record
             evidence_write = _reclaim_evidence_write(
                 record,
                 admission,
@@ -94787,6 +95077,7 @@ def _cmd_remove_budgeted(
                 evidence=evidence,
                 stale_image=stale_image,
                 stale_holders=stale_holders,
+                prior_events=prior_events,
             )
             if evidence_write is not None:
                 record, evidence_payload = evidence_write
@@ -94808,6 +95099,11 @@ def _cmd_remove_budgeted(
                 ),
                 salvage=salvage,
                 eden_salvage=eden_salvage,
+                eden_plan=_eden_plan_after_reclaim_evidence(
+                    eden_plan,
+                    salvaged_record,
+                    None if evidence_write is None else evidence_write[0],
+                ),
                 validate_complete=bool(args.validate_complete),
                 allow_live_validate_owner=admission.live_validate_owner,
                 remove_owner=remove_owner,
@@ -122573,6 +122869,13 @@ class _FinishContext:
     # In-memory only: the finish journal gains no keys for Eden
     # salvage, and recovery re-derives these from the archives.
     eden_salvage: tuple[_EdenSalvageProof, ...] = ()
+    # The pre-lock readings behind them (#3187), bound to the record
+    # the finish receives.  Nothing under the locks reads it yet --
+    # reclaim and the finish still re-prove by enumeration, which is
+    # what makes carrying it safe to do on its own -- and recovery,
+    # a direct finish and the grouped validate second pass (which
+    # rebuilds this context) all arrive without one.
+    eden_plan: _EdenRemovalPlan | None = None
     validate_complete: bool = False
     allow_live_validate_owner: bool = False
     # The --owner-pid identity of an owner-invoked removal, in-memory
