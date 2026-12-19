@@ -35,3 +35,9 @@ def test_masked_step_cannot_unmount(tmp_path,monkeypatch):
     result=run_dag_limited(DagConfig(steps=(Step("g","m","",f"{sys.executable} {script}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
     assert result.ok
     assert out.read_text()==f"{os.getuid()} MASKED MASKED MASKED"
+def test_library_and_pin_refuse(tmp_path,monkeypatch):
+    from dagrun import DagConfig,Step
+    from dagrun.scheduler import run_dag_limited
+    out=tmp_path/"ran";monkeypatch.setenv("DAGRUN_BUS_MASKING","yes")
+    r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0)
+    assert not r.ok and not out.exists()
