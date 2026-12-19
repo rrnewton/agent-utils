@@ -5259,7 +5259,7 @@ mod tests {
         assert!(!serde_json::to_string(&Executor::default())
             .unwrap()
             .contains("machine"));
-        let (lines, healthy) = good.doctor("none", false, false);
+        let (lines, healthy) = good.doctor("m", "none", false, false);
         assert!(!healthy && lines.join(" ").contains("machine-executor-unproven"));
     }
 }
