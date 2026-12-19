@@ -9,7 +9,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Added
 
-- A dark disposable-machine kind (#3146): schema and refusal everywhere, no executor, advertisement, matching, cache, or credit.
+- A dark disposable-machine kind (#3146): schema and refusal everywhere, no executor or credit; job manifests moved to v2 and stored v1 records don't read. A job over the shape refuses rather than clamping.
 
 ## [0.36.0] - 2026-12-18
 

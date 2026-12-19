@@ -4625,7 +4625,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let machine = json!({"argv":["/bin/true"],"classes":["ci"],"executor":{"kind":"machine","machine":{"guest_sha256":"a".repeat(64),"kernel_sha256":"b".repeat(64),"platform":"linux/amd64","cpus":8,"memory_bytes":1u64<<30,"disk_bytes":1u64<<31}}});
         let write = |name: &str, profiles: serde_json::Value, gov: bool| {
-            let mut c = json!({"state_dir":dir.to_string_lossy(),"slots":1,"cpus":16,"memory_bytes":1u64<<34,"disk_bytes":1u64<<36,"allowed_submitters":["me"],"profiles":profiles});
+            let mut c = json!({"state_dir":dir.to_string_lossy(),"slots":1,"cpus":16,"memory_bytes":1u64<<34,"disk_bytes":1u64<<36,"allowed_submitters":["me"],"data_tier":"internal","profiles":profiles});
             if gov {
                 c["governor"] = json!({"profile":"devserver","disk_quota":"ext4-image"});
             }
@@ -4650,7 +4650,7 @@ mod tests {
         assert!(crate::htcondor::startd_attrs_from(&cfg, "n")
             .unwrap_err()
             .contains("machine-scheduler-unproven"));
-        let job:Job=serde_json::from_value(json!({"schema":"farmd/job/v1","id":"j","sequence":1,"submitter":"me","body_sha256":"0".repeat(64),"state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,"log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],"result_reason":null,"exit_code":null,"progress":null,"spec":{"idempotency_key":"k","label":"k","class":"ci","profile":"m","input":{"kind":"none"},"resources":{"cpus":1,"cpu_millicores":1000,"memory_bytes":67108864u64,"disk_bytes":0,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}})).unwrap();
+        let job:Job=serde_json::from_value(json!({"schema":"farmd/job/v1","id":"j","sequence":1,"submitter":"me","body_sha256":"0".repeat(64),"state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,"log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],"result_reason":null,"exit_code":null,"progress":null,"spec":{"idempotency_key":"k","label":"k","class":"ci","profile":"m","classification":"internal-only","input":{"kind":"none"},"resources":{"cpus":1,"cpu_millicores":1000,"memory_bytes":67108864u64,"disk_bytes":0,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}})).unwrap();
         let mut running = vec![];
         match admit(&cfg, None, &mut running, &job, 1, &HostProbes::default()) {
             Admission::Refused(e) => assert!(e.contains("machine-executor-unproven"), "{e}"),

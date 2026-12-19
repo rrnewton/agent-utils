@@ -1877,6 +1877,24 @@ fn machine_identity_and_credit_refuse() {
         ),
         (16, 16)
     );
+    assert_eq!(
+        (
+            machine_invocation(&MachineShape {
+                cpus: 64,
+                ..shape.clone()
+            })
+            .unwrap()
+            .steps,
+            machine_invocation(&MachineShape {
+                cpus: 64,
+                ..shape.clone()
+            })
+            .unwrap()
+            .cpus
+        ),
+        (24, 32)
+    );
+    assert!(machine_invocation(&shape).unwrap().extra_flags.is_empty());
     assert!(machine_invocation(&MachineShape {
         cpus: 7,
         ..shape.clone()
