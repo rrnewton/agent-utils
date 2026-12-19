@@ -2204,6 +2204,7 @@ fn handle(
                 exit_code: None,
                 progress: None,
                 evictions: 0,
+                givebacks: 0,
             };
             save_job(state, &job)?;
             Ok((

@@ -384,9 +384,10 @@ impl Farm {
             )
             .output()
             .unwrap();
-        // The retry-bit contract, never loosened (#3068): a
-        // written could_not_run exits 75, a job that ran or
-        // aborted exits 0, and an early error (no result) is
+        // The retry-bit contract, never loosened (#3068): an
+        // ordinary written could_not_run exits 75, a typed giveback
+        // or a job that ran or aborted exits 0, and an early error
+        // (no result) is
         // nonzero with all three declared files present, so a
         // real schedd retries rather than holding it.
         let code = out.status.code().expect("wrapper killed by a signal");
@@ -398,7 +399,7 @@ impl Farm {
             let r: Value = serde_json::from_str(&result).unwrap();
             assert_eq!(
                 code,
-                if r["outcome"] == "could_not_run" {
+                if r["outcome"] == "could_not_run" && r.get("giveback").is_none() {
                     75
                 } else {
                     0
@@ -660,6 +661,60 @@ impl Farm {
         self.reclaim(id, local);
         self.schedd_cluster(cluster, 4, local);
         cluster
+    }
+    /// A written could-not-run in the spool, with `extra` fields
+    /// merged over it, so a case can name exactly the one shape it
+    /// moves.
+    fn could_not_run(&self, id: &str, local: u64, worker: &str, reason: &str, extra: Value) {
+        let spool = self.dir.join("state/spool").join(id);
+        std::fs::write(
+            spool.join("farmd-job.log"),
+            format!("[farmd could-not-run] {reason}\n"),
+        )
+        .unwrap();
+        std::fs::write(spool.join("farmd-upload.bin"), "").unwrap();
+        let mut result = json!({"schema": "farmd/htcondor-result/v1", "job_id": id,
+               "generation": local, "worker": worker, "outcome": "could_not_run",
+               "reason": reason, "exit_code": null,
+               "missing_outputs": self.record(id)["job"]["spec"]["outputs"],
+               "upload": null, "log_truncated": false});
+        for (k, v) in extra.as_object().unwrap() {
+            result[k] = v.clone();
+        }
+        std::fs::write(spool.join("farmd-result.json"), result.to_string()).unwrap();
+    }
+    /// A typed manifest giveback as the wrapper will write it once
+    /// the envelope carries a claim: could-not-run, the claim the
+    /// box did derive, and the setup timings measured before the
+    /// check. The reason deliberately carries no prefix anybody
+    /// could classify on.
+    fn giveback_result(&self, id: &str, local: u64) {
+        self.could_not_run(
+            id,
+            local,
+            "ep1",
+            "the profile this box has isn't the one its ad promised; nothing spawned",
+            json!({"giveback": {"kind": "manifest_claim_mismatch",
+                       "observed": {"mode": "hermetic", "leased": false,
+                                    "fingerprint": "a".repeat(64),
+                                    "image_digest": "b".repeat(64)}},
+                   "timings": {"cache": "none", "bundle_bytes": 0, "fetch_ms": 1,
+                               "hash_ms": 0, "clone_ms": 0, "checkout_ms": 0,
+                               "verify_ms": 0}}),
+        );
+    }
+    /// The cluster completes, because the wrapper answers 0 for a
+    /// giveback rather than letting `max_retries` rematch it hot.
+    fn give_back(&self, id: &str, local: u64) -> u64 {
+        let cluster = self.cluster(id);
+        self.giveback_result(id, local);
+        self.schedd_cluster(cluster, 4, local);
+        cluster
+    }
+    fn schedd_node(&self, cluster: u64, node: &str) {
+        let mut d = self.fake();
+        d["jobs"][cluster.to_string()]["node"] = json!(node);
+        self.set_fake(&d);
     }
 }
 
@@ -4652,4 +4707,288 @@ fn unpolled_retries_still_spend_the_allowance() {
     let ad = f.fake()["jobs"].as_object().unwrap()[&f.cluster(&id).to_string()].clone();
     assert_eq!(ad["max_retries"], 0, "{ad}");
     assert_eq!(ad["periodic_max"], 1, "{ad}");
+}
+
+#[test]
+fn a_typed_giveback_keeps_the_attempt_and_holds_the_node() {
+    // #3146, dark: nothing emits a manifest giveback yet, because
+    // the envelope carries no expected claim, so this fixture writes
+    // the result the wrapper will write. One ordinary start spends
+    // its attempt first, through the real wrapper, and the giveback
+    // after it doesn't -- the new epoch still has the start the
+    // ordinary fault left it, and it runs.
+    let f = Farm::new("giveback");
+    f.set_inventory(Some(json!(["ep1", "ep2"])));
+    f.arm_veto();
+    let id = f.submit_attempts("giveback", "2")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = f.cluster(&id);
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.schedd_cluster(first, 2, 0);
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "running");
+    f.exit_cluster(&id, first, f.run_wrapper(&id, 0));
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+
+    f.give_back(&id, 2);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("resubmitted after giveback (epoch 1)"),
+        "{st}"
+    );
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "given_back"]]),
+        "{st}"
+    );
+    assert_eq!(st["job"]["givebacks"], 1, "{st}");
+    assert!(st["job"].get("evictions").is_none(), "{st}");
+    assert_eq!(st["job"]["missing_outputs"], json!([]), "{st}");
+    // The setup timings the wrapper measured before the check stay,
+    // because a giveback that lost them couldn't be counted.
+    assert_eq!(st["job"]["attempts"][1]["timings"]["fetch_ms"], 1, "{st}");
+    let reason = st["job"]["attempts"][1]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("giveback manifest_claim_mismatch observed") && reason.contains("ep1"),
+        "{reason}"
+    );
+    let second = f.cluster(&id);
+    assert_ne!(second, first);
+    // The hold, node by node and durable beside the epoch, with the
+    // submit file carrying exactly the term the evaluator cases
+    // judge: another node, a publication past the skew margin, or
+    // the backoff.
+    let rec = f.record(&id);
+    let hold = &rec["giveback_holds"][0];
+    assert_eq!(rec["giveback_holds"].as_array().unwrap().len(), 1, "{rec}");
+    assert_eq!(hold["node"], "ep1", "{hold}");
+    assert_eq!(hold["count"], 1, "{hold}");
+    assert_eq!(
+        hold["giveback"]["observed"]["fingerprint"],
+        "a".repeat(64),
+        "{hold}"
+    );
+    let (refused, until) = (
+        hold["refused_secs"].as_u64().unwrap(),
+        hold["until_secs"].as_u64().unwrap(),
+    );
+    assert_eq!(until - refused, 300, "{hold}");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("job.sub")).unwrap();
+    assert!(
+        sub.contains(&format!(
+            "(FarmNode != \"ep1\" || (FarmManifestsObserved ?: 0) > {} || time() >= {until})",
+            refused + 30
+        )),
+        "{sub}"
+    );
+    // One allowance in the submit file, the transfer, and the
+    // wrapper: the ordinary fault spent one of two, the giveback
+    // spent none, and the envelope is a fresh job again.
+    let transfer: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("farmd-job.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transfer["max_starts"], 1, "{transfer}");
+    assert_eq!(transfer["job"]["attempts"], json!([]), "{transfer}");
+    assert!(transfer["job"].get("givebacks").is_none(), "{transfer}");
+    let ad = f.fake()["jobs"].as_object().unwrap()[&second.to_string()].clone();
+    assert_eq!(ad["max_retries"], 0, "{ad}");
+    assert_eq!(ad["periodic_max"], 1, "{ad}");
+
+    f.schedd_cluster(second, 2, 0);
+    f.exit_cluster(&id, second, f.run_wrapper(&id, 0));
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "given_back"], [3, "succeeded"]]),
+        "{st}"
+    );
+
+    // Position, not polling, as with evictions: two unpolled starts
+    // and a giveback at the third leave max_attempts=3 one start.
+    let id = f.submit_attempts("giveback-unpolled", "3")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.give_back(&id, 3);
+    assert_eq!(f.ok(&["status", "--job", &id])["job"]["state"], "queued");
+    let transfer: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("farmd-job.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transfer["max_starts"], 1, "{transfer}");
+}
+
+#[test]
+fn sixteen_givebacks_end_the_job_and_the_backoff_caps() {
+    // A stale ad can't spend the allowance, and a condition nobody
+    // fixes can't resubmit forever either. Sixteen givebacks buy
+    // fifteen resubmissions, the node's backoff doubles to the
+    // staleness cap and stops there, and the terminal record doesn't
+    // climb on later reads.
+    let f = Farm::new("giveback-ceiling");
+    let id = f.submit_attempts("ceiling", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut st = json!(null);
+    for n in 1..=16 {
+        f.give_back(&id, 1);
+        st = f.ok(&["status", "--job", &id]);
+        if n < 16 {
+            assert_eq!(st["job"]["state"], "queued", "giveback {n}: {st}");
+            assert_eq!(st["job"]["givebacks"], n, "giveback {n}: {st}");
+        }
+        if n == 2 || n == 16 {
+            let hold = f.record(&id)["giveback_holds"][0].clone();
+            assert_eq!(hold["count"], n, "{hold}");
+            assert_eq!(
+                hold["until_secs"].as_u64().unwrap() - hold["refused_secs"].as_u64().unwrap(),
+                if n == 2 { 600 } else { 900 },
+                "{hold}"
+            );
+        }
+    }
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert_eq!(st["job"]["givebacks"], 16, "{st}");
+    let reason = st["job"]["result_reason"].as_str().unwrap();
+    assert!(reason.starts_with("givebacks-exhausted:"), "{reason}");
+    assert!(reason.contains("manifest_claim_mismatch"), "{reason}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[15, "given_back"], [16, "could_not_run"]]),
+        "{st}"
+    );
+    assert_eq!(
+        f.submits().len(),
+        16,
+        "the first submit and fifteen resubmissions"
+    );
+    for _ in 0..2 {
+        let again = f.ok(&["status", "--job", &id]);
+        assert_eq!(again["job"]["givebacks"], 16, "{again}");
+        assert_eq!(again["job"]["state"], "could_not_run", "{again}");
+    }
+    assert_eq!(f.submits().len(), 16, "a terminal record resubmitted");
+}
+
+#[test]
+fn only_a_typed_foreground_giveback_is_attempt_free() {
+    // Every fence keeps the ordinary result and spends the attempt,
+    // because the alternative -- a missing result -- would lose the
+    // reason a person needs. The first case is the load-bearing
+    // one: the words alone buy nothing, however they're spelled.
+    let f = Farm::new("giveback-fences");
+    let claim = json!({"kind": "manifest_claim_mismatch",
+        "observed": {"mode": "hermetic", "leased": false,
+                     "fingerprint": "a".repeat(64), "image_digest": "b".repeat(64)}});
+    let cases = [
+        (
+            "prefix",
+            "ep1",
+            "manifest-claim-mismatch: the ad promised a claim this box can't derive",
+            json!({}),
+        ),
+        (
+            "bad-claim",
+            "ep1",
+            "x",
+            json!({"giveback": {"kind": "manifest_claim_mismatch",
+                "observed": {"mode": "hermetic", "leased": true,
+                             "fingerprint": "a".repeat(64),
+                             "image_digest": "b".repeat(64)}}}),
+        ),
+        (
+            "ran",
+            "ep1",
+            "x",
+            json!({"giveback": claim.clone(), "exit_code": 1}),
+        ),
+        ("foreign", "fake9", "x", json!({"giveback": claim.clone()})),
+    ];
+    for (key, worker, reason, extra) in cases {
+        let id = f.submit_attempts(key, "1")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cluster = f.cluster(&id);
+        if worker == "fake9" {
+            f.schedd_node(cluster, "fake9");
+        }
+        f.could_not_run(&id, 1, worker, reason, extra);
+        f.schedd_cluster(cluster, 4, 1);
+        let st = f.ok(&["status", "--job", &id]);
+        assert_eq!(st["job"]["state"], "could_not_run", "{key}: {st}");
+        assert!(st["job"].get("givebacks").is_none(), "{key}: {st}");
+        assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{key}");
+    }
+    // A stale start's giveback isn't this start's to claim.
+    let id = f.submit_attempts("stale-giveback", "2")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cluster = f.cluster(&id);
+    f.giveback_result(&id, 1);
+    f.schedd_cluster(cluster, 4, 2);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("wrapper-result-missing:"),
+        "{st}"
+    );
+
+    // A cancel that reconciles the giveback itself ends the job
+    // under the lock, rather than resubmitting it under a hold just
+    // to remove it again.
+    let id = f.submit_attempts("cancel-giveback", "1")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.give_back(&id, 1);
+    let submits = f.submits().len();
+    let st = f.ok(&["cancel", "--job", &id]);
+    assert_eq!(st["job"]["state"], "cancelled", "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "given_back"]]), "{st}");
+    assert_eq!(
+        f.submits().len(),
+        submits,
+        "a cancelled giveback resubmitted"
+    );
+
+    // Background work keeps the reclaim and takes no manifest
+    // giveback, since a background ad lends no claim. The reclaim
+    // beside it still resubmits attempt-free, which is the proved
+    // path this slice didn't move.
+    let f = Farm::background("giveback-background");
+    let id = f.submit_bg("bg-giveback", "1");
+    f.give_back(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"].get("givebacks").is_none(), "{st}");
+    let id = f.submit_bg("bg-reclaim", "1");
+    f.evict(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(st["job"]["evictions"], 1, "{st}");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("resubmitted after eviction (epoch 1)"),
+        "{st}"
+    );
 }
