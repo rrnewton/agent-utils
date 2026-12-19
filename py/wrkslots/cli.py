@@ -61545,7 +61545,17 @@ def _eden_remove_slot_storage(
     derived_targets: Sequence[str],
     mount: Path | None = None,
 ) -> tuple[str, ...]:
-    """Remove only the storage one Eden create made; refuse anything else."""
+    """Remove only the storage one Eden create made; refuse anything else.
+
+    Any unbind problem ends the rollback before a deletion
+    (#3187), the stop the removal cleanup already made.  The
+    redirection record lives in ``.eden-state`` here, and it's
+    the only record the unbind reads, so deleting the slot
+    entries behind a timed-out or failed ``umount`` leaves a
+    ``cleanup-failed`` retry with no forms to unbind.  A bind
+    that never went away could then outlive a rollback that
+    later reports itself clean.
+    """
 
     expected = {".eden-state", *in_slot_targets}
     if mount is None or mount == slot_path / "checkout":
@@ -61575,8 +61585,9 @@ def _eden_remove_slot_storage(
             for root in allowed_roots
         ):
             return (f"derived redirection is not this slot's symlink: {derived}",)
-    problems: list[str] = []
-    problems.extend(_unbind_eden_redirections(slot_path / ".eden-state"))
+    problems = list(_unbind_eden_redirections(slot_path / ".eden-state"))
+    if problems:
+        return tuple(problems)
     for target in derived_targets:
         derived = Path(target)
         try:
@@ -61702,9 +61713,10 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
             raise
         except worktreesimage.WorktreesImageTimeout as exc:
             # No table read for this redirection and no attempt at
-            # the next one (#3187): the cleanup returns this
-            # problem, the sequence returns it in turn, and the
-            # removal refuses with its journal standing.
+            # the next one (#3187).  Both callers return this
+            # problem before they delete anything, so a removal
+            # refuses with its journal standing and a create
+            # rollback keeps the record a rerun needs.
             problems.append(
                 f"cannot unbind redirection {repo_path} at {derived}: {exc}; "
                 "the privileged umount may still be running, so no further "

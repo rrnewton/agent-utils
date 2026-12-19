@@ -580,8 +580,11 @@ def run_bounded_text(
     where the helper is in it and the caller can signal it.  The
     timeout still arrives as ``subprocess.TimeoutExpired``, after
     the bounded grace and reap, so a caller's budget pays for its
-    own cleanup, and the Eden removal callers stop there rather
-    than running anything further against the namespace.
+    own cleanup, and the Eden removal callers stop there after a
+    privileged timeout rather than running anything further
+    against the namespace.  A timed-out mount-table ``cat`` isn't
+    that shape: the unbind collects its ``ImageError`` and tries
+    the next redirection, because the read holds no mount lock.
     """
 
     process = subprocess.Popen(

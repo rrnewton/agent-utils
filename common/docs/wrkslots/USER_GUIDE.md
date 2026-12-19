@@ -4247,7 +4247,15 @@ verification for that redirection and no attempt at the next
 one. Supervision already tainted its scope for exactly this
 case. An ordinary `umount` failure is a command that
 finished, so the remaining redirections still get their
-attempt. Before you rerun remove or run `wrkslots recover`
+attempt. The same unbind runs in a create rollback, under
+the privileged command's own bound rather than a removal
+budget, and there any unbind problem ends the rollback
+before it deletes anything. The redirection record lives
+in the slot's `.eden-state` and it's the only record the
+unbind reads, so keeping the storage is what lets a
+`cleanup-failed` retry unbind the bind instead of later
+reporting a rollback clean beside it. Before you rerun
+remove or run `wrkslots recover`
 after a privileged timeout, check that the helper has
 finished, because the journal can't tell you that. This
 bound also doesn't cover every bounded image command:
