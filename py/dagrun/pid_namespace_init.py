@@ -171,9 +171,13 @@ def run_init(argv: list[str]) -> int:
     runtime=step_env.get(b"DAGRUN_BUS_MASK_RUNTIME")
     if runtime:
         import importlib.util
-        spec=importlib.util.spec_from_file_location("bus_masking",os.path.join(os.path.dirname(__file__),"bus_masking.py")); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); apply_mask=mod.apply_mask
-        try: apply_mask(runtime.decode())
-        except OSError: return 1
+        try:
+            spec = importlib.util.spec_from_file_location("bus_masking", os.path.join(os.path.dirname(__file__), "bus_masking.py"))
+            if spec is None or spec.loader is None: return 1
+            mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+            mod.apply_mask(runtime.decode())
+        except Exception:
+            print("bus-masking-refused", file=sys.stderr); return 1
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
     try:
         primary = os.fork()
