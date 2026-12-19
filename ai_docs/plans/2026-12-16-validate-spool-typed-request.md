@@ -434,7 +434,7 @@ prove a venue nobody runs. The executor owns the collector and probes that run a
 only evidence its collector created and is the one calling verify.
 The canonical width is `min(24, cpus)` steps by `min(32, cpus)` CPUs,
 the executor presets scratch and host variables, farmd's shape carries
-that exact invocation, and the worker clamps modelled widths to it. Extra flags are empty:
+that exact invocation, and a job over that shape refuses rather than clamping. Extra flags are empty:
 the typed request refuses arbitrary argv, so executor options will
 become typed shape fields if a need appears. Its evidence schema is the one `live_scope_drill.py
 verify` judges: guest coverage and facts beside host fingerprint,
