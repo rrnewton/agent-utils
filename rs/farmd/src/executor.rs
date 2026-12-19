@@ -1021,8 +1021,6 @@ pub fn probe_identity(identity: &Identity) -> Result<IdentitySeen, String> {
 
 /// How one worker profile runs. `host` (default), `podman`, `docker`, or
 /// `oci-runner` (doctor/inspect only; jobs refuse, limits unenforced).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 /// Disposable-machine shape, dark until the executor exists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1044,6 +1042,8 @@ pub struct MachineShape {
 pub const MACHINE_DELEGATION_VERSION: u64 = 1;
 /// Bus-masking version; bumps when masking lands/changes.
 pub const MACHINE_BUS_MASKING_VERSION: u64 = 1;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Executor {
     /// Executor kind.
     #[serde(default = "host_kind")]
