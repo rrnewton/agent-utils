@@ -601,13 +601,22 @@ fn manifest_order(names: &[String], next: Option<&str>) -> Vec<String> {
 /// bound can starve the same late names on every pass while the
 /// host is merely hot: resolution pays runtime calls per profile,
 /// and 64 profiles don't need two seconds each to spend two
-/// minutes. The next pass starts at the first profile this one
-/// never attempted, or one place further round where every profile
-/// got an attempt. Scheduler refusals cost no runtime call, so
-/// they're named before the clock is consulted and a late device
-/// profile keeps its own reason rather than a timeout. Entries
-/// still publish in name order, since the file's order is for
-/// readers and only the attempt order is for fairness.
+/// minutes. The next pass starts at a profile that timed out under
+/// what was left of the total, ahead of the unattempted names
+/// behind it, since counting a truncated attempt as an attempt
+/// can resonate -- where the attempt arcs divide the set evenly,
+/// the same boundary names meet the same short remainder on every
+/// pass and never claim at all. Failing that, it starts at the
+/// first profile this one never attempted, or one place further
+/// round where every profile got an attempt. A timeout under the
+/// full per-profile bound doesn't keep the cursor, though: a
+/// genuinely wedged profile spends that bound once, and then the
+/// rotation moves on rather than handing it the head of every
+/// pass. Scheduler refusals cost no runtime call, so they're
+/// named before the clock is consulted and a late device profile
+/// keeps its own reason rather than a timeout. Entries still
+/// publish in name order, since the file's order is for readers
+/// and only the attempt order is for fairness.
 ///
 /// Config that won't load publishes nothing and removes nothing:
 /// the state directory lives in the config nobody could parse. The
@@ -639,6 +648,7 @@ fn publish_manifests_once(
     let names: Vec<String> = cfg.profiles.keys().cloned().collect();
     let order = manifest_order(&names, schedule.next.as_deref());
     let mut entries = BTreeMap::new();
+    let mut truncated: Option<String> = None;
     let mut unattempted: Option<String> = None;
     for name in &order {
         let profile = &cfg.profiles[name];
@@ -680,14 +690,26 @@ fn publish_manifests_once(
                             name,
                             "manifest-claim-invalid: the resolver returned a claim no reader may keep",
                         ),
-                        Err(why) => manifest_unavailable(name, &why),
+                        Err(failure) => {
+                            // Only a real timeout under a bound the
+                            // total cut short is owed another attempt
+                            // first. The producer's own error, however
+                            // it words it, and a timeout that already
+                            // had the full bound both let the rotation
+                            // move on.
+                            if failure.timed_out && bound < per_profile {
+                                let _ = truncated.get_or_insert_with(|| name.clone());
+                            }
+                            manifest_unavailable(name, &failure.why)
+                        }
                     }
                 }
             }
         };
         entries.insert(name.clone(), entry);
     }
-    let next = unattempted
+    let next = truncated
+        .or(unattempted)
         .or_else(|| order.get(1).cloned())
         .or_else(|| order.first().cloned());
     let fact = ManifestsFact {
@@ -717,6 +739,16 @@ fn write_manifest_fact(path: &Path, body: &[u8], write: FactWriter) -> Result<()
     Ok(())
 }
 
+/// Why a bounded resolution didn't produce a claim, and whether
+/// the bound itself ran out. The caller needs that second answer
+/// as a fact rather than a reason to match on, since the
+/// producer's own error can say "manifest-timeout" too and isn't
+/// owed the rotation cursor.
+struct ResolveFailure {
+    why: String,
+    timed_out: bool,
+}
+
 /// One profile's resolution, waited on for `bound` at most.
 ///
 /// The producer is synchronous and its preflight makes up to three
@@ -736,7 +768,11 @@ fn resolve_bounded(
     name: &str,
     bound: Duration,
     resolve: &ManifestResolver,
-) -> Result<ManifestAd, String> {
+) -> Result<ManifestAd, ResolveFailure> {
+    let failure = |why: String| ResolveFailure {
+        why,
+        timed_out: false,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let (cfg, name, resolve) = (cfg.clone(), name.to_string(), resolve.clone());
     std::thread::Builder::new()
@@ -744,15 +780,20 @@ fn resolve_bounded(
         .spawn(move || {
             let _ = tx.send(resolve(&cfg, &name));
         })
-        .map_err(|e| format!("manifest-resolver-unavailable: the thread didn't spawn: {e}"))?;
+        .map_err(|e| {
+            failure(format!(
+                "manifest-resolver-unavailable: the thread didn't spawn: {e}"
+            ))
+        })?;
     match rx.recv_timeout(bound) {
-        Ok(answer) => answer,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "manifest-timeout: resolution didn't finish within {bound:?}"
+        Ok(answer) => answer.map_err(failure),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ResolveFailure {
+            why: format!("manifest-timeout: resolution didn't finish within {bound:?}"),
+            timed_out: true,
+        }),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(failure(
+            "manifest-resolver-unavailable: the resolver thread died".into(),
         )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("manifest-resolver-unavailable: the resolver thread died".into())
-        }
     }
 }
 
@@ -3848,6 +3889,218 @@ mod tests {
             manifest_order(&["a".into(), "c".into()], Some("z")),
             ["a", "c"]
         );
+    }
+
+    #[test]
+    fn a_truncated_manifest_timeout_keeps_its_place_in_the_rotation() {
+        // The rotation resonance a cold review found: sixteen
+        // profiles where seven claim, the eighth meets only what
+        // the total has left, and the rest never start. Counting
+        // that eighth as attempted starts the next pass behind it,
+        // so p07 and p15 take turns meeting the same short
+        // remainder and neither ever claims. The truncated profile
+        // has to head the next pass instead, with the full bound.
+        //
+        // The clock and the resolver split the work on purpose,
+        // because one real clock for both can't be robust here: a
+        // hot host's thread-spawn jitter would move the boundary
+        // between profiles, which is exactly the flake this suite
+        // doesn't bet on. The scripted pass clock reports ten
+        // seconds more at each consultation, so the boundary falls
+        // after seven profiles whatever the host is doing. The
+        // resolver's sleep is real, though, and the production
+        // `recv_timeout` judges it: 200ms of work can't answer a
+        // 50ms remainder however quickly its thread starts, a
+        // delayed thread times out the same way, and the ten-second
+        // full bound leaves spawn on a hot host seconds of room.
+        // The abandoned thread touches no shared state, so it can't
+        // reach into the next pass either.
+        let d = dir("manifest-rotation");
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["state_dir"] = json!(d.join("state"));
+        let profile = json!({"argv": ["/bin/true"], "classes": ["ci"],
+            "executor": {"kind": "podman",
+                "image": format!("img@sha256:{}", "a".repeat(64))}});
+        w["profiles"] = Value::Object(
+            (0..16)
+                .map(|i| (format!("p{i:02}"), profile.clone()))
+                .collect(),
+        );
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        fn claim() -> ManifestAd {
+            ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            }
+        }
+        let slow: ManifestResolver = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(claim())
+        });
+        let pass = |schedule: &mut ManifestSchedule,
+                    per_profile: Duration,
+                    total: Duration,
+                    elapsed: &dyn Fn() -> Duration,
+                    resolve: &ManifestResolver|
+         -> Value {
+            publish_manifests_once(
+                &config,
+                1000,
+                per_profile,
+                total,
+                elapsed,
+                resolve,
+                schedule,
+            )
+            .unwrap();
+            serde_json::from_str(
+                &std::fs::read_to_string(d.join("state/capacity/manifests.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let claimed = |v: &Value| -> Vec<String> {
+            v["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["manifest"].is_object())
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let reason = |v: &Value, name: &str| -> String {
+            v["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"].as_str() == Some(name))
+                .unwrap()["unavailable"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let consultations = std::cell::Cell::new(0usize);
+        let clock = |step: Duration| {
+            let i = consultations.get();
+            consultations.set(i + 1);
+            step * i as u32
+        };
+        // Three passes at the resonant shape. The second claims
+        // p07, which the old cursor stepped over, and the third
+        // claims p15, so both starved names recover instead of the
+        // partition repeating. Entries stay in name order, which is
+        // why the third row doesn't read in attempt order.
+        let mut schedule = ManifestSchedule::default();
+        for (want, truncated, unattempted) in [
+            (
+                ["p00", "p01", "p02", "p03", "p04", "p05", "p06"],
+                "p07",
+                "p08",
+            ),
+            (
+                ["p07", "p08", "p09", "p10", "p11", "p12", "p13"],
+                "p14",
+                "p15",
+            ),
+            (
+                ["p00", "p01", "p02", "p03", "p04", "p14", "p15"],
+                "p05",
+                "p06",
+            ),
+        ] {
+            consultations.set(0);
+            let v = pass(
+                &mut schedule,
+                Duration::from_secs(10),
+                Duration::from_secs(70) + Duration::from_millis(50),
+                &|| clock(Duration::from_secs(10)),
+                &slow,
+            );
+            assert_eq!(claimed(&v), want, "{v}");
+            assert!(
+                reason(&v, truncated).contains("didn't finish within 50ms"),
+                "{v}"
+            );
+            assert!(
+                reason(&v, unattempted).contains("total publication bound was spent"),
+                "{v}"
+            );
+            assert_eq!(schedule.next.as_deref(), Some(truncated), "{v}");
+        }
+        // A truncated timeout in the last place keeps the cursor
+        // too, with no unattempted name behind it to hide behind.
+        let last_slow: ManifestResolver = Arc::new(|_, name| {
+            if name == "p15" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(claim())
+        });
+        let mut schedule = ManifestSchedule::default();
+        consultations.set(0);
+        let v = pass(
+            &mut schedule,
+            Duration::from_secs(10),
+            Duration::from_secs(70) + Duration::from_millis(50),
+            &|| {
+                let i = consultations.get();
+                consultations.set(i + 1);
+                if i < 15 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(70)
+                }
+            },
+            &last_slow,
+        );
+        assert_eq!(claimed(&v).len(), 15, "{v}");
+        assert!(
+            reason(&v, "p15").contains("didn't finish within 50ms"),
+            "{v}"
+        );
+        assert_eq!(schedule.next.as_deref(), Some("p15"), "{v}");
+        // A timeout under the full bound doesn't keep the cursor: a
+        // genuinely wedged profile spends that bound once, and the
+        // next pass starts at the name behind it.
+        let mut schedule = ManifestSchedule::default();
+        consultations.set(0);
+        let v = pass(
+            &mut schedule,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            &|| clock(Duration::from_millis(100)),
+            &slow,
+        );
+        assert!(
+            reason(&v, "p00").contains("didn't finish within 100ms"),
+            "{v}"
+        );
+        assert!(
+            reason(&v, "p01").contains("total publication bound was spent"),
+            "{v}"
+        );
+        assert_eq!(schedule.next.as_deref(), Some("p01"), "{v}");
+        // The producer's own error isn't a timeout, whatever it
+        // says. It answers at once under a truncated bound that's
+        // still generous, so only a typed timeout can pass this --
+        // matching on the reason would hand it the cursor.
+        let refused: ManifestResolver =
+            Arc::new(|_, _| Err("manifest-timeout: the producer's own words".into()));
+        let mut schedule = ManifestSchedule::default();
+        consultations.set(0);
+        let v = pass(
+            &mut schedule,
+            Duration::from_secs(20),
+            Duration::from_secs(10),
+            &|| clock(Duration::from_secs(10)),
+            &refused,
+        );
+        assert!(
+            reason(&v, "p00").contains("the producer's own words"),
+            "{v}"
+        );
+        assert_eq!(schedule.next.as_deref(), Some("p01"), "{v}");
     }
 
     #[test]
