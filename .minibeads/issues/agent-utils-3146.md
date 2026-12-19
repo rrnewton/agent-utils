@@ -57,3 +57,17 @@ equals the installed static ad. What remains is everything that would act on
 a claim: the disposable proof with a real cron beside both startds
 and wrapper re-derivation, a submit requirement, the lease itself,
 and the cached and machine modes no configuration expresses yet.
+
+[galaxy mu-pool] The giveback accounting is built dark, ahead of
+matching. The wrapper result carries a typed, closed giveback
+kind rather than a reason prefix, and the wrapper exits 0 for one
+so Condor can't rematch it inside the cluster before the
+coordinator sees it. The coordinator keeps the attempt, counts
+givebacks job-wide with a ceiling of sixteen, and resubmits under
+a per-node hold that a newer manifest publication or a capped
+backoff releases, while an ordinary could-not-run still spends
+its attempt and the background reclaim keeps its proved path.
+Nothing emits a giveback yet, because the envelope carries no
+expected claim; the claim itself, the matching requirement, and
+the disposable proof (reuse and leftovers included) are still the
+work that remains.
