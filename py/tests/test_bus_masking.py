@@ -12,6 +12,6 @@ def test_masked_sockets_and_positive_control():
     code=(f"import sys;sys.path.insert(0,{str(Path(__file__).parents[1])!r});"
       f"from dagrun.bus_masking import apply_mask;apply_mask({str(tmp_path)!r});import socket\n"
       f"for x in {names!r}:\n s=socket.socket(socket.AF_UNIX)\n try:s.connect({str(tmp_path)!r}+'/'+x);print('OPEN')\n except OSError:print('MASKED')")
-    r=subprocess.run(["unshare","--user","--map-current-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
+    r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
     assert r.returncode==0,r.stderr
     assert r.stdout.split()==["MASKED"]*3

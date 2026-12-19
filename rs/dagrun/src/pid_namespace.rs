@@ -82,7 +82,12 @@ impl PidNamespaceWrapper {
         vec![
             self.unshare.display().to_string(),
             "--user".to_string(),
-            "--map-current-user".to_string(),
+            if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1") {
+                "--map-root-user"
+            } else {
+                "--map-current-user"
+            }
+            .to_string(),
             "--pid".to_string(),
             "--fork".to_string(),
             "--mount-proc".to_string(),

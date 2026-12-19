@@ -144,7 +144,7 @@ class PidNamespaceWrapper:
         return [
             self.unshare,
             "--user",
-            "--map-current-user",
+            "--map-root-user" if os.environ.get("DAGRUN_BUS_MASKING")=="1" else "--map-current-user",
             "--pid",
             "--fork",
             "--mount-proc",
