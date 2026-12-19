@@ -481,6 +481,11 @@ def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
         rows = sorted(unknown)
         if rows != list(range(rows[0], rows[-1] + 1)):
             return None
+        if len(rows) > 8:
+            # The message is about 200 characters, so eight rows already
+            # allows a 25-column pane. More can't be this dialog, and the
+            # separator candidates below double per row.
+            return None
         rows_text = [_ascii_lower(lines[i].strip()) for i in rows]
         # Muse wraps at any character (#505): try both separators per break.
         candidates = {rows_text[0]}

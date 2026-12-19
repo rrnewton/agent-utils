@@ -1472,6 +1472,7 @@ def test_hooks_trust_dialog_recognition_is_strict() -> None:
         ("save-failed-repeat", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\nruntime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\n⟩ 1. Review hooks")),
         ("bare-restart", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks")),
         ("save-failed-trailing", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). And more.\n⟩ 1. Review hooks")),
+        ("many-unknown-rows", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "\n".join("x"*20 for _ in range(40)) + "\n⟩ 1. Review hooks")),
         ("internal-tab", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or\tchanged hooks need your trust\n")),
     ]
     for name, screen, expected in accepted:

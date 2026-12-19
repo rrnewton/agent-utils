@@ -1185,6 +1185,11 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
             return None;
         }
         // Muse wraps at any character (#505): try both separators per break.
+        if unknown.len() > 8 {
+            // About 200 characters can't wrap past eight rows on a real pane,
+            // and separator candidates double per row.
+            return None;
+        }
         let rows: Vec<String> = unknown.iter().map(|i| lines[*i].trim().to_ascii_lowercase()).collect();
         let mut candidates = vec![rows[0].clone()];
         for row in &rows[1..] {
@@ -6085,6 +6090,7 @@ mod tests {
             ("save-failed-repeat", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\nruntime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30).\n⟩ 1. Review hooks")),
             ("bare-restart", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks")),
             ("save-failed-trailing", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). And more.\n⟩ 1. Review hooks")),
+            ("many-unknown-rows", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", &format!("{}\n⟩ 1. Review hooks", vec!["xxxxxxxxxxxxxxxxxxxx"; 40].join("\n")))),
             (
                 "internal-tab",
                 HOOKS_TRUST_DIALOG
