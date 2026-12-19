@@ -16,21 +16,31 @@ the change that earns it, with every version copy (manifests, runtime constants,
   config bytes it judged, twenty seconds per profile and two minutes
   a pass — and it clears the old fact only after the launcher proves
   ownership, so a restart can't resurrect stale eligibility and a
-  second launcher can't erase a live node's. The capacity cron always
-  emits `FarmManifests` with its observation time and config digest,
+  second launcher can't erase a live node's. The pass rotates its
+  starting profile and meets HTCondor's scheduler refusals on every
+  reload, with a governor outside disposable proof emptying the set
+  and the disposable governed pool keeping its claims. Every
+  successful capacity-cron run emits `FarmManifests` with its
+  observation time, config digest, and the current static identity,
   empty where the fact is missing, torn, stale, future-dated,
-  mismatched, or misshapen, and ordinary capacity never vetoes on it.
-  The ad parser fills `ProfileAd.manifest` from the foreground
-  partitionable ad alone, judging the set whole; background and
-  dynamic ads carrying the same cron string contribute nothing.
+  mismatched, or misshapen, and ordinary capacity never vetoes on
+  it; a config that won't load prints nothing, so the old terms
+  stale out instead. The ad parser fills `ProfileAd.manifest` from
+  the foreground partitionable ad alone, judging the set whole, and
+  a claim joins only where the current profile tokens, labels, tier,
+  and governed identity still equal the installed static ad.
+  Background and dynamic ads carrying the same cron string
+  contribute nothing.
   Nothing matches on a claim: there's no `START` term, no submit
   requirement, and no lease, and a real cron beside both startds
   still owes the disposable proof. A mixed pool degrades to no
   claims in either direction, since an old cron publishes none of
   the terms and an old parser never asks for them; `queue` JSON gains
   the claim on a profile that has one, so a strict reader of that
-  output should upgrade with the coordinator. A veto file may no
-  longer be named `manifests.json`.
+  output should upgrade with the coordinator. The veto can't be the
+  fact's own path, `capacity/manifests.json`: pool templates refuse
+  the name there, and a direct launcher and its publisher refuse
+  the collision without touching the veto.
 
 ## [0.36.0] - 2026-12-18
 
