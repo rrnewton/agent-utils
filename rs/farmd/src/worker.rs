@@ -758,7 +758,7 @@ impl Ctx {
 /// Removed only with the accounting, so unproven custody keeps its
 /// CPUs as it keeps its slot.
 #[derive(Clone)]
-struct RunningJob {
+pub(crate) struct RunningJob {
     key: (String, u64),
     class: String,
     res: Resources,

@@ -492,8 +492,8 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 let cfg = worker::load_config(Path::new(f))?;
                 for n in cfg.profiles.keys() {
                     match manifest::manifest_claim(&cfg, n) {
-                        Ok(c) => println!("profile {n}: manifest claim {} leased={} fingerprint={} (from config now; a running worker may advertise none until restart)", c.mode, c.leased, c.fingerprint),
-                        Err(e) => println!("profile {n}: no manifest claim: {e} (a repaired image needs a worker restart)"),
+                        Ok(c) => println!("profile {n}: manifest claim {} leased={} fingerprint={} (from config now; a running worker may differ until restart)", c.mode, c.leased, c.fingerprint),
+                        Err(e) => println!("profile {n}: no manifest claim: {e} (from config now; a running worker may differ until restart)"),
                     }
                 }
             }
