@@ -1618,63 +1618,69 @@
  },
  "io": {
   "cgroups": {
-   "/sys/fs/cgroup/user.slice": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.01
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.01
-   },
    "/sys/fs/cgroup/user.slice/user-212630.slice/session-10.scope": {
     "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.01
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/3pai_sandbox.slice": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.001
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.01
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/3pai_sandbox.slice/run-p503686-i503986.scope": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.001
+    "md0_write_gb": 0.0,
+    "deleted": false
    },
    "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/3pai_sandbox.slice/run-p101482-i101782.scope": {
     "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
+    "md0_write_gb": 0.0,
+    "deleted": false
    },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-rl-repro-030.service": {
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/3pai_sandbox.slice/run-p408083-i408383.scope": {
     "loop_write_gb": 0.0,
-    "md0_write_gb": 0.009
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/3pai_sandbox.slice/run-p503686-i503986.scope": {
+    "loop_write_gb": 0.383,
+    "md0_write_gb": 0.0,
+    "deleted": false
    },
    "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agent-watch.service": {
     "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-watch-dev-agent-utils.service": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-fuzzing-reprobuilds-030.service": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.001
-   },
-   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-watch-agents-repro-builds.service": {
-    "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
+    "md0_write_gb": 0.0,
+    "deleted": false
    },
    "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-dev-agent-utils.service": {
     "loop_write_gb": 0.0,
-    "md0_write_gb": 0.0
+    "md0_write_gb": 0.009,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-rb-caching-030.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-reprobuilds-030.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-slack-rl-repro-030.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-watch-agents-repro-builds.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/agentctl-watch-dev-agent-utils.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
+   },
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service/app.slice/mcdaemon.service": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0,
+    "deleted": false
    }
   },
-  "warning": "direct md0 writes with no loop writes; something may build outside an image"
+  "md0_gb_per_s": 0.0009,
+  "loop_gb_per_s": 0.0383,
+  "warning": null
  }
 }
