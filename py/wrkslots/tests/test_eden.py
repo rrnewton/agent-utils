@@ -1778,11 +1778,35 @@ class _StubEdenSalvage(_StubEdenRemoval):
                     return (0, self.status_text.replace("\n", "\x00"), "")
                 return (0, self.status_text, "")
             if "files" in argv:
-                path = argv[-1].removeprefix("path:")
-                if path not in self.parents:
-                    return (1, "", f"{path}: no such file in rev")
-                data, flag = self.parents[path]
-                return (0, f"{len(data):10d} {flag} {path}\x00", "")
+                # Real Sapling, probed for #3187: records come back
+                # sorted by path, a directory expands to its files,
+                # and a missing path among good ones still returns 0
+                # with the complaint on stderr. Alone, it returns 1.
+                requested = [
+                    item.removeprefix("path:")
+                    for item in argv[list(argv).index("--") + 1:]
+                ]
+                found: dict[str, tuple[bytes, str]] = {}
+                missing = []
+                for path in requested:
+                    children = {
+                        name: value for name, value in self.parents.items()
+                        if name == path or name.startswith(path + "/")
+                    }
+                    if children:
+                        found.update(children)
+                    else:
+                        missing.append(path)
+                return (
+                    0 if found else 1,
+                    "".join(
+                        f"{len(data):10d} {flag} {path}\x00"
+                        for path, (data, flag) in sorted(found.items())
+                    ),
+                    "\n".join(
+                        f"{path}: no such file in rev" for path in missing
+                    ),
+                )
             if "diff" in argv and self.parents:
                 return (0, "", "")
             if "id" in argv:
@@ -2637,8 +2661,15 @@ def test_removal_argv_never_lists_the_revision(
     )
     for argv in sl_calls:
         if subcommand(argv)[1] in ("files", "cat"):
-            assert argv[-2] == "--" and argv[-1].startswith("path:"), argv
-            assert argv[-1] != "path:prov.txt", argv
+            # `files` names 200 paths at a time now (#3187), so
+            # everything after `--` has to be a path and the
+            # provisioned one can't be among them. `cat` still
+            # names exactly one, because its content has no framing.
+            paths = argv[argv.index("--") + 1:]
+            assert paths and all(item.startswith("path:") for item in paths), argv
+            assert "path:prov.txt" not in paths, argv
+            if subcommand(argv)[1] == "cat":
+                assert len(paths) == 1, argv
     assert {
         argv[-1] for argv in sl_calls if subcommand(argv)[1] == "cat"
     } == {"path:a.txt", "path:b.txt", "path:c.txt"}
@@ -2680,6 +2711,203 @@ def test_unreadable_modified_parent_refuses(
         "eden-a"
     ]
     assert list(config.control.rglob("wrkslots-salvage/**/receipt.json")) == []
+
+
+
+def _parent_entry(path: str) -> wrkslots_cli._EdenFileEntry:
+    return wrkslots_cli._EdenFileEntry(
+        path=path, status="M", kind="file", sha256=None, size=0,
+        executable=False, copy_source=None, parent_filenode=None,
+        target=None,
+    )
+
+
+def test_parent_files_batch_250_paths_and_refuse_bad_sets(
+    tmp_path: Path,
+) -> None:
+    """250 parents cost two `files` calls and a `cat` a path (#3187).
+
+    The entries run in reverse order while the stub answers sorted,
+    as real Sapling does, so parents coming back in entry order
+    proves the code maps records by path rather than trusting argv
+    order. Recording every argv lets this assert chunk sizes rather
+    than only a total. The refusals matter as much as the count,
+    because a batched exit code can't carry them: a missing path
+    among good ones returns 0, a directory returns its children
+    instead of itself, and extras refuse even though real Sapling
+    probably can't produce them alone. None of those may reach a
+    `cat`, and neither may a huge symlink, whose size is known
+    before any content is read now.
+    """
+    paths = [f"f{index:03d}.txt" for index in reversed(range(250))]
+    contents = {path: f"parent {path}\n".encode() for path in paths}
+    daemon = _StubEdenSalvage(
+        tmp_path / "mount",
+        parents={
+            path: (contents[path], "x" if path == paths[0] else " ")
+            for path in paths
+        },
+    )
+    parents = wrkslots_cli._enumerate_eden_parents(
+        daemon, daemon.run_bytes, tmp_path / "mount", "main", REV,
+        tuple(_parent_entry(path) for path in paths),
+    )
+    files_calls = [
+        [item.removeprefix("path:") for item in argv[argv.index("--") + 1:]]
+        for argv in daemon.calls if "files" in argv
+    ]
+    cat_calls = [
+        argv[-1].removeprefix("path:")
+        for argv in daemon.calls if "cat" in argv
+    ]
+    assert files_calls == [paths[:200], paths[200:]]
+    assert cat_calls == paths
+    assert [parent.path for parent in parents] == paths
+    assert parents[0].executable and not parents[1].executable
+    assert parents[3].sha256 == hashlib.sha256(contents[paths[3]]).hexdigest()
+    assert parents[3].size == len(contents[paths[3]])
+
+    def refused(
+        store: dict[str, tuple[bytes, str]], requested: list[str],
+        match: str,
+    ) -> None:
+        stub = _StubEdenSalvage(tmp_path / "mount", parents=store)
+        with pytest.raises(wrkslots_cli.Refusal, match=match):
+            wrkslots_cli._enumerate_eden_parents(
+                stub, stub.run_bytes, tmp_path / "mount", "main", REV,
+                tuple(_parent_entry(path) for path in requested),
+            )
+        assert not any("cat" in argv for argv in stub.calls), stub.calls
+
+    # Missing among good ones: the stub returns 0, as Sapling does.
+    refused(
+        {"a.txt": (b"a\n", " "), "c.txt": (b"c\n", " ")},
+        ["a.txt", "b.txt", "c.txt"],
+        "parent version of b.txt cannot be read.*no such file",
+    )
+    # A directory expands to its children, so it comes back missing.
+    refused(
+        {"a.txt": (b"a\n", " "), "d/e.txt": (b"e\n", " ")},
+        ["a.txt", "d"],
+        "parent version of d cannot be read.*one versioned file",
+    )
+    # Every size is known first, so a huge symlink reads nothing.
+    refused(
+        {"a.txt": (b"a\n", " "), "link": (b"x" * 5000, "l")},
+        ["a.txt", "link"],
+        "5000-byte symlink target",
+    )
+
+    # Extras alone, which the stub can't produce and Sapling
+    # probably can't either. The set has to match exactly anyway,
+    # because a hash assigned to the wrong path is invisible later.
+    def extras(argv: Sequence[str]) -> tuple[int, str, str]:
+        return (0, "         2   a.txt\x00         2   z.txt\x00", "")
+
+    def no_cat(
+        argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
+        raise AssertionError(f"content was read anyway: {argv}")
+
+    with pytest.raises(wrkslots_cli.Refusal, match="returned z.txt"):
+        wrkslots_cli._enumerate_eden_parents(
+            extras, no_cat, tmp_path / "mount", "main", REV,
+            (_parent_entry("a.txt"),),
+        )
+    # No changed tracked path asks Sapling nothing at all.
+    empty = _StubEdenSalvage(tmp_path / "mount")
+    assert wrkslots_cli._enumerate_eden_parents(
+        empty, empty.run_bytes, tmp_path / "mount", "main", REV, (),
+    ) == ()
+    assert empty.calls == []
+
+
+def test_real_sl_batched_files_missing_and_directory(tmp_path: Path) -> None:
+    """Batched `files` against real Sapling's own answers (#3187).
+
+    A stub can only render what the code expects, and this slice
+    rests on three things a stub can't prove: a missing path among
+    good ones returns 0, a directory expands to its children, and
+    records come back sorted rather than in argv order. The awkward
+    paths ride along in the same call -- a glob, a leading dash, a
+    colon, a space, a symlink and an executable -- since one argv
+    now carries them together.
+    """
+    sl = shutil.which("sl")
+    if sl is None:
+        pytest.skip("sl is not available")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["HOME"] = str(home)
+    repo = tmp_path / "repo"
+    (repo / "d").mkdir(parents=True)
+    contents = {
+        "z.txt": b"z\n", "-dash.txt": b"dash\n", "a:b.txt": b"colon\n",
+        "sp ace.txt": b"space\n", "glob*.txt": b"glob\n",
+        "d/e.txt": b"e\n", "run.sh": b"#!/bin/sh\n",
+    }
+    for name, data in contents.items():
+        (repo / name).write_bytes(data)
+    (repo / "run.sh").chmod(0o755)
+    (repo / "link.txt").symlink_to("z.txt")
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Test <t@example.invalid>", *args],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    run("init", str(repo))
+    run("-R", str(repo), "add", str(repo))
+    run("-R", str(repo), "commit", "-m", "base")
+    revision = run("-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = subprocess.run(
+            [sl, *[str(item) for item in argv[1:]]],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        return (result.returncode, result.stdout, result.stderr)
+
+    def bytes_runner(
+        argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
+        result = subprocess.run(
+            [sl, *[str(item) for item in argv[1:]]],
+            capture_output=True, env=env, timeout=60,
+        )
+        sink(result.stdout[:limit])
+        return (
+            result.returncode, min(len(result.stdout), limit + 1),
+            result.stderr.decode("utf-8", "replace"),
+        )
+
+    order = ["z.txt", "link.txt", "-dash.txt", "a:b.txt", "sp ace.txt",
+             "glob*.txt", "run.sh", "d/e.txt"]
+    parents = wrkslots_cli._enumerate_eden_parents(
+        runner, bytes_runner, repo, "main", revision,
+        tuple(_parent_entry(path) for path in order),
+    )
+    assert [parent.path for parent in parents] == order
+    by_path = {parent.path: parent for parent in parents}
+    assert by_path["link.txt"].kind == "symlink"
+    assert by_path["link.txt"].target == "z.txt"
+    assert by_path["run.sh"].executable
+    for name, data in contents.items():
+        assert by_path[name].sha256 == hashlib.sha256(data).hexdigest(), name
+
+    for requested, match in (
+        (["z.txt", "nope.txt"], "parent version of nope.txt cannot be read"),
+        (["z.txt", "d"], "parent version of d cannot be read"),
+    ):
+        with pytest.raises(wrkslots_cli.Refusal, match=match):
+            wrkslots_cli._enumerate_eden_parents(
+                runner, bytes_runner, repo, "main", revision,
+                tuple(_parent_entry(path) for path in requested),
+            )
 
 
 def test_not_mounted_mounts_parsing() -> None:
@@ -7500,8 +7728,8 @@ def test_huge_symlink_parent_refuses_before_the_cat(tmp_path: Path) -> None:
         executable=False, copy_source=None, parent_filenode=None, target="x",
     )
     with pytest.raises(wrkslots_cli.Refusal, match="5000-byte symlink"):
-        wrkslots_cli._enumerate_eden_parent(
-            runner, trap, tmp_path, "main", REV, entry
+        wrkslots_cli._enumerate_eden_parents(
+            runner, trap, tmp_path, "main", REV, (entry,)
         )
 
 def test_eden_resume_salvage_needed_names_recover(
