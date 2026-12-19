@@ -5126,4 +5126,31 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
             .contains("resubmitted after eviction (epoch 1)"),
         "{st}"
     );
+    // The same reclaim with custody unproven, in the exact reason
+    // the launcher's every-exit fixture pins for its proved stop:
+    // `finish` refuses it, so it spends the attempt and nothing
+    // resubmits beside the held envelope. Either half of the pair
+    // can disappear on its own -- the sentence the launcher writes,
+    // or the fence here -- which is why both are spelled out.
+    let id = f.submit_bg("bg-reclaim-held", "1");
+    let cluster = f.cluster(&id);
+    let submits = f.submits().len();
+    f.could_not_run(
+        &id,
+        1,
+        "ep1",
+        "background-reclaim: higher work needs this box; the wrapper stopped its container first; container-custody-unproven: envelope held the profile this box has isn't the one its ad promised; nothing spawned",
+        json!({}),
+    );
+    f.schedd_cluster(cluster, 4, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(st["job"].get("evictions").is_none(), "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    assert!(f.record(&id).get("resubmit").is_none(), "{}", f.record(&id));
+    assert_eq!(
+        f.submits().len(),
+        submits,
+        "a held reclaim resubmitted attempt-free"
+    );
 }
