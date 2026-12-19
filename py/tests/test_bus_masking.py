@@ -1,6 +1,7 @@
+import pytest
 import os,socket,subprocess,sys
 from pathlib import Path
-def test_masked_sockets_and_positive_control():
+def test_masked_sockets_and_positive_control() -> None:
     import tempfile; tmp_path=Path(tempfile.mkdtemp(prefix="b",dir=os.environ.get("TMPDIR",".")))
     (tmp_path/"systemd").mkdir(); socks=[]
     names=["bus","systemd/private","systemd/io.systemd.Manager"]
@@ -15,13 +16,13 @@ def test_masked_sockets_and_positive_control():
     r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
     assert r.returncode==0,r.stderr
     assert r.stdout.split()==["MASKED"]*3
-def test_preflight_refusals():
+def test_preflight_refusals() -> None:
     from dagrun.bus_masking import preflight,VERSION
     assert preflight({"DAGRUN_BUS_MASKING":"1","DAGRUN_DIRECT_CGROUP":"1"})
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},True)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},expected=99)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"}) is None
-def test_masked_step_cannot_unmount(tmp_path,monkeypatch):
+def test_masked_step_cannot_unmount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dagrun import DagConfig,Step
     from dagrun.scheduler import run_dag_limited
     import tempfile
@@ -35,13 +36,13 @@ def test_masked_step_cannot_unmount(tmp_path,monkeypatch):
     result=run_dag_limited(DagConfig(steps=(Step("g","m","",f"{sys.executable} {script}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
     assert result.ok
     assert out.read_text()==f"{os.getuid()} MASKED MASKED MASKED"
-def test_library_and_pin_refuse(tmp_path,monkeypatch):
+def test_library_and_pin_refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dagrun import DagConfig,Step
     from dagrun.scheduler import run_dag_limited
     out=tmp_path/"ran";monkeypatch.setenv("DAGRUN_BUS_MASKING","yes")
     r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0)
     assert not r.ok and not out.exists()
-def test_spawn_routes_refuse(tmp_path,monkeypatch):
+def test_spawn_routes_refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dagrun import DagConfig,Step
     from dagrun.scheduler import run_dag_limited
     for env in [{"DAGRUN_BUS_MASKING":"1"},{"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/nope"},{"DAGRUN_BUS_MASKING":"1","DAGRUN_DELEGATED_UNBOXED":"1"}]:
@@ -49,10 +50,10 @@ def test_spawn_routes_refuse(tmp_path,monkeypatch):
         out=tmp_path/"ran"
         r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
         assert not r.ok and not out.exists()
-def test_bind_dummy_refuses(tmp_path):
+def test_bind_dummy_refuses(tmp_path: Path) -> None:
     code=f"import ctypes,os,sys;sys.path.insert(0,{str(Path(__file__).parents[1])!r});libc=ctypes.CDLL(None);os.makedirs({str(tmp_path/'d/systemd')!r},exist_ok=True);os.makedirs({str(tmp_path/'r/systemd')!r},exist_ok=True);libc.mount(os.fsencode({str(tmp_path/'d')!r}),os.fsencode({str(tmp_path/'r/systemd')!r}),None,4096,None)\nfrom dagrun.bus_masking import apply_mask\ntry:apply_mask({str(tmp_path/'r')!r});print('OPEN')\nexcept OSError as e:print(e)"
     r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
     assert "bus-masking-bind" in r.stdout
-def test_init_sibling_import():
+def test_init_sibling_import() -> None:
     text=(Path(__file__).parents[1]/"dagrun/pid_namespace_init.py").read_text()
     assert "spec_from_file_location" in text and "from dagrun.bus_masking" not in text
