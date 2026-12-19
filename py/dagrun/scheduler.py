@@ -1629,7 +1629,7 @@ class Runner:
         a failure does not trip fail-fast, so termination rests on the first clause: independent
         work keeps launching and only true dependents enter the dependency-skip closure.
         """
-        if "DAGRUN_BUS_MASKING" in os.environ and os.environ["DAGRUN_BUS_MASKING"]!="0" and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not self.pid_namespaces or any(x.pid_namespace_opt_out_reason for x in self.cfg.steps) or not os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("DAGRUN_DELEGATED_UNBOXED") or os.environ.get("DAGRUN_DIRECT_CGROUP")):
+        if "DAGRUN_BUS_MASKING" in os.environ and os.environ["DAGRUN_BUS_MASKING"]!="0" and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not self.pid_namespaces or not self.cgroups.enabled or any(x.pid_namespace_opt_out_reason for x in self.cfg.steps) or not os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("DAGRUN_DELEGATED_UNBOXED") or os.environ.get("DAGRUN_DIRECT_CGROUP")):
             print("bus-masking-placement-refused",file=sys.stderr); return False
         threads: list[tuple[threading.Thread, Step]] = []
         wall_start = time.time()
