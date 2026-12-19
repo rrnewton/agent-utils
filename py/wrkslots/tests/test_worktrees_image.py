@@ -17,7 +17,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -4371,30 +4371,139 @@ def test_timed_mount_table_read_runs_in_a_killable_child(
         slotimage.mount_table(fifo, timeout=0.5)
 
 
-def test_supervised_host_mount_table_reads_pid1_in_the_child() -> None:
+def test_supervised_host_mount_table_reads_pid1_in_the_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """#3187: inside a scope, pid 1's table is a supervised read too.
 
     The scope used to cover this process's own table alone, so a
     host read there ran direct and could hang a teardown the
-    supervisor exists to bound.  A table the child can't read
-    comes back as the ``OSError`` a direct read would raise,
-    rather than as a crashed helper, and the op still won't read
-    anything but the two mount tables.
+    supervisor exists to bound.  A root entry doesn't prove the
+    read that replaced it, because every namespace has one and
+    the unsupervised child abandoned nothing either: a child
+    that ignores its payload and reads this process's own table,
+    a timed read that skips the supervised branch for the
+    bounded ``head``, and a child that crashes on an unreadable
+    table all passed a case that asked for no more than that.
+    The identity is therefore pinned where it can't depend on
+    which namespace the shard happens to share with the host --
+    the payload the parent sends, the child it spawns for it,
+    and the path the child's op actually opens -- with the real
+    root mount id beside them as the kernel reading.  A table
+    the child can't read comes back as the ``OSError`` a direct
+    read would raise, rather than as a crashed helper, and the
+    op still won't read anything but the two mount tables.
     """
+
+    import builtins
+    import io
 
     from wrkslots import supervise
 
+    calls: list[tuple[str, dict[str, object], float, str]] = []
+    real_call = supervise.call
+
+    def recording_call(
+        op: str, payload: Mapping[str, object], *, timeout: float, result: str
+    ) -> object:
+        calls.append((op, dict(payload), timeout, result))
+        return real_call(op, payload, timeout=timeout, result=result)
+
+    spawned: list[tuple[str, str]] = []
+    real_spawn = supervise._spawn
+
+    def counting_spawn(mode: str, op: str, *args: object, **kwargs: object) -> object:
+        spawned.append((mode, op))
+        return real_spawn(mode, op, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(supervise, "call", recording_call)
+    monkeypatch.setattr(supervise, "_spawn", counting_spawn)
+    # Outside a scope and without a timeout the read stays direct,
+    # which is what makes the scope's child a change to observe.
+    direct = slotimage.mount_table(Path("/proc/1/mountinfo"))
+    assert calls == [] and spawned == []
     with supervise.scope():
         entries = slotimage.mount_table(Path("/proc/1/mountinfo"), timeout=30.0)
-        assert Path("/") in [entry.mount_point for entry in entries]
         assert supervise.abandoned() == []
+    # The payload names pid 1's table with the caller's clipped
+    # bound, and one supervised call child carried it.  A read
+    # that took ``head`` instead would leave both lists empty,
+    # dropping the scope taint and abandonment with them.
+    assert calls == [
+        (
+            "mountinfo",
+            {"limit": slotimage.MOUNTINFO_BYTES_LIMIT, "path": "/proc/1/mountinfo"},
+            supervise.MOUNTINFO_SECONDS,
+            "unmount-timeout",
+        )
+    ]
+    assert spawned == [("call", "mountinfo")]
+
+    # The child's side of the payload.  The fake is selective, so
+    # only an allowlisted table comes from it and every other open
+    # in the process still reaches the real one.  Asking for both
+    # tables is what catches an op that ignores the path it was
+    # sent, whichever table it settled on instead.
+    opened: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+    real_open = builtins.open
+
+    def recording_open(file: object, *args: object, **kwargs: object) -> object:
+        if file in supervise.MOUNTINFO_PATHS:
+            opened.append((str(file), args, kwargs))
+            return io.BytesIO(f"table:{file}\n".encode())
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(builtins, "open", recording_open)
+    assert supervise._run_op(
+        "mountinfo", {"limit": 100, "path": "/proc/1/mountinfo"}
+    ) == b"table:/proc/1/mountinfo\n"
+    assert supervise._run_op(
+        "mountinfo", {"limit": 100, "path": "/proc/self/mountinfo"}
+    ) == b"table:/proc/self/mountinfo\n"
     with pytest.raises(OSError, match="not a mount table"):
         supervise._decode_result(
             "mountinfo",
             supervise._run_op("mountinfo", {"limit": 10, "path": "/etc/passwd"}),
         )
+    # The refusal came before any open, so the allowlist hasn't
+    # quietly become a check the read happens to pass.
+    assert opened == [
+        ("/proc/1/mountinfo", ("rb",), {}),
+        ("/proc/self/mountinfo", ("rb",), {}),
+    ]
+
+    # The error framing, which the allowlist refusal never
+    # reaches because it returns before the ``try``.  Taking the
+    # child's bytes first is the whole point here: an unframed
+    # ``OSError`` escaping the op would satisfy a ``raises``
+    # wrapped around the whole expression, while the parent would
+    # see a crashed helper instead of an unreadable table.
+    opened.clear()
+
+    def refusing_open(file: object, *args: object, **kwargs: object) -> object:
+        if file in supervise.MOUNTINFO_PATHS:
+            opened.append((str(file), args, kwargs))
+            raise PermissionError(13, "mount table denied by the test", str(file))
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(builtins, "open", refusing_open)
+    raw = supervise._run_op("mountinfo", {"limit": 100, "path": "/proc/1/mountinfo"})
+    assert opened == [("/proc/1/mountinfo", ("rb",), {})]
+    assert raw[:1] == b"\0"
+    assert b"mount table denied by the test" in raw and b"/proc/1/mountinfo" in raw
+    with pytest.raises(OSError, match="mount table denied by the test"):
+        supervise._decode_result("mountinfo", raw)
     with pytest.raises(ValueError, match="not a mount table"):
         supervise.read_mountinfo("/etc/passwd", 10)
+
+    # The real-kernel reading last, worth keeping beside the
+    # records even though it can't carry the case alone: on a
+    # shard that shares the host namespace the two tables agree
+    # anyway, and in a peer namespace a wrong table should fail
+    # on the records above rather than only here.
+    host_root = [entry.mount_id for entry in direct if entry.mount_point == Path("/")]
+    assert host_root and all(mount_id is not None for mount_id in host_root)
+    assert [entry.mount_id for entry in entries if entry.mount_point == Path("/")] == host_root
 
 
 def test_run_wraps_privileged_when_namespace_indeterminate(

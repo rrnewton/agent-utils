@@ -4272,10 +4272,13 @@ budgeted route it draws on the removal pools like any other external call. A poo
 with nothing left before the read refuses by name and the
 read never runs, but a read that spends what was left doesn't
 refuse that way: outside supervision its timeout is just an
-unreadable table, so the original problem stands and only
-the next external call, if there is one, meets the spent
-pool. The same unbind runs in a create rollback, where the
-umount keeps the privileged command's own bound rather than
+unreadable table, so behind a failed `umount` the original
+problem stands, while behind a successful one there isn't an
+original problem and the verification problem (`cannot verify
+redirection unbind`) stands instead. Only the next external
+call, if there is one, meets the spent pool. The same unbind
+runs in a create rollback, where the umount keeps the
+privileged command's own bound rather than
 a removal budget and the table read takes its per-call cap,
 and there any unbind problem ends the rollback before it
 deletes anything. The redirection record lives
