@@ -6301,6 +6301,11 @@ const TUNING_BANDS = {
     "a current freshness pill is idle information like Ready.: under a couple of seconds it goes " +
     "before it can be read; above twenty it covers the first card as furniture, the thing " +
     "#1837 takes away, while stale wording, a warning, is not on this clock at all"],
+  FRESHNESS_RATE_NOTICE_MS: [120000, 900000,
+    "how long a noted provider ceiling may claim another surface's failure without a read noting it " +
+    "again (#3331 vibe-refresh-one-cause): the polls run every 45 seconds, so under two minutes one " +
+    "missed poll ends the borrowing and the banners multiply again; past fifteen a ceiling nobody " +
+    "has seen lately goes on explaining failures it may have nothing to do with"],
   BANNER_DISMISS_MS: [2000, 30000,
     "the connection banner sits over the top of the screen: too short to read, or long enough " +
     "to be furniture"],

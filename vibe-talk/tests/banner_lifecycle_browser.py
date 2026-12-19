@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """A refresh notice goes when it stops being true (`#3235`).
 
-A failed refresh draws its pill with a dismiss control, a later success
-clears it, dismissing one notice doesn't hide a different error under it,
-and the older-history error names vibe-talk. Phone and desk, both schemes.
+A rate-limited provider paints one dated page notice rather than a failure
+per view (`#3331`). A failed refresh draws its pill with a dismiss control,
+a later success clears it, dismissing one notice doesn't hide a different
+error under it, and the older-history error names vibe-talk. Phone and
+desk, both schemes.
 """
 
 from __future__ import annotations
@@ -85,11 +87,14 @@ FOOT_CLEAR_JS = """() => {
 
 class ChipApi(ColumnsApi):
     failed = True
+    rate_limited = True
     def timeline(self, query: dict[str, list[str]]) -> Json:
         answer = super().timeline(query)
         if self.failed:
             answer["refresh_failed"] = "vibe-talk couldn't reach the chat service for this channel."
             answer["as_of"] = "2026-01-05T08:00:00Z"
+            if self.rate_limited:
+                answer["stale_reason"] = "provider_rate_limited"
         return answer
 
     """The live-pill channel, with reaction chips on its first and last messages."""
@@ -152,6 +157,17 @@ def open_channel(desk: Desk, touch: bool) -> None:
 
 def banner_walk(desk: Desk, api: ChipApi) -> None:
     page = desk.page
+    desk.wait_for("() => document.getElementById('channel-freshness').textContent.includes('rate-limited since')",
+                  "the rate limit drew no dated page notice")
+    shown = page.evaluate("""() => [...document.querySelectorAll('body *')]
+        .filter((e) => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            && [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.includes('rate-limited since')))
+        .map((e) => e.id || e.className)""")
+    desk.check(shown == ["channel-freshness"], f"the ceiling was painted on {shown}, not one surface")
+    desk.check(page.locator("#side-freshness").is_hidden(), "the side line repeated the ceiling")
+    desk.shot("0-rate-limited")
+    api.rate_limited = False
+    page.reload(wait_until="load")
     desk.wait_for("() => document.getElementById('channel-freshness').textContent.includes('Refresh failed')",
                   "the failed refresh drew no pill")
     desk.check(not page.locator("#channel-freshness-dismiss").is_hidden(), "the pill has no dismiss control")

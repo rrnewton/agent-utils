@@ -5225,6 +5225,7 @@ const saveChannelScope = clientDebug.spanned("save-scope", saveChannelScopePass)
 /** How old what is on screen is, said over the list: web/src/view/channel/freshness.ts (`createFreshness`, #624). */
 const freshnessOwner = createFreshness({
   clock: clockOnUse(),
+  now: () => Date.now(),
   loadState,
   side: () => columnWork.side(),
   el,
