@@ -1926,4 +1926,31 @@ fn machine_identity_and_credit_refuse() {
     j.executor = "machine".into();
     assert!(!j.cacheable());
     assert_ne!(j.hash().unwrap(), job().hash().unwrap());
+    assert!(machine_job_fits(
+        &shape,
+        &ManifestResources {
+            cpu_millicores: 1000,
+            memory_bytes: 1 << 30,
+            disk_bytes: 1 << 30
+        }
+    )
+    .is_ok());
+    assert!(machine_job_fits(
+        &shape,
+        &ManifestResources {
+            cpu_millicores: 1000,
+            memory_bytes: 1 << 40,
+            disk_bytes: 1
+        }
+    )
+    .is_err());
+    assert!(machine_job_fits(
+        &shape,
+        &ManifestResources {
+            cpu_millicores: 1000,
+            memory_bytes: 1,
+            disk_bytes: 1 << 40
+        }
+    )
+    .is_err());
 }
