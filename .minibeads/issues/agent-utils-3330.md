@@ -21,3 +21,8 @@ Fleet attribution limit: processes split by team only when their working directo
 sits under a named project root. Coordinators, repro lanes in lane folders, and
 harness pairs stay unattributed rather than guessed, because no record ties a pid
 to a team once its cwd leaves the project tree.
+
+The watcher must handle two I/O costs the one-shot checker can't. Deleted scopes
+vanish between samples, so it should sample more often and keep the last-seen
+counter per scope. Direct md0 writes include loop writeback, so alerts should
+name the top leaves and read as a prompt to look, not proof.
