@@ -4711,8 +4711,8 @@ mod tests {
             None,
             None
         )
-        .unwrap_err()
-        .contains("machine-executor-unproven"));
+        .err()
+        .is_some_and(|e| e.contains("machine-executor-unproven")));
         let attempt = dir.join("attempts/a");
         std::fs::create_dir_all(&attempt).unwrap();
         std::fs::write(
