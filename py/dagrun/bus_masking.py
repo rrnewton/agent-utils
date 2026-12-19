@@ -3,14 +3,14 @@ from pathlib import Path
 VERSION = 1
 SOCKETS = ("bus", "systemd/private", "systemd/io.systemd.Manager")
 SYSTEM = ("/run/dbus/system_bus_socket", "/run/systemd/io.systemd.Manager")
-def masked_paths(runtime):
+def masked_paths(runtime: str) -> tuple[str, ...]:
     return tuple(f"{runtime}/{x}" for x in SOCKETS) + SYSTEM
-def refusal(env):
+def refusal(env: dict[str,str]) -> str | None:
     if env.get("DAGRUN_DIRECT_CGROUP"): return "bus-masking-direct-cgroup"
     return None
 
 import ctypes, os
-def apply_mask(runtime):
+def apply_mask(runtime: str) -> None:
     mounts=[l.split()[4] for l in open("/proc/self/mountinfo") if len(l.split())>4]
     if any(p==runtime or p.startswith(runtime+"/") for p in mounts if p!=runtime): raise OSError(1,"bus-masking-bind")
     libc=ctypes.CDLL(None,use_errno=True)
@@ -20,7 +20,7 @@ def apply_mask(runtime):
         if not os.path.exists(path) or Path(path).is_symlink() or os.lstat(path).st_nlink!=1: raise OSError(2,path)
         if libc.mount(b"/dev/null",os.fsencode(path),None,4096,None):
             raise OSError(ctypes.get_errno(),path)
-def preflight(env, allow_cgroup_failure=False, expected=VERSION):
+def preflight(env: dict[str,str], allow_cgroup_failure: bool=False, expected: int=VERSION) -> str | None:
     if env.get("DAGRUN_BUS_MASKING") != "1": return None
     if env.get("DAGRUN_DIRECT_CGROUP"): return "bus-masking-direct-cgroup"
     if allow_cgroup_failure: return "bus-masking-cgroup-allowance"
