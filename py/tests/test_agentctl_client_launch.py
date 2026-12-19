@@ -1450,7 +1450,9 @@ def test_hooks_trust_dialog_recognition_is_strict() -> None:
         ("leading-zeros", HOOKS_TRUST_DIALOG.replace(count_line, "007 new or changed hooks need your trust\n"), (7, 0)),
         ("u32-max", HOOKS_TRUST_DIALOG.replace(count_line, "4294967295 new or changed hooks need your trust\n"), (4294967295, 0)),
         ("uppercase-count", HOOKS_TRUST_DIALOG.replace(count_line, "39 NEW OR CHANGED HOOKS NEED YOUR TRUST\n"), (39, 0)),
-        ("save-failed-read-only", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/new\nton/.config/muse/.settings.json.lock: Read-only file system (os error 30). Resta\nrt to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
+        ("save-failed-read-only", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/exa\nmple/.config/muse/.settings.json.lock: Read-only file system (os error 30). Resta\nrt to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
+        ("save-failed-space-break", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/example/.config/muse/.settings.json.lock: Read-only file system (os error \n30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
+        ("save-failed-indented", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/example/.config/muse/.settings.json.lock: Read-only file system (os error \n    30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
         ("cursor-on-second", HOOKS_TRUST_DIALOG.replace("❯ Review hooks", "  Review hooks").replace("  Trust all", "❯ Trust all"), (39, 1)),
     ]
     rejected = [

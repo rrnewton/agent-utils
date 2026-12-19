@@ -481,10 +481,12 @@ def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
         rows = sorted(unknown)
         if rows != list(range(rows[0], rows[-1] + 1)):
             return None
-        joined = "".join(_ascii_lower(lines[i].strip()) if i == rows[0] else _ascii_lower(lines[i].rstrip()) for i in rows)
-        # Strip only leading dialog indentation on continuation rows is unsafe
-        # mid-word; terminals wrap at column zero, so rstrip above is exact.
-        if not _hooks_trust_save_failed(joined.strip()):
+        rows_text = [_ascii_lower(lines[i].strip()) for i in rows]
+        # Muse wraps at any character (#505): try both separators per break.
+        candidates = {rows_text[0]}
+        for row in rows_text[1:]:
+            candidates = {c + row for c in candidates} | {c + " " + row for c in candidates}
+        if not any(_hooks_trust_save_failed(c) for c in candidates):
             return None
     # A turn marker above the title means the text is a quote inside a
     # conversation (a scrolled working lane), not Muse's own dialog.

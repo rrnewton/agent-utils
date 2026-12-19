@@ -1184,11 +1184,13 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
         if unknown != (unknown[0]..=unknown[unknown.len() - 1]).collect::<Vec<_>>() {
             return None;
         }
-        // Terminal wraps split mid-word without hyphens, so rejoin exactly.
-        let joined: String = unknown.iter().enumerate().map(|(n, i)| {
-            if n == 0 { lines[*i].trim().to_ascii_lowercase() } else { lines[*i].trim_end().to_ascii_lowercase() }
-        }).collect();
-        if !hooks_trust_save_failed(joined.trim()) {
+        // Muse wraps at any character (#505): try both separators per break.
+        let rows: Vec<String> = unknown.iter().map(|i| lines[*i].trim().to_ascii_lowercase()).collect();
+        let mut candidates = vec![rows[0].clone()];
+        for row in &rows[1..] {
+            candidates = candidates.iter().flat_map(|c| [format!("{c}{row}"), format!("{c} {row}")]).collect();
+        }
+        if !candidates.iter().any(|c| hooks_trust_save_failed(c)) {
             return None;
         }
     }
@@ -6004,9 +6006,11 @@ mod tests {
             ),
             (
                 "save-failed-read-only",
-                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/new\nton/.config/muse/.settings.json.lock: Read-only file system (os error 30). Resta\nrt to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"),
+                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/exa\nmple/.config/muse/.settings.json.lock: Read-only file system (os error 30). Resta\nrt to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"),
                 (23, 0),
             ),
+            ("save-failed-space-break", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/example/.config/muse/.settings.json.lock: Read-only file system (os error \n30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
+            ("save-failed-indented", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at /home/example/.config/muse/.settings.json.lock: Read-only file system (os error \n    30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
             (
                 "cursor-on-second",
                 HOOKS_TRUST_DIALOG
