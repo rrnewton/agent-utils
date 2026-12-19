@@ -56,6 +56,50 @@ Bounds mirror the deleted explorers': two slots, heartbeat
 versions ≤ 2, adopt 5 rounds, one expiry tick; action names
 are the old Python model's, so counterexamples read the same.
 
+## Eden deferral isn't covered (#3187)
+
+Eden removal now enters a deferred finish of the same shape
+the transition spec describes for Git, but the spec doesn't
+cover it, and a green `test_tlc_gate.py` run shouldn't be
+read as if it did. That test also skips by name without a
+pinned jar, so on most hosts it proves nothing either way.
+
+The gap isn't subtle. The comment above the removal actor
+promises PCs 11-13, yet the actions run
+`RmReleaseForDelete` into PC 11, `RmDeleteOutOfLock` into
+PC 12, and `RmCompleteDeferred` straight to DONE, so
+there's no PC 13. There's no deletion flock either;
+`jlive` stands in for a journal whose remover is still
+alive. Eden then breaks three assumptions the window rests
+on. `RmDeleteOutOfLock` is atomic and changes only
+`storage` and `delDone`, leaving `jrnl` unchanged, while
+an Eden deferral writes the `removing` journal inside the
+unlocked phase. Storage is fenced before Git's window
+opens, where Eden has no fence, so its checkout stays live
+and the fresh enumeration can refuse -- and the model has
+no refusal exit from the window, only `CrashOf`, which
+clears `jlive`. Finally `RecFinishArchive` always
+completes once the journal isn't live and the owner is
+proven dead, while Eden recovery can refuse on a changed
+checkout, a spent budget or a ledger needing judgement,
+so `OneRecoverCompletes` doesn't hold for Eden and the
+liveness configurations would be claiming something false.
+
+What transfers is narrower, and it's what the implementation
+was held to: the journal is live before the locks go, a
+concurrent recover reports busy rather than finishing the
+same slot, and completion appends against the current tip
+after reloading. Those shared facts are a reason to expect
+`NoViol`, `LoadableOrGhosted` and the window invariants
+to hold for Eden as they do for Git, since none of them
+knows what a checkout is, but nothing has proved the
+transfer: the model hasn't run an Eden window, and the
+three broken assumptions above are exactly where an
+expectation like that can fail quietly. Real coverage
+would be a model change of its own -- a journal write inside the window, a refusal
+exit that keeps the journal, and recovery that may refuse
+-- and it hasn't been made.
+
 ## Seeded fuzz
 
 `tests/lifecycle_fuzz.py` generates seeded random command

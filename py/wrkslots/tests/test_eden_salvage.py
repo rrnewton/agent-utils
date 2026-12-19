@@ -1522,6 +1522,44 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
     assert "live owner" in retirement
     assert "unaccounted and trailer-only open drafts" in retirement
     assert "landed drafts get no bundle" in retirement
+    # Bounds and deferral (#3187). Whitespace is collapsed so a
+    # rewrap doesn't break the test; the numbers themselves belong
+    # to scripts/check_documented_defaults.py, which pins each one
+    # to its constant, so they aren't copied here to drift again.
+    flat = " ".join(retirement.split())
+    for phrase in (
+        "defers its finish",
+        "deletion flock inside that same lock scope",
+        "no Sapling or Eden call runs under the locks",
+        "unbounded `lsof +D`",
+        "proves the checkout afresh",
+        "completion re-takes the locks",
+        "Recovery stays inline",
+        "pre-destructive calls",
+        "destructive reserve",
+        "of locked calls",
+        "well above twenty minutes per slot",
+        "each slot in a batch",
+        "no flag to raise",
+        "not a rerun of remove",
+        "`capture-drafts` judgement",
+        "thousand changed tracked files",
+        "one streamed `sl cat` per changed tracked path",
+        "wasn't mounted before the locks refuses",
+        # The pools split by the journal write, so a kept slot can
+        # already have lost its peer copies, and the not-mounted
+        # strictness doesn't reach the inline routes.
+        "peer copies already unmounted",
+        "deferred routes only",
+        "journal rule rather than the refusal wording",
+        # Slice 1 narrowed what counts as an older archive, and
+        # the retirement section is where an operator whose gone
+        # checkout refuses on one will look for the reason.
+        "parent sizes and kinds read in batches",
+        "parent filenode for every changed tracked path",
+        "gone or not-mounted checkout refuses on it",
+    ):
+        assert phrase in flat, phrase
     parser = wrkslots_cli._build_parser()
     subparsers = next(
         action for action in parser._actions
@@ -1535,6 +1573,19 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
     assert "Eden" in help_text
     assert "dead-owner" in help_text
     assert "validate" in help_text.lower()
+    flat_help = " ".join(help_text.split())
+    # An open trailer-only draft is bundled, because a trailer
+    # doesn't prove a push; the help used to say the opposite.
+    assert "open and landed drafts get no bundle" not in flat_help
+    for phrase in (
+        "unaccounted and trailer-only open drafts",
+        "parent version's bytes under parent/",
+        "defers that fresh proof",
+        "aggregate pre-destructive, destructive and locked pools",
+        "no flag to raise them",
+        "wrkslots recover",
+    ):
+        assert phrase in flat_help, phrase
 
 
 def test_recovery_rederives_proof_and_verifies_receipt_standalone(

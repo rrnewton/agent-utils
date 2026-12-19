@@ -4071,9 +4071,10 @@ dead or an attested-stop / never-started substitution). On that
 path, remove first salvages Sapling work lock-free — working-copy
 files copied byte for byte (symlinks by target; each modified,
 removed or missing tracked path also keeps its parent version's
-bytes under `parent/`, read with a call scoped to that path alone
-rather than a listing of the revision, so a missing file is
-preserved and not merely named), a
+bytes under `parent/`, with parent sizes and kinds read in
+batches of changed paths and only the content staying one
+streamed call a path, never a listing of the revision, so a
+missing file is preserved and not merely named), a
 draft bundle of unaccounted and trailer-only open drafts
 (landed drafts get no bundle; a trailer does not prove the current
 node was pushed) against those
@@ -4091,22 +4092,186 @@ downgrades its result to `verified-downgraded`, never plain
 with a `receipt.json` naming the coordinator, the basis and
 the verification result. Cache-glob and unchanged provisioned
 paths are excluded and counted in the receipt; `HANDOFF*`
-entries refuse before anything is copied. The checkout is then
-re-checked against the archive before `eden remove` stops the
-slot's private daemon. Salvage that cannot complete, or a
-checkout that changes after salvage, refuses removal and keeps
-everything; rerun remove so the new state is salvaged. An
-interrupted removal re-derives its proof from the archive and
-the recorded basis events on `wrkslots recover`, and a resume
-after `eden remove` verifies the receipt standalone. Removal
-journals a checkout as `removing` before Eden takes it, cleans
-only the slot's proven derived redirections after its daemon
-stops, and judges what is present then. A validate checkout that
-Eden already removed — mount absent and unlisted by the slot's
-own instance — finishes on an ordinary retry even with no
-journal; an agent checkout in that state finishes only under the
-journaled intent. A listed, not-mounted or unanswerable checkout
-keeps its ordinary refusal.
+entries refuse before anything is copied. An archive written
+before parent bytes existed counts as an older filenode archive
+only when it carries a parent filenode for every changed tracked
+path, modified paths included even though the old code could
+leave one out, because otherwise a new archive with its parent
+records deleted could pass as an old one. That doesn't lose
+anything while the checkout is still mounted, since salvage
+treats such an archive as no proof and rewrites it, but a gone
+or not-mounted checkout refuses on it rather than tearing down
+on a parent version neither shape proved.
+
+Ordinary Eden removal then defers its finish, so the slow
+proof doesn't run under the registry's mutation locks. The
+locked phase judges the registry -- this slot's record and
+generation, the configuration and the journal, and the
+admission removal already requires -- writes the finish
+journal, and takes the deletion flock inside that same lock
+scope, so no window exists where a remover is live but
+unflocked and a concurrent `recover` reports busy instead
+of finishing the same slot. On a deferred removal no
+Sapling or Eden call runs under the locks. That isn't
+registry work alone, though: the caller's process-use
+check can still run an unbounded `lsof +D` on routes
+without batch evidence, other repositories' Git worktree
+calls stay beside it, and admission makes a bounded
+liveness call, so a stuck `lsof` can still delay the locked
+phase in a way the Eden budget below doesn't govern.
+
+With the locks released, the finish proves the checkout
+afresh immediately before `eden remove`, because Eden
+has no fence and the checkout stays live and mutable
+throughout. It re-probes mount state rather than trusting
+the pre-lock reading, enumerates an agent checkout in
+full and reads a salvaged archive back in full, and runs
+the clean agent's handoff judgements and process-use
+check there; a validate checkout gets a clean check
+pinned to the journaled head. Redirect and `du` probes,
+the peer unmount, the `removing` journal write, Eden's
+removal sequence and storage teardown follow in that
+order, and completion re-takes the locks only to compare
+this slot's record and record the result against the
+current tip. Salvage that cannot complete, or a checkout
+that changes after salvage, refuses and keeps everything;
+rerun remove so the new state is salvaged. On a deferred
+removal, a fresh agent checkout that wasn't mounted
+before the locks refuses in the locked phase, before any journal, even beside a
+salvaged sibling in a multi-checkout record -- nobody
+enumerated its working copy, and it may have been
+remounted and dirtied meanwhile -- so remount it or
+repair its daemon and rerun. That strictness reaches the
+deferred routes only. The inline branch still accepts a
+not-mounted agent checkout, and a salvaged sibling skips
+the handoff tail that would otherwise refuse it, so an
+inline record with two Eden checkouts can delete exactly
+the shape a deferred removal refuses. Real records hold
+one Eden checkout, which is why the gap is a stated limit
+rather than a live route, but it isn't covered by the
+refusal above. Removal journals a checkout
+as `removing` before Eden takes it, cleans only the
+slot's proven derived redirections after its daemon
+stops, and judges what is present then. A validate
+checkout that Eden already removed — mount absent and
+unlisted by the slot's own instance — finishes on an
+ordinary retry even with no journal; an agent checkout
+in that state finishes only under the journaled intent.
+
+Not every route defers. Clean and salvaged agent
+removals, plain validate, `--validate-complete` and serial
+and grouped validate items defer where the pre-lock plan
+reconciles with the record exactly. Recovery, a proof
+manifest, a mixed Git-and-Eden row, a dirty or
+down-daemon validate checkout, a direct finish and any
+removal without a complete reconciled plan stay inline,
+bounded by the locked pool below rather than freed from the locks.
+Recovery stays inline because one lock scope covers far
+more than its finish, and an interrupted removal still
+re-derives its proof from the archive and the recorded
+basis events there, with a resume after `eden remove`
+verifying the receipt standalone.
+
+One slot's removal shares three wall-time pools across
+all its checkouts, and the Sapling, Eden, daemon-unit
+`systemctl`, peer-unmount and host-table calls of its proof
+and removal sequence draw on them. It gets
+**900 seconds** of pre-destructive calls for enumeration,
+salvage, verification, probes and the peer unmounts; those
+unmounts charge this pool even though they do unmount the
+FUSE peer copies of the mount, because they run before
+the `removing` journal write and the pools are split by
+that write, not by whether a call changed anything. A destructive reserve
+of **300 seconds** for the removal sequence, untouched
+until the `removing` journal write so a slow proof can't
+starve `eden remove`; and **240 seconds** of locked
+calls, which calls made under the mutation locks charge
+beside their phase pool rather than instead of it. A
+caller that wraps `wrkslots remove` in its own timeout
+therefore needs well above twenty minutes per slot for
+the Eden calls alone, since termination grace and
+reaping can push the final call a little past its pool,
+and it needs that allowance for each slot in a batch,
+because every slot gets its own budget. File copying and
+hashing, waiting for locks, process censuses and storage
+teardown sit outside the pools as well, so twenty
+minutes doesn't make a caller safe; it's the floor the
+Eden calls set. There's no flag to raise any of this,
+because raising the bound back into a hang isn't a
+remedy, and a real removal refusing on a healthy host is
+exactly the evidence a follow-up would need to move a
+number. The numbers come from the per-call caps below
+and the shape of the sequence, not from timing a real
+removal.
+
+Each call also gets the smallest of its own cap and what
+its pools have left, so a hang refuses by name instead of
+holding anything:
+
+- Sapling calls get 120 seconds each.
+- Eden probes (`info`, `list`, `redirect list` and `du`) get 15 seconds each.
+- The daemon unit's `systemctl` calls get 20 seconds each.
+- `eden remove` gets 180 seconds, and `eden stop` gets 60 seconds.
+- Peer unmounts and the host mount table get 120 seconds each.
+- The redirection unbind gets 120 seconds.
+
+What you do after a budget refusal depends on the journal
+state, not on which pool ran out, and the journal is the
+authority where the two could differ. A spent pool, a
+timed-out call, or the check before the `removing` write
+can all refuse a fresh removal before that write, keeping
+the slot -- which isn't the same as nothing destructive
+having happened, since the peer unmounts run before the
+check, so a refusal there can leave the slot kept with its
+peer copies already unmounted. The rule is whether a
+journal still stands. A fresh removal's prepared journal,
+with `removing` and `removed` both empty, normally clears
+itself on such a refusal, and where no journal stands you
+check Sapling and the slot's daemon and rerun remove. Any
+journal still standing goes to `wrkslots recover`
+-- not a rerun of remove, which would refuse on its own
+journal:
+that covers a non-empty pair, which is never cleared, and
+an empty prepared journal whose cleanup couldn't prove
+its conditions -- a busy lock, a changed journal or a
+missing slot directory, for example. A
+deferred removal settles that itself and its refusal names
+recovery, but an inline record with more than one Eden
+checkout has no such wrapper: the destructive phase is
+scoped per checkout, so a second checkout's probes are
+pre-destructive again after the first one is `removed`,
+and a budget refusal there can still say nothing
+destructive followed and tell you to rerun while the kept
+journal already names a removed checkout. Read the
+journal in that shape and recover. Real records hold one
+Eden checkout today, so the misleading text needs a
+record wrkslots doesn't create, but the promise here is
+the journal rule rather than the refusal wording. A
+refusal during recovery likewise leaves the journal where
+it was, and the next recovery gets a fresh budget. Kills
+and unexpected errors always keep the journal. One
+consequence surprises people: a budget refusal during
+draft-ledger capture records the ledger's `last_error`,
+whether the pool was already spent so the capture never
+ran or the capture ran and timed out, because either way
+the window it would have seen is real, so the rerun may
+demand an explicit `capture-drafts` judgement before
+anything else proceeds. Make that judgement rather than
+editing the ledger; only it clears the error.
+
+The bounds don't promise that a very large changed tree
+fits them. Draft classification and parent sizes are read
+in batches now, but parent content is still one streamed
+`sl cat` per changed tracked path in each enumeration,
+and a salvaged removal enumerates twice and re-reads
+every parent into the archive. A slot with a thousand
+changed tracked files may therefore refuse on a hot or
+lazy host even when nothing is hung. Recovery of such a
+slot is worse, because it enumerates twice under the
+locks and those calls won't fit the locked pool at
+Sapling startup cost alone. That refusal is the bound
+working as designed rather than a hang, and nothing has
+made it a guarantee yet.
 
 Every other removal gets no Eden salvage: a live owner
 (including an owner-consented one), a validate slot and the

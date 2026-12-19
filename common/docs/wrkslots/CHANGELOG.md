@@ -5,6 +5,41 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.3] - 2026-12-19
+
+### Changed
+
+- The guide and the `remove` help now describe the Eden
+  bounds and deferral the earlier slices shipped (#3187
+  wrkslots-eden-remove-aggregate-timeout, slice 5; Python
+  edition, since the Rust edition refuses Eden removal).
+  The retirement section walks the real ordering -- the
+  locked registry judgement with its journal and deletion
+  flock, the unlocked fresh proof, then completion -- and
+  it's honest about what still runs under the locks and
+  which routes stay inline, recovery included. It states
+  the three pools and every per-call cap, says what a
+  refusal in each journal state wants from the operator,
+  and corrects the caller timeout, which needs well above
+  twenty minutes per slot for the Eden calls alone rather
+  than treating that figure as safety. Every literal pool
+  and per-call cap is pinned to its constant in
+  `scripts/check_documented_defaults.py`, the first
+  wrkslots pins that checker carries, so changing a
+  constant without the prose goes red by name. The derived
+  twenty minutes isn't itself pinned; it sits in the same
+  paragraph as the pinned pools, so changing a pool makes
+  the guard name that paragraph and the arithmetic gets
+  re-read then. The retirement section also names the
+  stricter older-archive rule slice 1 shipped, since an
+  operator whose gone checkout refuses on an archive
+  without a filenode for every changed tracked path
+  shouldn't have to find that in a changelog, and the help
+  stops saying trailer-only open drafts get no bundle and
+  names the parent archive. Nothing here
+  changes behaviour beyond that help text, and the stack
+  still hasn't gated, landed or touched a real daemon.
+
 ## [0.21.2] - 2026-12-19
 
 ### Changed
