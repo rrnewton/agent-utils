@@ -41314,6 +41314,23 @@ class _EdenFileEntry:
 
 
 @dataclasses.dataclass(frozen=True)
+class _EdenParentEntry:
+    """One changed tracked path's parent version, by content (#3187).
+
+    Enumeration keeps only this record, never every parent file's
+    bytes; salvage re-reads the pinned revision one path at a time
+    and archives the bytes under ``parent/``.
+    """
+
+    path: str
+    kind: str
+    sha256: str
+    size: int
+    executable: bool
+    target: str | None
+
+
+@dataclasses.dataclass(frozen=True)
 class _EdenManifest:
     """One Eden checkout's salvageable state, content-addressed (#2824)."""
 
@@ -41322,6 +41339,7 @@ class _EdenManifest:
     recorded_head: str
     backing_repo: str
     entries: tuple[_EdenFileEntry, ...]
+    parents: tuple[_EdenParentEntry, ...]
     drafts: tuple[eden.DraftInfo, ...]
     bases: tuple[str, ...]
     bundle_nodes: tuple[str, ...]
@@ -41552,12 +41570,101 @@ def _eden_salvage_nodes(accounting: dict[str, object]) -> tuple[str, ...]:
     }))
 
 
+def _read_eden_parent_bytes(
+    bytes_runner: eden.BytesRunner,
+    mount: Path,
+    checkout_name: str,
+    revision: str,
+    path: str,
+) -> bytes:
+    """The pinned revision's bytes for exactly ``path`` (#3187).
+
+    ``path:`` names a plain repository path, so glob characters, a
+    space, a leading dash (behind ``--``) and a colon all stay the
+    path Sapling reported. The caller has already proved the path
+    is one versioned file where that matters, because ``sl cat``
+    of a directory concatenates its files.
+    """
+
+    rc, stdout, stderr = bytes_runner([
+        "sl", "--cwd", str(mount), "-R", str(mount), "cat",
+        "-r", revision, "--", f"path:{path}",
+    ])
+    if rc != 0:
+        raise Refusal(
+            f"checkout {checkout_name} parent version of {path} cannot "
+            f"be read: {stderr.strip()}; refusing Eden salvage"
+        )
+    return stdout
+
+
+def _enumerate_eden_parent(
+    runner: eden.Runner,
+    bytes_runner: eden.BytesRunner,
+    mount: Path,
+    checkout_name: str,
+    revision: str,
+    entry: _EdenFileEntry,
+) -> _EdenParentEntry:
+    """One changed tracked path's parent record (#3187).
+
+    ``sl files -v -0`` scoped to the path gives its size and its
+    symlink/executable flag, and exactly one record naming that
+    path proves it isn't a directory; ``sl cat`` then returns the
+    content, which is hashed here and dropped. A modified path
+    refuses on an unreadable parent exactly as a removed or
+    missing one does, rather than recording a hole.
+    """
+
+    rc, stdout, stderr = runner([
+        "sl", "--cwd", str(mount), "-R", str(mount), "files",
+        "-v", "-0", "-r", revision, "--", f"path:{entry.path}",
+    ])
+    if rc != 0:
+        raise Refusal(
+            f"checkout {checkout_name} parent version of {entry.path} "
+            f"cannot be read: {stderr.strip()}; refusing Eden salvage"
+        )
+    try:
+        records = eden.parse_files_verbose_print0(stdout)
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    if len(records) != 1 or records[0].path != entry.path:
+        raise Refusal(
+            f"checkout {checkout_name} parent version of {entry.path} "
+            "is not one versioned file at the working-copy revision; "
+            "refusing Eden salvage"
+        )
+    record = records[0]
+    data = _read_eden_parent_bytes(
+        bytes_runner, mount, checkout_name, revision, entry.path
+    )
+    if len(data) != record.size:
+        raise Refusal(
+            f"checkout {checkout_name} parent version of {entry.path} "
+            f"is {len(data)} bytes, not the {record.size} Sapling "
+            "reported; refusing Eden salvage"
+        )
+    symlink = record.flag == "l"
+    return _EdenParentEntry(
+        path=entry.path,
+        kind="symlink" if symlink else "file",
+        sha256=hashlib.sha256(data).hexdigest(),
+        size=len(data),
+        executable=record.flag == "x",
+        target=(
+            data.decode("utf-8", "surrogateescape") if symlink else None
+        ),
+    )
+
+
 def _enumerate_eden_manifest(
     config: Config,
     record: ActiveRecord,
     checkout: Checkout,
     *,
     runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
 ) -> _EdenManifest:
     """Enumerate one Eden checkout's salvageable state (#2824).
 
@@ -41568,10 +41675,16 @@ def _enumerate_eden_manifest(
     accounts for) and ``classify_drafts``, whose unaccounted and open sets are
     the salvage set. A stack built and abandoned between ledger
     captures is salvaged, not missed, before anything is copied.
+    Parent versions come from path-scoped reads of the surviving
+    changed tracked paths alone, after cache and provisioned
+    exclusions decide, so removal never lists the revision
+    (#3187).
     """
 
     if runner is None:
         runner = _eden_remove_sl
+    if bytes_runner is None:
+        bytes_runner = _eden_remove_sl_bytes
     mount = _stored_path(config, checkout.path, "checkout path")
     slot_path = _record_slot_directory(config, record)
     config_dir = str(slot_path / ".eden-state")
@@ -41644,20 +41757,6 @@ def _enumerate_eden_manifest(
                 return True
         return False
 
-    parent_manifest: dict[str, tuple[str, str]] = {}
-    if any(status in "MR!" for _path, status, _copy in raw_entries):
-        rc, stdout, stderr = runner(
-            ["sl", "-R", str(mount), "manifest", "--debug", "-r", source_revision]
-        )
-        if rc != 0:
-            raise Refusal(
-                f"checkout {checkout.name} Sapling manifest read failed: "
-                f"{stderr.strip()}"
-            )
-        try:
-            parent_manifest = eden.parse_manifest_debug(stdout)
-        except eden.EdenError as exc:
-            raise Refusal(str(exc)) from exc
     entries: list[_EdenFileEntry] = []
     excluded_cache: list[str] = []
     excluded_provisioned: list[str] = []
@@ -41674,16 +41773,10 @@ def _enumerate_eden_manifest(
         if provisioned_covered(path):
             excluded_provisioned.append(path)
             continue
-        parent_filenode = (
-            parent_manifest[path][0]
-            if status in "MR!" and path in parent_manifest else None
-        )
-        if status in "R!" and parent_filenode is None:
-            raise Refusal(
-                f"checkout {checkout.name} removed path {path} has no "
-                "parent version in the working-copy manifest; refusing "
-                "Eden salvage"
-            )
+        # New archives carry no filenode (#3187): the parent
+        # content lives outside the manifest payload, below, and
+        # writing a content hash into this field would be a lie a
+        # later reader could believe. Older archives keep theirs.
         target = mount.joinpath(*path.split("/"))
         try:
             metadata = target.lstat()
@@ -41697,7 +41790,7 @@ def _enumerate_eden_manifest(
             entries.append(_EdenFileEntry(
                 path=path, status=status, kind="missing", sha256=None,
                 size=0, executable=False, copy_source=copy_source,
-                parent_filenode=parent_filenode, target=None,
+                parent_filenode=None, target=None,
             ))
             continue
         except OSError as exc:
@@ -41713,14 +41806,14 @@ def _enumerate_eden_manifest(
                 ).hexdigest(),
                 size=len(link_target.encode("utf-8", "surrogateescape")),
                 executable=False, copy_source=copy_source,
-                parent_filenode=parent_filenode, target=link_target,
+                parent_filenode=None, target=link_target,
             ))
         elif stat.S_ISDIR(metadata.st_mode):
             entries.append(_EdenFileEntry(
                 path=path, status=status, kind="directory",
                 sha256=hashlib.sha256(b"").hexdigest(), size=0,
                 executable=False, copy_source=copy_source,
-                parent_filenode=parent_filenode, target=None,
+                parent_filenode=None, target=None,
             ))
         elif stat.S_ISREG(metadata.st_mode):
             digest, size = _sha256_regular_file(
@@ -41730,13 +41823,21 @@ def _enumerate_eden_manifest(
                 path=path, status=status, kind="file", sha256=digest,
                 size=size, executable=bool(metadata.st_mode & 0o111),
                 copy_source=copy_source,
-                parent_filenode=parent_filenode, target=None,
+                parent_filenode=None, target=None,
             ))
         else:
             raise Refusal(
                 f"checkout {checkout.name} path {path} is not a file, "
                 "symlink or directory; refusing Eden salvage"
             )
+    parents = tuple(
+        _enumerate_eden_parent(
+            runner, bytes_runner, mount, checkout.name,
+            source_revision, entry,
+        )
+        for entry in entries
+        if entry.status in "MR!"
+    )
     own_author = (
         None if config.identity is None
         else f"{config.identity.name} <{config.identity.email}>"
@@ -41775,6 +41876,7 @@ def _enumerate_eden_manifest(
         recorded_head=checkout.head,
         backing_repo=info.backing_repo,
         entries=tuple(entries),
+        parents=parents,
         drafts=drafts,
         bases=bases,
         bundle_nodes=bundled,
@@ -41853,6 +41955,23 @@ def _eden_receipt_payload(
         "attest_note": gate.attest_note,
         "manifest": payload,
         "files": payload["files"],
+        # Outside the manifest payload on purpose (#3187): the
+        # digest already binds the source revision, each path and
+        # each status, which determine a path's parent version, so
+        # an older reader ignores this key, recomputes a digest
+        # that still matches, and verifies the rest as it always
+        # did. The schema stays 1.
+        "parent_files": [
+            {
+                "path": parent.path,
+                "kind": parent.kind,
+                "sha256": parent.sha256,
+                "bytes": parent.size,
+                "executable": parent.executable,
+                "target": parent.target,
+            }
+            for parent in manifest.parents
+        ],
         "drafts": [
             {
                 "node": draft.node,
@@ -41903,6 +42022,102 @@ def _load_eden_receipt(archive_dir: Path) -> dict[str, object]:
     return dict(receipt)
 
 
+def _eden_parents_from_receipt(
+    receipt: Mapping[str, object],
+) -> tuple[_EdenParentEntry, ...] | None:
+    """The receipt's parent records, or None when the key is absent.
+
+    Absence alone proves nothing, because a new archive whose
+    ``parent_files`` key was deleted looks exactly like this at
+    the key. A caller with no independent parent records must ask
+    ``_eden_parent_filenode_gap`` whether the manifest actually
+    looks like an archive written before #3187; a caller that
+    knows the parents compares the records directly. A present
+    key is judged strictly.
+    """
+
+    if "parent_files" not in receipt:
+        return None
+    parents: list[_EdenParentEntry] = []
+    for item in _as_list(
+        receipt.get("parent_files"), "Eden salvage receipt.parent_files"
+    ):
+        entry = _as_mapping(item, "Eden salvage receipt parent file")
+        path = _as_str(entry.get("path"), "receipt parent file.path")
+        parts = tuple(part for part in path.split("/") if part)
+        if (
+            not parts or path.startswith("/") or ".." in parts
+            or "/".join(parts) != path
+        ):
+            raise Refusal(
+                f"Eden salvage receipt names an unsafe parent path {path!r}"
+            )
+        kind = _as_str(entry.get("kind"), "receipt parent file.kind")
+        sha256 = _as_str(entry.get("sha256"), "receipt parent file.sha256")
+        target = entry.get("target")
+        if (
+            kind not in ("file", "symlink")
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+            or not isinstance(entry.get("executable"), bool)
+            or (kind == "symlink") != isinstance(target, str)
+            or (kind == "symlink" and entry.get("executable") is True)
+        ):
+            raise Refusal(
+                f"Eden salvage receipt parent file {path} has an unknown shape"
+            )
+        parents.append(_EdenParentEntry(
+            path=path, kind=kind, sha256=sha256,
+            size=_as_int(entry.get("bytes"), "receipt parent file.bytes"),
+            executable=entry.get("executable") is True,
+            target=target if isinstance(target, str) else None,
+        ))
+    return tuple(parents)
+
+
+def _eden_parent_filenode_gap(
+    rows: Sequence[tuple[str, str, object]],
+) -> str | None:
+    """The first changed path that doesn't prove an older archive.
+
+    An archive written before #3187 carries no ``parent_files``
+    and no ``parent/`` directory. The old code guaranteed a
+    40-hex parent filenode for every removed or missing path, and
+    it normally recorded one for a modified path too, though it
+    could leave a modified path without one when that path wasn't
+    in the revision manifest. This takes the strict reading for
+    modified paths as well: every modified, removed or missing
+    path needs its filenode, so a new archive with the key and
+    directory deleted never passes as an old one. The marginal
+    old archive that costs isn't lost while its checkout is still
+    mounted, since the digest lookup treats it as no proof and
+    salvage rewrites it; only a gone or not-mounted checkout
+    refuses, rather than tearing down on parent bytes that were
+    never proved to exist in either shape.
+    """
+
+    for path, status, filenode in rows:
+        if status in ("M", "R", "!") and not (
+            isinstance(filenode, str)
+            and re.fullmatch(r"[0-9a-f]{40}", filenode)
+        ):
+            return path
+    return None
+
+
+def _eden_parent_record_mismatch(
+    expected: Sequence[_EdenParentEntry],
+    recorded: Sequence[_EdenParentEntry],
+) -> str | None:
+    """The path of the first parent record that isn't the expected one."""
+
+    for want, got in itertools.zip_longest(expected, recorded):
+        if want != got:
+            if want is not None:
+                return want.path
+            return got.path if got is not None else "parent_files"
+    return None
+
+
 def _manifest_from_receipt(
     receipt: Mapping[str, object], archive_dir: Path
 ) -> _EdenManifest:
@@ -41924,6 +42139,26 @@ def _manifest_from_receipt(
             parent_filenode=optional_text(entry.get("parent_filenode")),
             target=optional_text(entry.get("target")),
         ))
+    parents = _eden_parents_from_receipt(receipt)
+    if parents is None:
+        gap = _eden_parent_filenode_gap(tuple(
+            (entry.path, entry.status, entry.parent_filenode)
+            for entry in entries
+        ))
+        if gap is not None:
+            raise Refusal(
+                f"Eden salvage receipt at {archive_dir} has no "
+                f"parent_files and no parent filenode for "
+                f"parent:{gap}, so it isn't an older filenode "
+                "archive and no parent version is proved for that path"
+            )
+    elif [parent.path for parent in parents] != [
+        entry.path for entry in entries if entry.status in ("M", "R", "!")
+    ]:
+        raise Refusal(
+            f"Eden salvage receipt at {archive_dir} parent files do not "
+            "name exactly its changed tracked paths"
+        )
     drafts: list[eden.DraftInfo] = []
     for item in _as_list(payload.get("drafts"), "Eden salvage receipt.manifest.drafts"):
         entry = _as_mapping(item, "Eden salvage receipt draft")
@@ -41948,6 +42183,7 @@ def _manifest_from_receipt(
         recorded_head=_as_str(receipt.get("recorded_head"), "receipt.recorded_head"),
         backing_repo=_as_str(receipt.get("backing_repo"), "receipt.backing_repo"),
         entries=tuple(entries),
+        parents=parents or (),
         drafts=tuple(drafts),
         bases=tuple(
             _as_str(base, "receipt base")
@@ -41976,9 +42212,22 @@ def _manifest_from_receipt(
 
 
 def _verify_eden_archive_files(
-    archive_dir: Path, receipt: Mapping[str, object]
+    archive_dir: Path, receipt: Mapping[str, object],
+    *,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
 ) -> str | None:
-    """Re-hash every archived file; the failed check name, or None."""
+    """Re-hash every archived file; the failed check name, or None.
+
+    A caller that already knows the parents from outside the
+    receipt passes them in ``expected_parents``, and the receipt's
+    records must be exactly those before any archived byte is
+    judged against them. Without that, a parent file and its
+    recorded hash rewritten together verify each other, because
+    the digest can't carry parent content (#3187). An older
+    filenode archive expects no records, which is why the check
+    runs beside the filenode discrimination rather than instead
+    of it.
+    """
 
     for item in _as_list(receipt.get("files"), "Eden salvage receipt.files"):
         entry = _as_mapping(item, "Eden salvage receipt file")
@@ -42014,6 +42263,81 @@ def _verify_eden_archive_files(
             entry.get("executable") is True
         ):
             return f"files:{path}"
+    parents = _eden_parents_from_receipt(receipt)
+    if expected_parents is not None:
+        drifted = _eden_parent_record_mismatch(
+            expected_parents, parents or ()
+        )
+        if drifted is not None:
+            return f"parent:{drifted}"
+    # The digest-bound manifest decides which parents must exist,
+    # not the top-level list being checked, so a dropped or added
+    # parent record fails by name (#3187). It decides in the absent
+    # case too: only the filenodes an older archive would carry
+    # make the missing key legitimate.
+    payload = _as_mapping(
+        receipt.get("manifest"), "Eden salvage receipt.manifest"
+    )
+    manifest_rows = tuple(
+        (
+            _as_str(row.get("path"), "receipt file.path"),
+            _as_str(row.get("status"), "receipt file.status"),
+            row.get("parent_filenode"),
+        )
+        for row in (
+            _as_mapping(item, "Eden salvage receipt file")
+            for item in _as_list(
+                payload.get("files"),
+                "Eden salvage receipt.manifest.files",
+            )
+        )
+    )
+    if parents is None:
+        gap = _eden_parent_filenode_gap(manifest_rows)
+        if gap is not None:
+            return f"parent:{gap}"
+    else:
+        expected = [
+            path for path, status, _filenode in manifest_rows
+            if status in ("M", "R", "!")
+        ]
+        if [parent.path for parent in parents] != expected:
+            recorded = [parent.path for parent in parents]
+            mismatch = next(
+                (
+                    want if want is not None else got
+                    for want, got in itertools.zip_longest(expected, recorded)
+                    if want != got
+                ),
+                "parent_files",
+            )
+            return f"parent:{mismatch}"
+        for parent in parents:
+            archived = archive_dir.joinpath("parent", *parent.path.split("/"))
+            if parent.kind == "symlink":
+                if not archived.is_symlink():
+                    return f"parent:{parent.path}"
+                target = os.readlink(archived)
+                target_bytes = target.encode("utf-8", "surrogateescape")
+                if (
+                    target != parent.target
+                    or hashlib.sha256(target_bytes).hexdigest() != parent.sha256
+                    or len(target_bytes) != parent.size
+                ):
+                    return f"parent:{parent.path}"
+                continue
+            try:
+                digest, size = _sha256_regular_file(
+                    archived, f"Eden salvage parent file {parent.path}"
+                )
+            except Refusal:
+                return f"parent:{parent.path}"
+            if digest != parent.sha256 or size != parent.size:
+                return f"parent:{parent.path}"
+            if bool(archived.stat(follow_symlinks=False).st_mode & 0o111) != (
+                parent.executable
+            ):
+                return f"parent:{parent.path}"
     bundle = receipt.get("bundle")
     if isinstance(bundle, Mapping):
         bundle_path = archive_dir / _as_str(bundle.get("path"), "receipt bundle.path")
@@ -42246,8 +42570,13 @@ def _verify_eden_archive(
     runner: eden.Runner,
     source: Path,
     full: bool = True,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
 ) -> dict[str, object]:
     """Read back one Eden salvage archive (#2824).
+
+    ``expected_parents`` binds the receipt's parent records to
+    records the caller holds independently, as
+    ``_verify_eden_archive_files`` describes.
 
     Every archived file is re-hashed; the bundle is unbundled into a
     store-isolated scratch repository seeded with its public bases
@@ -42280,7 +42609,9 @@ def _verify_eden_archive(
         verification["detail"] = detail[:1024]
         return _eden_finish_verification(verification)
 
-    failed = _verify_eden_archive_files(archive_dir, receipt)
+    failed = _verify_eden_archive_files(
+        archive_dir, receipt, expected_parents=expected_parents
+    )
     if failed is not None:
         verification["files"] = "failed"
         return fail(failed, f"archived content does not match its receipt ({failed})")
@@ -42481,9 +42812,10 @@ def _verify_eden_archive(
                             )
                 for file_entry in manifest.entries:
                     # Only an sl rm removal is encoded in the patch;
-                    # a missing (!) file is preserved by its parent
-                    # filenode record, and sl diff does not encode
-                    # its absence (#2824).
+                    # a missing (!) file is preserved by the parent
+                    # archive (a filenode record in an older
+                    # archive), and sl diff does not encode its
+                    # absence (#2824, #3187).
                     if file_entry.status == "R":
                         applied = clone.joinpath(*file_entry.path.split("/"))
                         if applied.exists() or applied.is_symlink():
@@ -42508,10 +42840,14 @@ def _salvage_eden_checkout(
     archive_root: Path | None,
     manifest: _EdenManifest | None = None,
     runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
 ) -> _EdenSalvageProof | None:
     """Preserve one Eden checkout's work in a verified archive (#2824).
 
-    Files are copied byte for byte (symlinks by target), unaccounted
+    Files are copied byte for byte (symlinks by target), each
+    changed tracked path's parent version is re-read from the
+    pinned revision and archived under ``parent/`` (#3187, which
+    is what finally preserves a missing file), unaccounted
     drafts are bundled against their maximal public ancestors and
     exported per commit, and everything lands staged under
     ``<archive_root>/wrkslots-salvage/<machine>/<slot>/<generation>/
@@ -42531,8 +42867,12 @@ def _salvage_eden_checkout(
 
     if runner is None:
         runner = _eden_remove_sl
+    if bytes_runner is None:
+        bytes_runner = _eden_remove_sl_bytes
     if manifest is None:
-        manifest = _enumerate_eden_manifest(config, record, checkout, runner=runner)
+        manifest = _enumerate_eden_manifest(
+            config, record, checkout, runner=runner, bytes_runner=bytes_runner
+        )
     if not manifest.needed:
         return None
     mount = _stored_path(config, checkout.path, "checkout path")
@@ -42545,11 +42885,21 @@ def _salvage_eden_checkout(
     if final.exists() or final.is_symlink():
         try:
             existing = _load_eden_receipt(final)
-            if existing.get("digest") == manifest.digest and existing.get("result") in (
-                "verified", "verified-downgraded"
+            recorded_parents = _eden_parents_from_receipt(existing)
+            if (
+                existing.get("digest") == manifest.digest
+                # The digest doesn't carry parent content (#3187),
+                # so reuse needs the records themselves to match;
+                # an older archive has none to match only when
+                # nothing tracked changed.
+                and (recorded_parents or ()) == manifest.parents
+                and existing.get("result") in (
+                    "verified", "verified-downgraded"
+                )
             ):
                 verification = _verify_eden_archive(
-                    final, existing, runner=runner, source=mount, full=False
+                    final, existing, runner=runner, source=mount, full=False,
+                    expected_parents=manifest.parents,
                 )
                 if verification["failed_check"] is None:
                     return _EdenSalvageProof(
@@ -42605,6 +42955,40 @@ def _salvage_eden_checkout(
                     "the new state is salvaged",
                 )
                 break
+        if failure is None:
+            for parent_entry in manifest.parents:
+                # Re-read rather than trust enumeration (#3187):
+                # the revision is pinned and immutable, so bytes
+                # that hash differently mean something is wrong
+                # and the archive fails its check instead of
+                # recording a guess.
+                try:
+                    data = _read_eden_parent_bytes(
+                        bytes_runner, mount, checkout.name,
+                        manifest.source_revision, parent_entry.path,
+                    )
+                except Refusal as exc:
+                    failure = (f"parent:{parent_entry.path}", str(exc))
+                    break
+                if (
+                    hashlib.sha256(data).hexdigest() != parent_entry.sha256
+                    or len(data) != parent_entry.size
+                ):
+                    failure = (
+                        f"parent:{parent_entry.path}",
+                        "parent version changed between enumeration "
+                        "and salvage at a pinned revision; rerun "
+                        "remove so the new state is judged",
+                    )
+                    break
+                dest = staging.joinpath("parent", *parent_entry.path.split("/"))
+                if parent_entry.kind == "symlink":
+                    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    assert parent_entry.target is not None
+                    os.symlink(parent_entry.target, dest)
+                else:
+                    _write_eden_salvage_bytes(dest, data)
+                    os.chmod(dest, 0o700 if parent_entry.executable else 0o600)
         if failure is None and manifest.wc_patch:
             _write_eden_salvage_bytes(staging / "working-copy.patch", manifest.wc_patch)
         if failure is None and manifest.drafts:
@@ -42657,7 +43041,8 @@ def _salvage_eden_checkout(
         try:
             _atomic_write_json(staging / "receipt.json", receipt)
             verification = _verify_eden_archive(
-                staging, receipt, runner=runner, source=mount, full=True
+                staging, receipt, runner=runner, source=mount, full=True,
+                expected_parents=manifest.parents,
             )
         except (Refusal, StateError, OSError) as exc:
             # A read-back that itself raises (a receipt digest
@@ -42723,15 +43108,24 @@ def _assert_eden_salvage_current(
     *,
     full_verify: bool = False,
     runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
 ) -> Checkout:
     """The clean re-check: fresh state still matches the salvage (#2824)."""
 
     if runner is None:
         runner = _eden_remove_sl
-    manifest = _enumerate_eden_manifest(config, record, checkout, runner=runner)
+    if bytes_runner is None:
+        bytes_runner = _eden_remove_sl_bytes
+    manifest = _enumerate_eden_manifest(
+        config, record, checkout, runner=runner, bytes_runner=bytes_runner
+    )
     if (
         manifest.digest != proof.digest
         or manifest.source_revision != proof.source_revision
+        # Parent content sits outside the digest (#3187), so the
+        # records compare directly; an older proof has none, and
+        # its filenode digest already differs above.
+        or manifest.parents != proof.manifest.parents
     ):
         raise Refusal(
             f"checkout {checkout.name} changed after Eden salvage "
@@ -42748,10 +43142,15 @@ def _assert_eden_salvage_current(
     # The fresh verification below decides, not the receipt's
     # recorded result: an archive restored after a recorded
     # failure verifies again here, and one corrupted after its
-    # salvage fails here (#2824).
+    # salvage fails here (#2824). The in-memory proof also decides
+    # which parent records the reloaded receipt must carry, so a
+    # receipt edited between salvage and here -- the key deleted,
+    # or a parent file and its hash rewritten together -- fails
+    # as parent:<path> instead of verifying itself (#3187).
     mount = _stored_path(config, checkout.path, "checkout path")
     verification = _verify_eden_archive(
-        proof.archive_dir, receipt, runner=runner, source=mount, full=full_verify
+        proof.archive_dir, receipt, runner=runner, source=mount,
+        full=full_verify, expected_parents=proof.manifest.parents,
     )
     if verification["failed_check"] is not None:
         receipt["verification"] = verification
@@ -42781,9 +43180,23 @@ def _find_eden_salvage_proof(
     roots: Sequence[Path],
     *,
     digest: str | None = None,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
     runner: eden.Runner | None = None,
 ) -> _EdenSalvageProof | None:
-    """Re-derive a proof from the content-addressed archive (#2824)."""
+    """Re-derive a proof from the content-addressed archive (#2824).
+
+    A caller that just enumerated the checkout passes the parents
+    beside the digest, because the digest doesn't carry parent
+    content (#3187). An archive whose parent records are missing,
+    malformed or simply not those records is then no proof at all
+    rather than a refusal, which is what lets recovery's pre-lock
+    pass salvage the current state again -- salvage moves the
+    stale archive aside on its own -- instead of finding the same
+    damaged archive under the locks and refusing forever. The
+    gone and not-mounted routes know no fresh parents, so they
+    pass none and stand on the filenode discrimination and the
+    full verification below.
+    """
 
     if runner is None:
         runner = _eden_remove_sl
@@ -42813,6 +43226,17 @@ def _find_eden_salvage_proof(
                 continue
             if digest is not None and receipt.get("digest") != digest:
                 continue
+            if expected_parents is not None:
+                # Before the manifest rebuild and the verification
+                # below, either of which turns a deleted key or
+                # wrong records into a refusal, and so blocks the repair this
+                # lookup exists to allow (#3187).
+                try:
+                    recorded_parents = _eden_parents_from_receipt(receipt)
+                except (Refusal, StateError):
+                    continue
+                if tuple(recorded_parents or ()) != tuple(expected_parents):
+                    continue
             recorded = receipt.get("recorded_at")
             candidates.append(
                 (recorded if isinstance(recorded, str) else "", candidate, receipt)
@@ -42828,7 +43252,8 @@ def _find_eden_salvage_proof(
                 config, checkout.path, "checkout path"
             )
             verification = _verify_eden_archive(
-                candidate, receipt, runner=runner, source=source, full=True
+                candidate, receipt, runner=runner, source=source, full=True,
+                expected_parents=expected_parents,
             )
             if verification["failed_check"] is not None:
                 receipt["verification"] = verification
@@ -58865,6 +59290,19 @@ def _eden_runner(
     return done.returncode, done.stdout, done.stderr
 
 
+def _eden_bytes_runner(
+    argv: Sequence[str], timeout: float | None = None
+) -> tuple[int, bytes, str]:
+    done = subprocess.run(
+        list(argv), capture_output=True, check=False,
+        timeout=timeout, env=_local_git_env(_spawn_env(None)),
+    )
+    return (
+        done.returncode, done.stdout,
+        done.stderr.decode("utf-8", "replace"),
+    )
+
+
 def _eden_manager_runner(
     argv: Sequence[str], timeout: float | None = None
 ) -> tuple[int, str, str]:
@@ -59033,6 +59471,29 @@ def _eden_remove_sl(argv: Sequence[str]) -> tuple[int, str, str]:
         if eden._runner_accepts_timeout(_eden_runner):
             return _eden_runner(command, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)
         return _eden_runner(command)
+    except subprocess.TimeoutExpired:
+        raise Refusal(
+            f"Eden Sapling call timed out after "
+            f"{_EDEN_RUNNER_TIMEOUT_SECONDS:g} seconds: "
+            f"{' '.join(list(argv)[:6])}; the slot is unchanged"
+        ) from None
+    except OSError as exc:
+        raise Refusal(f"Eden Sapling call failed: {exc}") from exc
+
+
+def _eden_remove_sl_bytes(argv: Sequence[str]) -> tuple[int, bytes, str]:
+    """``_eden_remove_sl`` for binary parent content (#3187).
+
+    The offline configuration and the per-call bound match the
+    text runner exactly; only the capture differs, because parent
+    bytes can't travel through ``text=True``.
+    """
+
+    command = _eden_offline_argv(argv)
+    try:
+        if eden._runner_accepts_timeout(_eden_bytes_runner):
+            return _eden_bytes_runner(command, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)
+        return _eden_bytes_runner(command)
     except subprocess.TimeoutExpired:
         raise Refusal(
             f"Eden Sapling call timed out after "
@@ -88814,12 +89275,17 @@ def _finish_remove_paths_in_policy(
                 elif checkout.name in removed:
                     pass
                 else:
+                    # No fresh enumeration exists on this route, so
+                    # the proof's own parent records bind the
+                    # reloaded receipt (#3187); an older filenode
+                    # proof expects none and the filenodes decide.
                     receipt = _load_eden_receipt(proof.archive_dir)
                     backing = Path(proof.manifest.backing_repo)
                     verification = _verify_eden_archive(
                         proof.archive_dir, receipt, runner=_eden_remove_sl,
                         source=backing if backing.exists() else mount,
                         full=True,
+                        expected_parents=proof.manifest.parents,
                     )
                     if verification["failed_check"] is not None:
                         receipt["verification"] = verification
@@ -101364,7 +101830,8 @@ def _recover_eden_salvage_before_locks(
             if not manifest.needed:
                 continue
             if _find_eden_salvage_proof(
-                config, record, checkout, roots, digest=manifest.digest
+                config, record, checkout, roots, digest=manifest.digest,
+                expected_parents=manifest.parents,
             ) is not None:
                 continue
             _salvage_eden_checkout(
@@ -101425,7 +101892,8 @@ def _recover_eden_salvage_proofs(
         if not manifest.needed:
             continue
         proof = _find_eden_salvage_proof(
-            config, record, checkout, roots, digest=manifest.digest
+            config, record, checkout, roots, digest=manifest.digest,
+            expected_parents=manifest.parents,
         )
         if proof is not None:
             proofs.append(proof)

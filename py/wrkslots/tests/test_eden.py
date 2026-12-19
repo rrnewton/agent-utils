@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import shlex
 from collections.abc import Callable, Sequence
@@ -1633,9 +1634,13 @@ def test_remove_of_an_eden_validate_slot_uses_no_git(
 class _StubEdenSalvage(_StubEdenRemoval):
     """_StubEdenRemoval with a moved revision and optional dirt."""
 
-    def __init__(self, mount: Path, *, status: str = "") -> None:
+    def __init__(
+        self, mount: Path, *, status: str = "",
+        parents: dict[str, tuple[bytes, str]] | None = None,
+    ) -> None:
         super().__init__(mount)
         self.status_text = status
+        self.parents = parents or {}
         # The mount is a Sapling repo: model its store so the
         # verification clone's isolation proof has a source store.
         store = mount / ".hg" / "store"
@@ -1671,12 +1676,28 @@ class _StubEdenSalvage(_StubEdenRemoval):
                 if "--print0" in argv:
                     return (0, self.status_text.replace("\n", "\x00"), "")
                 return (0, self.status_text, "")
+            if "files" in argv:
+                path = argv[-1].removeprefix("path:")
+                if path not in self.parents:
+                    return (1, "", f"{path}: no such file in rev")
+                data, flag = self.parents[path]
+                return (0, f"{len(data):10d} {flag} {path}\x00", "")
+            if "diff" in argv and self.parents:
+                return (0, "", "")
             if "id" in argv:
                 return (0, ("b" * 40)[:12], "")
             if "log" in argv:
                 return (0, "b" * 40, "")
             return (0, REV, "")
         return super().__call__(argv)
+
+    def run_bytes(self, argv: Sequence[str]) -> tuple[int, bytes, str]:
+        self.calls.append(tuple(argv))
+        assert "cat" in argv, argv
+        path = argv[-1].removeprefix("path:")
+        if path not in self.parents:
+            return (1, b"", f"{path}: no such file in rev")
+        return (0, self.parents[path][0], "")
 
 
 def _eden_agent_row(
@@ -1866,6 +1887,134 @@ def test_eden_remove_dirty_salvages_and_unauthorized_refuses_naming_paths(
     receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
     assert len(receipts) == 1
     assert (receipts[0].parent / "files" / "notes.txt").read_text() == "untracked\n"
+
+
+def test_removal_argv_never_lists_the_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    # #3187: a dirty, a removed and a missing tracked file, plus a
+    # provisioned path exclusions drop, judged by the whole argv
+    # set. Asserting the set matters more than one absence, since a
+    # future call could reintroduce the revision listing under
+    # another name.
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "a.txt").write_text("working\n")
+    (mount / "prov.txt").write_text("prov\n")
+    record = dataclasses.replace(
+        record,
+        checkouts=(
+            dataclasses.replace(
+                record.checkouts[0],
+                provisioned=(
+                    wrkslots_cli.ProvisionedPath(
+                        path="prov.txt", kind="file",
+                        sha256=hashlib.sha256(b"prov\n").hexdigest(),
+                    ),
+                ),
+            ),
+        ),
+    )
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    daemon = _StubEdenSalvage(
+        mount,
+        status="M a.txt\nR b.txt\n! c.txt\nM prov.txt\n",
+        parents={
+            "a.txt": (b"parent a\n", " "),
+            "b.txt": (b"\x00\xffparent b\n", "x"),
+            "c.txt": (b"parent c\n", " "),
+        },
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", daemon.run_bytes)
+
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    assert args.handler(args) == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+
+    def subcommand(argv: tuple[str, ...]) -> tuple[str, str]:
+        rest = list(argv[1:])
+        if argv[0] == "eden" and rest[:1] == ["--config-dir"]:
+            rest = rest[2:]
+        if argv[0] == "systemctl" and rest[:1] == ["--user"]:
+            rest = rest[1:]
+        while argv[0] == "sl" and rest[:1] and rest[0] in (
+            "--config", "--cwd", "-R"
+        ):
+            rest = rest[2:]
+        return (argv[0], " ".join(rest[:2]) if rest[:1] == ["redirect"] else rest[0])
+
+    commands = {subcommand(argv) for argv in daemon.calls}
+    assert commands == {
+        ("eden", "du"), ("eden", "info"), ("eden", "list"),
+        ("eden", "redirect list"), ("eden", "remove"),
+        ("eden", "stop"), ("sl", "cat"), ("sl", "clone"),
+        ("sl", "diff"), ("sl", "files"), ("sl", "log"),
+        ("sl", "status"), ("systemctl", "disable"),
+        ("systemctl", "is-active"), ("systemctl", "stop"),
+    }
+    sl_calls = [argv for argv in daemon.calls if argv[0] == "sl"]
+    assert sl_calls and all(
+        "extensions.commitcloud=!" in argv for argv in sl_calls
+    )
+    assert not any("manifest" in argv for argv in daemon.calls)
+    assert not any(
+        "bundle" in argv and "--all" in argv for argv in daemon.calls
+    )
+    for argv in sl_calls:
+        if subcommand(argv)[1] in ("files", "cat"):
+            assert argv[-2] == "--" and argv[-1].startswith("path:"), argv
+            assert argv[-1] != "path:prov.txt", argv
+    assert {
+        argv[-1] for argv in sl_calls if subcommand(argv)[1] == "cat"
+    } == {"path:a.txt", "path:b.txt", "path:c.txt"}
+    receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
+    assert len(receipts) == 1
+    receipt = json.loads(receipts[0].read_text())
+    assert [row["path"] for row in receipt["parent_files"]] == [
+        "a.txt", "b.txt", "c.txt"
+    ]
+    assert (receipts[0].parent / "parent" / "b.txt").read_bytes() == (
+        b"\x00\xffparent b\n"
+    )
+    assert receipt["result"] == "verified"
+
+
+def test_unreadable_modified_parent_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    # #3187: a modified path whose parent can't be read refuses,
+    # rather than recording the hole the manifest lookup left.
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "a.txt").write_text("working\n")
+    daemon = _StubEdenSalvage(mount, status="M a.txt\n")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", daemon.run_bytes)
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="parent version of a.txt cannot be read"
+    ):
+        args.handler(args)
+    assert mount.is_dir()
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert list(config.control.rglob("wrkslots-salvage/**/receipt.json")) == []
 
 
 def test_not_mounted_mounts_parsing() -> None:
