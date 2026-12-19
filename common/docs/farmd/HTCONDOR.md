@@ -551,9 +551,11 @@ own, and `queue` carries the name meanwhile.
    `periodic_remove` and the wrapper (an extra start runs nothing; a
    removal past the max with no cancel is `attempts-exhausted`, not a
    cancel) stay backstops. Divergences, named: every start advances the
-   generation, so there is no free `refused` -- a deterministic fault
-   burns its attempts fast, no backoff -- and no different-node
-   requirement, hard or soft, so the same box may take the retry.
+   generation, and an ordinary fault still isn't a free `refused` --
+   a deterministic fault burns its attempts fast, no backoff, and no
+   different-node requirement, hard or soft, so the same box may
+   take the retry. The typed giveback below is the one attempt-free
+   refusal, and nothing emits it yet.
    A missing declared output holds a job, so an early farmd wrapper error
    leaves the three declared files and retries, while no farmd wrapper
    (the exit-97 placeholder) or a wrapper killed before answering lands
@@ -644,6 +646,30 @@ submit file, the transfer's `max_starts`, and the wrapper, so at most
 reclaim ends the job as `evictions-exhausted` rather than climbing on
 every poll. Attempt history survives, because cluster-local starts
 translate at the coordinator boundary.
+
+A typed giveback rides the same epoch machinery, and it lands dark.
+The wrapper result carries a closed `giveback` kind -- today only
+`manifest_claim_mismatch`, with the claim the box did re-derive
+where it derived one -- rather than asking the coordinator to
+recognise a reason prefix, and the wrapper exits 0 for it, because
+exit 75 would let `max_retries` rematch the job hot inside the
+cluster before the coordinator saw the field that's supposed to
+make the start attempt-free. The coordinator then records the
+attempt as `given_back`, counts it job-wide beside the evictions,
+and resubmits under a per-node hold in Requirements: the refusing
+node releases only on a manifest publication the refusal couldn't
+have seen (`FarmManifestsObserved` past the future-skew margin) or
+when a backoff passes, five minutes doubling to the fifteen-minute
+staleness cap. Other nodes aren't held at all, since a stale ad on
+one box shouldn't cost a job the rest of the pool. Sixteen
+givebacks end the job as `givebacks-exhausted`, and every fence --
+background work, a foreign node, a stale start, custody in doubt,
+a claim spelled unlike a claim -- keeps the ordinary
+`could_not_run` and spends the attempt. Nothing emits one yet,
+because the envelope carries no expected claim for the wrapper to
+disagree with; matching still owes that, the requirement, and the
+disposable proof, which is also what will say whether claim reuse
+and partitionable leftovers re-judge the hold.
 
 The retry rule is deliberately narrow. Farmd retries what it can
 prove didn't happen — spool, verified input, and spawn failures stay
