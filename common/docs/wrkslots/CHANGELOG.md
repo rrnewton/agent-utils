@@ -5,6 +5,37 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.7] - 2026-12-19
+
+### Fixed
+
+- A retry can now finish an Eden redirection unbind the first
+  attempt started (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal). Keeping the
+  rollback's storage behind a problem was necessary and
+  wasn't sufficient, as a delta review's stateful probe
+  showed: a mount point outlives its bind and neither caller
+  removes it behind a problem, so any attempt that unmounted
+  something before returning one left a journal whose every
+  retry failed on `not mounted`, with nothing mounted and
+  the slot kept for good. An ordinary partial success reaches
+  that without any timeout, a table read that fails behind a
+  successful `umount` does too, and so does a timed-out helper
+  that eventually succeeds. The unbind therefore reads a
+  fresh mount table behind an ordinary `umount` failure and
+  treats a mount point it proves absent as already unbound,
+  while a bind the table still shows or a table that can't be
+  read keeps the original problem. A timeout keeps its rule
+  of no table read in its own attempt, since the helper may
+  still hold the namespace, and the removal route charges
+  the read to its pools with a budget refusal still stopping
+  the removal by name. The table reads on this path are fresh
+  now, because the coordinator-box cache isn't forgotten by
+  an unmount that runs through the other image module and a
+  cached table can't prove anything about now. The stack
+  still hasn't gated, landed or touched a real daemon.
+
 ## [0.21.6] - 2026-12-19
 
 ### Fixed
