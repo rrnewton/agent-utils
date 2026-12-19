@@ -23,6 +23,15 @@ pub fn apply_mask(runtime: &str) -> Result<(), String> {
 fn apply_paths(paths: &[String]) -> Result<(), String> {
     for path in paths {
         use std::os::unix::fs::MetadataExt;
+        for a in std::path::Path::new(path).ancestors().skip(1) {
+            if std::fs::symlink_metadata(a)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+                && a.as_os_str().len() > 4
+            {
+                return Err(format!("bus-masking-alias: {path}"));
+            }
+        }
         let md =
             std::fs::symlink_metadata(path).map_err(|_| format!("bus-masking-absent: {path}"))?;
         if md.nlink() != 1 || md.file_type().is_symlink() {
