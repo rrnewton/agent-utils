@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.0] - 2026-12-19
+
+### Added
+
+- Typed givebacks on the HTCondor backend, dark (#3146
+  validate-spool-typed-request-design). The wrapper result carries
+  a closed `giveback` kind, today only `manifest_claim_mismatch`
+  beside the claim the box did re-derive, instead of a reason
+  prefix anyone could reword into spending attempts again. The
+  wrapper exits 0 for one, since exit 75 would let `max_retries`
+  rematch the job inside the cluster before the coordinator saw
+  it, and the coordinator records a `given_back` attempt that
+  counts against neither `max_attempts` nor the epoch allowance.
+  The resubmission holds only the refusing node, in Requirements,
+  until that node republishes its manifest fact or a backoff
+  passes -- five minutes, doubling to the fifteen-minute staleness
+  cap -- so a stale ad can't be rematched hot and doesn't cost the
+  job the rest of the pool. Sixteen givebacks end a job as
+  `givebacks-exhausted`. An ordinary `could_not_run` still spends
+  its attempt exactly as before, the background reclaim keeps its
+  proved path, and nothing emits a giveback yet, because the
+  envelope carries no expected claim. The coordinator upgrades
+  first, as with the timings field: an older coordinator refuses a
+  result carrying the field, and a record carrying holds or a
+  `given_back` attempt won't load on one either.
+
 ## [0.38.0] - 2026-12-19
 
 ### Added
