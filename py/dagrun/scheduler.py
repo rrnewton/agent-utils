@@ -2013,6 +2013,9 @@ class Runner:
             env.pop(name, None)
         cmdtype_env = cmdtype_env_with_inner_jobs(step, inner_jobs)
         env.pop(DAGRUN_EXTRA_ARGS_ENV, None)
+        env.pop("DAGRUN_BUS_MASK_RUNTIME", None)
+        if os.environ.get("DAGRUN_BUS_MASKING") == "1" and os.environ.get("DAGRUN_BUS_MASK_EXEMPT") != step.tag and os.environ.get("XDG_RUNTIME_DIR"):
+            env["DAGRUN_BUS_MASK_RUNTIME"] = os.environ["XDG_RUNTIME_DIR"]
         env.update(cmdtype_env)
         # A delegation is one-step authority, never ambient inheritance. Ordinary children must
         # not be able to launch another scheduler merely because their parent was delegated.

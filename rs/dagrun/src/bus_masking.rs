@@ -16,3 +16,25 @@ pub fn masked_paths(runtime: &str) -> Vec<String> {
         .chain(SYSTEM.iter().map(|x| x.to_string()))
         .collect()
 }
+/// Apply mask in namespace.
+pub fn apply_mask(runtime: &str) -> Result<(), String> {
+    for path in masked_paths(runtime) {
+        if std::path::Path::new(&path).exists() {
+            let src = std::ffi::CString::new("/dev/null").unwrap();
+            let dst = std::ffi::CString::new(path.clone()).map_err(|_| "bus-masking-path")?;
+            if unsafe {
+                libc::mount(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(format!("bus-masking-refused: {path}"));
+            }
+        }
+    }
+    Ok(())
+}

@@ -651,6 +651,14 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
         eprintln!("pid_namespace_init: step environment pipe was incomplete");
         return 1;
     };
+    if let Some((_, runtime)) = step_env
+        .iter()
+        .find(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME")
+    {
+        if crate::bus_masking::apply_mask(&runtime.to_string_lossy()).is_err() {
+            return 1;
+        }
+    }
     let child = match Command::new(&command[0])
         .args(&command[1..])
         .env_clear()

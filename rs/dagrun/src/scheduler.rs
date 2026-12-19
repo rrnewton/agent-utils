@@ -4234,6 +4234,14 @@ fn run_step(ctx: StepCtx) {
         cmd.env(DELEGATED_UNBOXED_ENV, "1");
     }
     cmd.env_remove(DAGRUN_EXTRA_ARGS_ENV);
+    cmd.env_remove("DAGRUN_BUS_MASK_RUNTIME");
+    if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1")
+        && std::env::var("DAGRUN_BUS_MASK_EXEMPT").ok().as_deref() != Some(&tag)
+    {
+        if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
+            cmd.env("DAGRUN_BUS_MASK_RUNTIME", r);
+        }
+    }
     if let Some((name, value)) = &cmdtype_env {
         cmd.env(name, value);
     }
