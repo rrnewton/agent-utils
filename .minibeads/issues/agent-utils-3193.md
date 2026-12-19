@@ -32,3 +32,11 @@ differently, and the ordinary transient that still refreshes.
 The host fix stays separate: an operator reloads the user manager and
 restarts the bridge onto its persistent definition. This issue tracks
 only the code detection.
+
+The operator switch on 2026-12-18 showed the sharper hazard. systemd
+kept the in-memory transient through stop and daemon-reload, then
+deleted the persistent file when that transient finally unloaded. The
+operator restored and re-enabled it, and the bridge is active with
+`Transient=no`. Detection before stopping anything therefore prevents
+data loss, not just a failed refresh; a code path that stops first and
+inspects later can destroy the definition it meant to adopt.
