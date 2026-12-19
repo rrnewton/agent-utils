@@ -4401,12 +4401,15 @@ def test_supervised_host_mount_table_reads_pid1_in_the_child(
     from wrkslots import supervise
 
     calls: list[tuple[str, dict[str, object], float, str]] = []
+    canned = [False]
     real_call = supervise.call
 
     def recording_call(
         op: str, payload: Mapping[str, object], *, timeout: float, result: str
     ) -> object:
         calls.append((op, dict(payload), timeout, result))
+        if canned[0]:
+            return "41 0 0:41 / / rw,relatime - ext4 /dev/loop0 rw\n"
         return real_call(op, payload, timeout=timeout, result=result)
 
     spawned: list[tuple[str, str]] = []
@@ -4425,17 +4428,36 @@ def test_supervised_host_mount_table_reads_pid1_in_the_child(
     with supervise.scope():
         entries = slotimage.mount_table(Path("/proc/1/mountinfo"), timeout=30.0)
         assert supervise.abandoned() == []
+        # The other side of the minimum, which a generous caller
+        # can't show: a bound below the supervisor's cap reaches
+        # the call as itself, so a read that ignored a tighter
+        # pool and ran to the cap fails here rather than only
+        # spending time the pool hadn't got.  The wrapper answers
+        # with canned mountinfo, since asking a hot shard to spawn
+        # a child inside a tight bound would test the shard.
+        canned[0] = True
+        tighter = slotimage.mount_table(Path("/proc/1/mountinfo"), timeout=2.5)
+        canned[0] = False
+    assert [(entry.mount_point, entry.mount_id) for entry in tighter] == [
+        (Path("/"), 41)
+    ]
     # The payload names pid 1's table with the caller's clipped
-    # bound, and one supervised call child carried it.  A read
-    # that took ``head`` instead would leave both lists empty,
-    # dropping the scope taint and abandonment with them.
+    # bound, and one supervised call child carried the real read.
+    # A read that took ``head`` instead would leave both lists
+    # empty, dropping the scope taint and abandonment with them.
     assert calls == [
         (
             "mountinfo",
             {"limit": slotimage.MOUNTINFO_BYTES_LIMIT, "path": "/proc/1/mountinfo"},
             supervise.MOUNTINFO_SECONDS,
             "unmount-timeout",
-        )
+        ),
+        (
+            "mountinfo",
+            {"limit": slotimage.MOUNTINFO_BYTES_LIMIT, "path": "/proc/1/mountinfo"},
+            2.5,
+            "unmount-timeout",
+        ),
     ]
     assert spawned == [("call", "mountinfo")]
 
