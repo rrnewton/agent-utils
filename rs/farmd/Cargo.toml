@@ -1,6 +1,6 @@
 [package]
 name = "farmd"
-version = "0.38.0"
+version = "0.39.0"
 description = "Trusted-machine pull-worker job farm prototype: fenced leases, worker-configured profiles, git bundles"
 publish = false
 edition.workspace = true

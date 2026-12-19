@@ -256,10 +256,11 @@ of their five-second cycles:
   before claims return; ordinary capacity stands in the meantime,
   and an image-only edit needs no reinstall. A claim is a runtime
   claim, too: an image deleted a minute after a pass keeps its token
-  until the next one, and the wrapper doesn't re-derive it yet.
-  There's no `START` term, no submit requirement, and no lease
-  behind any of this; a real cron beside both startds still owes the
-  disposable proof.
+  until the next one. The launcher and the wrapper now re-derive a
+  pinned claim before work runs, so that window can't run the wrong
+  profile, but no submit path pins one and there's no `START` term,
+  no submit requirement, and no lease behind any of this; a real cron
+  beside both startds still owes the disposable proof.
 A startd sees its own tree, the shared config and scripts, the
 capacity directory, and the launcher socket directory, with those
 three read-only in both startds; custody beside the socket stays
@@ -539,7 +540,7 @@ own, and `queue` carries the name meanwhile.
    a deterministic fault burns its attempts fast, no backoff, and no
    different-node requirement, hard or soft, so the same box may
    take the retry. The typed giveback below is the one attempt-free
-   refusal, and nothing emits it yet.
+   refusal, and only a pinned claim can earn one.
    A missing declared output holds a job, so an early farmd wrapper error
    leaves the three declared files and retries, while no farmd wrapper
    (the exit-97 placeholder) or a wrapper killed before answering lands
@@ -649,18 +650,53 @@ one box shouldn't cost a job the rest of the pool. Sixteen
 givebacks end the job as `givebacks-exhausted`, and every fence --
 background work, a foreign node, a stale or extra start, custody
 in doubt, a claim spelled unlike a claim, a cancel already
-recorded -- keeps the ordinary `could_not_run` and spends the
-attempt. Custody is the launcher's to judge, from state it owns:
-a retained container record, spawn risk nobody cleared, or a job
-cgroup that won't empty rewrites a giveback (or a reclaim) into
-an ordinary refusal before anything transfers, whichever way the
-wrapper ended, because a record an earlier crash retained stands
-beside a refusal whose own words say nothing about it. A job that
-ran keeps its result either way. Nothing emits one yet,
-because the envelope carries no expected claim for the wrapper to
-disagree with; matching still owes that, the requirement, and the
+recorded, a job the record never pinned -- keeps the ordinary
+`could_not_run` and spends the attempt. Custody is the launcher's
+to judge, from state it owns: a retained container record, spawn
+risk nobody cleared, or a job cgroup that won't empty rewrites a
+giveback (or a reclaim) into an ordinary refusal before anything
+transfers, whichever way the wrapper ended, because a record an
+earlier crash retained stands beside a refusal whose own words
+say nothing about it. A job that ran keeps its result either way.
+
+The envelope now carries the whole expected claim, still dark.
+Mode, leased, fingerprint, and image digest travel together in one
+typed field, because a fingerprint alone can't be inverted into
+the digest the cron token contains, and the comparison is whole:
+a digest-only difference gives the attempt back exactly as a
+different fingerprint does. The coordinator keeps the pin in its
+record beside the holds and copies it into every spool, since a
+giveback rewrites the spool from that record and a pin living only
+there would come back unpinned in the new epoch. No submit path
+sets it, static fit doesn't judge it, and no requirement renders
+it, so only a hand-written disposable record can pin a job today
+and an edited envelope alone can't earn a giveback.
+
+Two re-derivations stand between a pin and a spawn, and only the
+second is the authority. The launcher judges the claim after the
+bundle hash and before the admission wait, through the same
+resolver its manifest thread publishes with, so background work
+isn't reclaimed and no declaration or cgroup stands for a job the
+box already knows it can't prove. The wrapper then derives it
+again from its own single config load, just before the executor
+plan, because the config and the image store both had the whole
+wait and setup to change in; admission, the claim, and the plan's
+profile all read that one load, so an edit landing during setup
+can't talk the check into a profile the plan won't run. A deleted
+image, an edited or deleted profile, a scheduler refusal the
+publisher wouldn't have advertised, and a config that won't load
+are all the claim gone, while a veto, tier, or label refusal
+beside a claim the box still proves whole keeps its ordinary name
+and price. A client that went away, or custody in doubt, takes no
+launcher giveback either, because an eviction isn't a claim
+disagreement and a held envelope has to keep the flow that holds
+it. An image deleted between the wrapper's check and the plan's
+own preflight stays an ordinary setup refusal under
+`--pull=never`. Matching still owes the requirement and the
 disposable proof, which is also what will say whether claim reuse
-and partitionable leftovers re-judge the hold.
+and partitionable leftovers re-judge the hold, and nothing here
+authorizes a pin in a standing pool before that requirement rides
+along with it.
 
 The retry rule is deliberately narrow. Farmd retries what it can
 prove didn't happen — spool, verified input, and spawn failures stay

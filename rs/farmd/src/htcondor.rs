@@ -208,10 +208,10 @@ pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
 /// Why a start ran nothing and owes its attempt back. Closed on
 /// purpose: a new giveback is a schema change with its own review,
 /// the way credit is, rather than a string a wrapper can invent.
-/// Nothing emits the one kind yet, because the envelope carries no
-/// expected manifest claim for the wrapper to disagree with; the
-/// mechanism lands dark so matching doesn't have to invent its
-/// accounting under pressure (#3146).
+/// No submit path pins a claim yet, so the one kind stays dark in a
+/// standing pool; the envelope, both re-derivations, and this
+/// accounting exist so matching doesn't have to invent any of them
+/// under pressure (#3146).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GivebackKind {
@@ -352,6 +352,26 @@ struct Record {
     /// matchmaking state no caller needs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     giveback_holds: Vec<GivebackHold>,
+    /// The whole manifest claim this job is pinned to, dark: no
+    /// submit path sets it, no requirement renders it, and an
+    /// ordinary record serializes nothing here. It lives beside
+    /// the holds rather than only in the spool because a giveback
+    /// rewrites the spool from this record, and a pin that lived
+    /// only there would come back unpinned in the new epoch. It's
+    /// also the coordinator's fence on the result -- a typed
+    /// giveback for a job this record never pinned is an ordinary
+    /// refusal, whatever an envelope was edited to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_manifest_claim: Option<ManifestAd>,
+}
+
+/// Whether a pin may stand beside this job at all: the whole claim
+/// spelled as a claim, and foreground work only, since a background
+/// ad lends nothing. The record and the envelope judge it this one
+/// way, so a hand-written disposable pin can't pass one and meet a
+/// second vocabulary at the other.
+fn expected_claim_ok(job: &Job, expected: Option<&ManifestAd>) -> bool {
+    expected.is_none_or(|m| m.valid() && !job.spec.background())
 }
 
 /// How far a recorded resubmission got, which is the whole retry
@@ -437,9 +457,10 @@ fn validate_record(rec: &Record) -> Result<(), String> {
         || epoch_allowance(rec) == 0
         || !pending_ok
         || !holds_ok
+        || !expected_claim_ok(&rec.job, rec.expected_manifest_claim.as_ref())
     {
         return Err(format!(
-            "corrupt-record: {} epoch {} base {} allowance {} resubmit {:?} state {} cluster {:?} evictions {} givebacks {} holds {}",
+            "corrupt-record: {} epoch {} base {} allowance {} resubmit {:?} state {} cluster {:?} evictions {} givebacks {} holds {} expected_manifest_claim {:?}",
             rec.job.id,
             rec.epoch,
             rec.epoch_generation_base,
@@ -449,7 +470,8 @@ fn validate_record(rec: &Record) -> Result<(), String> {
             rec.cluster,
             rec.job.evictions,
             rec.job.givebacks,
-            rec.giveback_holds.len()
+            rec.giveback_holds.len(),
+            rec.expected_manifest_claim
         ));
     }
     Ok(())
@@ -500,6 +522,17 @@ pub(crate) struct Transfer {
     /// the wrapper move together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_starts: Option<u64>,
+    /// The whole manifest claim the job is pinned to -- mode,
+    /// leased, fingerprint, and image digest together, because a
+    /// fingerprint alone can't be inverted into the digest the cron
+    /// token contains and the wrapper compares the claim whole.
+    /// Dark: the coordinator copies it from its record on every
+    /// spool, no submit path sets it there, and no requirement
+    /// renders it yet, so an ordinary envelope carries nothing
+    /// here and an older wrapper's refusal of the field can only
+    /// meet a hand-written disposable pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_manifest_claim: Option<ManifestAd>,
 }
 
 /// A tool call that produced no answer. Only `condor_submit` looks
@@ -2979,6 +3012,11 @@ impl HtCondorScheduler {
         // requeued poll instead closes as an ordinary could-not-run
         // in `ingest_ended`, which spends the attempt rather than
         // resubmitting beside a cluster the schedd still owns.
+        // The record's own pin is a fence too, and it's what keeps
+        // this dark: submit writes no pin, so a typed field beside
+        // an unpinned job -- an edited envelope, a box inventing
+        // one -- spends its attempt like any other refusal, as
+        // does a mismatch whose observed claim is the pinned one.
         let giveback = if outcome == "could_not_run"
             && r.generation == generation
             && starts <= allowance
@@ -2987,7 +3025,11 @@ impl HtCondorScheduler {
             && self.cfg.inventory.contains(worker)
             && !reason.contains("custody-unproven")
         {
-            r.giveback.clone()
+            r.giveback.clone().filter(|g| {
+                rec.expected_manifest_claim
+                    .as_ref()
+                    .is_some_and(|expected| g.observed.as_ref() != Some(expected))
+            })
         } else {
             None
         };
@@ -3425,6 +3467,11 @@ impl HtCondorScheduler {
                 upload_quota_bytes: self.cfg.upload_quota_bytes,
                 upload_quota_files: self.cfg.upload_quota_files,
                 max_starts: (allowance < rec.job.spec.max_attempts).then_some(allowance),
+                // From the record on every spool, initial and
+                // resubmitted alike: clearing it with the history
+                // above would send the epoch a giveback bought back
+                // out unpinned.
+                expected_manifest_claim: rec.expected_manifest_claim.clone(),
             })
             .unwrap()
             .as_bytes(),
@@ -3875,6 +3922,9 @@ impl Scheduler for HtCondorScheduler {
             epoch_generation_base: 0,
             resubmit: None,
             giveback_holds: Vec::new(),
+            // Dark: submit names no claim, and nothing else in the
+            // coordinator writes one either.
+            expected_manifest_claim: None,
         };
         self.save(&rec)?;
         // A spool failure is an unconfirmed submission with a reason,
@@ -4202,15 +4252,22 @@ pub(crate) fn validate_transfer_start(t: &Transfer, generation: u64) -> Result<(
         || transfer
             .max_starts
             .is_some_and(|n| !(1..=job.spec.max_attempts).contains(&n))
+        // A pin spelled unlike a claim, or one on background work,
+        // is a broken envelope rather than a mismatch: giving it
+        // back would hold nodes for a claim no publisher produced.
+        || !expected_claim_ok(job, transfer.expected_manifest_claim.as_ref())
     {
         return Err(format!(
-            "bad-transfer: state {} attempts {} upload quota {} bytes {} files max_starts {:?} max_attempts {}",
+            "bad-transfer: state {} attempts {} upload quota {} bytes {} files max_starts {:?} max_attempts {} expected_manifest_claim {:?} placement {} class {}",
             job.state,
             job.attempts.len(),
             transfer.upload_quota_bytes,
             transfer.upload_quota_files,
             transfer.max_starts,
-            job.spec.max_attempts
+            job.spec.max_attempts,
+            transfer.expected_manifest_claim,
+            job.spec.placement,
+            job.spec.class
         ));
     }
     if generation == 0 {
@@ -4230,6 +4287,92 @@ pub(crate) fn validate_transfer_start(t: &Transfer, generation: u64) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// One pinned claim against what this box derived, as the typed
+/// giveback and its human sentence. `None` is agreement whole --
+/// mode, leased, fingerprint, and image digest, never the
+/// fingerprint alone -- and an absent derivation is its own
+/// answer, with the reason there isn't one kept in the sentence
+/// rather than a claim spelled with empty hashes. Both tokens go
+/// through [`manifest_token`], the cron's one encoder, so the
+/// reason names the claim in the spelling the ad carried.
+fn claim_mismatch(
+    profile: &str,
+    expected: &ManifestAd,
+    observed: Result<ManifestAd, String>,
+) -> Option<(Giveback, String)> {
+    let (observed, derived) = match observed {
+        Ok(claim) if claim == *expected => return None,
+        Ok(claim) => {
+            let token = manifest_token(profile, &claim);
+            (Some(claim), token)
+        }
+        Err(why) => (
+            None,
+            format!("none ({})", truncate_str(&clean_text(&why), 600)),
+        ),
+    };
+    Some((
+        Giveback {
+            kind: GivebackKind::ManifestClaimMismatch,
+            observed,
+        },
+        format!(
+            "manifest-claim-mismatch: expected {}, this box re-derived {derived}; nothing spawned",
+            manifest_token(profile, expected)
+        ),
+    ))
+}
+
+/// The claim this box can prove for a pinned job, re-derived from
+/// a config the caller already loaded. The publisher's terms, in
+/// its order: a profile that's gone, a scheduler refusal the
+/// reference producer happily fingerprints (a device, a governor
+/// outside disposable proof, a cpuset), then the producer itself
+/// through `resolve` -- production is always
+/// [`crate::manifest::manifest_claim`], and the launcher passes
+/// the resolver its manifest thread already names so a fixture
+/// needs no real runtime. An unpinned job resolves nothing at
+/// all, which is what keeps ordinary work paying no runtime call
+/// for a claim nobody pinned.
+pub(crate) fn manifest_mismatch(
+    cfg: &worker::WorkerConfig,
+    transfer: &Transfer,
+    resolve: &dyn Fn(&worker::WorkerConfig, &str) -> Result<ManifestAd, String>,
+) -> Option<(Giveback, String)> {
+    let expected = transfer.expected_manifest_claim.as_ref()?;
+    let name = &transfer.job.spec.profile;
+    let observed = match cfg.profiles.get(name) {
+        None => Err(format!("profile-absent: {name} is not configured here")),
+        Some(profile) => {
+            match scheduler_manifest_refusal(cfg, name, profile, disposable_governed_proof()) {
+                Some(why) => Err(why),
+                None => resolve(cfg, name).and_then(|claim| {
+                    claim.valid().then_some(claim).ok_or_else(|| {
+                        "manifest-claim-invalid: the producer returned a claim no reader may keep"
+                            .to_string()
+                    })
+                }),
+            }
+        }
+    };
+    claim_mismatch(name, expected, observed)
+}
+
+/// A pinned job on a box whose config won't load at all. There's
+/// no config to re-derive from, which is the claim gone in its
+/// plainest form -- an operator edit inside the freshness window
+/// shouldn't spend the attempt the stale ad bought. Callers judge
+/// the envelope and the start first, so a broken transfer or an
+/// extra start still refuses by its own name.
+pub(crate) fn manifest_unavailable(transfer: &Transfer, why: &str) -> Option<(Giveback, String)> {
+    let expected = transfer.expected_manifest_claim.as_ref()?;
+    claim_mismatch(
+        &transfer.job.spec.profile,
+        expected,
+        Err(format!("the worker config won't load: {why}")),
+    )
 }
 
 /// This box's own config, judged before anything is displaced. The
@@ -4346,6 +4489,26 @@ pub(crate) fn wrapper_admission<'a>(
 /// for a missing declared output. A scratch whose envelope won't
 /// parse gets the three files and no invented record.
 pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
+    write_refusal(scratch, node, reason, None)
+}
+
+/// The launcher's typed giveback, in the same written shape: the
+/// exit is 0 rather than 75, for the wrapper's reason -- ending
+/// the cluster is what hands the hold and the new epoch to the
+/// coordinator, where 75 would let `max_retries` rematch the stale
+/// ad inside the cluster. Custody is the caller's to judge first,
+/// from the state it owns, since this writes the attempt-free
+/// field exactly as given.
+pub(crate) fn giveback_scratch(
+    scratch: &Path,
+    node: &str,
+    reason: &str,
+    giveback: Giveback,
+) -> i32 {
+    write_refusal(scratch, node, reason, Some(giveback))
+}
+
+fn write_refusal(scratch: &Path, node: &str, reason: &str, giveback: Option<Giveback>) -> i32 {
     if !scratch.is_dir() {
         return COULD_NOT_RUN_EXIT;
     }
@@ -4370,13 +4533,13 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
                 upload: None,
                 log_truncated: false,
                 timings: None,
-                giveback: None,
+                giveback,
             };
             let _ = atomic_write(
                 &scratch.join("farmd-result.json"),
                 serde_json::to_string_pretty(&result).unwrap().as_bytes(),
             );
-            COULD_NOT_RUN_EXIT
+            wrapper_exit(&result)
         }
         None => {
             // Nothing spawned, said explicitly, as an early wrapper
@@ -4550,22 +4713,44 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
 /// what hands the decision -- the hold, the ceiling, the new epoch
 /// -- to the coordinator, exactly as the launcher's 0 does for a
 /// background reclaim. The emitter contract is where as much as
-/// what: the check runs on the wrapper's single config load,
-/// immediately before the executor plan -- which writes the
-/// container record -- and before spawn risk, so a refusal there
-/// has created nothing custody could be in doubt about. It then
-/// sets the typed field and refuses; anything later that wants an
-/// attempt back needs its own reviewed kind. The launcher still
-/// rewrites a giveback it finds beside custody it owns
-/// (`custody_refusal`), since a crash can retain a record this
-/// start never wrote. Nothing sets the field yet, because the
-/// envelope carries no expected claim to refuse against.
+/// what: the authoritative check runs on the wrapper's single
+/// config load, immediately before the executor plan -- which
+/// writes the container record -- and before spawn risk, so a
+/// refusal there has created nothing custody could be in doubt
+/// about. A config that won't load, or an admission refusal, meets
+/// the same check before it can spend the attempt, since a deleted
+/// profile and an edited one are the claim gone too; agreement
+/// there leaves the ordinary refusal standing. Anything later
+/// that wants an attempt back needs its own reviewed kind, and an
+/// image deleted between the check and the plan's own preflight is
+/// an ordinary setup refusal. The launcher still rewrites a
+/// giveback it finds beside custody it owns (`custody_refusal`),
+/// since a crash can retain a record this start never wrote.
 fn wrapper_exit(result: &WrapperResult) -> i32 {
     if result.outcome == "could_not_run" && result.giveback.is_none() {
         COULD_NOT_RUN_EXIT
     } else {
         0
     }
+}
+
+/// Put a mismatch on the result as its typed giveback, unless a
+/// signal already owns this start. An eviction or a cancel that
+/// landed during setup or during the runtime probe isn't a claim
+/// disagreement to account, so the caller keeps its ordinary
+/// refusal -- or, before the plan, lets the signal check after it
+/// answer as it always has.
+fn take_giveback(
+    result: &mut WrapperResult,
+    mismatch: Option<(Giveback, String)>,
+) -> Option<String> {
+    if SIGNALLED.load(Ordering::SeqCst) {
+        return None;
+    }
+    mismatch.map(|(giveback, why)| {
+        result.giveback = Some(giveback);
+        why
+    })
 }
 
 fn wrapper_run(
@@ -4578,8 +4763,32 @@ fn wrapper_run(
     use std::os::unix::process::CommandExt;
     let job = &transfer.job;
     validate_transfer_start(transfer, result.generation)?;
-    let cfg = worker::load_config(worker_config)?;
-    let profile = wrapper_admission(&cfg, job)?;
+    // The one config load this start judges anything by. Admission,
+    // the manifest check before the plan, and the plan's own profile
+    // all read `cfg`, so an edit that lands during setup can neither
+    // talk the check into a claim the plan won't run nor refuse a
+    // job for a profile that changed after this box judged it.
+    let cfg = match worker::load_config(worker_config) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Err(take_giveback(result, manifest_unavailable(transfer, &e)).unwrap_or(e))
+        }
+    };
+    let profile = match wrapper_admission(&cfg, job) {
+        Ok(profile) => profile,
+        // A deleted or grant-edited profile refuses here, before
+        // setup, and it's exactly the stale ad the pin exists for.
+        // Only a mismatch takes the attempt back, though: a veto, a
+        // tier, or a label beside a claim this box still proves
+        // whole keeps its ordinary name and its ordinary price.
+        Err(e) => {
+            return Err(take_giveback(
+                result,
+                manifest_mismatch(&cfg, transfer, &crate::manifest::manifest_claim),
+            )
+            .unwrap_or(e))
+        }
+    };
     let attempt = scratch.join("farmd-attempt");
     let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -4639,6 +4848,21 @@ fn wrapper_run(
                 (git.clone_ms, git.checkout_ms, git.verify_ms);
         }
         made?;
+    }
+    // The authority, just before the executor plan. The launcher
+    // already judged this claim before displacing anything, but the
+    // config and the image store both had the whole admission wait
+    // and setup to change in, so the wrapper re-derives the claim
+    // from its own single load here and compares the envelope
+    // whole. The plan is the first thing that writes a container
+    // record, and spawn risk comes after it, so a mismatch here has
+    // created nothing custody could be in doubt about; the setup
+    // timings measured above stay on the result either way.
+    if let Some(why) = take_giveback(
+        result,
+        manifest_mismatch(&cfg, transfer, &crate::manifest::manifest_claim),
+    ) {
+        return Err(why);
     }
     let log_path = scratch.join("farmd-job.log");
     let (log_file, log_stop, drain) = worker::capped_log(&log_path, cap)?;

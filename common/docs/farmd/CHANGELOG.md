@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.0] - 2026-12-19
+
+### Added
+
+- The envelope carries the whole expected manifest claim, and both
+  execute-side processes re-derive it (#3146
+  validate-spool-typed-request-design), dark. Mode, leased,
+  fingerprint, and image digest travel in one typed field, kept in
+  the coordinator record beside the giveback holds and copied into
+  every spool, because a giveback rewrites the spool from that
+  record and a pin living only there would return unpinned. The
+  launcher judges the claim after the bundle hash and before the
+  admission wait, so background work isn't reclaimed for a job the
+  box can't prove, and the wrapper -- the authority, since the
+  config and image store had the whole wait to change in -- derives
+  it again from its own single config load just before the executor
+  plan. A mismatch whole, a deleted image or profile, and a config
+  that won't load are a typed `manifest_claim_mismatch` giveback
+  with nothing spawned, while a veto beside a claim the box still
+  proves, a broken or background pin, custody in doubt, and an
+  eviction all keep their ordinary refusals. No submit path pins a
+  claim, static fit doesn't judge one, and no requirement renders
+  one, so the coordinator's record fence keeps a standing pool
+  from accounting a giveback nobody pinned; the matching
+  requirement and the disposable proof beside both startds, reuse
+  and leftovers included, still stand between this and any live
+  pin. An ordinary envelope and record serialize nothing new, so
+  an older wrapper's refusal of the field can only meet a
+  hand-written disposable pin.
+
 ## [0.38.0] - 2026-12-19
 
 ### Added
