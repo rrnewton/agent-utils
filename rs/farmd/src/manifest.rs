@@ -91,7 +91,7 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v7";
 /// no live result was invalidated by any of these bumps.
 pub const SANDBOX_VERSION: u64 = 10;
 /// Job manifest schema, and its hash domain.
-pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
+pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v2";
 /// Result manifest schema, and its hash domain.
 pub const RESULT_SCHEMA: &str = "farmd/result-manifest/v1";
 
@@ -1223,7 +1223,6 @@ pub struct JobManifest {
     /// its profile before running; a disagreement is a bug, not a mode.
     pub mode: String,
     /// Executor kind repeated; machine isn't cacheable/reproducible.
-    #[serde(default = "default_executor")]
     pub executor: String,
     /// Requirement labels. Keyed conservatively: a label may select
     /// hardware (a CPU feature) the platform string does not name.
@@ -1257,6 +1256,12 @@ impl JobManifest {
     /// per-kind input fields.
     pub fn validate(&self) -> Result<(), String> {
         check_mode_network(&self.mode, &self.network)?;
+        if !matches!(self.executor.as_str(), "podman" | "docker" | "machine") {
+            return Err(bad("job executor"));
+        }
+        if self.executor == "machine" && self.mode != "hermetic" {
+            return Err("machine-mode-unproven: cached and re-gateway refuse".into());
+        }
         let r = &self.resources;
         let input_ok = |i: &InputRef| {
             safe_mount(&i.mount)
@@ -1402,6 +1407,7 @@ impl JobManifest {
         e.hash(&self.profile_fingerprint)
             .str(&self.network)
             .str(&self.mode)
+            .str(&self.executor)
             .count(req.len());
         for l in req {
             e.str(l);
@@ -2571,6 +2577,14 @@ pub fn machine_fingerprint(m: &executor::MachineShape, argv: &[String]) -> Strin
         );
     }
     sha256_hex(&e.0)
+}
+/// Canonical drill invocation and width clamp.
+pub fn machine_invocation(cpus: u64) -> (u64, u64) {
+    (24.min(cpus), 32.min(cpus))
+}
+/// Clamp job width to shape.
+pub fn machine_clamp_width(cpus: u64, wanted: u64) -> u64 {
+    wanted.min(machine_invocation(cpus).1)
 }
 /// Wrapper agreement, wired to nothing live yet: re-derive the
 /// fingerprint from a loaded config and compare an expectation.

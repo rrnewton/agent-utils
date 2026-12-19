@@ -536,6 +536,9 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             }
         }
     }
+    if cfg.profiles.values().all(|p| p.executor.kind == "machine") {
+        return Err("machine-only-config: no profile can run jobs yet".into());
+    }
     let resolved = cfg.governor.as_ref().map(|g| g.resolve()).transpose()?;
     if let Some(resolved) = &resolved {
         // The refusal narrows, never vanishes: Podman split with
@@ -964,6 +967,9 @@ fn admit(
     // The generated label is worker-global, so it is necessary but
     // not sufficient: this profile's own grants, against the cached
     // probe, decide. Refusal requeues and burns no attempt.
+    if profile.is_some_and(|p| p.executor.kind == "machine") {
+        return Admission::Refused("machine-executor-unproven: jobs refuse".into());
+    }
     let generated = generated_labels(cfg, &probes.devices);
     let device = profile.and_then(|p| {
         device_refusal(

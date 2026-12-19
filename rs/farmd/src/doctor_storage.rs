@@ -353,7 +353,7 @@ fn storage_lines_with(
         ));
     }
     for (name, kind) in unrooted {
-        lines.push(if kind == "oci-runner" {
+        lines.push(if matches!(kind.as_str(), "oci-runner"|"machine") {
             format!(
                 "storage image-store: profile {name} (oci-runner) has no storage_root (storage_root is podman only): its store is not configured and farmd does not resolve it, unbounded by farmd; jobs refuse anyway (oci-runner-unenforced-limits); no filesystem is read here"
             )
@@ -508,7 +508,7 @@ fn snapshot_from(
         // as the lines have it.
         tiers.push(StorageTier {
             tier: "image-store".into(),
-            status: if kind == "oci-runner" {
+            status: if matches!(kind.as_str(), "oci-runner" | "machine") {
                 "not-configured"
             } else {
                 "runtime-resolved"

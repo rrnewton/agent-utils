@@ -49,6 +49,7 @@ fn job() -> JobManifest {
         profile_fingerprint: profile().fingerprint().unwrap(),
         network: "none".into(),
         mode: "hermetic".into(),
+        executor: "podman".into(),
         requirements: vec!["arch:amd64".into()],
         inputs: vec![
             InputRef {
@@ -216,7 +217,7 @@ fn golden_vectors_match_independent_encoder() {
     );
     assert_eq!(
         job().hash().unwrap(),
-        "b4e66938e3493e60526cddb748c5f61131f1b9cc602d99de0fcc73d8561bf5dd"
+        "fb93aae84dcdb0abe0a0e883285002d1da2fd13775e72d9ae31b4831254c2e6c"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
