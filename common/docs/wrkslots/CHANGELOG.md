@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.2] - 2026-12-19
+
+### Changed
+
+- Eden enumeration reads parent sizes and kinds 200 paths at a
+  time, while content stays a streamed call a path (#3187
+  wrkslots-eden-remove-aggregate-timeout, slice 4b; Python
+  edition, since the Rust edition refuses Eden removal). A batched
+  `sl files` exit code can't carry the refusals, because a
+  missing path among good ones returns 0 and a directory expands
+  to its children, so the returned path set has to equal the
+  requested one exactly before any content is read. Records map
+  by path, since Sapling answers sorted, and parents keep entry
+  order. Concatenated `cat` has no framing, so splitting it by
+  size would risk assigning hashes to the wrong paths invisibly;
+  `cat -o` works, but it needs a scratch directory with a
+  lifecycle, lands parent bytes on disk during enumeration, and
+  turns the streaming size bound into a check after the fact, so
+  it isn't in this stack. The honest consequence is that a slot
+  with a thousand changed tracked files may still refuse. Its
+  parent calls alone measure about 680 seconds of Sapling startup
+  on a warm scratch repo, against a 900-second pool that also pays
+  for statuses, censuses, a thousand-file diff, bundles and
+  verification, and a hot or lazy host spends more on every call.
+  Recovery is worse, because it enumerates twice under the locks
+  and those parent calls don't fit the 240-second locked pool even
+  at startup cost alone. That refusal is the aggregate bound
+  working as designed, not a hang, and the numbers here are local
+  warm measurements rather than a claim about a real checkout.
+
 ## [0.21.1] - 2026-12-19
 
 ### Changed
