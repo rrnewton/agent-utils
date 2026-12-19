@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 from pathlib import Path
 
@@ -113,7 +113,11 @@ class _RealSlEdenRunner:
         )
         return (result.returncode, result.stdout, result.stderr)
 
-    def run_bytes(self, argv: Sequence[str]) -> tuple[int, bytes, str]:
+    def run_bytes(
+        self, argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
+        # The fixture's own Sapling, under the production contract:
+        # chunks to the sink, never past the size the caller named.
         self.calls.append(tuple(argv))
         assert argv[0] == "sl", argv
         sl = shutil.which("sl")
@@ -122,8 +126,9 @@ class _RealSlEdenRunner:
             [sl, *[str(item) for item in argv[1:]]],
             capture_output=True, env=self.env, timeout=120,
         )
+        sink(result.stdout[:limit])
         return (
-            result.returncode, result.stdout,
+            result.returncode, min(len(result.stdout), limit + 1),
             result.stderr.decode("utf-8", "replace"),
         )
 

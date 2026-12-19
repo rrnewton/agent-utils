@@ -5,6 +5,42 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.0] - 2026-12-18
+
+### Changed
+
+- One slot's Eden removal has an aggregate budget, and the daemon
+  calls are bounded at last (#3187
+  wrkslots-eden-remove-aggregate-timeout, second slice; Python
+  edition, since the Rust edition refuses Eden removal). Per-call
+  caps alone couldn't bound a removal, since slow-but-successful
+  Sapling calls add up, while `eden list`, `redirect list`, `du`,
+  `remove`, `stop` and the daemon unit had no cap at all. Every
+  Sapling, Eden, `systemctl`, peer-unmount and host-table call now
+  draws on shared pools -- 900 s before the destructive step, a
+  300 s reserve untouched until the `removing` journal write, and
+  240 s for calls made while the mutation locks are held -- with
+  each call clipped to the smallest of its own cap and what its
+  pools have left. A spent budget refuses by name with the call,
+  the phase, the pool and the time already spent, before the
+  journal wherever it can, and a hang inside the removal sequence
+  keeps the journal for `recover`. Recovery has one budget per
+  journal, and a legacy seal's re-proof draws on its paired
+  journal's, so no locked route reaches Eden unbounded. A host
+  handoff's retry shares the first attempt's deadline instead of
+  spending a clipped allowance twice. Termination covers the
+  process group even when only a descendant ignores SIGTERM, and
+  the grace counts against the pools. Draft classification no
+  longer builds its own runner, which is why no bound could have
+  seen it before, and `sl cat` streams under the size Sapling
+  already reported. That bounds the cat rather than the file,
+  since enumeration still keeps the whole working-copy patch in
+  the manifest. The numbers come from the
+  existing per-call caps and the shape of the sequence rather than
+  from timing a real removal, because the interim rule forbids
+  that experiment; the slow proof still runs under the locks until
+  the next slice, so that rule stands.
+
 ## [0.19.0] - 2026-12-18
 
 ### Changed

@@ -766,7 +766,7 @@ def _decode_result(op: str, raw: bytes) -> object:
     return value["ok"]
 
 
-def read_self_mountinfo(limit: int) -> str:
+def read_self_mountinfo(limit: int, *, timeout: float | None = None) -> str:
     """This process's mount table; through a supervised child while a scope is active."""
 
     if not active():
@@ -777,7 +777,9 @@ def read_self_mountinfo(limit: int) -> str:
         return data.decode("utf-8", "surrogateescape")
     current = _STEP.get()
     result = current.result if current is not None else "unmount-timeout"
-    text = call("mountinfo", {"limit": limit}, timeout=MOUNTINFO_SECONDS, result=result)
+    # A caller's tighter budget (#3187) clips the supervised read too.
+    bound = MOUNTINFO_SECONDS if timeout is None else min(MOUNTINFO_SECONDS, timeout)
+    text = call("mountinfo", {"limit": limit}, timeout=bound, result=result)
     assert isinstance(text, str)
     if len(text.encode("utf-8", "surrogateescape")) > limit:
         raise SupervisedIncomplete(
