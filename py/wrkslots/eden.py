@@ -2028,76 +2028,190 @@ def present_successor_nodes_batched(
     return tuple(found)
 
 
-def present_successor_nodes(runner: Runner, mount: str, node: str) -> tuple[str, ...]:
-    """Successors of one node, or empty when it is hidden or unknown.
+def _node_chunks(nodes: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    """``nodes`` in chunks of 200, unique in first-seen order (#3187).
 
-    ``present()`` keeps an unknown node from erroring (or pulling)
-    the query, so the caller can tell hidden, unknown and rewritten
-    nodes apart instead of silently dropping any of them (#1925
-    review D2/D5).
+    The chunking helpers above sort and deduplicate, which suits a
+    set-valued revset. Classification can't borrow that: it owes
+    its caller the ledger's own order, duplicates of a hidden node
+    included, so the batched queries below ask about each node once
+    and hand back a dict the caller walks its original sequence
+    against. Empty input makes no chunk, because real Sapling
+    rejects both ``-r ""`` and ``-r "present()"`` with a parse
+    error rather than answering with nothing.
     """
 
-    return _run_nodes(runner, mount, f"successors(present({node}))")
-
-
-def hidden_node_subject(runner: Runner, mount: str, node: str) -> str | None:
-    """The subject of a known-but-hidden node, or None when unknown.
-
-    ``present()`` keeps the query from autopulling an unknown node
-    from the store's default path (#1925 review, fix round 2).
-    """
-
-    rc, stdout, stderr = runner(
-        ["sl", "-R", mount, "log", "--hidden", "-r", f"present({node})",
-         "-T", "{node}\n{desc|firstline}"]
+    ordered = tuple(dict.fromkeys(nodes))
+    return tuple(
+        ordered[start:start + 200] for start in range(0, len(ordered), 200)
     )
-    if rc != 0:
-        # A failed query is not an unknown node: refuse rather
-        # than drop a hidden draft on a transient Sapling error.
-        raise EdenError(
-            f"Sapling hidden query failed (sl -R {mount} log --hidden "
-            f"-r present({node})): {stderr.strip() or stdout.strip()}"
+
+
+def _successor_rows(
+    runner: Runner, mount: str, nodes: Sequence[str], *,
+    hidden: bool, required: bool,
+) -> dict[str, tuple[str, ...]]:
+    """Successor tokens by node, one Sapling call per chunk (#3187).
+
+    The ``revset()`` template function evaluates the literal
+    per-node ``successors(present(node))`` inside one process, so
+    Sapling answers exactly the question the per-node call asked,
+    for each node, and the grouping survives. That matters more
+    than it looks: a union ``successors()`` plus ``predecessors()``
+    to work out which ledger nodes came up empty would rest on an
+    argument about mutation-graph transitivity, return nodes in
+    revision order instead of ledger grouping, and answer
+    differently with and without ``--hidden`` (probed on real
+    Sapling). Only hashes travel here, so spaces and newlines are
+    safe separators by construction. ``--hidden`` reaches into
+    ``revset()`` too, which the same probe confirmed.
+
+    A known node with no visible successor and an unknown node
+    both fail to produce successors -- the first may or may not
+    produce a row, since naming a hash explicitly seems to unhide
+    it even without ``--hidden``, and nothing here depends on
+    that. The caller sends both to the hidden queries, which is
+    where unknown gets decided.
+
+    ``required`` keeps a failure asymmetry the per-node code had
+    on purpose. The visible query decides whether a draft is
+    accounted, so its failure refuses. The hidden one only
+    improves a name in a refusal, so a failed chunk contributes
+    nothing and the other chunks still answer.
+    """
+
+    template = (
+        "{node} {revset('successors(present(%s))', node) % '{node}|{rev} '}\n"
+        if hidden
+        else "{node} {revset('successors(present(%s))', node) % '{node} '}\n"
+    )
+    found: dict[str, tuple[str, ...]] = {}
+    for chunk in _node_chunks(nodes):
+        revset = _present_revset(chunk)
+        argv = ["sl", "-R", mount, "log"]
+        if hidden:
+            argv.append("--hidden")
+        argv += ["-r", revset, "-T", template]
+        rc, stdout, stderr = runner(argv)
+        if rc != 0:
+            if required:
+                raise EdenError(
+                    f"Sapling accounting failed (sl -R {mount} log "
+                    f"-r {revset!r}): {stderr.strip() or stdout.strip()}"
+                )
+            continue
+        for line in stdout.splitlines():
+            tokens = line.split()
+            if not tokens or tokens[0] not in chunk or tokens[0] in found:
+                continue
+            found[tokens[0]] = tuple(dict.fromkeys(tokens[1:]))
+    return found
+
+
+def _json_rows(text: str) -> list[Mapping[str, object]] | None:
+    """One JSON object per line, or None when a line isn't one.
+
+    Sapling's ``|json`` filter escapes the text, so a description
+    holding a forged JSON object, quotes, a tab or non-ASCII
+    can't forge a row or be mangled by the text runner's decoding
+    (probed on real Sapling). A line that still doesn't read is
+    output wrkslots can't trust, and the caller decides whether
+    that refuses or only loses an improved name.
+    """
+
+    rows: list[Mapping[str, object]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(row, dict):
+            return None
+        rows.append(row)
+    return rows
+
+
+def _hidden_subjects(
+    runner: Runner, mount: str, nodes: Sequence[str], *, required: bool
+) -> dict[str, str]:
+    """Subjects of the known hidden nodes among ``nodes`` (#3187).
+
+    An absent row means the store doesn't know the node, which is
+    what makes an unknown ledger node refuse by name. ``present()``
+    keeps the query from autopulling an unknown node from the
+    store's default path (#1925 review, fix round 2). A failed
+    query is not an unknown node, so the required reading refuses
+    rather than drop a hidden draft on a transient Sapling error;
+    the other reading names the newest hidden successor, and
+    losing it only leaves the refusal naming the recorded node.
+    """
+
+    found: dict[str, str] = {}
+    for chunk in _node_chunks(nodes):
+        revset = _present_revset(chunk)
+        rc, stdout, stderr = runner(
+            ["sl", "-R", mount, "log", "--hidden", "-r", revset,
+             "-T", "{dict(node=node, subject=desc|firstline)|json}\n"]
         )
-    lines = stdout.splitlines()
-    if not lines or lines[0].strip() != node:
-        return None
-    return lines[1] if len(lines) > 1 else ""
+        rows = _json_rows(stdout) if rc == 0 else None
+        if rows is None:
+            if required:
+                raise EdenError(
+                    f"Sapling hidden query failed (sl -R {mount} log "
+                    f"--hidden -r {revset!r}): "
+                    f"{stderr.strip() or stdout.strip()}"
+                )
+            continue
+        for row in rows:
+            node, subject = row.get("node"), row.get("subject")
+            if (
+                isinstance(node, str) and node in chunk
+                and isinstance(subject, str) and node not in found
+            ):
+                found[node] = subject
+    return found
 
 
-def latest_hidden_successor(runner: Runner, mount: str, node: str) -> tuple[str, str] | None:
-    """The newest hidden successor of ``node`` as (node, subject), or None.
+def _latest_hidden_successors(
+    runner: Runner, mount: str, nodes: Sequence[str]
+) -> dict[str, tuple[str, str]]:
+    """The newest hidden successor of each node that has one (#3187).
 
     When an amended successor is itself hidden, finish must name
     that successor (the current content), not the stale recorded
-    predecessor (#1925 review, fix round 2).
+    predecessor (#1925 review, fix round 2). The newest is the
+    maximum ``rev``, with ties going to the first Sapling named,
+    and a node whose newest is itself has none. Malformed tokens
+    are skipped and a failed chunk contributes nothing, exactly
+    as the per-node call shrugged, because this only improves a
+    name in a refusal the subject query already earned.
     """
 
-    rc, stdout, _stderr = runner(
-        ["sl", "-R", mount, "log", "--hidden", "-r",
-         f"successors(present({node}))", "-T", "{node}|{rev}|{desc|firstline}\n"]
+    chosen: dict[str, str] = {}
+    rows = _successor_rows(runner, mount, nodes, hidden=True, required=False)
+    for node, tokens in rows.items():
+        best: tuple[int, str] | None = None
+        for token in tokens:
+            parts = token.split("|")
+            if len(parts) != 2 or not _NODE_RE.fullmatch(parts[0]):
+                continue
+            try:
+                rev = int(parts[1])
+            except ValueError:
+                continue
+            if best is None or rev > best[0]:
+                best = (rev, parts[0])
+        if best is not None and best[1] != node:
+            chosen[node] = best[1]
+    subjects = _hidden_subjects(
+        runner, mount, tuple(chosen.values()), required=False
     )
-    if rc != 0:
-        return None
-    best: tuple[int, str, str] | None = None
-    for line in stdout.splitlines():
-        parts = line.split("|", 2)
-        if len(parts) != 3 or not _NODE_RE.fullmatch(parts[0]):
-            continue
-        try:
-            rev = int(parts[1])
-        except ValueError:
-            continue
-        if best is None or rev > best[0]:
-            best = (rev, parts[0], parts[2])
-    if best is None or best[1] == node:
-        return None
-    return (best[1], best[2])
-
-
-def node_is_public(runner: Runner, mount: str, node: str) -> bool:
-    """Whether ``node`` is in the store's public phase."""
-
-    return bool(_run_nodes(runner, mount, f"public() & present({node})"))
+    return {
+        node: (latest, subjects[latest])
+        for node, latest in chosen.items() if latest in subjects
+    }
 
 
 def draft_candidate_info(
@@ -2279,16 +2393,27 @@ def classify_drafts(
     if own_nodes is None:
         nodes = list(draft_stack_nodes(runner, mount))
     else:
-        nodes = []
+        # One call per 200 ledger nodes rather than one per node
+        # (#3187). ``revset()`` still evaluates a revset per node,
+        # so this saves process startup rather than Sapling's own
+        # work, and startup is the part worth saving: it measured
+        # a 0.25s median for ``log`` on a warm five-commit scratch
+        # repo, before Sapling did anything real. The queries answer by
+        # node and the walk below keeps the ledger's order, so a
+        # duplicated hidden node still lists twice and the visible
+        # set still accumulates ledger node by ledger node.
+        visible = _successor_rows(
+            runner, mount, own_nodes, hidden=False, required=True
+        )
+        unanswered = tuple(
+            node for node in dict.fromkeys(own_nodes) if not visible.get(node)
+        )
+        subjects = _hidden_subjects(runner, mount, unanswered, required=True)
+        # An unknown node refuses in the ledger's own order, and
+        # before the successor reading that would only improve a
+        # hidden node's name.
         for ledger_node in own_nodes:
-            successors = present_successor_nodes(runner, mount, ledger_node)
-            if successors:
-                for node in successors:
-                    if node not in nodes:
-                        nodes.append(node)
-                continue
-            subject = hidden_node_subject(runner, mount, ledger_node)
-            if subject is None:
+            if not visible.get(ledger_node) and ledger_node not in subjects:
                 raise EdenError(
                     f"Sapling ledger node {ledger_node} is not known to the "
                     f"store at {mount}; it may have been pruned. Repair the "
@@ -2296,15 +2421,37 @@ def classify_drafts(
                     "(which lists the store's candidates for explicit "
                     "inclusion) before finishing"
                 )
-            latest = latest_hidden_successor(runner, mount, ledger_node)
+        latest_by_node = _latest_hidden_successors(runner, mount, unanswered)
+        nodes = []
+        for ledger_node in own_nodes:
+            successors = visible.get(ledger_node, ())
+            if successors:
+                for node in successors:
+                    if node not in nodes:
+                        nodes.append(node)
+                continue
+            latest = latest_by_node.get(ledger_node)
             hidden_node, hidden_subject = (
-                latest if latest is not None else (ledger_node, subject)
+                latest if latest is not None
+                else (ledger_node, subjects[ledger_node])
             )
             hidden.append((hidden_node, hidden_subject))
             hidden_own.append((ledger_node, hidden_node, hidden_subject))
     # Newest public commits first: `log -l` truncates in rev order
     # (oldest first), so a plain `public()` read misses every recent
-    # landing on a large repo (#2067 cold review).
+    # landing on a large repo (#2067 cold review). The read stays
+    # whole on purpose (#3187). It's already one call, and
+    # narrowing it wouldn't stop Sapling reading a thousand commit
+    # texts, which is where the time goes on a lazy checkout; it
+    # would only shrink stdout. Anchoring to trailer lines would
+    # change the result, since the pattern isn't anchored and a
+    # prose mention counts today exactly like a trailer, while
+    # extracting the matches in a template would put the same
+    # regex in two engines with their own ideas about ``\s``. One
+    # wart rides along, unfixed because the result must not change:
+    # ``\s*`` crosses the newline between descriptions, so a
+    # commit ending in ``Differential Revision:`` followed by one
+    # whose subject starts ``D123`` invents a landed revision.
     public_text = run(
         ["sl", "-R", mount, "log", "-r", "last(public(), 1000)",
          "-T", "{desc}\n"]
@@ -2312,28 +2459,80 @@ def classify_drafts(
     landed_revs = {
         match.group(1) for match in _DIFFREV_RE.finditer(public_text)
     }
+    # Descriptions and authors together, one JSON line per commit
+    # (#3187): the author used to cost a second call for every
+    # unaccounted node, and it travels free here.
+    messages: dict[str, tuple[str, str]] = {}
+    for chunk in _node_chunks(nodes):
+        revset = _present_revset(chunk)
+        text = run(
+            ["sl", "-R", mount, "log", "-r", revset,
+             "-T", "{dict(node, author, desc)|json}\n"]
+        )
+        rows = _json_rows(text)
+        if rows is None:
+            raise EdenError(
+                f"Sapling accounting failed (sl -R {mount} log -r "
+                f"{revset!r}): a description row is not JSON, so "
+                "wrkslots can't tell which commit it belongs to"
+            )
+        for row in rows:
+            row_node = row.get("node")
+            author, desc = row.get("author"), row.get("desc")
+            if (
+                isinstance(row_node, str) and row_node in chunk
+                and isinstance(author, str) and isinstance(desc, str)
+                and row_node not in messages
+            ):
+                messages[row_node] = (desc, author.strip())
+    for node in nodes:
+        if node not in messages:
+            # ``present()`` answers nothing for a node the store
+            # lost between the successor reading and this one. The
+            # per-node call errored there, and classifying a draft
+            # nobody read as unaccounted with no subject would be
+            # the quieter wrong answer.
+            raise EdenError(
+                f"Sapling description query returned no row for node "
+                f"{node} at {mount}; refusing to classify a draft "
+                "wrkslots couldn't read"
+            )
+    # The public phase only for the nodes the trailer didn't land,
+    # which keeps today's short-circuit, and through ``public()``
+    # rather than ``{phase}`` so Sapling answers the identical
+    # question. One extra chunk call buys that.
+    public_nodes: set[str] = set()
+    if own_nodes is not None:
+        pending = tuple(
+            node for node in nodes
+            if not (
+                (rev := _diffrev(messages[node][0])) is not None
+                and rev in landed_revs
+            )
+        )
+        for chunk in _node_chunks(pending):
+            public_nodes.update(_run_nodes(
+                runner, mount,
+                "public() & (" + _present_revset(chunk) + ")",
+            ))
     landed: list[tuple[str, str]] = []
     opened: list[tuple[str, str]] = []
     unaccounted: list[tuple[str, str]] = list(hidden)
     foreign: list[tuple[str, str]] = []
     for node in nodes:
-        message = run(["sl", "-R", mount, "log", "-r", node, "-T", "{desc}"])
+        message, author = messages[node]
         subject = message.splitlines()[0] if message.splitlines() else ""
         rev = _diffrev(message)
         if rev is not None and rev in landed_revs:
             landed.append((node, subject))
-        elif own_nodes is not None and node_is_public(runner, mount, node):
+        elif own_nodes is not None and node in public_nodes:
             landed.append((node, subject))
         elif rev is not None:
             opened.append((node, subject))
         else:
             unaccounted.append((node, subject))
-            if own_author is not None:
-                author = run(
-                    ["sl", "-R", mount, "log", "-r", node, "-T", "{author}"]
-                ).strip()
-                if author and author != own_author:
-                    foreign.append((node, subject))
+            if own_author is not None and author and author != own_author:
+                foreign.append((node, subject))
     return {
         "checkout": checkout_name,
         "head": head,

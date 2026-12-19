@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.1] - 2026-12-19
+
+### Changed
+
+- Eden draft classification asks Sapling about 200 nodes at a time
+  instead of spending a process on each one (#3187
+  wrkslots-eden-remove-aggregate-timeout, slice 4a; Python
+  edition, since the Rust edition refuses Eden removal). The
+  `revset()` template function evaluates the literal per-node
+  `successors(present(node))` inside one process, so the grouping
+  and the ledger's order survive exactly, duplicates of a hidden
+  node included. Hidden subjects, descriptions and authors travel
+  as JSON, which a forged description can't break out of, and the
+  public phase still goes through `public()` for the nodes the
+  differential revision didn't land. The failure asymmetry stays
+  too: a failed hidden-subject query refuses rather than dropping
+  a draft, while the query that only improves a name in a refusal
+  may still fail quietly. A hundred visible drafts fall from about 300
+  calls to four in each enumeration, and a deferred clean or
+  salvaged agent removal enumerates twice, so the saving lands
+  twice. The thousand-commit public read deliberately stays
+  whole, because narrowing it wouldn't stop Sapling reading those
+  commit texts and anchoring it to trailer lines would change the
+  result, since a prose mention counts today exactly like a
+  trailer. The new wart to know about is that 200 nodes now share
+  one 120-second per-call cap instead of owning one each, though
+  the aggregate pool already made the old arrangement illusory.
+
 ## [0.21.0] - 2026-12-19
 
 ### Changed
