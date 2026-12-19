@@ -4226,11 +4226,34 @@ removal.
 Each call also gets the smallest of its own cap and what
 its pools have left, so a hung call refuses by name. A plain
 file read isn't a call, which is the inline limit above.
-Every bounded call runs in its own session, the peer
-unmounts and the redirection unbind included, and a timeout
-terminates and reaps the whole process group under a bound,
-so a `sudo` or `systemd-run` wrapper that dies can't leave
-its helper holding the pipes:
+Every bounded external command on this removal path runs in
+its own session, the peer unmounts and the redirection
+unbind included, and a timeout terminates and reaps the
+process group the caller can reach under a bound. What every
+route gets is a bounded caller, which isn't the same as a
+helper that's always gone. In a coordinator box the peer
+unmount goes through `systemd-run --user --wait --pipe`, and
+outside the host namespace the unbind does too; that command
+is a transient service whose parent is the user manager, so
+it isn't in the client's process group at all. A root
+command under real `sudo` can likewise outlive the `sudo`
+that started it. The group is reaped where the helper is in
+it and the caller can signal it, while a privileged helper
+may outlive the refusal. That's why nothing further runs
+against the mount namespace in that removal: a peer unmount
+timeout refuses the removal, and a timed-out redirection
+`umount` stops the unbind there, with no mount-table
+verification for that redirection and no attempt at the next
+one. Supervision already tainted its scope for exactly this
+case. An ordinary `umount` failure is a command that
+finished, so the remaining redirections still get their
+attempt. Before you rerun remove or run `wrkslots recover`
+after a privileged timeout, check that the helper has
+finished, because the journal can't tell you that. This
+bound also doesn't cover every bounded image command:
+the image backend's `sudo` probe and its FUSE mount keep
+their own `subprocess.run(timeout=...)`, and neither one is
+on the Eden removal path:
 
 - Sapling calls get 120 seconds each.
 - Eden probes (`info`, `list`, `redirect list` and `du`) get 15 seconds each.

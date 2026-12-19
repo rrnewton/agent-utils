@@ -90,6 +90,20 @@ class WorktreesImageError(RuntimeError):
     """A worktrees-image operation could not be completed safely."""
 
 
+class WorktreesImageTimeout(WorktreesImageError):
+    """A bounded worktrees-image command timed out (#3187).
+
+    Its own type because a timeout isn't an ordinary failure on
+    the privileged routes.  The bounded reap brings the caller
+    back and kills the process group the caller can reach, but a
+    transient service under the user manager isn't in that group,
+    and a root command can outlive the ``sudo`` that started it.
+    Callers that would otherwise carry on to the next mount
+    operation need to tell the two apart without reading the
+    message.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class EdenBacking:
     """One configured in-image Eden backing repo (#1804).
@@ -1791,16 +1805,19 @@ def _run(
             result="delete-timeout" if operation == "delete" else "unmount-timeout",
         )
     elif bound is not None:
-        # A bounded command runs in its own session and its whole
-        # group is reaped under a bound (#3187).  The supervised
-        # branch above already worked that way through its child;
-        # this one used ``subprocess.run(timeout=...)``, which kills
-        # the ``sudo`` or ``systemd-run`` wrapper and then waits
-        # without a bound for pipes its helper may still hold.
+        # A bounded command runs in its own session, and a timeout
+        # brings the caller back under a bound after killing the
+        # group it can reach (#3187).  The supervised branch above
+        # already tainted its scope through its child; this one
+        # used ``subprocess.run(timeout=...)``, which kills the
+        # ``sudo`` or ``systemd-run`` wrapper and then waits without
+        # a bound for pipes its helper may still hold.  The helper
+        # itself isn't always gone: a transient service's parent is
+        # the user manager, and a root command can outlive ``sudo``.
         try:
             result = slotimage.run_bounded_text(executed, timeout=bound, input=stdin)
         except subprocess.TimeoutExpired:
-            raise WorktreesImageError(
+            raise WorktreesImageTimeout(
                 f"{' '.join(command)} timed out after {bound:g}s"
             ) from None
     else:
