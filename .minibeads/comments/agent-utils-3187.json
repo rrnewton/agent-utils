@@ -1,0 +1,10 @@
+[
+  {
+    "id": "agent-utils-3187-c340e319049",
+    "issue_id": "agent-utils-3187",
+    "author": "devbig449",
+    "body": "[galaxy-preview] Residual from the slice-2 delta review, tracked here so slice 5 splits it out before closing this issue: the item budget's _communicate_within kill_group doesn't cover a descendant which closed stdout and stderr. Its waiter owns communicate(), so it sees end-of-file the moment a polite leader dies on SIGTERM and then reaps the leader, which means the SIGKILL never goes out and that descendant can outlive an item-budget timeout. Eden calls don't go through this helper, and _stop_process_group does cover the closed-pipe shape, so this hole predates the slice and doesn't reopen the Eden fix. Closing it means draining the pipes in _communicate_within itself so nothing reaps the leader early, with a real polite-leader/closed-pipe-descendant test whose descendant outlives the assertion that judges it.",
+    "created_at": "2026-12-19T05:38:53.737692239Z",
+    "updated_at": "2026-12-19T05:38:53.737692239Z"
+  }
+]
