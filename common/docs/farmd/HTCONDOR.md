@@ -221,18 +221,40 @@ of their five-second cycles:
   and when the config bytes change: one claim — hermetic mode, leased
   false, fingerprint, observed image digest — or the reason there
   isn't one, bound to a digest of the exact config it judged, with
-  twenty seconds per profile and two minutes for the pass. The
-  capacity cron only reads that file, since resolving images inside a
-  thirty-second cron would make a slow runtime look like a dead node,
-  and it always emits `FarmManifests` with its time and config digest.
-  A missing, torn, stale, future-dated, or mismatched fact emits the
-  empty set rather than omitting the attribute, and ordinary capacity
-  never vetoes on it. Both startds run the cron, but the parser
-  believes only the foreground partitionable ad, so a background or
-  dynamic slot can't lend a node a claim. There's no `START` term, no
-  submit requirement, and no lease behind any of this; a real cron
-  beside both startds still owes the disposable proof.
-
+  twenty seconds per profile and two minutes for the pass. The pass
+  rotates its starting profile, beginning at the first profile the
+  previous pass never attempted, so a hot host can't starve the same
+  late names on every pass. The publisher also meets HTCondor's own
+  refusals on every reload, not just at startup: a device, identity,
+  mount, delegated cgroup, unconfined seccomp or paths, or
+  wall-timeout-only profile edited in later publishes that reason,
+  and an undeclared tier, unsafe static spellings, or a governor
+  outside disposable proof empties the set. The publisher holds the
+  proof environment, so the disposable governed pool keeps its
+  claims through a cron that can't see it.
+  The capacity cron only reads that file, since resolving images
+  inside a thirty-second cron would make a slow runtime look like a
+  dead node. Every successful run emits `FarmManifests` with its
+  time, config digest, and the current profile tokens, labels, tier,
+  and governed identity; a missing, torn, stale, future-dated, or
+  mismatched fact emits the empty set rather than omitting the
+  attributes, and ordinary capacity never vetoes on it. A worker
+  config that won't load isn't a successful run, though — the cron
+  prints nothing, and the previous terms stale out through capacity
+  staleness in `START` and the parser's fifteen-minute manifest
+  bound. Both startds run the cron, but the parser believes only the
+  foreground partitionable ad, so a background or dynamic slot can't
+  lend a node a claim. It joins a claim only where those current
+  terms still equal the installed static ad, so a config edit that
+  changes a profile's network or classes, adds or removes a profile,
+  or moves labels, tier, or the governor owes a template reinstall
+  before claims return; ordinary capacity stands in the meantime,
+  and an image-only edit needs no reinstall. A claim is a runtime
+  claim, too: an image deleted a minute after a pass keeps its token
+  until the next one, and the wrapper doesn't re-derive it yet.
+  There's no `START` term, no submit requirement, and no lease
+  behind any of this; a real cron beside both startds still owes the
+  disposable proof.
 A startd sees its own tree, the shared config and scripts, the
 capacity directory, and the launcher socket directory, with those
 three read-only in both startds; custody beside the socket stays
