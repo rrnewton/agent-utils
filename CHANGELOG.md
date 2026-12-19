@@ -14,6 +14,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.25.0: `shell-command` and `run` take the slot type from the record — slot names are unique across types — and the JSON reply and printed `run` line carry the held type, so a launcher judges what it may bind from evidence instead of meeting a mismatch it never asked for; a named type the record doesn't hold still refuses, a coordinator box carries none, and the image verbs keep their agent default (#3132 slot-type-launch).
 
 **farmd**
+- farmd 0.57.0: the HTCondor launcher publishes a manifest fact on a slow thread of its own and the capacity cron always advertises the claims, empty set included, while the parser believes only the foreground partitionable ad; nothing matches on a claim yet, and the disposable proof beside both startds is still owed (#3146 validate-spool-typed-request-design).
 - farmd 0.38.0: Windows gets the client, and only the client — the job verbs, health, dashboard, tray, and installer speak the reference wire over numeric loopback TCP, usually through an SSH forward, while a worker, a server, HTCondor, worker configs, and Unix sockets refuse by name; the installer's v1 transaction writes a tray launcher and a Startup stub where Linux has a unit and its enabled link, tokens are judged by their DACL instead of a mode, status still can't see Task Manager's StartupApproved switch, and no interactive shell click is proven yet (#3105 farmd-tray-dashboard).
 
 ## Week of 2026-12-13 (Dec 13-19)
