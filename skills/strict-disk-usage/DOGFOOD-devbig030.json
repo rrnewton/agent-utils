@@ -386,8 +386,8 @@
  ],
  "stores": {
   "podman": {
-   "graphroot": null,
-   "on_mounted_image": false,
+   "graphroot": "/mnt/podman-store/storage",
+   "on_mounted_image": true,
    "default_store_still_present": true
   },
   "farmd": {
@@ -797,37 +797,33 @@
   "devices": {
    "nvme1n1": {
     "read_gb": 0.0,
-    "write_gb": 0.008
+    "write_gb": 0.005
    },
    "nvme1n1p4": {
     "read_gb": 0.0,
-    "write_gb": 0.008
+    "write_gb": 0.005
    },
    "nvme0n1": {
     "read_gb": 0.0,
-    "write_gb": 0.002
+    "write_gb": 0.011
    },
    "nvme0n1p1": {
     "read_gb": 0.0,
-    "write_gb": 0.002
+    "write_gb": 0.011
    },
    "nvme2n1": {
     "read_gb": 0.0,
-    "write_gb": 0.003
+    "write_gb": 0.011
    },
    "nvme2n1p1": {
     "read_gb": 0.0,
-    "write_gb": 0.003
-   },
-   "loop30": {
-    "read_gb": 0.0,
-    "write_gb": 0.0
+    "write_gb": 0.011
    },
    "md0": {
     "read_gb": 0.0,
-    "write_gb": 0.005
+    "write_gb": 0.021
    }
   },
-  "warning": null
+  "warning": "home-device writes exceed loop-image writes; something is building outside an image"
  }
 }
