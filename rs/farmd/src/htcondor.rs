@@ -70,14 +70,19 @@ const MAX_EVICTIONS: u64 = 16;
 /// keeps a condition nobody fixes from resubmitting forever; the
 /// sixteenth ends the job by name instead. It is its own ceiling
 /// rather than a share of the evictions, because placement is fixed
-/// for a job and the two can't actually climb together.
+/// for a job and the two can't actually climb together. Job-wide is
+/// a trade: a fleet-wide stale claim spends givebacks node by node
+/// without waiting for any backoff, so sixteen has to cover this
+/// pool's nodes meeting one bad publication each.
 const MAX_GIVEBACKS: u64 = 16;
 /// The first hold on a node that gave a job back, and the cap its
-/// doubling reaches. The launcher republishes its manifest fact
-/// every five minutes, so a shorter first hold would rematch the
-/// same stale ad before the next publication could replace it; the
-/// cap is the manifest staleness bound, past which the ad that
-/// caused the refusal can't still be standing.
+/// doubling reaches. Five minutes is the launcher's publication
+/// period, which keeps the job off the stale ad for a whole cycle,
+/// though the pass itself (two minutes, plus the cron and collector
+/// on top) can still be running when that first hold lapses. The
+/// cost is a second giveback under a doubled hold, never an
+/// attempt; the cap is the manifest staleness bound, past which the
+/// ad that caused the refusal can't still be standing.
 const GIVEBACK_BACKOFF_SECS: u64 = 5 * 60;
 const GIVEBACK_BACKOFF_CAP_SECS: u64 = 15 * 60;
 /// How old a launcher manifest publication may be, and how far
@@ -3241,6 +3246,12 @@ impl HtCondorScheduler {
         // the reclaim above. The node has to be in the inventory,
         // because a hold on `unknown-worker` would hold nothing and
         // the resubmission could rematch the same stale ad hot.
+        // Custody the launcher knows about never gets this far in
+        // typed form at all, since it rewrites an attempt-free
+        // result from the state it owns (`custody_refusal`); the
+        // text fence beside it covers custody only the wrapper
+        // reported, which is the one direction result text may
+        // decide -- it can refuse a giveback, never earn one.
         // Only a completed cluster reaches here, and the wrapper
         // exits 0 for a giveback exactly so it does; one seen on a
         // requeued poll instead closes as an ordinary could-not-run
@@ -5066,6 +5077,35 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
     }
 }
 
+/// Custody in doubt takes back the attempt an attempt-free result
+/// was about to keep. The launcher calls this from state it owns --
+/// a retained container record, spawn risk nobody cleared, a job
+/// cgroup that won't empty -- never from result text, which is
+/// exactly why the result's own words can't decide it: a giveback
+/// written beside a record an earlier crash retained carries no
+/// custody text at all. Only the two attempt-free shapes are
+/// rewritten, through `refuse_scratch` with the custody sentence
+/// first (so a reclaim stops reading as one, too) and the wrapper's
+/// reason kept after it. A job that ran keeps its result and its
+/// upload, and an ordinary could-not-run keeps its timings, since
+/// both already spend the attempt custody is protecting.
+/// `None` means nothing here needed rewriting.
+pub(crate) fn custody_refusal(scratch: &Path, node: &str, custody: &str) -> Option<i32> {
+    let r: WrapperResult = read_cap(&scratch.join("farmd-result.json"), 256 * 1024)
+        .filter(|b| b.len() <= 256 * 1024)
+        .and_then(|b| serde_json::from_slice(&b).ok())?;
+    if r.outcome != "could_not_run"
+        || (r.giveback.is_none() && !r.reason.starts_with("background-reclaim:"))
+    {
+        return None;
+    }
+    Some(refuse_scratch(
+        scratch,
+        node,
+        &format!("{custody}; {}", r.reason),
+    ))
+}
+
 /// The execute-side wrapper (`USER_JOB_WRAPPER`). HTCondor hands it
 /// the transferred executable and arguments; both are ignored — the
 /// job envelope names a profile, and the profile's argv, image, and
@@ -5197,8 +5237,16 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
 /// that's supposed to make it attempt-free. Ending the cluster is
 /// what hands the decision -- the hold, the ceiling, the new epoch
 /// -- to the coordinator, exactly as the launcher's 0 does for a
-/// background reclaim. Setting the typed field and refusing is the
-/// whole emitter contract; nothing sets it yet, because the
+/// background reclaim. The emitter contract is where as much as
+/// what: the check runs on the wrapper's single config load,
+/// immediately before the executor plan -- which writes the
+/// container record -- and before spawn risk, so a refusal there
+/// has created nothing custody could be in doubt about. It then
+/// sets the typed field and refuses; anything later that wants an
+/// attempt back needs its own reviewed kind. The launcher still
+/// rewrites a giveback it finds beside custody it owns
+/// (`custody_refusal`), since a crash can retain a record this
+/// start never wrote. Nothing sets the field yet, because the
 /// envelope carries no expected claim to refuse against.
 fn wrapper_exit(result: &WrapperResult) -> i32 {
     if result.outcome == "could_not_run" && result.giveback.is_none() {

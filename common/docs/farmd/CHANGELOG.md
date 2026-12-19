@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.55.1] - 2026-12-20
+
+### Fixed
+
+- Custody comes from launcher state. A retained record, uncleared spawn risk, or a populated job cgroup turns either attempt-free shape back into an ordinary refusal on every exit, and the fences can fail where they should.
+
 ## [0.55.0] - 2026-12-20
 
 ### Added
