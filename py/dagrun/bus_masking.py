@@ -10,6 +10,8 @@ def refusal(env):
 
 import ctypes, os
 def apply_mask(runtime):
+    mounts=[l.split()[4] for l in open("/proc/self/mountinfo") if len(l.split())>4]
+    if any(p==runtime or p.startswith(runtime+"/") for p in mounts if p!=runtime): raise OSError(1,"bus-masking-bind")
     libc=ctypes.CDLL(None,use_errno=True)
     for path in masked_paths(runtime):
         if not os.path.exists(path) or os.lstat(path).st_nlink!=1: raise OSError(2,path)

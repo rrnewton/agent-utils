@@ -18,6 +18,14 @@ pub fn masked_paths(runtime: &str) -> Vec<String> {
 }
 /// Apply mask in namespace.
 pub fn apply_mask(runtime: &str) -> Result<(), String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if info
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(4))
+        .any(|p| p.starts_with(&format!("{runtime}/")))
+    {
+        return Err("bus-masking-bind".into());
+    }
     apply_paths(&masked_paths(runtime))
 }
 fn apply_paths(paths: &[String]) -> Result<(), String> {
@@ -27,7 +35,7 @@ fn apply_paths(paths: &[String]) -> Result<(), String> {
             if std::fs::symlink_metadata(a)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
-                && a.as_os_str()!="/"
+                && a.as_os_str() != "/"
             {
                 return Err(format!("bus-masking-alias: {path}"));
             }
@@ -92,7 +100,11 @@ mod tests {
             )
             .unwrap();
             for x in SOCKETS {
-                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).unwrap_err().contains("bus-masking-alias"));
+                assert!(
+                    std::os::unix::net::UnixStream::connect(format!("{root}/{x}"))
+                        .unwrap_err()
+                        .contains("bus-masking-alias")
+                );
             }
             return;
         }
@@ -146,7 +158,8 @@ mod link_tests {
                 .map(|x| format!("{}/run/{x}", root.display()))
                 .collect::<Vec<_>>()
         )
-        .unwrap_err().contains("bus-masking-alias"));
+        .unwrap_err()
+        .contains("bus-masking-alias"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
