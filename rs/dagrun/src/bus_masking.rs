@@ -100,10 +100,7 @@ mod tests {
             )
             .unwrap();
             for x in SOCKETS {
-                assert!(
-                    std::os::unix::net::UnixStream::connect(format!("{root}/{x}"))
-                        .is_err()
-                );
+                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).is_err());
             }
             return;
         }
