@@ -353,7 +353,7 @@ fn storage_lines_with(
         ));
     }
     for (name, kind) in unrooted {
-        lines.push(if matches!(kind.as_str(), "oci-runner"|"machine") {
+        lines.push(if kind=="machine" { format!("storage image-store: profile {name} (machine) has no guest store yet; jobs refuse (machine-executor-unproven); no filesystem is read here") } else if kind=="oci-runner" {
             format!(
                 "storage image-store: profile {name} (oci-runner) has no storage_root (storage_root is podman only): its store is not configured and farmd does not resolve it, unbounded by farmd; jobs refuse anyway (oci-runner-unenforced-limits); no filesystem is read here"
             )

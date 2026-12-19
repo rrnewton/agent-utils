@@ -1540,10 +1540,16 @@ impl Executor {
                     x.len() == 64
                         && x.bytes()
                             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                }) || m.platform.is_empty()
+                }) || self.pids != pids_default()
+                    || m.platform.is_empty()
+                    || m.platform.len() > 64
+                    || !m
+                        .platform
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
                     || m.cpus < 8
-                    || m.memory_bytes == 0
-                    || m.disk_bytes == 0
+                    || m.memory_bytes < (1 << 30)
+                    || m.disk_bytes < (1 << 31)
                     || !argv.first().is_some_and(|a| a.starts_with('/'))
                     || argv.iter().any(|a| a.contains("{job_id}"))
                 {

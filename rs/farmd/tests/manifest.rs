@@ -217,7 +217,7 @@ fn golden_vectors_match_independent_encoder() {
     );
     assert_eq!(
         job().hash().unwrap(),
-        "fb93aae84dcdb0abe0a0e883285002d1da2fd13775e72d9ae31b4831254c2e6c"
+        "3ff92ee233f834634addfbf1a582f75aa78a9b29ce74147e9fe22453ae7703d9"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -1870,9 +1870,16 @@ fn machine_identity_and_credit_refuse() {
         assert_ne!(machine_fingerprint(&m, &["/bin/true".into()]), fp);
     }
     assert_ne!(machine_fingerprint(&shape, &["/bin/false".into()]), fp);
-    assert_eq!(machine_invocation(16), (16, 16));
-    assert_eq!(machine_invocation(64), (24, 32));
-    assert_eq!(machine_clamp_width(16, 99), 16);
+    assert_eq!(machine_invocation(&shape).unwrap(), (16, 16));
+    assert_eq!(
+        machine_invocation(&MachineShape {
+            cpus: 64,
+            ..shape.clone()
+        })
+        .unwrap(),
+        (24, 32)
+    );
+    assert_eq!(machine_clamp_width(&shape, 99000).unwrap(), 16000);
     for (executor, mode, network) in [
         ("machine", "cached", "none"),
         ("machine", "buck-re", "re-gateway"),

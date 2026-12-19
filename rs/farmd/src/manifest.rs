@@ -1238,9 +1238,6 @@ pub struct JobManifest {
     pub outputs: Vec<OutputDecl>,
 }
 
-fn default_executor() -> String {
-    "podman".into()
-}
 fn safe_mount(s: &str) -> bool {
     s.starts_with('/')
         && s.len() > 1
@@ -1259,7 +1256,7 @@ impl JobManifest {
         if !matches!(self.executor.as_str(), "podman" | "docker" | "machine") {
             return Err(bad("job executor"));
         }
-        if self.executor == "machine" && self.mode != "hermetic" {
+        if self.executor == "machine" && (self.mode != "hermetic" || self.network != "none") {
             return Err("machine-mode-unproven: cached and re-gateway refuse".into());
         }
         let r = &self.resources;
@@ -2579,12 +2576,15 @@ pub fn machine_fingerprint(m: &executor::MachineShape, argv: &[String]) -> Strin
     sha256_hex(&e.0)
 }
 /// Canonical drill invocation and width clamp.
-pub fn machine_invocation(cpus: u64) -> (u64, u64) {
-    (24.min(cpus), 32.min(cpus))
+pub fn machine_invocation(m: &executor::MachineShape) -> Result<(u64, u64), String> {
+    if m.cpus < 8 {
+        return Err("machine-cpus-floor".into());
+    }
+    Ok((24.min(m.cpus), 32.min(m.cpus)))
 }
-/// Clamp job width to shape.
-pub fn machine_clamp_width(cpus: u64, wanted: u64) -> u64 {
-    wanted.min(machine_invocation(cpus).1)
+/// Clamp job millicores to shape.
+pub fn machine_clamp_width(m: &executor::MachineShape, millicores: u64) -> Result<u64, String> {
+    Ok(millicores.min(machine_invocation(m)?.1 * 1000))
 }
 /// Wrapper agreement, wired to nothing live yet: re-derive the
 /// fingerprint from a loaded config and compare an expectation.
