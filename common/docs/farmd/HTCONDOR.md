@@ -236,9 +236,14 @@ of their five-second cycles:
   false, fingerprint, observed image digest — or the reason there
   isn't one, bound to a digest of the exact config it judged, with
   twenty seconds per profile and two minutes for the pass. The pass
-  rotates its starting profile, beginning at the first profile the
-  previous pass never attempted, so a hot host can't starve the same
-  late names on every pass. The publisher also meets HTCondor's own
+  rotates its starting profile, beginning at a profile that timed
+  out under what the previous pass had left, or else at the first
+  profile it never attempted, so a hot host can't starve the same
+  names on every pass — counting a truncated attempt as an attempt
+  would hand the same boundary names the same short remainder
+  forever, while a profile that wedges under the full twenty
+  seconds still spends that bound only once before the rotation
+  moves on. The publisher also meets HTCondor's own
   refusals on every reload, not just at startup: a device, identity,
   mount, delegated cgroup, unconfined seccomp or paths, or
   wall-timeout-only profile edited in later publishes that reason,
