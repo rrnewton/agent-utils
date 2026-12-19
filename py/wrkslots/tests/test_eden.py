@@ -1800,6 +1800,549 @@ def test_eden_remove_clean_same_revision_skips_salvage(
     assert not any("export" in argv for argv in daemon.calls)
 
 
+class _LockRecordingRunner:
+    """One stub runner, with the lock state of every call (#3187)."""
+
+    def __init__(self, daemon: _StubEdenRemoval) -> None:
+        self.daemon = daemon
+        self.calls: list[tuple[tuple[str, ...], bool]] = []
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        self.calls.append((tuple(argv), wrkslots_cli._MUTATION_LOCKS_HELD.get()))
+        return self.daemon(argv)
+
+    def enumerations(self) -> list[bool]:
+        # One enumeration runs two status forms and the clean check
+        # a third, so ``--copies`` is the call only an enumeration
+        # makes, and counting status would prove nothing exact.
+        return [locked for argv, locked in self.calls if "--copies" in argv]
+
+
+def _capture_finish_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[wrkslots_cli.ActiveRecord, wrkslots_cli._FinishContext]]:
+    seen: list[tuple[wrkslots_cli.ActiveRecord, wrkslots_cli._FinishContext]] = []
+    real = wrkslots_cli._begin_finish
+
+    def recording(*args: object, **kwargs: object) -> object:
+        seen.append(
+            (
+                cast("wrkslots_cli.ActiveRecord", args[2]),
+                cast("wrkslots_cli._FinishContext", args[3]),
+            )
+        )
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", recording)
+    return seen
+
+
+def _remove_eden_a(root: Path, *extra: str) -> int:
+    return wrkslots_cli.main(
+        [
+            "--project-root", str(root),
+            "remove", "eden-a",
+            "--coordinator-pid", str(os.getpid()),
+            "--expected-generation", "1",
+            "--coordinator-authorized",
+            *extra,
+        ]
+    )
+
+
+def test_clean_removal_enumerates_once_before_the_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: the plan keeps the clean manifest.
+
+    A clean removal enumerated four times, because a clean
+    checkout made no salvage proof and each later phase started
+    again. Salvage reads the plan now, which takes it to three
+    rather than the two the plan hoped for: reclaim and the finish
+    still re-prove under the locks, and moving those out is the
+    deferral slice's work. This test counts enumerations directly,
+    so a later refactor that reintroduces a pass fails loudly, and
+    it records the lock state beside each one because the total
+    alone wouldn't say where the remaining passes run.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    # Finish never recorded a handoff, so reclaim evidence
+    # synthesizes one between the pre-lock pass and the finish.
+    # That's the removal whose durable evidence the plan feeds, and
+    # the one a digest that can't follow its own record would lose.
+    record = dataclasses.replace(record, handoff=None)
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    runner = _LockRecordingRunner(_StubEdenRemoval(mount))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    seen = _capture_finish_contexts(monkeypatch)
+
+    assert _remove_eden_a(root) == 0
+
+    assert runner.enumerations() == [False, True, True]
+    assert wrkslots_cli._load_active(config).slots == ()
+    archived = wrkslots_cli._load_archive(config).records
+    assert [row["slot"] for row in archived] == ["eden-a"]
+    validation = cast("list[str]", archived[0]["validation"])
+    assert any(
+        "enumerated clean and accounted before the locks" in line
+        for line in validation
+    ), validation
+    assert len(seen) == 1
+    finished, context = seen[0]
+    assert finished.handoff is not None  # the synthesized evidence
+    plan = context.eden_plan
+    assert plan is not None and plan.covers(finished)
+    assert len(plan.checkouts) == 1
+    planned = plan.checkouts[0]
+    assert (planned.checkout_name, planned.mount_state, planned.head) == (
+        "main", "mounted", REV,
+    )
+    assert planned.proof is None
+    assert planned.manifest is not None and not planned.manifest.needed
+    assert context.eden_salvage == ()
+
+
+def test_salvaged_removal_carries_its_proof_in_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: a moved revision's proof rides in the plan.
+
+    The count doesn't improve here, since a proof already spared
+    salvage its enumeration, and that's worth pinning rather than
+    claiming: the slice must not add a pass to the salvaged route
+    while it removes one from the clean route.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    runner = _LockRecordingRunner(_StubEdenSalvage(mount))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    seen = _capture_finish_contexts(monkeypatch)
+
+    assert _remove_eden_a(root) == 0
+
+    assert runner.enumerations() == [False, True, True]
+    assert len(seen) == 1
+    finished, context = seen[0]
+    plan = context.eden_plan
+    assert plan is not None and plan.covers(finished)
+    planned = plan.checkouts[0]
+    assert planned.head == "b" * 40
+    assert planned.manifest is not None and planned.manifest.needed
+    assert planned.proof is not None
+    assert context.eden_salvage == (planned.proof,)
+    assert planned.proof.manifest is planned.manifest
+
+
+def test_a_plan_for_another_record_keeps_the_old_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: a mismatched digest trusts nothing.
+
+    The pre-lock pass salvaged this dirty checkout for real, so a
+    plan read by checkout name would carry that proof straight
+    through. The digest says the record isn't the one that pass
+    read, salvage falls back to enumerating under the locks on
+    the locked route, and a checkout needing salvage there
+    refuses exactly as it did before the plan existed.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "notes.txt").write_text("untracked\n")
+    runner = _LockRecordingRunner(_StubEdenSalvage(mount, status="? notes.txt\n"))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    real = wrkslots_cli._eden_salvage_before_locks
+
+    def mismatched(*args: object, **kwargs: object) -> object:
+        plan = real(*args, **kwargs)  # type: ignore[arg-type]
+        assert plan is not None and plan.checkouts[0].proof is not None
+        return dataclasses.replace(plan, record_sha256="0" * 64)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_salvage_before_locks", mismatched)
+    args = _cli_args(
+        root, "remove", "eden-a",
+        "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        "--coordinator-authorized",
+        "--no-lock-budget",
+    )
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="no Eden salvage runs under the locks"
+    ):
+        args.handler(args)
+
+    assert runner.enumerations() == [False, True]
+    assert mount.is_dir()
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert wrkslots_cli._outstanding_journals(config) == []
+    # The archive the pre-lock pass really made is still there; the
+    # refusal is about which record it proves something for.
+    assert len(list(config.control.rglob("wrkslots-salvage/**/receipt.json"))) == 1
+
+
+def test_a_checkout_the_plan_does_not_name_enumerates_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: coverage is per checkout, not per removal.
+
+    This plan binds to the record exactly and simply doesn't name
+    its one checkout, which is the shape a route that skipped a
+    checkout would leave. Salvage enumerates it on the old path,
+    so the clean removal is back to four enumerations, and the
+    evidence doesn't claim a pre-lock reading nobody took.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    record = dataclasses.replace(record, handoff=None)
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    runner = _LockRecordingRunner(_StubEdenRemoval(mount))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    real = wrkslots_cli._eden_salvage_before_locks
+
+    def uncovered(*args: object, **kwargs: object) -> object:
+        plan = real(*args, **kwargs)  # type: ignore[arg-type]
+        assert plan is not None and len(plan.checkouts) == 1
+        return dataclasses.replace(plan, checkouts=())
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_salvage_before_locks", uncovered)
+
+    assert _remove_eden_a(root, "--no-lock-budget") == 0
+
+    assert runner.enumerations() == [False, True, True, True]
+    validation = cast(
+        "list[str]", wrkslots_cli._load_archive(config).records[0]["validation"]
+    )
+    assert any("enumerated clean and accounted (" in line for line in validation)
+    assert not any("before the locks" in line for line in validation)
+
+
+def test_a_prepared_fallback_still_salvages_lock_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: an uncovered checkout keeps the old route.
+
+    On the locked route that means a refusal, which another test
+    pins. Here the plan names no checkout and the removal prepares
+    lock-free, so the fallback enumerates and salvages where it
+    always did, and the proof it makes reaches the finish beside a
+    plan that doesn't hold it. The deferral slice has to reconcile
+    those two sets rather than trust ``covers()`` alone.
+    """
+
+    if wrkslots_cli._lsof_executable() is None:
+        pytest.skip("the prepared route needs lsof")
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "notes.txt").write_text("untracked\n")
+    runner = _LockRecordingRunner(_StubEdenSalvage(mount, status="? notes.txt\n"))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    real_plan = wrkslots_cli._eden_salvage_before_locks
+    salvage_lock_states: list[bool] = []
+    real_salvage = wrkslots_cli._salvage_eden_checkout
+
+    def recording_salvage(*args: object, **kwargs: object) -> object:
+        salvage_lock_states.append(wrkslots_cli._MUTATION_LOCKS_HELD.get())
+        return real_salvage(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_salvage_eden_checkout", recording_salvage)
+
+    def uncovered(*args: object, **kwargs: object) -> object:
+        plan = real_plan(*args, **kwargs)  # type: ignore[arg-type]
+        assert plan is not None and plan.checkouts[0].proof is not None
+        return dataclasses.replace(plan, checkouts=())
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_salvage_before_locks", uncovered)
+    prepared: list[bool] = []
+    real_prepare = wrkslots_cli._prepare_retirement_removal
+
+    def recording_prepare(*args: object, **kwargs: object) -> object:
+        result = real_prepare(*args, **kwargs)  # type: ignore[arg-type]
+        prepared.append(result is not None)
+        return result
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_prepare_retirement_removal", recording_prepare
+    )
+    seen = _capture_finish_contexts(monkeypatch)
+
+    assert _remove_eden_a(root) == 0
+
+    assert prepared == [True]
+    # The pre-lock salvage, then the fallback's own, both unlocked;
+    # reclaim and the finish still re-prove under the locks.
+    assert salvage_lock_states == [False, False]
+    assert runner.enumerations() == [False, False, True, True]
+    finished, context = seen[0]
+    plan = context.eden_plan
+    assert plan is not None and plan.covers(finished)
+    assert plan.checkout("main") is None
+    assert len(context.eden_salvage) == 1
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+def test_reclaim_evidence_refreshes_only_its_own_handoff(
+    tmp_path: Path,
+) -> None:
+    """#3187 slice 3a: provenance comes from the events, not the shape.
+
+    Finish and recover-unbound-owner build the same continuation
+    reclaim does, take their validation from the caller, and allow
+    no limitations, so the exact-shape handoff below could be any
+    of the three. Only the action that last changed it says which,
+    which is why an identical owner handoff stays untouched here
+    while reclaim's own refreshes -- including across a
+    supersession, which moves the generation and keeps the handoff.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    base, _mount = _eden_agent_row(config, tmp_path)
+    clean = (
+        "checkout main: eden checkout enumerated clean and accounted "
+        "before the locks",
+    )
+    handoff = wrkslots_cli.Handoff(
+        recorded_at="2026-11-15T00:00:00Z",
+        validation=clean,
+        limitations=(),
+        continuation=(
+            "wrkslots remove eden-a --coordinator-pid "
+            "<current-coordinator-pid> --expected-generation 1"
+        ),
+    )
+    record = dataclasses.replace(base, handoff=handoff)
+    salvaged = (
+        "checkout main: eden salvage archive /archives/new digest "
+        + "c" * 64
+        + " files 1 drafts 0",
+    )
+    admission = wrkslots_cli._RemovalAdmission(
+        age=120.0, expired=True, owner_state="dead", detail="",
+        live_validate_owner=False, owner_consent=None, owner_release=None,
+        consent_liveness=None, attested_stop=None,
+        attested_never_started=None, dead_liveness_detail=None,
+        owner_unrecorded=False,
+    )
+
+    def event(action: str, row: wrkslots_cli.ActiveRecord) -> dict[str, object]:
+        return {
+            "kind": "active-state-recorded",
+            "payload": {
+                "action": action,
+                "slot": row.slot,
+                "record": wrkslots_cli._record_to_obj(row),
+            },
+        }
+
+    def write(
+        row: wrkslots_cli.ActiveRecord,
+        evidence: tuple[str, ...],
+        events: Sequence[dict[str, object]],
+    ) -> tuple[wrkslots_cli.ActiveRecord, dict[str, object]] | None:
+        return wrkslots_cli._reclaim_evidence_write(
+            row, admission,
+            coordinator=base.coordinator_lease,
+            coordinator_authorized=True,
+            salvage=(), evidence=evidence,
+            stale_image=None, stale_holders=(),
+            prior_events=events,
+        )
+
+    # The trap: this handoff has reclaim's exact shape, and the
+    # events say finish recorded it.
+    assert write(record, salvaged, [event("handoff-recorded", record)]) is None
+    assert write(record, salvaged, []) is None
+    imported: dict[str, object] = {
+        "kind": "state-imported",
+        "payload": {
+            "active": {"slots": [wrkslots_cli._record_to_obj(record)]}
+        },
+    }
+    assert write(record, salvaged, [imported]) is None
+
+    own = [event("reclaim-evidence-recorded", record)]
+    refreshed = write(record, salvaged, own)
+    assert refreshed is not None
+    assert refreshed[0].handoff is not None
+    assert refreshed[0].handoff.validation == salvaged
+    # An unchanged rerun writes no event for a new timestamp alone,
+    # and an older salvage digest is just different evidence.
+    assert write(record, clean, own) is None
+    older = dataclasses.replace(
+        record,
+        handoff=dataclasses.replace(
+            handoff,
+            validation=(
+                "checkout main: eden salvage archive /archives/old digest "
+                + "d" * 64
+                + " files 1 drafts 0",
+            ),
+        ),
+    )
+    again = write(older, salvaged, [event("reclaim-evidence-recorded", older)])
+    assert again is not None and again[0].handoff is not None
+    assert again[0].handoff.validation == salvaged
+
+    superseded = dataclasses.replace(record, generation=2)
+    moved = write(
+        superseded, salvaged,
+        [*own, event("handoff-superseded", superseded)],
+    )
+    assert moved is not None and moved[0].handoff is not None
+    assert moved[0].handoff.continuation.endswith("--expected-generation 2")
+    recovered = dataclasses.replace(
+        record,
+        handoff=dataclasses.replace(handoff, validation=("recovery note",)),
+    )
+    assert write(
+        recovered, salvaged,
+        [*own, event("owner-recovery-recorded", recovered)],
+    ) is None
+    # Nor one carrying accounting reclaim never synthesizes, even
+    # where an event names reclaim as its writer.
+    discarding = dataclasses.replace(
+        record,
+        handoff=dataclasses.replace(handoff, discarded_unaccounted=("e" * 40,)),
+    )
+    assert write(
+        discarding, salvaged,
+        [event("reclaim-evidence-recorded", discarding)],
+    ) is None
+
+
+def test_the_plan_rebinds_only_to_the_evidence_record_it_is_given(
+    tmp_path: Path,
+) -> None:
+    """#3187 slice 3a: the caller names its write; a diff can't.
+
+    ``None`` is the no-write fact, so there's no record for the
+    helper to compare and no handoff change elsewhere in the
+    removal can rebind the plan. A refreshed handoff rebinds like
+    a synthesized one, which a ``None``-to-non-``None`` tightening
+    would have rejected.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, _mount = _eden_agent_row(config, tmp_path)
+    plan = wrkslots_cli._EdenRemovalPlan(wrkslots_cli._record_sha256(record), ())
+    assert wrkslots_cli._eden_plan_after_reclaim_evidence(plan, record, None) == plan
+
+    refreshed = dataclasses.replace(
+        record,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-16T00:00:00Z",
+            validation=("this attempt salvaged it",),
+            limitations=(),
+            continuation="done",
+        ),
+    )
+    rebound = wrkslots_cli._eden_plan_after_reclaim_evidence(
+        plan, record, refreshed
+    )
+    assert rebound is not None and rebound.covers(refreshed)
+    assert not rebound.covers(record)
+    # Even the caller's record must differ in the handoff alone.
+    assert wrkslots_cli._eden_plan_after_reclaim_evidence(
+        plan, record,
+        dataclasses.replace(refreshed, heartbeat_at="2026-11-16T00:00:00Z"),
+    ) is None
+    # And a plan that didn't cover the judged record stays dropped.
+    changed = dataclasses.replace(record, heartbeat_at="2026-11-16T00:00:00Z")
+    assert wrkslots_cli._eden_plan_after_reclaim_evidence(
+        plan, changed, None
+    ) is None
+
+
+def test_a_not_mounted_checkout_rides_in_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3a: not-mounted is a reading, not an omission.
+
+    Salvage doesn't probe the mount again or enumerate anything,
+    the durable evidence says the reading ran before the locks, and
+    the fresh removal still refuses in the handoff tail's daemon
+    check exactly as it did before the plan existed.
+    """
+
+    class _NotMounted(_StubEdenRemoval):
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            rest = list(
+                argv[3:] if len(argv) > 2 and argv[1] == "--config-dir"
+                else argv[1:]
+            )
+            if rest[:1] == ["list"]:
+                self.calls.append(tuple(argv))
+                return (0, f"{self.mount} (not mounted)\n", "")
+            if rest[:1] == ["info"]:
+                self.calls.append(tuple(argv))
+                return (1, "", "daemon down")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    record = dataclasses.replace(record, handoff=None)
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    runner = _LockRecordingRunner(_NotMounted(mount))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    seen = _capture_finish_contexts(monkeypatch)
+    args = _cli_args(
+        root, "remove", "eden-a",
+        "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="daemon does not answer"):
+        args.handler(args)
+
+    assert runner.enumerations() == []
+    assert len(seen) == 1
+    finished, context = seen[0]
+    plan = context.eden_plan
+    assert plan is not None and plan.covers(finished)
+    planned = plan.checkouts[0]
+    assert (planned.checkout_name, planned.mount_state, planned.head) == (
+        "main", "not-mounted", REV,
+    )
+    assert planned.manifest is None and planned.proof is None
+    assert finished.handoff is not None
+    assert any(
+        "not mounted (eden list, before the locks)" in line
+        for line in finished.handoff.validation
+    ), finished.handoff.validation
+    assert wrkslots_cli._outstanding_journals(config) == []
+
+
 def test_eden_remove_moved_revision_salvages_before_locks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     pinned_process_evidence: None,
