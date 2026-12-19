@@ -4618,4 +4618,68 @@ mod tests {
             .any(|x| x.manifest.is_some()));
         let _ = std::fs::remove_dir_all(&state);
     }
+    #[test]
+    fn machine_dark_boundaries() {
+        let dir = std::env::temp_dir().join(format!("farmd-machine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = json!({"argv":["/bin/true"],"classes":["ci"],"executor":{"kind":"machine","machine":{"guest_sha256":"a".repeat(64),"kernel_sha256":"b".repeat(64),"platform":"linux/amd64","cpus":8,"memory_bytes":1u64<<30,"disk_bytes":1u64<<31}}});
+        let write = |name: &str, profiles: serde_json::Value, gov: bool| {
+            let mut c = json!({"state_dir":dir.to_string_lossy(),"slots":1,"cpus":16,"memory_bytes":1u64<<34,"disk_bytes":1u64<<36,"allowed_submitters":["me"],"profiles":profiles});
+            if gov {
+                c["governor"] = json!({"profile":"devserver","disk_quota":"ext4-image"});
+            }
+            let f = dir.join(name);
+            std::fs::write(&f, c.to_string()).unwrap();
+            f
+        };
+        let f = write(
+            "c.json",
+            json!({"m":machine,"h":{"argv":["/bin/true"],"classes":["ci"]}}),
+            false,
+        );
+        let cfg = load_config(&f).unwrap();
+        assert_eq!(
+            advertise(&cfg, &[], None, &[], &BTreeMap::new())
+                .profiles
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["h"]
+        );
+        assert!(crate::htcondor::startd_attrs_from(&cfg, "n")
+            .unwrap_err()
+            .contains("machine-scheduler-unproven"));
+        let job:Job=serde_json::from_value(json!({"schema":"farmd/job/v1","id":"j","sequence":1,"submitter":"me","body_sha256":"0".repeat(64),"state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,"log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],"result_reason":null,"exit_code":null,"progress":null,"spec":{"idempotency_key":"k","label":"k","class":"ci","profile":"m","input":{"kind":"none"},"resources":{"cpus":1,"cpu_millicores":1000,"memory_bytes":67108864u64,"disk_bytes":0,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}})).unwrap();
+        let mut running = vec![];
+        match admit(&cfg, None, &mut running, &job, 1, &HostProbes::default()) {
+            Admission::Refused(e) => assert!(e.contains("machine-executor-unproven"), "{e}"),
+            _ => panic!("admitted"),
+        }
+        assert!(running.is_empty());
+        assert!(crate::htcondor::wrapper_admission(&cfg, &job)
+            .unwrap_err()
+            .contains("machine-scheduler-unproven"));
+        assert!(
+            load_config(&write("only.json", json!({"m":machine}), false))
+                .unwrap_err()
+                .contains("machine-only-config")
+        );
+        assert!(load_config(&write(
+            "gov.json",
+            json!({"m":machine,"h":{"argv":["/bin/true"],"classes":["ci"]}}),
+            true
+        ))
+        .unwrap_err()
+        .contains("machine-governed-unproven"));
+        let text = std::fs::read_to_string(&f).unwrap();
+        let back: WorkerConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.profiles["m"].executor.machine,
+            cfg.profiles["m"].executor.machine
+        );
+        let lines = crate::doctor_storage::storage_lines(&cfg);
+        assert!(lines.join(" ").contains("(machine)"), "{}", lines.join(" "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
