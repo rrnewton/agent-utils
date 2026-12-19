@@ -1568,6 +1568,12 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "killable child on every route",
         "A pool with nothing left before the read refuses by name",
         "a read that spends what was left doesn't refuse that way",
+        # What the spent-by read leaves standing depends on the
+        # umount behind it: a successful one has no original
+        # problem, so the guide mustn't give it one.
+        "behind a failed `umount` the original problem stands",
+        "the verification problem (`cannot verify redirection unbind`) stands instead",
+        "Only the next external call, if there is one, meets the spent pool",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",
