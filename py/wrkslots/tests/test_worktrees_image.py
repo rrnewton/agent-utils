@@ -4293,6 +4293,109 @@ def test_host_mount_table_refuses_when_host_unreadable(
     with pytest.raises(worktreesimage.WorktreesImageError, match="host mount table"):
         worktreesimage.host_mount_table()
 
+def test_timed_host_mount_table_never_judges_from_this_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: the bounded form reads the host, without asking first.
+
+    Asking which namespace this process sits in reads both tables
+    direct whenever the links are refused, so it would put an
+    unbounded read in front of the bounded one, and the answer
+    changes nothing: pid 1's table is the host's either way.  A
+    coordinator box keeps the fresh user-manager read it already
+    had.  Both routes carry the caller's clipped timeout, and an
+    unreadable host still refuses in this module's own words.
+    """
+
+    def trap() -> bool:
+        raise AssertionError("the timed read asked which namespace this is")
+
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", trap)
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
+    seen: list[tuple[str, float | None]] = []
+    host_entries = [_entry(Path("/host/only"), "btrfs")]
+
+    def fake_table(
+        path: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        seen.append((str(path), timeout))
+        return host_entries
+
+    monkeypatch.setattr(slotimage, "mount_table", fake_table)
+    assert worktreesimage.host_mount_table(timeout=7.0) is host_entries
+    assert seen == [("/proc/1/mountinfo", 7.0)]
+
+    monkeypatch.setattr(slotimage, "box_kind", lambda: "coordinator")
+    seen_fresh: list[tuple[bool, float | None]] = []
+
+    def manager(
+        fresh: bool = False, *, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        seen_fresh.append((fresh, timeout))
+        return host_entries
+
+    monkeypatch.setattr(slotimage, "verification_table", manager)
+    assert worktreesimage.host_mount_table(timeout=3.0) is host_entries
+    assert seen_fresh == [(True, 3.0)] and seen == [("/proc/1/mountinfo", 7.0)]
+
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
+
+    def unreadable(
+        path: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        raise slotimage.ImageError("cannot read /proc/1/mountinfo: timed out")
+
+    monkeypatch.setattr(slotimage, "mount_table", unreadable)
+    with pytest.raises(
+        worktreesimage.WorktreesImageError, match="host mount table.*timed out"
+    ):
+        worktreesimage.host_mount_table(timeout=7.0)
+
+
+def test_timed_mount_table_read_runs_in_a_killable_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: a table read that never finishes still brings the caller back.
+
+    A FIFO with no writer is the read that can block in the
+    kernel, modeled without a mount of our own.  Read direct it
+    would hang the command; in the bounded child its timeout
+    arrives as an ``ImageError`` naming the table, which is what
+    lets an unbind keep the problem it already had.
+    """
+
+    fifo = tmp_path / "mountinfo"
+    os.mkfifo(fifo)
+    monkeypatch.setattr(slotimage, "TERM_GRACE_SECONDS", 0.2)
+    with pytest.raises(slotimage.ImageError, match="cannot read.*timed out"):
+        slotimage.mount_table(fifo, timeout=0.5)
+
+
+def test_supervised_host_mount_table_reads_pid1_in_the_child() -> None:
+    """#3187: inside a scope, pid 1's table is a supervised read too.
+
+    The scope used to cover this process's own table alone, so a
+    host read there ran direct and could hang a teardown the
+    supervisor exists to bound.  A table the child can't read
+    comes back as the ``OSError`` a direct read would raise,
+    rather than as a crashed helper, and the op still won't read
+    anything but the two mount tables.
+    """
+
+    from wrkslots import supervise
+
+    with supervise.scope():
+        entries = slotimage.mount_table(Path("/proc/1/mountinfo"), timeout=30.0)
+        assert Path("/") in [entry.mount_point for entry in entries]
+        assert supervise.abandoned() == []
+    with pytest.raises(OSError, match="not a mount table"):
+        supervise._decode_result(
+            "mountinfo",
+            supervise._run_op("mountinfo", {"limit": 10, "path": "/etc/passwd"}),
+        )
+    with pytest.raises(ValueError, match="not a mount table"):
+        supervise.read_mountinfo("/etc/passwd", 10)
+
 
 def test_run_wraps_privileged_when_namespace_indeterminate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

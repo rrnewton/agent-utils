@@ -582,12 +582,14 @@ def run_bounded_text(
     the bounded grace and reap, so a caller's budget pays for its
     own cleanup, and the Eden removal callers stop there after a
     privileged timeout rather than running anything further
-    against the namespace.  A timed-out mount-table ``cat`` isn't
+    against the namespace.  A timed-out mount-table read isn't
     that shape, because the read holds no mount lock: behind a
     successful umount the unbind collects its ``ImageError`` as a
     verification problem, behind an ordinary failure that
     failure stands unjudged, and either way it tries the next
-    redirection.
+    redirection.  That's also why a pool the read itself spends
+    doesn't refuse by name there; only the next external call, if
+    there is one, meets the spent pool before it runs.
     """
 
     process = subprocess.Popen(
@@ -1009,24 +1011,54 @@ def _unescape(value: str) -> str:
     return value
 
 
-#: Bound on one read of this process's mount table.
+#: Bound on one read of a mount table.
 MOUNTINFO_BYTES_LIMIT = 64 * 1024 * 1024
 
 
 def mount_table(
     mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
 ) -> list[MountEntry]:
-    """Parse the calling process's mount table.
+    """Parse one mount table, this process's own by default.
 
-    Inside a supervise scope (#2392 seat B6) the read runs in a killable child;
-    its timeout or a tainted scope propagates (never read as an empty table).
+    Inside a supervise scope (#2392 seat B6) a ``/proc`` table --
+    this process's or pid 1's -- runs in a supervised child; its
+    timeout or a tainted scope propagates (never read as an empty
+    table).  A ``timeout`` outside a scope puts the read in a
+    killable child too (#3187), which is the shape the
+    coordinator-box read already had: a direct ``/proc/1`` read has
+    no bound at all, and a caller that clipped the timeout to a
+    budget needs the caller back when it passes rather than a
+    number it charges afterwards.  The child reads one byte past
+    the limit, so a table over it refuses instead of arriving
+    short.  Without a timeout and outside a scope the read stays
+    direct, as it was.
     """
 
     from wrkslots import supervise
 
+    proc = str(mountinfo) in supervise.MOUNTINFO_PATHS
     try:
-        if mountinfo == Path("/proc/self/mountinfo"):
-            text = supervise.read_self_mountinfo(MOUNTINFO_BYTES_LIMIT, timeout=timeout)
+        if proc and supervise.active():
+            text = supervise.read_mountinfo(
+                str(mountinfo), MOUNTINFO_BYTES_LIMIT, timeout=timeout
+            )
+        elif timeout is not None:
+            head = shutil.which("head") or "/usr/bin/head"
+            try:
+                text = _run(
+                    [head, "-c", str(MOUNTINFO_BYTES_LIMIT + 1), str(mountinfo)],
+                    timeout=timeout,
+                )
+            except (ImageError, UnicodeError) as exc:
+                raise ImageError(f"cannot read {mountinfo}: {exc}") from exc
+            if len(text.encode("utf-8", "surrogateescape")) > MOUNTINFO_BYTES_LIMIT:
+                raise ImageError(
+                    f"cannot read {mountinfo}: it exceeds "
+                    f"{MOUNTINFO_BYTES_LIMIT} bytes; the mount table is "
+                    "incomplete evidence and was not used"
+                )
+        elif proc:
+            text = supervise.read_mountinfo(str(mountinfo), MOUNTINFO_BYTES_LIMIT)
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
     except supervise.SupervisedFailure:
