@@ -2545,12 +2545,7 @@ impl Launcher {
                     if std::fs::write(&risk, b"cgroup-custody-unproven\n").is_err() {
                         eprintln!("farmd launcher: durable risk write failed for {job}");
                     }
-                    return (
-                        out.0,
-                        out.1,
-                        "container-custody-unproven: cgroup still populated".into(),
-                        job,
-                    );
+                    return unemptied_cgroup(&scratch, &self.node, out, job);
                 }
             }
             if let Some(g) = &self.governor {
@@ -2576,6 +2571,24 @@ impl Launcher {
 /// never decides either direction.
 fn custody_held(scratch: &Path, risk: &Path) -> bool {
     scratch.join("farmd-attempt/container.json").exists() || risk.exists()
+}
+
+/// A job cgroup that won't empty, found only after the wrapper
+/// answered and custody it could see already looked proven. The
+/// envelope stays in `state` and the risk file stands, as before;
+/// what changes is the result, since a giveback or a reclaim
+/// written before the kill would otherwise keep its attempt beside
+/// a populated cgroup, with the custody sentence only in this
+/// tuple where no coordinator reads it.
+fn unemptied_cgroup(
+    scratch: &Path,
+    node: &str,
+    out: (i32, String, String, bool),
+    job: String,
+) -> (i32, String, String, String) {
+    let why = "container-custody-unproven: cgroup still populated";
+    let rc = crate::htcondor::custody_refusal(scratch, node, why).unwrap_or(out.0);
+    (rc, out.1, why.into(), job)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2683,10 +2696,28 @@ fn run_wrapper(
                     .ok()
                     .and_then(|v| v["reason"].as_str().map(String::from))
                     .unwrap_or_default();
+                // A normal exit isn't proof of custody either: a
+                // record an earlier crash retained at this scratch
+                // stands beside a giveback that says nothing about
+                // it, so the state above decides and the attempt
+                // goes back to ordinary.
+                let custody = hold
+                    .then(|| {
+                        crate::htcondor::custody_refusal(
+                            scratch,
+                            node,
+                            "container-custody-unproven: envelope held",
+                        )
+                    })
+                    .flatten();
                 return (
-                    status.code().unwrap_or(97),
+                    custody.unwrap_or_else(|| status.code().unwrap_or(97)),
                     String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned(),
-                    format!("{err} {reason}"),
+                    if custody.is_some() {
+                        format!("{err} container-custody-unproven: envelope held; {reason}")
+                    } else {
+                        format!("{err} {reason}")
+                    },
                     hold,
                 );
             }
@@ -2731,25 +2762,38 @@ fn run_wrapper(
                 // Preserve the wrapper's own result where it wrote
                 // one; only a wrapper that never answered gets the
                 // generic record. A killed or unproven attempt
-                // holds its envelope.
+                // holds its envelope, and an attempt-free result it
+                // wrote before the stop doesn't keep the attempt
+                // beside that envelope: exit 75 completes the
+                // cluster where no retries remain, so a preserved
+                // giveback would reach the coordinator exactly as a
+                // normal one would.
                 let result =
                     std::fs::read_to_string(scratch.join("farmd-result.json")).unwrap_or_default();
                 let hold = custody_held(scratch, risk);
-                let why = if hold {
+                let judged = if hold {
                     format!("{why}; container-custody-unproven: envelope held")
                 } else {
                     why
                 };
                 let why = format!(
-                    "{why} {}",
+                    "{judged} {}",
                     serde_json::from_str::<Value>(&result)
                         .ok()
                         .and_then(|v| v["reason"].as_str().map(String::from))
                         .unwrap_or_default()
                 );
                 let rc = if reclaimed && !evicted {
+                    // The reclaim already rewrites the whole result,
+                    // custody sentence included, so its proved path
+                    // doesn't move.
                     crate::htcondor::refuse_scratch(scratch, node, &why);
                     0 // terminal until an attempt epoch exists
+                } else if let Some(rc) = hold
+                    .then(|| crate::htcondor::custody_refusal(scratch, node, &judged))
+                    .flatten()
+                {
+                    rc
                 } else if result.trim().is_empty() {
                     crate::htcondor::refuse_scratch(scratch, node, &why)
                 } else {
@@ -2760,7 +2804,14 @@ fn run_wrapper(
             Ok(None) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return (97, String::new(), format!("launcher: {e}"), true),
+            Err(e) => {
+                // The launcher couldn't judge its own child, so it
+                // holds the envelope; a giveback already in the
+                // scratch doesn't leave as one on that say-so.
+                let why = format!("container-custody-unproven: envelope held; launcher: {e}");
+                let rc = crate::htcondor::custody_refusal(scratch, node, &why).unwrap_or(97);
+                return (rc, String::new(), why, true);
+            }
         }
     }
 }
@@ -4758,6 +4809,179 @@ mod tests {
         std::fs::remove_dir_all(&scratch).unwrap();
         std::fs::write(&risk, "").unwrap();
         assert!(custody_held(&scratch, &risk));
+    }
+    #[test]
+    fn custody_state_takes_back_an_attempt_free_result_on_every_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        // The giveback's own words say nothing about custody in any
+        // case here, because that's the crash window the fence
+        // exists for: a record retained between the plan and the
+        // risk write stands beside the next start's refusal. The
+        // launcher's state -- record, risk file, populated cgroup
+        // -- is the only thing that decides, and a result that
+        // already spends its attempt isn't touched for it.
+        let d = dir("custody-exits");
+        let stub = d.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nif [ -e hang ]; then while [ ! -e release ]; do sleep 0.05; done; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let giveback = json!({"giveback": {"kind": "manifest_claim_mismatch"}});
+        let answered = |name: &str, outcome: &str, reason: &str, extra: Value| {
+            let scratch = d.join(name);
+            envelope(&scratch, "job-000001", 2, 1 << 30);
+            let mut result = json!({"schema": "farmd/htcondor-result/v1",
+                "job_id": "job-000001", "generation": 1, "worker": "ep1",
+                "outcome": outcome, "reason": reason, "exit_code": null,
+                "missing_outputs": ["out.txt"], "upload": null,
+                "log_truncated": false});
+            for (k, v) in extra.as_object().unwrap() {
+                result[k] = v.clone();
+            }
+            std::fs::write(scratch.join("farmd-result.json"), result.to_string()).unwrap();
+            std::fs::write(scratch.join("farmd-upload.bin"), "").unwrap();
+            std::fs::write(scratch.join("farmd-job.log"), "stub\n").unwrap();
+            (scratch, d.join(format!("risk-{name}")))
+        };
+        let run = |scratch: &Path, risk: &Path, bound: Duration, gone: bool| {
+            let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let _peer = (!gone).then_some(peer);
+            run_wrapper(
+                &stub,
+                &d.join("worker.json"),
+                "ep1",
+                scratch,
+                bound,
+                &stream,
+                risk,
+                &Declared::default(),
+                None,
+            )
+        };
+        let result = |scratch: &Path| -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(scratch.join("farmd-result.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let refused = "the profile this box has isn't the one its ad promised; nothing spawned";
+        // A clean giveback leaves exactly as the wrapper wrote it,
+        // exit 0 included, or the fence would spend the attempt it
+        // exists to keep.
+        let (s, risk) = answered("clean", "could_not_run", refused, giveback.clone());
+        let out = run(&s, &risk, Duration::from_secs(60), false);
+        assert_eq!((out.0, out.3), (0, false), "{out:?}");
+        assert!(result(&s).get("giveback").is_some(), "{}", result(&s));
+        // Normal exit beside a retained record, eviction beside
+        // one, and a timeout beside uncleared spawn risk: the same
+        // ordinary could-not-run every time, with the launcher's
+        // reason first and the wrapper's kept after it. The hanging
+        // stub plus a dropped peer or a spent bound reaches the
+        // stop without asking a clock how fast the box is.
+        for (name, bound, gone, mark) in [
+            ("normal", Duration::from_secs(60), false, "launcher"),
+            (
+                "evicted",
+                Duration::from_secs(60),
+                true,
+                "launcher-evicted:",
+            ),
+            ("timeout", Duration::ZERO, false, "launcher-timeout:"),
+        ] {
+            let (s, risk) = answered(name, "could_not_run", refused, giveback.clone());
+            if name == "timeout" {
+                std::fs::write(&risk, "").unwrap();
+            } else {
+                std::fs::create_dir_all(s.join("farmd-attempt")).unwrap();
+                std::fs::write(s.join("farmd-attempt/container.json"), "{}").unwrap();
+            }
+            if name != "normal" {
+                std::fs::write(s.join("hang"), "").unwrap();
+            }
+            let out = run(&s, &risk, bound, gone);
+            assert_eq!((out.0, out.3), (75, true), "{name}: {out:?}");
+            let r = result(&s);
+            assert_eq!(r["outcome"], "could_not_run", "{name}: {r}");
+            assert_eq!(r["generation"], 1, "{name}: {r}");
+            assert!(r.get("giveback").is_none(), "{name}: {r}");
+            let why = r["reason"].as_str().unwrap();
+            assert!(
+                why.contains("container-custody-unproven: envelope held")
+                    && why.contains(refused)
+                    && (name == "normal" || why.starts_with(mark)),
+                "{name}: {why}"
+            );
+        }
+        // Custody doesn't rewrite what already spends its attempt:
+        // a job that ran keeps its outcome, and an ordinary
+        // could-not-run keeps the timings only it measured.
+        let (s, risk) = answered(
+            "ran",
+            "failed",
+            "exit 1",
+            json!({"exit_code": 1, "giveback": {"kind": "manifest_claim_mismatch"}}),
+        );
+        std::fs::create_dir_all(s.join("farmd-attempt")).unwrap();
+        std::fs::write(s.join("farmd-attempt/container.json"), "{}").unwrap();
+        let out = run(&s, &risk, Duration::from_secs(60), false);
+        assert_eq!((out.0, out.3), (0, true), "{out:?}");
+        assert_eq!(result(&s)["outcome"], "failed", "{}", result(&s));
+        assert_eq!(result(&s)["exit_code"], 1, "{}", result(&s));
+        let (s, risk) = answered(
+            "ordinary",
+            "could_not_run",
+            "bundle-hash-mismatch: x",
+            json!({"timings": {"cache": "none", "bundle_bytes": 0, "fetch_ms": 1,
+                                "hash_ms": 0, "clone_ms": 0, "checkout_ms": 0,
+                                "verify_ms": 0}}),
+        );
+        std::fs::write(&risk, "").unwrap();
+        let out = run(&s, &risk, Duration::from_secs(60), false);
+        assert!(out.3, "{out:?}");
+        assert_eq!(result(&s)["reason"], "bundle-hash-mismatch: x");
+        assert!(result(&s).get("timings").is_some(), "{}", result(&s));
+        // The cgroup the kill couldn't empty, where custody is
+        // learned after the wrapper answered cleanly. Both
+        // attempt-free shapes go back to ordinary -- a reclaim
+        // written before the kill is the same hole with older
+        // spelling -- and a job that ran still keeps its result.
+        for (name, reason, extra) in [
+            ("cg-giveback", refused, giveback.clone()),
+            (
+                "cg-reclaim",
+                "background-reclaim: higher work needs this box; the wrapper stopped its container first",
+                json!({}),
+            ),
+        ] {
+            let (s, _) = answered(name, "could_not_run", reason, extra);
+            let out = unemptied_cgroup(
+                &s,
+                "ep1",
+                (0, String::new(), String::new(), false),
+                "job-000001".into(),
+            );
+            assert_eq!(out.0, 75, "{name}: {out:?}");
+            let r = result(&s);
+            assert!(r.get("giveback").is_none(), "{name}: {r}");
+            assert!(
+                r["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("container-custody-unproven: cgroup still populated; "),
+                "{name}: {r}"
+            );
+        }
+        let (s, _) = answered("cg-ran", "succeeded", "exit 0", json!({"exit_code": 0}));
+        let out = unemptied_cgroup(
+            &s,
+            "ep1",
+            (0, String::new(), String::new(), false),
+            "job-000001".into(),
+        );
+        assert_eq!(out.0, 0, "{out:?}");
+        assert_eq!(result(&s)["outcome"], "succeeded", "{}", result(&s));
     }
     #[test]
     fn reserved_names_refuse() {

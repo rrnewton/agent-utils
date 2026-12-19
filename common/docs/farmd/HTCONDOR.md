@@ -647,9 +647,16 @@ when a backoff passes, five minutes doubling to the fifteen-minute
 staleness cap. Other nodes aren't held at all, since a stale ad on
 one box shouldn't cost a job the rest of the pool. Sixteen
 givebacks end the job as `givebacks-exhausted`, and every fence --
-background work, a foreign node, a stale start, custody in doubt,
-a claim spelled unlike a claim -- keeps the ordinary
-`could_not_run` and spends the attempt. Nothing emits one yet,
+background work, a foreign node, a stale or extra start, custody
+in doubt, a claim spelled unlike a claim, a cancel already
+recorded -- keeps the ordinary `could_not_run` and spends the
+attempt. Custody is the launcher's to judge, from state it owns:
+a retained container record, spawn risk nobody cleared, or a job
+cgroup that won't empty rewrites a giveback (or a reclaim) into
+an ordinary refusal before anything transfers, whichever way the
+wrapper ended, because a record an earlier crash retained stands
+beside a refusal whose own words say nothing about it. A job that
+ran keeps its result either way. Nothing emits one yet,
 because the envelope carries no expected claim for the wrapper to
 disagree with; matching still owes that, the requirement, and the
 disposable proof, which is also what will say whether claim reuse
