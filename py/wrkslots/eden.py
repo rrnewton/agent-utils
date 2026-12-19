@@ -57,6 +57,11 @@ EDEN_LANDED_REF = "refs/remotes/eden/main"
 #: Runner: argv -> (return code, stdout, stderr).
 Runner = Callable[[Sequence[str]], tuple[int, str, str]]
 
+#: Bytes runner: argv -> (return code, stdout bytes, stderr text).
+#: Parent content can be binary, so it never travels through the
+#: text runner (#3187).
+BytesRunner = Callable[[Sequence[str]], tuple[int, bytes, str]]
+
 
 class EdenError(RuntimeError):
     """An Eden operation could not be completed safely."""
@@ -536,18 +541,39 @@ def parse_status_print0(text: str) -> tuple[StatusEntry, ...]:
     return tuple(entries)
 
 
-def parse_manifest_debug(text: str) -> dict[str, tuple[str, str]]:
-    """Parent filenodes by path from ``sl manifest --debug`` output."""
+@dataclass(frozen=True)
+class VersionedFile:
+    """One ``sl files -v -0`` record: size, flag and path (#3187).
 
-    found: dict[str, tuple[str, str]] = {}
-    for line in text.splitlines():
-        if not line.strip():
+    The flag is ``x`` for executable, ``l`` for a symlink and a
+    space otherwise. A path-scoped call is how removal learns a
+    changed path's parent kind without listing the revision.
+    """
+
+    size: int
+    flag: str
+    path: str
+
+
+def parse_files_verbose_print0(text: str) -> tuple[VersionedFile, ...]:
+    """Parse NUL-terminated ``sl files -v -0`` records (#3187).
+
+    Anything unreadable refuses: a parent record wrkslots cannot
+    read must never be guessed at, since the archive's kind and
+    executable bit come from it.
+    """
+
+    found: list[VersionedFile] = []
+    for record in text.split("\x00"):
+        if not record:
             continue
-        parts = line.split(None, 2)
-        if len(parts) != 3 or not _NODE_RE.fullmatch(parts[0]):
-            raise EdenError(f"sl manifest --debug line is unreadable: {line!r}")
-        found[parts[2]] = (parts[0], parts[1])
-    return found
+        match = re.fullmatch(r" *([0-9]+) ([xl ]) (.+)", record, re.DOTALL)
+        if match is None:
+            raise EdenError(f"sl files -v record is unreadable: {record!r}")
+        found.append(VersionedFile(
+            size=int(match.group(1)), flag=match.group(2), path=match.group(3)
+        ))
+    return tuple(found)
 
 
 def _present_revset(nodes: Sequence[str]) -> str:
@@ -988,7 +1014,7 @@ def seed_backing_repo(
         )
 
 
-def _runner_accepts_timeout(runner: Runner) -> bool:
+def _runner_accepts_timeout(runner: Runner | BytesRunner) -> bool:
     """Whether ``runner`` can be called with a ``timeout`` keyword.
 
     Decided from the signature up front, never by trying the capped

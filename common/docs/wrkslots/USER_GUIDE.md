@@ -4069,14 +4069,17 @@ one path only: a coordinator-authorized dead-owner removal
 proven dead, its heartbeat TTL expired, and registered liveness
 dead or an attested-stop / never-started substitution). On that
 path, remove first salvages Sapling work lock-free — working-copy
-files copied byte for byte (symlinks by target, removed and
-missing files recorded with their parent version's hash), a
+files copied byte for byte (symlinks by target; each modified,
+removed or missing tracked path also keeps its parent version's
+bytes under `parent/`, read with a call scoped to that path alone
+rather than a listing of the revision, so a missing file is
+preserved and not merely named), a
 draft bundle of unaccounted and trailer-only open drafts
 (landed drafts get no bundle; a trailer does not prove the current
 node was pushed) against those
 drafts' maximal public ancestors with a per-commit patch for
 each salvaged draft, and a working-copy patch — then read-back
-verifies the archive (every file re-hashed, the bundle
+verifies the archive (every working-copy and parent file re-hashed, the bundle
 unbundled into a store-isolated scratch repository seeded with
 its public bases and checked for the exact node set, patches
 imported exactly in a second store-isolated scratch where the
