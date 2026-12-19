@@ -38,3 +38,22 @@ pub fn apply_mask(runtime: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// Preflight refusal.
+pub fn preflight(allow: bool, expected: u64) -> Option<&'static str> {
+    if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() != Some("1") {
+        return None;
+    }
+    if std::env::var_os("DAGRUN_DIRECT_CGROUP").is_some() {
+        return Some("bus-masking-direct-cgroup");
+    }
+    if allow {
+        return Some("bus-masking-cgroup-allowance");
+    }
+    if expected != VERSION {
+        return Some("bus-masking-version-mismatch");
+    }
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        return Some("bus-masking-runtime-absent");
+    }
+    None
+}

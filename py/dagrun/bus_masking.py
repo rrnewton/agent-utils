@@ -14,3 +14,10 @@ def apply_mask(runtime):
     for path in masked_paths(runtime):
         if os.path.exists(path) and libc.mount(b"/dev/null",os.fsencode(path),None,4096,None):
             raise OSError(ctypes.get_errno(),path)
+def preflight(env, allow_cgroup_failure=False, expected=VERSION):
+    if env.get("DAGRUN_BUS_MASKING") != "1": return None
+    if env.get("DAGRUN_DIRECT_CGROUP"): return "bus-masking-direct-cgroup"
+    if allow_cgroup_failure: return "bus-masking-cgroup-allowance"
+    if expected != VERSION: return "bus-masking-version-mismatch"
+    if not env.get("XDG_RUNTIME_DIR"): return "bus-masking-runtime-absent"
+    return None

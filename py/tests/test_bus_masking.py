@@ -15,3 +15,9 @@ def test_masked_sockets_and_positive_control():
     r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
     assert r.returncode==0,r.stderr
     assert r.stdout.split()==["MASKED"]*3
+def test_preflight_refusals():
+    from dagrun.bus_masking import preflight,VERSION
+    assert preflight({"DAGRUN_BUS_MASKING":"1","DAGRUN_DIRECT_CGROUP":"1"})
+    assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},True)
+    assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},expected=99)
+    assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"}) is None
