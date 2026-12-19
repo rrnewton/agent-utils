@@ -21,3 +21,17 @@ def test_preflight_refusals():
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},True)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},expected=99)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"}) is None
+def test_masked_step_cannot_unmount(tmp_path,monkeypatch):
+    from dagrun import DagConfig,Step
+    from dagrun.scheduler import run_dag_limited
+    import tempfile
+    root=Path(tempfile.mkdtemp(prefix="b",dir=os.environ.get("TMPDIR","."))); (root/"systemd").mkdir(); socks=[]
+    for x in ["bus","systemd/private","systemd/io.systemd.Manager"]:
+        s=socket.socket(socket.AF_UNIX);os.chdir(root);s.bind(x);s.listen();socks.append(s)
+    out=tmp_path/"out"
+    code=f"import ctypes,os,socket;libc=ctypes.CDLL(None);r=[]\nfor x in ['bus','systemd/private','systemd/io.systemd.Manager']:\n p={str(root)!r}+'/'+x;libc.umount2(os.fsencode(p),0);s=socket.socket(socket.AF_UNIX)\n try:s.connect(p);r.append('OPEN')\n except OSError:r.append('MASKED')\nopen({str(out)!r},'w').write(str(os.getuid())+' '+' '.join(r))"
+    script=tmp_path/"a.py";script.write_text(code)
+    monkeypatch.setenv("DAGRUN_BUS_MASKING","1");monkeypatch.setenv("XDG_RUNTIME_DIR",str(root))
+    result=run_dag_limited(DagConfig(steps=(Step("g","m","",f"{sys.executable} {script}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
+    assert result.ok
+    assert out.read_text()==f"{os.getuid()} MASKED MASKED MASKED"
