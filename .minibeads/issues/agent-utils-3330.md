@@ -16,3 +16,8 @@ into tick-hub or the watcher: background I/O sampling that warns when writes lan
 directly on home instead of loop images, open-file checks for agents outside
 designated areas, and a per-team status a coordinator can act on without reading
 raw counters.
+
+Fleet attribution limit: processes split by team only when their working directory
+sits under a named project root. Coordinators, repro lanes in lane folders, and
+harness pairs stay unattributed rather than guessed, because no record ties a pid
+to a team once its cwd leaves the project tree.
