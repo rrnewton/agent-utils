@@ -5,6 +5,37 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.6] - 2026-12-19
+
+### Fixed
+
+- A create rollback no longer deletes the redirection record
+  its own retry needs (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal). The rollback
+  is the unbind's second caller, and a delta review read it
+  rather than stopping at the loop: it collected the unbind's
+  problems and carried straight on to the derived symlinks
+  and every slot entry, with only the last steps gated on a
+  clean run. Before this stack the caller usually
+  hung on a timed-out helper's pipes, which was accidentally
+  safe for ordering, so the prompt return the reap bought is
+  what exposed the deletion. Losing `.eden-state` doesn't
+  recover, because `wrkslots-redirections.json` there is the
+  only record the unbind reads, and a `cleanup-failed`
+  retry would find no forms and could later report a
+  rollback clean beside a bind that never went away. An
+  ordinary unbind failure lost it the same way, although
+  that half predates the stack. Any unbind problem now ends
+  the rollback before a deletion, the stop the removal
+  cleanup already made, so its journal keeps naming a
+  rollback a rerun can actually finish. The bounded runner's
+  docstring also scopes its stop claim to the privileged
+  commands, since a timed-out mount-table read holds no
+  mount lock and the unbind collects it before trying the
+  next redirection. The stack still hasn't gated, landed or
+  touched a real daemon.
+
 ## [0.21.5] - 2026-12-19
 
 ### Fixed
