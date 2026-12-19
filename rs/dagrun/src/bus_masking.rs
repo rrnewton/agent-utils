@@ -19,7 +19,10 @@ pub fn masked_paths(runtime: &str) -> Vec<String> {
 /// Apply mask in namespace.
 pub fn apply_mask(runtime: &str) -> Result<(), String> {
     for path in masked_paths(runtime) {
-        if std::path::Path::new(&path).exists() {
+        if !std::path::Path::new(&path).exists() {
+            return Err(format!("bus-masking-absent: {path}"));
+        }
+        {
             let src = std::ffi::CString::new("/dev/null").unwrap();
             let dst = std::ffi::CString::new(path.clone()).map_err(|_| "bus-masking-path")?;
             if unsafe {

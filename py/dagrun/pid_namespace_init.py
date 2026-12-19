@@ -174,7 +174,7 @@ def run_init(argv: list[str]) -> int:
         libc=ctypes.CDLL(None,use_errno=True)
         root=runtime.decode()
         for path in [f"{root}/bus",f"{root}/systemd/private",f"{root}/systemd/io.systemd.Manager","/run/dbus/system_bus_socket","/run/systemd/io.systemd.Manager"]:
-            if os.path.exists(path) and libc.mount(b"/dev/null",os.fsencode(path),None,4096,None): return 1
+            if not os.path.exists(path) or os.lstat(path).st_nlink!=1 or libc.mount(b"/dev/null",os.fsencode(path),None,4096,None): return 1
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
     try:
         primary = os.fork()

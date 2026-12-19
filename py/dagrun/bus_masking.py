@@ -12,7 +12,8 @@ import ctypes, os
 def apply_mask(runtime):
     libc=ctypes.CDLL(None,use_errno=True)
     for path in masked_paths(runtime):
-        if os.path.exists(path) and libc.mount(b"/dev/null",os.fsencode(path),None,4096,None):
+        if not os.path.exists(path) or os.lstat(path).st_nlink!=1: raise OSError(2,path)
+        if libc.mount(b"/dev/null",os.fsencode(path),None,4096,None):
             raise OSError(ctypes.get_errno(),path)
 def preflight(env, allow_cgroup_failure=False, expected=VERSION):
     if env.get("DAGRUN_BUS_MASKING") != "1": return None

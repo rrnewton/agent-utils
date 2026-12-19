@@ -4741,6 +4741,8 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # because without a step cgroup an adoptee cannot be told from a helper.
     custody = cgroups is not None and cgroups.enabled and start_custody()
     from dagrun.bus_masking import preflight as _bp
+    if os.environ.get("DAGRUN_BUS_MASKING")=="1" and (not getattr(ns,"pid_namespaces",False) or any(x.pid_namespace_opt_out_reason for x in cfg.steps) or getattr(ns,"unsafe_no_cgroups",False)):
+        print("bus-masking-placement-refused",file=sys.stderr); return 3
     if _bp(os.environ, bool(ns.allow_cgroup_failure)):
         print(_bp(os.environ, bool(ns.allow_cgroup_failure)), file=sys.stderr); return 3
     try:
