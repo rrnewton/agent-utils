@@ -25662,8 +25662,9 @@ def _communicate_within(
         # goes out and that descendant can still outlive an
         # item-budget timeout.  Closing that hole means draining
         # the pipes here instead of in communicate(), and it's a
-        # tracked #3187 residual rather than something this comment
-        # should claim.  A waiter that finished has reaped the
+        # tracked #3189 wrkslots-item-budget-closed-pipe-descendant
+        # rather than something this comment should claim.  A waiter
+        # that finished has reaped the
         # leader either way, so its group ID may name somebody else
         # and nothing more is signalled.
         #
@@ -131929,11 +131930,28 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "salvage. Eden (Sapling) checkouts are salvaged only on the coordinator-authorized "
             "dead-owner path: --coordinator-authorized with the exact owner generation proven "
             "dead, the heartbeat TTL expired, and registered liveness dead or an attested stop; "
-            "their files, a per-commit patch and a draft bundle for their unaccounted drafts "
-            "only (open and landed drafts get no bundle or patch) against those drafts' maximal "
-            "public ancestors, and a working-copy patch are archived with a receipt under "
+            "their files (each modified, removed or missing tracked path keeping its parent "
+            "version's bytes under parent/, sizes batched and content a call a path), a per-commit "
+            "patch and a draft bundle for their unaccounted and trailer-only open drafts "
+            "(landed drafts get no bundle, since a trailer does not prove the current node was "
+            "pushed) against those drafts' maximal public ancestors, and a working-copy patch "
+            "are archived with a receipt under "
             "<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/ and read back before "
-            "eden remove. A live owner (owner-consented included), a validate slot and finish "
+            "eden remove. Ordinary Eden removal defers that fresh proof and the removal "
+            "sequence out of the registry locks, behind a finish journal and the deletion "
+            "flock; recovery, proof manifests, mixed Git-and-Eden rows, dirty or down-daemon "
+            "validate checkouts, direct finishes and removals without a complete reconciled "
+            "plan stay inline. The Sapling, Eden and "
+            "daemon calls of one slot's proof and removal sequence share aggregate "
+            "pre-destructive, destructive and locked "
+            "pools under per-call caps, with no flag to raise them: the journal state "
+            "decides what follows a refusal, since peer unmounts charge the pre-destructive "
+            "pool and can precede one: an empty prepared journal normally clears itself, so "
+            "no journal standing keeps the slot for a rerun, while any journal still "
+            "standing goes to 'wrkslots recover'. "
+            "The user guide's Eden "
+            "section states the numbers, including the caller timeout they imply. A live owner (owner-consented included), "
+            "a validate slot and finish "
             "get no Eden salvage: a dirty or unaccounted Eden checkout refuses there and "
             "archives nothing. Ambiguity refuses. One narrow "
             "exception covers an agent slot whose recorded owner is still alive: removal proceeds "
