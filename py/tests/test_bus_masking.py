@@ -22,7 +22,7 @@ def test_preflight_refusals() -> None:
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},True)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"},expected=99)
     assert preflight({"DAGRUN_BUS_MASKING":"1","XDG_RUNTIME_DIR":"/x"}) is None
-def test_masked_step_cannot_unmount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scheduler_refuses_scratch_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from dagrun import DagConfig,Step
     from dagrun.scheduler import run_dag_limited
     import tempfile
@@ -34,8 +34,10 @@ def test_masked_step_cannot_unmount(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     script=tmp_path/"a.py";script.write_text(code)
     monkeypatch.setenv("DAGRUN_BUS_MASKING","1");monkeypatch.setenv("XDG_RUNTIME_DIR",str(root))
     result=run_dag_limited(DagConfig(steps=(Step("g","m","",f"{sys.executable} {script}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
-    assert result.ok
-    assert out.read_text()==f"{os.getuid()} MASKED MASKED MASKED"
+    # Masking pins the real runtime; the wrapper fixture below carries
+    # the unmount attack, since a scratch runtime can't reach it here.
+    assert not result.ok and not out.exists()
+    assert "bus-masking-placement-refused" in capsys.readouterr().err
 def test_library_and_pin_refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dagrun import DagConfig,Step
     from dagrun.scheduler import run_dag_limited
@@ -55,5 +57,84 @@ def test_bind_dummy_refuses(tmp_path: Path) -> None:
     r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
     assert "bus-masking-bind" in r.stdout
 def test_init_sibling_import() -> None:
-    text=(Path(__file__).parents[1]/"dagrun/pid_namespace_init.py").read_text()
-    assert "spec_from_file_location" in text and "from dagrun.bus_masking" not in text
+    """Drive the wrapper, because source spelling can't prove the mask ran."""
+    import shlex
+    import tempfile
+
+    from dagrun.bus_masking import SYSTEM
+    from dagrun.capabilities import Lane
+    from dagrun.pid_namespace import (
+        StepEnvChannel,
+        encode_step_env,
+        preflight_pid_namespaces,
+    )
+
+    root = Path(tempfile.mkdtemp(prefix="b", dir=os.environ.get("TMPDIR", ".")))
+    (root / "systemd").mkdir()
+    names = ["bus", "systemd/private", "systemd/io.systemd.Manager"]
+    socks: list[socket.socket] = []
+    old_cwd = Path.cwd()
+    try:
+        os.chdir(root)
+        for name in names:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(name)
+            sock.listen()
+            socks.append(sock)
+    finally:
+        os.chdir(old_cwd)
+    wrapper = preflight_pid_namespaces(Lane.UNCONTAINED)
+
+    def run(masked: bool, paths: list[str]) -> tuple[int, str, str]:
+        channel = StepEnvChannel()
+        assert channel.read_fd is not None
+        env = {"PATH": os.environ["PATH"]}
+        if masked:
+            env.update(
+                {
+                    "DAGRUN_BUS_MASK_RUNTIME": str(root),
+                    "DAGRUN_BUS_JOB_UID": str(os.getuid()),
+                    "DAGRUN_BUS_JOB_GID": str(os.getgid()),
+                }
+            )
+        code = (
+            "import ctypes,os,socket; libc=ctypes.CDLL(None)\n"
+            f"os.chdir({str(root)!r})\n"
+            "print(os.getuid())\n"
+            f"for p in {paths!r}:\n"
+            " libc.umount2(os.fsencode(p),0); s=socket.socket(socket.AF_UNIX)\n"
+            " try:\n  s.connect(p); print('OPEN')\n"
+            " except OSError: print('MASKED')\n"
+        )
+        argv = wrapper.argv(
+            f"{sys.executable} -c {shlex.quote(code)}", channel.read_fd, masked
+        )
+        proc = subprocess.Popen(
+            argv,
+            env={},
+            pass_fds=[channel.read_fd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        channel.deliver(encode_step_env(env))
+        stdout, stderr = proc.communicate(timeout=30)
+        return proc.returncode, stdout, stderr
+
+    # The clean case must succeed, so a loader typo can't hide behind
+    # "the socket didn't connect"; the step reports all five paths.
+    rc, stdout, stderr = run(True, names + list(SYSTEM))
+    assert rc == 0, stderr
+    assert stdout.split() == [str(os.getuid())] + ["MASKED"] * 5
+    # Positive control: those runtime sockets really were connectable.
+    rc, stdout, stderr = run(False, names)
+    assert rc == 0, stderr
+    assert stdout.split()[1:] == ["OPEN"] * 3
+    # A symlink leaf must refuse before the step runs. That catches a
+    # swallowed mask failure, which the clean case alone wouldn't.
+    (root / "bus").unlink()
+    (root / "bus").symlink_to(root / "systemd/private")
+    rc, stdout, stderr = run(True, names)
+    assert rc == 1
+    assert "bus-masking-refused" in stderr
+    assert stdout == ""
