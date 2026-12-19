@@ -46,11 +46,12 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const RESULT_SCHEMA: &str = "farmd/htcondor-result/v1";
-/// Wrapper exit for a written `could_not_run` result (EX_TEMPFAIL):
-/// the result file stays authoritative, this is only the
-/// schedd-visible retry bit (#3068 htcondor-setup-retry). A job
-/// that ran -- succeeded, failed, timed out, aborted -- exits 0,
-/// so HTCondor's `max_retries` never retries it.
+/// Wrapper exit for an ordinary `could_not_run` result
+/// (EX_TEMPFAIL): the result file stays authoritative, this is only
+/// the schedd-visible retry bit (#3068 htcondor-setup-retry). A job
+/// that ran -- succeeded, failed, timed out, aborted -- and a typed
+/// giveback both exit 0, so HTCondor's `max_retries` never retries
+/// either inside the cluster.
 const COULD_NOT_RUN_EXIT: i32 = 75;
 const TRANSFER_SCHEMA: &str = "farmd/htcondor-transfer/v1";
 /// Health record bounds: past the count the snapshot is unavailable
@@ -64,6 +65,21 @@ const HEALTH_RECORD_BYTES: u64 = 1 << 20;
 /// `max_attempts + MAX_EVICTIONS` starts can run work. The sixteenth
 /// reclaim ends the job by name instead of asking for another epoch.
 const MAX_EVICTIONS: u64 = 16;
+/// Given-back starts one job may ever take, across every epoch and
+/// node. A giveback is attempt-free, so this is the number that
+/// keeps a condition nobody fixes from resubmitting forever; the
+/// sixteenth ends the job by name instead. It is its own ceiling
+/// rather than a share of the evictions, because placement is fixed
+/// for a job and the two can't actually climb together.
+const MAX_GIVEBACKS: u64 = 16;
+/// The first hold on a node that gave a job back, and the cap its
+/// doubling reaches. The launcher republishes its manifest fact
+/// every five minutes, so a shorter first hold would rematch the
+/// same stale ad before the next publication could replace it; the
+/// cap is the manifest staleness bound, past which the ad that
+/// caused the refusal can't still be standing.
+const GIVEBACK_BACKOFF_SECS: u64 = 5 * 60;
+const GIVEBACK_BACKOFF_CAP_SECS: u64 = 15 * 60;
 /// How old a launcher manifest publication may be, and how far
 /// ahead of the reader's clock it may sit (#3146). The launcher
 /// republishes every five minutes with a two-minute bound on the
@@ -184,6 +200,118 @@ pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
     Ok(cfg)
 }
 
+/// Why a start ran nothing and owes its attempt back. Closed on
+/// purpose: a new giveback is a schema change with its own review,
+/// the way credit is, rather than a string a wrapper can invent.
+/// Nothing emits the one kind yet, because the envelope carries no
+/// expected manifest claim for the wrapper to disagree with; the
+/// mechanism lands dark so matching doesn't have to invent its
+/// accounting under pressure (#3146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GivebackKind {
+    /// The ad promised a manifest claim the wrapper couldn't
+    /// re-derive on the box: the image was deleted, the profile
+    /// edited, or the claim gone, all inside the freshness window.
+    ManifestClaimMismatch,
+}
+
+/// A typed giveback in the wrapper result, never a reason prefix.
+/// The reason stays the human sentence, and this is what the
+/// coordinator judges, so rewording one can't quietly start
+/// spending attempts again. The background reclaim keeps its
+/// prefix for now: the launcher writes that record through
+/// `refuse_scratch` beside a live custody hold, and moving it is a
+/// change to a proved path this slice doesn't need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Giveback {
+    pub(crate) kind: GivebackKind,
+    /// The claim the wrapper did re-derive, whole, where it derived
+    /// one at all. Absent is its own answer -- no image, no profile,
+    /// no claim -- rather than a claim spelled with empty hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed: Option<ManifestAd>,
+}
+
+impl Giveback {
+    /// The whole claim or none of it, judged the one way every
+    /// manifest reader judges it.
+    fn valid(&self) -> bool {
+        match self.kind {
+            GivebackKind::ManifestClaimMismatch => self.observed.as_ref().is_none_or(|m| m.valid()),
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self.kind {
+            GivebackKind::ManifestClaimMismatch => "manifest_claim_mismatch",
+        }
+    }
+}
+
+/// One node's giveback hold: the condition that must change, or the
+/// backoff that must pass, before this job may match that node
+/// again. Other nodes aren't held at all, which is the point of
+/// putting the hold in Requirements rather than delaying the
+/// resubmission -- a stale ad on one box shouldn't cost a job the
+/// rest of the pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GivebackHold {
+    /// The refusing node, from the schedd ad where it named one.
+    pub(crate) node: String,
+    /// The newest giveback this node gave the job.
+    pub(crate) giveback: Giveback,
+    /// Givebacks from this node, which is what the backoff doubles on.
+    pub(crate) count: u64,
+    /// When the coordinator recorded the newest refusal, epoch seconds.
+    pub(crate) refused_secs: u64,
+    /// When the backoff alone releases the node, epoch seconds.
+    pub(crate) until_secs: u64,
+}
+
+impl GivebackHold {
+    pub(crate) fn new(node: &str, giveback: Giveback, count: u64, refused_secs: u64) -> Self {
+        let backoff = GIVEBACK_BACKOFF_SECS
+            .saturating_mul(1u64 << count.saturating_sub(1).min(2))
+            .min(GIVEBACK_BACKOFF_CAP_SECS);
+        Self {
+            node: node.to_string(),
+            giveback,
+            count,
+            refused_secs,
+            until_secs: refused_secs.saturating_add(backoff),
+        }
+    }
+    /// This hold as a Requirements term. A manifest hold releases
+    /// early only on a publication the refusal couldn't have seen:
+    /// `FarmManifestsObserved` is the fact's own time, so it moves
+    /// exactly when the launcher republishes, and the future-skew
+    /// margin keeps a fact dated slightly ahead of the coordinator
+    /// from releasing the node it just refused. An absent attribute
+    /// reads as 0 through the elvis rather than undefined, so an old
+    /// cron falls back to the backoff instead of matching nothing.
+    /// Whether a republished claim actually fits is the manifest
+    /// requirement's question, never this one's.
+    fn requirement(&self) -> String {
+        match self.giveback.kind {
+            GivebackKind::ManifestClaimMismatch => format!(
+                "(FarmNode != \"{}\" || (FarmManifestsObserved ?: 0) > {} || time() >= {})",
+                self.node,
+                self.refused_secs.saturating_add(MANIFEST_FUTURE_SECS),
+                self.until_secs
+            ),
+        }
+    }
+    fn valid(&self) -> bool {
+        safe_id(&self.node)
+            && self.giveback.valid()
+            && (1..=MAX_GIVEBACKS).contains(&self.count)
+            && self.until_secs > self.refused_secs
+            && self.until_secs - self.refused_secs <= GIVEBACK_BACKOFF_CAP_SECS
+    }
+}
+
 /// The coordinator's private record: the farmd job, plus the backend
 /// mapping no caller-visible record may carry.
 #[derive(Serialize, Deserialize)]
@@ -213,6 +341,12 @@ struct Record {
     /// behavior: its submit may well have happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resubmit: Option<Resubmit>,
+    /// Per-node giveback holds, coordinator-private like the epoch:
+    /// the job record carries the count and the newest attempt,
+    /// while which nodes this job shouldn't rematch hot is
+    /// matchmaking state no caller needs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    giveback_holds: Vec<GivebackHold>,
 }
 
 /// How far a recorded resubmission got, which is the whole retry
@@ -241,11 +375,14 @@ fn epoch_allowance(rec: &Record) -> u64 {
     // polled aren't in the history; counting them there gave a fresh
     // allowance to a job that had already spent one, and the ceiling
     // depended on polling. Every generation at or below the base ran
-    // except the evictions themselves.
-    rec.job
-        .spec
-        .max_attempts
-        .saturating_sub(rec.epoch_generation_base.saturating_sub(rec.job.evictions))
+    // except the evictions and givebacks themselves. A terminal
+    // ceiling start is counted in its total before the base moves,
+    // which the saturating subtraction absorbs rather than turning
+    // into a fresh allowance nobody will submit.
+    rec.job.spec.max_attempts.saturating_sub(
+        rec.epoch_generation_base
+            .saturating_sub(rec.job.evictions.saturating_add(rec.job.givebacks)),
+    )
 }
 
 /// An ad-derived local start as a global generation.
@@ -269,16 +406,35 @@ fn validate_record(rec: &Record) -> Result<(), String> {
         || (rec.job.state == "queued"
             && rec.cluster.is_none()
             && rec.job.evictions < MAX_EVICTIONS
+            && rec.job.givebacks < MAX_GIVEBACKS
             && last.is_some_and(|a| {
-                a.generation == rec.epoch_generation_base && a.outcome.as_deref() == Some("evicted")
+                a.generation == rec.epoch_generation_base
+                    && matches!(a.outcome.as_deref(), Some("evicted" | "given_back"))
             }));
+    // The holds are the givebacks, node by node. A total the holds
+    // don't account for would buy attempt-free starts in the
+    // allowance above with no node held for them, and a repeated
+    // node would render two terms where the newer should have
+    // replaced the older.
+    let mut held = HashSet::new();
+    let holds_ok = rec.job.givebacks <= MAX_GIVEBACKS
+        && rec
+            .giveback_holds
+            .iter()
+            .fold(0u64, |n, h| n.saturating_add(h.count))
+            == rec.job.givebacks
+        && rec
+            .giveback_holds
+            .iter()
+            .all(|h| h.valid() && held.insert((h.node.as_str(), h.giveback.name())));
     if rec.epoch >= u64::MAX - 1
         || rec.epoch_generation_base > last.map_or(0, |a| a.generation)
         || epoch_allowance(rec) == 0
         || !pending_ok
+        || !holds_ok
     {
         return Err(format!(
-            "corrupt-record: {} epoch {} base {} allowance {} resubmit {:?} state {} cluster {:?} evictions {}",
+            "corrupt-record: {} epoch {} base {} allowance {} resubmit {:?} state {} cluster {:?} evictions {} givebacks {} holds {}",
             rec.job.id,
             rec.epoch,
             rec.epoch_generation_base,
@@ -286,7 +442,9 @@ fn validate_record(rec: &Record) -> Result<(), String> {
             rec.resubmit,
             rec.job.state,
             rec.cluster,
-            rec.job.evictions
+            rec.job.evictions,
+            rec.job.givebacks,
+            rec.giveback_holds.len()
         ));
     }
     Ok(())
@@ -313,6 +471,12 @@ struct WrapperResult {
     /// upgrades first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timings: Option<AttemptTimings>,
+    /// A typed giveback, where this start ran nothing for a reason
+    /// the job shouldn't pay an attempt for. Defaulted like the
+    /// timings, and the same upgrade order applies: a newer
+    /// wrapper's giveback needs a coordinator this new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    giveback: Option<Giveback>,
 }
 
 /// The transferred job envelope: the record and coordinator caps.
@@ -1650,6 +1814,7 @@ impl HtCondorScheduler {
         input_bytes: u64,
         epoch: u64,
         allowance: u64,
+        holds: &[GivebackHold],
     ) -> String {
         let (s, r) = (&job.spec, &job.spec.resources);
         // A pre-placement node carries only the three-part token, and
@@ -1729,6 +1894,14 @@ impl HtCondorScheduler {
         // A static slot refuses while p-slot leftovers and dynamic
         // reuse both keep working.
         reqs.push("(PartitionableSlot =?= True || DynamicSlot =?= True)".into());
+        // Giveback holds ride every submit of this job, expired ones
+        // included: `time()` releases them in the negotiator, so
+        // pruning by the coordinator's clock here would only make
+        // the rendered job depend on when somebody polled. Claim
+        // reuse and leftovers are the disposable proof's to record:
+        // this puts the hold where a fresh negotiation judges it,
+        // and doesn't claim the schedd re-judges it on reuse.
+        reqs.extend(holds.iter().map(|h| h.requirement()));
         let disk_kb = if s.background() {
             1024
         } else if r.disk_bytes > 0 {
@@ -2798,6 +2971,20 @@ impl HtCondorScheduler {
             if let Some(u) = &mut r.upload {
                 u.generation = global(u.generation);
             }
+            // A giveback ran nothing, so the shapes that say
+            // otherwise aren't givebacks: a job that ran or aborted,
+            // an exit code, an upload, or a claim spelled unlike a
+            // claim drops the typed field and keeps the ordinary
+            // result, which spends its attempt the ordinary way.
+            // Dropping the whole result instead would turn a real
+            // refusal into a missing one and lose its reason.
+            if r.outcome != "could_not_run"
+                || r.exit_code.is_some()
+                || r.upload.is_some()
+                || r.giveback.as_ref().is_some_and(|g| !g.valid())
+            {
+                r.giveback = None;
+            }
             r
         })
     }
@@ -2999,6 +3186,32 @@ impl HtCondorScheduler {
             && rec.job.spec.background()
             && !rec.job.cancel_requested
             && !reason.contains("custody-unproven");
+        // A giveback is judged by its typed field alone, on the same
+        // fences: this start's own could-not-run, within the
+        // allowance, nobody cancelling it, no custody in doubt.
+        // Manifest claims are a foreground promise -- a background
+        // ad lends nothing -- so background work can't take one,
+        // which is also what keeps this from ever competing with
+        // the reclaim above. The node has to be in the inventory,
+        // because a hold on `unknown-worker` would hold nothing and
+        // the resubmission could rematch the same stale ad hot.
+        // Only a completed cluster reaches here, and the wrapper
+        // exits 0 for a giveback exactly so it does; one seen on a
+        // requeued poll instead closes as an ordinary could-not-run
+        // in `ingest_ended`, which spends the attempt rather than
+        // resubmitting beside a cluster the schedd still owns.
+        let giveback = if outcome == "could_not_run"
+            && r.generation == generation
+            && starts <= allowance
+            && !rec.job.spec.background()
+            && !rec.job.cancel_requested
+            && self.cfg.inventory.contains(worker)
+            && !reason.contains("custody-unproven")
+        {
+            r.giveback.clone()
+        } else {
+            None
+        };
         let mut resubmit = false;
         if reclaim {
             rec.job.evictions = rec.job.evictions.saturating_add(1);
@@ -3019,7 +3232,59 @@ impl HtCondorScheduler {
                 exit_code = None;
             }
         }
-        rec.job.state = if outcome == "evicted" {
+        if let Some(g) = giveback {
+            rec.job.givebacks = rec.job.givebacks.saturating_add(1);
+            // The hold is recorded even on the start that exhausts
+            // the ceiling: the holds account for the total node by
+            // node, and validation leans on that.
+            let count = rec
+                .giveback_holds
+                .iter()
+                .find(|h| h.node == *worker && h.giveback.kind == g.kind)
+                .map_or(1, |h| h.count.saturating_add(1));
+            let hold = GivebackHold::new(worker, g.clone(), count, now / 1000);
+            let until = hold.until_secs;
+            match rec
+                .giveback_holds
+                .iter_mut()
+                .find(|h| h.node == *worker && h.giveback.kind == g.kind)
+            {
+                Some(h) => *h = hold,
+                None => rec.giveback_holds.push(hold),
+            }
+            // The coordinator names what it judged, beside the
+            // wrapper's own sentence: the typed kind, the claim the
+            // box did derive, and how long the node is held.
+            reason = format!(
+                "{}; giveback {} observed {} from {worker}, held until {until} or a newer manifest publication",
+                truncate_str(&reason, 3400),
+                g.name(),
+                g.observed
+                    .as_ref()
+                    .map(|m| m.fingerprint.as_str())
+                    .unwrap_or("none")
+            );
+            if rec.job.givebacks < MAX_GIVEBACKS {
+                outcome = "given_back".into();
+                resubmit = true;
+                // Nothing ran, so nothing is missing yet, as on a
+                // reference admission refusal.
+                missing = Vec::new();
+                exit_code = None;
+            } else {
+                // As with evictions, the attempt the last giveback
+                // hit always had allowance left, so counting it as
+                // could-not-run can't pass max_attempts.
+                reason = format!(
+                    "givebacks-exhausted: {} given-back starts, ceiling {MAX_GIVEBACKS}; {}",
+                    rec.job.givebacks,
+                    truncate_str(&reason, 3400)
+                );
+                missing = rec.job.spec.outputs.clone();
+                exit_code = None;
+            }
+        }
+        rec.job.state = if matches!(outcome.as_str(), "evicted" | "given_back") {
             "queued".into()
         } else {
             outcome.clone()
@@ -3028,15 +3293,15 @@ impl HtCondorScheduler {
         rec.job.missing_outputs = missing;
         rec.job.result_reason = Some(truncate_str(&reason, 4000));
         close_attempt(&mut rec.job, &outcome, &reason);
-        if outcome == "evicted" {
-            // Only the newest reclaim stays, as the reference server
-            // keeps it: the shared validator allows one evicted
-            // attempt, so a second eviction couldn't even save beside
-            // the first. The count above is what keeps livelock
-            // visible.
-            rec.job
-                .attempts
-                .retain(|a| a.generation == generation || a.outcome.as_deref() != Some("evicted"));
+        if matches!(outcome.as_str(), "evicted" | "given_back") {
+            // Only the newest reclaim or giveback stays, as the
+            // reference server keeps it: the shared validator allows
+            // one of each, so a second couldn't even save beside the
+            // first. The counts above are what keep livelock visible,
+            // and the holds keep the givebacks node by node.
+            rec.job.attempts.retain(|a| {
+                a.generation == generation || a.outcome.as_deref() != Some(outcome.as_str())
+            });
         }
         // After the close, and judged on the final outcome: an upload
         // refusal turns success into failure without un-running the
@@ -3371,6 +3636,7 @@ impl HtCondorScheduler {
         job.exit_code = None;
         job.progress = None;
         job.evictions = 0;
+        job.givebacks = 0;
         atomic_write(
             &spool.join("farmd-job.json"),
             serde_json::to_string_pretty(&Transfer {
@@ -3403,8 +3669,14 @@ impl HtCondorScheduler {
         }
         atomic_write(
             &spool.join("job.sub"),
-            self.submit_text(&rec.job, input_blob.len() as u64, rec.epoch, allowance)
-                .as_bytes(),
+            self.submit_text(
+                &rec.job,
+                input_blob.len() as u64,
+                rec.epoch,
+                allowance,
+                &rec.giveback_holds,
+            )
+            .as_bytes(),
         )?;
         Ok(spool)
     }
@@ -3545,8 +3817,21 @@ impl HtCondorScheduler {
                 rec.proc_id = proc_id;
                 rec.resubmit = None;
                 rec.submit_error = None;
+                // Named from the attempt the epoch followed, so a
+                // giveback doesn't read as a reclaim in the one
+                // line an operator actually sees.
                 format!(
-                    "queued: resubmitted after eviction (epoch {epoch}); waiting for a matching worker"
+                    "queued: resubmitted after {} (epoch {epoch}); waiting for a matching worker",
+                    if rec
+                        .job
+                        .attempts
+                        .last()
+                        .is_some_and(|a| a.outcome.as_deref() == Some("given_back"))
+                    {
+                        "giveback"
+                    } else {
+                        "eviction"
+                    }
                 )
             }
             SubmitOutcome::NotStarted(why) => {
@@ -3800,6 +4085,7 @@ impl Scheduler for HtCondorScheduler {
                 exit_code: None,
                 progress: None,
                 evictions: 0,
+                givebacks: 0,
             },
             cluster: None,
             proc_id: 0,
@@ -3809,6 +4095,7 @@ impl Scheduler for HtCondorScheduler {
             epoch: 0,
             epoch_generation_base: 0,
             resubmit: None,
+            giveback_holds: Vec::new(),
         };
         self.save(&rec)?;
         // A spool failure is an unconfirmed submission with a reason,
@@ -4304,6 +4591,7 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
                 upload: None,
                 log_truncated: false,
                 timings: None,
+                giveback: None,
             };
             let _ = atomic_write(
                 &scratch.join("farmd-result.json"),
@@ -4328,8 +4616,10 @@ pub(crate) fn refuse_scratch(scratch: &Path, node: &str, reason: &str) -> i32 {
 /// network come only from this box's worker config. Always leaves a
 /// result, a log, and an upload file (possibly empty) for transfer.
 /// The outcome is farmd's record; the exit code is only the retry
-/// bit (#3068 htcondor-setup-retry): 75 for a
-/// written `could_not_run`, 0 for a job that ran or aborted, and
+/// bit (#3068 htcondor-setup-retry): 75 for an
+/// ordinary written `could_not_run`, 0 for a typed giveback (the
+/// coordinator resubmits it under a hold, so Condor mustn't restart
+/// it hot inside the cluster), a job that ran, or an abort, and
 /// the caller's 1 for an early error that could write no result --
 /// which still leaves the three declared files, because a missing
 /// declared output holds the job instead of retrying it (manual,
@@ -4405,6 +4695,7 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
         upload: None,
         log_truncated: false,
         timings: None,
+        giveback: None,
     };
     let answer = |result: &WrapperResult, scratch: &Path| -> Result<(), String> {
         // atomic_write renames over any symlink a job planted in
@@ -4438,11 +4729,27 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
         result.reason = reason_with_timings(&result.reason, &result.timings);
     }
     answer(&result, &scratch)?;
-    Ok(if result.outcome == "could_not_run" {
+    Ok(wrapper_exit(&result))
+}
+
+/// The wrapper's exit code for a written result. An ordinary
+/// could-not-run is 75, so the same cluster restarts while attempts
+/// remain and spends one each time. A giveback is 0, deliberately:
+/// Condor's `max_retries` counts starts inside a cluster, so a
+/// giveback that exited 75 would be rematched hot, possibly to the
+/// same stale slot, before the coordinator ever saw the typed field
+/// that's supposed to make it attempt-free. Ending the cluster is
+/// what hands the decision -- the hold, the ceiling, the new epoch
+/// -- to the coordinator, exactly as the launcher's 0 does for a
+/// background reclaim. Setting the typed field and refusing is the
+/// whole emitter contract; nothing sets it yet, because the
+/// envelope carries no expected claim to refuse against.
+fn wrapper_exit(result: &WrapperResult) -> i32 {
+    if result.outcome == "could_not_run" && result.giveback.is_none() {
         COULD_NOT_RUN_EXIT
     } else {
         0
-    })
+    }
 }
 
 fn wrapper_run(
@@ -5393,5 +5700,65 @@ mod tests {
                 v.workers[0].ad.profiles
             );
         }
+    }
+    #[test]
+    fn a_giveback_backs_off_and_ends_its_cluster() {
+        // No clock runs here: the hold arithmetic and the exit bit
+        // are the whole contract, and the evaluator cases in pool.rs
+        // judge the rendered term an hour out in each direction.
+        let g = Giveback {
+            kind: GivebackKind::ManifestClaimMismatch,
+            observed: None,
+        };
+        let until = |count| GivebackHold::new("ep1", g.clone(), count, 1_700_000_000).until_secs;
+        assert_eq!(until(1), 1_700_000_300, "one publication interval");
+        assert_eq!(until(2), 1_700_000_600);
+        assert_eq!(until(3), 1_700_000_900, "the staleness cap, not 1200");
+        assert_eq!(until(16), 1_700_000_900);
+        // The typed field is the spelling on the wire, whole claim
+        // included, and an absent one serializes as nothing so an
+        // ordinary result doesn't move.
+        let observed = Giveback {
+            kind: GivebackKind::ManifestClaimMismatch,
+            observed: Some(ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            }),
+        };
+        assert!(observed.valid());
+        let wire = serde_json::to_value(&observed).unwrap();
+        assert_eq!(wire["kind"], "manifest_claim_mismatch");
+        assert_eq!(wire["observed"]["fingerprint"], "a".repeat(64));
+        assert!(
+            serde_json::from_value::<Giveback>(json!({
+            "kind": "some_new_kind"}))
+            .is_err(),
+            "a new kind is a schema change"
+        );
+        let mut result = WrapperResult {
+            schema: RESULT_SCHEMA.into(),
+            job_id: "job-000001".into(),
+            generation: 1,
+            worker: "ep1".into(),
+            outcome: "could_not_run".into(),
+            reason: "x".into(),
+            exit_code: None,
+            missing_outputs: vec![],
+            upload: None,
+            log_truncated: false,
+            timings: None,
+            giveback: None,
+        };
+        assert!(serde_json::to_value(&result)
+            .unwrap()
+            .get("giveback")
+            .is_none());
+        assert_eq!(wrapper_exit(&result), COULD_NOT_RUN_EXIT);
+        result.giveback = Some(g);
+        assert_eq!(wrapper_exit(&result), 0, "Condor mustn't restart it hot");
+        result.outcome = "failed".into();
+        assert_eq!(wrapper_exit(&result), 0);
     }
 }
