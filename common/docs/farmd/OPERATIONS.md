@@ -343,9 +343,10 @@ claim or match new work to a profile whose digest isn't there, so an
 unseeded box doesn't collect failures in steady state and the queue says
 why the work is waiting. The reference backend goes further, since it
 owns its refusals: a flipped image costs at most one attempt there.
-HTCondor has no attempt-free retry yet, so jobs the negotiator already
-matched when an image leaves each spend their start at the launcher
-gate, however promptly the digest closes. Doctor
+On HTCondor an unpinned job the negotiator already matched when an
+image leaves still spends its start at the launcher gate, however
+promptly the digest closes; a pinned manifest claim the box can't
+prove gives back typed instead, and no submit path pins one yet. Doctor
 is still the operator's check before a box is trusted, and the full
 preflight still runs before every job, so an image deleted between a
 probe and a spawn fails by name as it always did. Nothing pulls yet.

@@ -347,6 +347,12 @@ impl Farm {
         self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {prior}\n")))
     }
     fn run_wrapper_ad(&self, id: &str, ad: Option<&str>) -> i32 {
+        self.run_wrapper_path(id, ad, None)
+    }
+    /// The real wrapper with a `PATH` of the fixture's own, so a
+    /// setup shim can land an edit between the config load and the
+    /// plan without touching this process's environment.
+    fn run_wrapper_path(&self, id: &str, ad: Option<&str>, path: Option<&Path>) -> i32 {
         let spool = self.dir.join("state/spool").join(id);
         let scratch = self.dir.join(format!("scratch-{id}"));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -361,7 +367,11 @@ impl Farm {
                 let _ = std::fs::remove_file(scratch.join(".job.ad"));
             }
         }
-        let out = Command::new(BIN)
+        let mut cmd = Command::new(BIN);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        let out = cmd
             .args(["htcondor", "wrapper", "--config"])
             .arg(&self.worker)
             // Trailing HTCondor tokens are ignored unconditionally,
@@ -683,12 +693,144 @@ impl Farm {
         }
         std::fs::write(spool.join("farmd-result.json"), result.to_string()).unwrap();
     }
-    /// A typed manifest giveback as the wrapper will write it once
-    /// the envelope carries a claim: could-not-run, the claim the
-    /// box did derive, and the setup timings measured before the
-    /// check. The reason deliberately carries no prefix anybody
-    /// could classify on.
+    /// Pin a job the way only a disposable fixture can today: the
+    /// coordinator record and the spool it already wrote, since no
+    /// submit path sets a claim. A resubmission has to carry the
+    /// pin from the record alone, which is the half a fixture must
+    /// never help with.
+    fn pin(&self, id: &str, claim: &Value) {
+        let mut rec = self.record(id);
+        rec["expected_manifest_claim"] = claim.clone();
+        self.write_record(id, &rec);
+        let spool = self.dir.join("state/spool").join(id).join("farmd-job.json");
+        let mut transfer: Value =
+            serde_json::from_str(&std::fs::read_to_string(&spool).unwrap()).unwrap();
+        transfer["expected_manifest_claim"] = claim.clone();
+        std::fs::write(&spool, transfer.to_string()).unwrap();
+    }
+    /// A foreground pin for the hand-written giveback cases, where
+    /// the claim itself isn't the case. Background work takes none,
+    /// because a record carrying one doesn't load at all.
+    fn ensure_pinned(&self, id: &str) {
+        let rec = self.record(id);
+        let spec = &rec["job"]["spec"];
+        if rec.get("expected_manifest_claim").is_none()
+            && spec
+                .get("placement")
+                .is_none_or(|p| p.as_str() != Some("background"))
+            && spec["class"] != "soak"
+        {
+            self.pin(
+                id,
+                &json!({"mode": "hermetic", "leased": false,
+                        "fingerprint": "c".repeat(64),
+                        "image_digest": "d".repeat(64)}),
+            );
+        }
+    }
+    fn transfer(&self, id: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(self.dir.join("state/spool").join(id).join("farmd-job.json"))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn result(&self, id: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(
+                self.dir
+                    .join("state/spool")
+                    .join(id)
+                    .join("farmd-result.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    /// A Podman profile over a fake runtime, and the claim `doctor`
+    /// derives for it through the production producer. The fake
+    /// logs every call, answers info and image inspect (unless
+    /// `image-gone` stands in for a deleted image), writes the
+    /// declared outputs on `run`, and proves removal on inspect,
+    /// so a matching job really runs and a mismatch can show that
+    /// no `run` ever happened.
+    fn podman_profile(&self) -> Value {
+        let fake = self.dir.join("podman");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json,pathlib,sys,time
+D=pathlib.Path({:?})
+a=sys.argv[1:]
+while a[:1] in (["--root"],["--runroot"]): a=a[2:]
+GONE=(D/"image-gone").exists()
+with open(D/"podman.log","a") as f: f.write(" ".join(a)+"\n")
+if a[:1]==["info"]:
+ print(json.dumps({{"version":{{"Version":"0-fake"}},"host":{{"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpuset","cpu","memory","pids"],"security":{{"rootless":True}}}},"store":{{"graphRoot":"/fake","graphDriverName":"overlay"}}}}))
+elif a[:2]==["image","inspect"]:
+ if GONE: print("Error: no such image",file=sys.stderr); sys.exit(1)
+ print(json.dumps([{{"Id":"sha256:"+"b"*64,"Architecture":"amd64","Os":"linux","Digest":"sha256:"+"b"*64,"Config":{{}},"Size":123,"RepoDigests":["localhost/x@sha256:"+"a"*64]}}]))
+elif a==["run","--help"]: print("--cgroups split")
+elif a[:1]==["run"]:
+ open(a[a.index("--cidfile")+1],"w").write("c"*64)
+ (D/"ran").write_text(" ".join(a))
+ work=[x for x in a if x.endswith(":/work:rw")][0][:-len(":/work:rw")]
+ if "/slow/" in work:
+  (D/"slow-started").write_text("")
+  while not (D/"release").exists(): time.sleep(0.05)
+ open(work+"/out.txt","w").write("fake\n"); open(work+"/empty.txt","w").write(""); print("guest-log")
+elif a[:2]==["container","inspect"]:
+ print("Error: no such container"); sys.exit(1)
+elif a[:1] in (["stop"],["kill"],["rm"]): pass
+else: sys.exit(9)
+"#,
+                self.dir.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.worker).unwrap()).unwrap();
+        cfg["profiles"]["check"] = json!({"argv": ["/guest"], "classes": ["ci", "batch", "backfill"],
+            "executor": {"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                "binary": fake.to_string_lossy()}});
+        std::fs::write(&self.worker, cfg.to_string()).unwrap();
+        let out = Command::new(BIN)
+            .args(["doctor", "--config"])
+            .arg(&self.worker)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let fingerprint = text
+            .split("fingerprint=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("doctor derived no claim:\n{text}"))
+            .to_string();
+        assert_eq!(fingerprint.len(), 64, "{text}");
+        // The cases count the wrapper's own runtime calls, not
+        // doctor's.
+        let _ = std::fs::remove_file(self.dir.join("podman.log"));
+        json!({"mode": "hermetic", "leased": false,
+               "fingerprint": fingerprint, "image_digest": "b".repeat(64)})
+    }
+    fn podman_calls(&self, what: &str) -> usize {
+        std::fs::read_to_string(self.dir.join("podman.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with(what))
+            .count()
+    }
+    /// A typed manifest giveback in the shape the wrapper writes:
+    /// could-not-run, the claim the box did derive, and the setup
+    /// timings measured before the check. The reason deliberately
+    /// carries no prefix anybody could classify on, and the job
+    /// takes a foreground pin first where it hasn't got one, since
+    /// the coordinator won't account a giveback it never pinned.
     fn giveback_result(&self, id: &str, local: u64) {
+        self.ensure_pinned(id);
         self.could_not_run(
             id,
             local,
@@ -4710,20 +4852,495 @@ fn unpolled_retries_still_spend_the_allowance() {
 }
 
 #[test]
-fn a_typed_giveback_keeps_the_attempt_and_holds_the_node() {
-    // #3146, dark: nothing emits a manifest giveback yet, because
-    // the envelope carries no expected claim, so this fixture writes
-    // the result the wrapper will write. One ordinary start spends
-    // its attempt first, through the real wrapper, and the giveback
-    // after it doesn't -- the new epoch still has the start the
-    // ordinary fault left it, and it runs.
-    let f = Farm::new("giveback");
-    f.set_inventory(Some(json!(["ep1", "ep2"])));
+fn the_wrapper_re_derives_the_whole_pinned_claim() {
+    // #3146, the authority: a fake Podman profile whose claim
+    // `doctor` derives, pinned by hand because no submit path pins
+    // one. The wrapper compares the envelope whole just before the
+    // plan, so a mismatch spawns nothing and writes no container
+    // record, and the coordinator accounts the one it sees.
+    let f = Farm::new("manifest-wrapper");
     f.arm_veto();
-    let id = f.submit_attempts("giveback", "2")["job"]["id"]
+    let claim = f.podman_profile();
+    let worker = std::fs::read_to_string(&f.worker).unwrap();
+    let submit = |key: &str| f.submit(key)["job"]["id"].as_str().unwrap().to_string();
+    let clear = || {
+        let _ = std::fs::remove_file(f.dir.join("ran"));
+        let _ = std::fs::remove_file(f.dir.join("podman.log"));
+    };
+    let container_record = |id: &str| {
+        f.dir
+            .join(format!("scratch-{id}/farmd-attempt/container.json"))
+            .exists()
+    };
+
+    // Dark, in every place a pin could hide: the record, the
+    // envelope, and the submit file carry nothing, and an unpinned
+    // job pays the plan's one image inspection rather than a check
+    // nobody asked for.
+    let id = submit("dark");
+    assert!(f.record(&id).get("expected_manifest_claim").is_none());
+    assert!(f.transfer(&id).get("expected_manifest_claim").is_none());
+    let sub = std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("job.sub")).unwrap();
+    assert!(
+        !sub.contains(claim["fingerprint"].as_str().unwrap()) && !sub.contains("FarmManifests"),
+        "{sub}"
+    );
+    assert_eq!(f.run_wrapper(&id, 0), 0);
+    assert_eq!(f.result(&id)["outcome"], "succeeded", "{}", f.result(&id));
+    assert_eq!(f.podman_calls("image inspect"), 1);
+
+    // The same job pinned to the claim this box proves runs, and
+    // the second inspection is the check standing before the plan.
+    clear();
+    let id = submit("matching");
+    f.pin(&id, &claim);
+    assert_eq!(f.transfer(&id)["expected_manifest_claim"], claim);
+    assert_eq!(f.run_wrapper(&id, 0), 0);
+    assert_eq!(f.result(&id)["outcome"], "succeeded", "{}", f.result(&id));
+    assert!(f.result(&id).get("giveback").is_none());
+    assert_eq!(f.podman_calls("image inspect"), 2);
+    assert!(f.dir.join("ran").exists());
+
+    // Whole, not the fingerprint: the pinned fingerprint is the
+    // one this box derives, and only the image digest differs.
+    // Nothing spawns, no container record stands, the setup
+    // timings stay, and the coordinator keeps the attempt, holds
+    // the node, and sends the pin back out from the record.
+    clear();
+    let mut expected = claim.clone();
+    expected["image_digest"] = json!("e".repeat(64));
+    let id = submit("digest-only");
+    f.pin(&id, &expected);
+    let cluster = f.cluster(&id);
+    assert_eq!(f.run_wrapper(&id, 0), 0, "a giveback ends its cluster");
+    let result = f.result(&id);
+    assert_eq!(result["outcome"], "could_not_run", "{result}");
+    assert_eq!(result["giveback"]["kind"], "manifest_claim_mismatch");
+    assert_eq!(result["giveback"]["observed"], claim, "{result}");
+    assert_eq!(result["timings"]["cache"], "none", "{result}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(&format!(
+            "manifest-claim-mismatch: expected check:hermetic:false:{}:{}, this box re-derived check:hermetic:false:{}:{}; nothing spawned",
+            claim["fingerprint"].as_str().unwrap(),
+            "e".repeat(64),
+            claim["fingerprint"].as_str().unwrap(),
+            "b".repeat(64)
+        )),
+        "{reason}"
+    );
+    assert!(!f.dir.join("ran").exists(), "the payload spawned");
+    assert!(!container_record(&id), "the plan wrote its record");
+    f.schedd_cluster(cluster, 4, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(st["job"]["givebacks"], 1, "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "given_back"]]), "{st}");
+    assert_eq!(f.transfer(&id)["expected_manifest_claim"], expected);
+    assert_eq!(
+        f.record(&id)["giveback_holds"][0]["giveback"]["observed"],
+        claim
+    );
+
+    // An image deleted inside the freshness window, a profile
+    // edited into a different claim, one that gained a device the
+    // publisher wouldn't have advertised, one deleted outright, and
+    // a config that won't load: each gives the attempt back with
+    // nothing spawned, and only the edited profile still derives
+    // a claim to name.
+    let cases = ["image-gone", "edited", "device", "absent", "torn"];
+    for key in cases {
+        clear();
+        let id = submit(key);
+        f.pin(&id, &claim);
+        match key {
+            "image-gone" => std::fs::write(f.dir.join("image-gone"), "").unwrap(),
+            "edited" | "device" | "absent" => {
+                let mut cfg: Value = serde_json::from_str(&worker).unwrap();
+                if key == "edited" {
+                    cfg["profiles"]["check"]["argv"] = json!(["/other"]);
+                } else if key == "device" {
+                    cfg["allowed_submitters"] = json!(["me"]);
+                    cfg["profiles"]["check"]["executor"]["devices"] =
+                        json!([{"path": "/dev/kvm", "access": "rw"}]);
+                } else {
+                    let profile = cfg["profiles"]["check"].clone();
+                    cfg["profiles"] = json!({"other": profile});
+                }
+                std::fs::write(&f.worker, cfg.to_string()).unwrap();
+            }
+            _ => std::fs::write(&f.worker, "{torn").unwrap(),
+        }
+        assert_eq!(f.run_wrapper(&id, 0), 0, "{key}");
+        let result = f.result(&id);
+        assert_eq!(
+            result["giveback"]["kind"], "manifest_claim_mismatch",
+            "{key}: {result}"
+        );
+        assert!(!f.dir.join("ran").exists(), "{key} spawned");
+        assert!(!container_record(&id), "{key} wrote a container record");
+        let reason = result["reason"].as_str().unwrap();
+        match key {
+            "edited" => {
+                let observed = &result["giveback"]["observed"];
+                assert_ne!(observed["fingerprint"], claim["fingerprint"], "{result}");
+                assert_eq!(observed["image_digest"], claim["image_digest"], "{result}");
+            }
+            "image-gone" => {
+                assert!(result["giveback"].get("observed").is_none(), "{result}");
+                assert!(
+                    reason.contains("re-derived none (image-absent:"),
+                    "{reason}"
+                );
+            }
+            "device" => {
+                assert!(result["giveback"].get("observed").is_none(), "{result}");
+                assert!(reason.contains("device-scheduler-unproven:"), "{reason}");
+            }
+            "absent" => {
+                assert!(result["giveback"].get("observed").is_none(), "{result}");
+                assert!(reason.contains("profile-absent: check"), "{reason}");
+            }
+            _ => {
+                assert!(result["giveback"].get("observed").is_none(), "{result}");
+                assert!(reason.contains("the worker config won't load:"), "{reason}");
+            }
+        }
+        let _ = std::fs::remove_file(f.dir.join("image-gone"));
+        std::fs::write(&f.worker, &worker).unwrap();
+    }
+
+    // A veto beside a claim this box still proves whole is an
+    // ordinary refusal with its ordinary price, not a giveback the
+    // check talked it into.
+    clear();
+    let id = submit("vetoed");
+    f.pin(&id, &claim);
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    assert_eq!(f.run_wrapper(&id, 0), 75);
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+    let result = f.result(&id);
+    assert!(result.get("giveback").is_none(), "{result}");
+    assert!(
+        result["reason"].as_str().unwrap().starts_with("vetoed:"),
+        "{result}"
+    );
+
+    // A pin spelled unlike a claim, and one on background work, are
+    // broken envelopes rather than mismatches: ordinary
+    // could-not-run, and no node held for a claim no publisher made.
+    for (key, pin, background) in [
+        (
+            "leased-pin",
+            {
+                let mut c = claim.clone();
+                c["leased"] = json!(true);
+                c
+            },
+            false,
+        ),
+        (
+            "short-pin",
+            {
+                let mut c = claim.clone();
+                c["fingerprint"] = json!("abc");
+                c
+            },
+            false,
+        ),
+        ("background-pin", claim.clone(), true),
+    ] {
+        clear();
+        let id = submit(key);
+        let spool = f.dir.join("state/spool").join(&id).join("farmd-job.json");
+        let mut transfer = f.transfer(&id);
+        transfer["expected_manifest_claim"] = pin;
+        if background {
+            transfer["job"]["spec"]["placement"] = json!("background");
+        }
+        std::fs::write(&spool, transfer.to_string()).unwrap();
+        assert_eq!(f.run_wrapper(&id, 0), 75, "{key}");
+        let result = f.result(&id);
+        assert!(result.get("giveback").is_none(), "{key}: {result}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("bad-transfer:"),
+            "{key}: {result}"
+        );
+        assert!(!f.dir.join("ran").exists(), "{key} spawned");
+    }
+
+    // One config load, shown where it can fail: a git shim tears
+    // the worker config during bundle setup, after the wrapper
+    // loaded it and before the check. A reload anywhere after that
+    // would refuse this job, so a success is the loaded config
+    // judging admission, the claim, and the plan alike.
+    let repo = f.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("file.txt"), "exact-bytes\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let (commit, tree) = (
+        git(&["rev-parse", "HEAD"]),
+        git(&["rev-parse", "HEAD^{tree}"]),
+    );
+    git(&[
+        "bundle",
+        "create",
+        f.dir.join("run.bundle").to_str().unwrap(),
+        "HEAD",
+    ]);
+    let id = f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "single-load",
+        "--profile",
+        "check",
+        "--class",
+        "ci",
+        "--cpu-millicores",
+        "1500",
+        "--memory-bytes",
+        "268435456",
+        "--require",
+        "linux",
+        "--bundle",
+        f.dir.join("run.bundle").to_str().unwrap(),
+        "--commit",
+        &commit,
+        "--tree",
+        &tree,
+        "--output",
+        "out.txt",
+        "--output",
+        "empty.txt",
+    ])["job"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    f.pin(&id, &claim);
+    let real_git = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("git"))
+                .find(|g| g.is_file())
+        })
+        .expect("git on PATH");
+    let shim = f.dir.join("git-bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::write(
+        shim.join("git"),
+        format!(
+            "#!/bin/sh\nif [ ! -e '{}' ]; then : > '{}'; printf '{{torn' > '{}'; fi\nexec '{}' \"$@\"\n",
+            f.dir.join("config-edited").display(),
+            f.dir.join("config-edited").display(),
+            f.worker.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(shim.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    clear();
+    let path = format!(
+        "{}:{}",
+        shim.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    assert_eq!(
+        f.run_wrapper_path(&id, Some("NumJobStarts = 0\n"), Some(Path::new(&path))),
+        0
+    );
+    assert!(
+        f.dir.join("config-edited").exists(),
+        "setup never met the shim"
+    );
+    assert_eq!(std::fs::read_to_string(&f.worker).unwrap(), "{torn");
+    assert_eq!(f.result(&id)["outcome"], "succeeded", "{}", f.result(&id));
+    assert!(f.dir.join("ran").exists());
+    std::fs::write(&f.worker, &worker).unwrap();
+}
+
+#[test]
+fn the_wrapper_catches_drift_inside_the_admission_wait() {
+    use std::io::{Read, Write};
+    // Why the launcher's check can't be the authority (#3146): this
+    // job's claim proves whole before the wait, the image goes away
+    // while backfill work still holds the box, and only the
+    // wrapper's own re-derivation can see it. The real launcher and
+    // the real wrapper run throughout; the fake ceiling is Podman.
+    let f = Farm::new("manifest-wait");
+    let claim = f.podman_profile();
+    let root = f.dir.join("execute");
+    std::fs::create_dir_all(&root).unwrap();
+    let socket = f.dir.join("launcher/launcher.sock");
+    let mut launcher = Command::new(BIN)
+        .args(["htcondor", "launcher", "--config"])
+        .arg(&f.worker)
+        .args(["--node", "ep1", "--socket"])
+        .arg(&socket)
+        .args(["--execute-root"])
+        .arg(&root)
+        .spawn()
+        .unwrap();
+    let wait = |what: &str, cond: &dyn Fn() -> bool| {
+        for _ in 0..6000 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    };
+    wait("the launcher socket", &|| socket.exists());
+    // The first manifest pass, so its runtime calls can't be
+    // mistaken for the candidate's check below.
+    wait("the manifest fact", &|| {
+        f.dir.join("w-state/capacity/manifests.json").exists()
+    });
+    let scratch = |name: &str, key: &str| {
+        let id = f.submit(key)["job"]["id"].as_str().unwrap().to_string();
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".job.ad"), "NumJobStarts = 0\n").unwrap();
+        (id, dir)
+    };
+    let place = |id: &str, dir: &Path| {
+        std::fs::copy(
+            f.dir.join("state/spool").join(id).join("farmd-job.json"),
+            dir.join("farmd-job.json"),
+        )
+        .unwrap();
+    };
+    let (slow_id, slow) = scratch("slow", "slow");
+    let mut transfer = f.transfer(&slow_id);
+    transfer["job"]["spec"]["class"] = json!("backfill");
+    transfer["job"]["spec"]["resources"]["cpus"] = json!(3);
+    transfer["job"]["spec"]["resources"]["cpu_millicores"] = json!(3000);
+    std::fs::write(
+        f.dir
+            .join("state/spool")
+            .join(&slow_id)
+            .join("farmd-job.json"),
+        transfer.to_string(),
+    )
+    .unwrap();
+    place(&slow_id, &slow);
+    let (prim_id, prim) = scratch("prim", "prim");
+    f.pin(&prim_id, &claim);
+    place(&prim_id, &prim);
+
+    let ask = |socket: PathBuf, scratch: PathBuf| -> Value {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        s.write_all(format!("{}\n", json!({"cwd": scratch})).as_bytes())
+            .unwrap();
+        let mut b = Vec::new();
+        s.read_to_end(&mut b).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    };
+    let slow_t = {
+        let (socket, slow) = (socket.clone(), slow.clone());
+        std::thread::spawn(move || ask(socket, slow))
+    };
+    wait("backfill work to start", &|| {
+        f.dir.join("slow-started").exists()
+    });
+    let before = f.podman_calls("image inspect");
+    let prim_t = {
+        let (socket, prim) = (socket.clone(), prim.clone());
+        std::thread::spawn(move || ask(socket, prim))
+    };
+    // The candidate's launcher check, proved by its own runtime
+    // call: after this the job is in the admission wait, and the
+    // image it just proved can go away.
+    wait("the launcher's claim check", &|| {
+        f.podman_calls("image inspect") > before
+    });
+    std::fs::write(f.dir.join("image-gone"), "").unwrap();
+    let _ = std::fs::remove_file(f.dir.join("ran"));
+    std::fs::write(f.dir.join("release"), "").unwrap();
+    assert_eq!(slow_t.join().unwrap()["rc"], 0);
+    let answer = prim_t.join().unwrap();
+    assert_eq!(answer["rc"], 0, "{answer}");
+    let result: Value =
+        serde_json::from_str(&std::fs::read_to_string(prim.join("farmd-result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["outcome"], "could_not_run", "{result}");
+    assert_eq!(result["giveback"]["kind"], "manifest_claim_mismatch");
+    assert!(result["giveback"].get("observed").is_none(), "{result}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .contains("re-derived none (image-absent:"),
+        "{result}"
+    );
+    // Setup timings are the wrapper's signature here: the launcher
+    // writes none, so this refusal can't be its early check
+    // arriving late.
+    assert_eq!(result["timings"]["cache"], "none", "{result}");
+    assert!(!f.dir.join("ran").exists(), "the payload spawned");
+    assert!(!prim.join("farmd-attempt/container.json").exists());
+    let _ = launcher.kill();
+    let _ = launcher.wait();
+}
+
+#[test]
+fn a_typed_giveback_keeps_the_attempt_and_holds_the_node() {
+    // #3146, dark: no submit path pins a claim, so this fixture
+    // pins the record by hand to the claim `doctor` derives for a
+    // fake Podman profile, then writes one giveback result itself.
+    // A veto beside that matching claim spends its attempt first,
+    // through the real wrapper, and the giveback after it doesn't
+    // -- the new epoch still has the start the ordinary fault left
+    // it, carries the pin from the record alone, and runs.
+    let f = Farm::new("giveback");
+    f.set_inventory(Some(json!(["ep1", "ep2"])));
+    f.arm_veto();
+    let claim = f.podman_profile();
+    let id = f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "giveback",
+        "--profile",
+        "check",
+        "--class",
+        "ci",
+        "--cpu-millicores",
+        "1500",
+        "--memory-bytes",
+        "268435456",
+        "--require",
+        "linux",
+        "--max-attempts",
+        "2",
+        "--output",
+        "out.txt",
+        "--output",
+        "empty.txt",
+    ])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.pin(&id, &claim);
     let first = f.cluster(&id);
     std::fs::write(f.dir.join("veto"), "").unwrap();
     f.schedd_cluster(first, 2, 0);
@@ -4799,6 +5416,16 @@ fn a_typed_giveback_keeps_the_attempt_and_holds_the_node() {
     assert_eq!(transfer["max_starts"], 1, "{transfer}");
     assert_eq!(transfer["job"]["attempts"], json!([]), "{transfer}");
     assert!(transfer["job"].get("givebacks").is_none(), "{transfer}");
+    // The pin came back from the record, whole, and only in the
+    // envelope: no requirement renders a claim yet, so the submit
+    // file carries neither the fingerprint nor a token term.
+    assert_eq!(transfer["expected_manifest_claim"], claim, "{transfer}");
+    assert!(
+        !sub.contains(claim["fingerprint"].as_str().unwrap())
+            && !sub.contains("FarmManifests =")
+            && !sub.contains("split(FarmManifests"),
+        "a manifest requirement rode along:\n{sub}"
+    );
     let ad = f.fake()["jobs"].as_object().unwrap()[&second.to_string()].clone();
     assert_eq!(ad["max_retries"], 0, "{ad}");
     assert_eq!(ad["periodic_max"], 1, "{ad}");
@@ -4935,6 +5562,9 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         if worker == "fake9" {
             f.schedd_node(cluster, "fake9");
         }
+        // Pinned, so each fence is the only thing between this
+        // start and an attempt-free resubmission.
+        f.ensure_pinned(&id);
         f.could_not_run(&id, 1, worker, reason, extra);
         f.schedd_cluster(cluster, 4, 1);
         let st = f.ok(&["status", "--job", &id]);
@@ -4942,6 +5572,33 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         assert!(st["job"].get("givebacks").is_none(), "{key}: {st}");
         assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{key}");
     }
+    // The record's pin is what keeps this dark. Submit writes none,
+    // so a typed field beside an unpinned job -- an edited envelope
+    // is the obvious way to get one -- spends its attempt, and so
+    // does a mismatch whose observed claim is the pinned one.
+    for (key, pin) in [
+        ("unpinned", None),
+        ("agreeing", Some(claim["observed"].clone())),
+    ] {
+        let id = f.submit_attempts(key, "1")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if let Some(pin) = &pin {
+            f.pin(&id, pin);
+        } else {
+            assert!(f.record(&id).get("expected_manifest_claim").is_none());
+            assert!(f.transfer(&id).get("expected_manifest_claim").is_none());
+        }
+        let cluster = f.cluster(&id);
+        f.could_not_run(&id, 1, "ep1", "x", json!({"giveback": claim.clone()}));
+        f.schedd_cluster(cluster, 4, 1);
+        let st = f.ok(&["status", "--job", &id]);
+        assert_eq!(st["job"]["state"], "could_not_run", "{key}: {st}");
+        assert!(st["job"].get("givebacks").is_none(), "{key}: {st}");
+        assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{key}");
+    }
+
     // A stale start's giveback isn't this start's to claim.
     let id = f.submit_attempts("stale-giveback", "2")["job"]["id"]
         .as_str()
@@ -4992,6 +5649,7 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         .unwrap()
         .to_string();
     let cluster = f.cluster(&id);
+    f.ensure_pinned(&id);
     f.could_not_run(
         &id,
         1,
@@ -5152,5 +5810,17 @@ fn only_a_typed_foreground_giveback_is_attempt_free() {
         f.submits().len(),
         submits,
         "a held reclaim resubmitted attempt-free"
+    );
+    // A background record carrying a pin doesn't load at all, which
+    // is why the giveback above had no pin to hide behind. Last on
+    // this farm, for the corrupt record's reason.
+    let mut rec = f.record(&id);
+    rec["expected_manifest_claim"] = claim["observed"].clone();
+    f.write_record(&id, &rec);
+    let (ok, _, err) = f.cli(&["status", "--job", &id]);
+    assert!(!ok, "a background pin loaded");
+    assert!(
+        err.contains("corrupt-record") && err.contains("expected_manifest_claim"),
+        "{err}"
     );
 }
