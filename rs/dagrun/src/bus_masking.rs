@@ -27,7 +27,7 @@ fn apply_paths(paths: &[String]) -> Result<(), String> {
         }
         {
             let src = std::ffi::CString::new("/dev/null").unwrap();
-            let dst = std::ffi::CString::new(path.clone()).map_err(|_| "bus-masking-path")?;
+            let dst = std::ffi::CString::new(path.as_str()).map_err(|_| "bus-masking-path")?;
             if unsafe {
                 libc::mount(
                     src.as_ptr(),

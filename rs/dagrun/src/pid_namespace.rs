@@ -406,7 +406,7 @@ fn preflight_with_timeout(
     // the payload needs only bash builtins), null stdin, exact token line.
     let channel =
         StepEnvChannel::new().map_err(|error| format!("unshare probe could not start: {error}"))?;
-    let argv = wrapper.argv(PROBE_PAYLOAD, channel.read_fd());
+    let argv = wrapper.argv(PROBE_PAYLOAD, channel.read_fd(), false);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn wrapper_argv_and_quoting_are_exact() {
         assert_eq!(
-            wrapper().argv("echo hi", 7),
+            wrapper().argv("echo hi", 7, false),
             vec![
                 "/usr/bin/unshare",
                 "--user",
