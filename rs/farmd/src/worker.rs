@@ -599,7 +599,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
     // the same shapes generically and a bad-advertisement speaking
     // first would leave the operator guessing. A named limits refusal
     // keeps its name; only the generic shape needs config context.
-    validate_ad(&advertise(&cfg, &[], None, &reserved)).map_err(|e| {
+    validate_ad(&advertise(&cfg, &[], None, &reserved, &BTreeMap::new())).map_err(|e| {
         if e.starts_with("limits-") {
             e
         } else {
@@ -627,6 +627,8 @@ struct Ctx {
     /// The identity host probes on the same terms, in their own cache
     /// so a stale one doesn't also re-open every device.
     identities: Arc<Mutex<(Option<Instant>, IdentityProbes)>>,
+    /// Manifest claims produced once at startup, off the claim loop.
+    manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
 }
 
 /// Probe every configured device, unless a Podman service would run
@@ -756,7 +758,7 @@ impl Ctx {
 /// Removed only with the accounting, so unproven custody keeps its
 /// CPUs as it keeps its slot.
 #[derive(Clone)]
-struct RunningJob {
+pub(crate) struct RunningJob {
     key: (String, u64),
     class: String,
     res: Resources,
@@ -1251,10 +1253,28 @@ pub fn run(
         bundles,
         devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
         identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
+        manifests: Arc::new(Mutex::new(BTreeMap::new())),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
+    {
+        let (cfg2, out) = (ctx.cfg.clone(), ctx.manifests.clone());
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            for n in cfg2.profiles.keys() {
+                match manifest::manifest_claim(&cfg2, n) {
+                    Ok(c) => {
+                        out.lock().unwrap().insert(n.clone(), c);
+                    }
+                    Err(e) => {
+                        eprintln!("farmd worker: profile {n} advertises no manifest claim: {e}")
+                    }
+                }
+            }
+        }) {
+            eprintln!("farmd worker: manifest thread didn't spawn: {e}");
+        }
+    }
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
     loop {
@@ -1264,6 +1284,7 @@ pub fn run(
             &running.lock().unwrap(),
             ctx.governor.as_ref(),
             &generated_labels(&ctx.cfg, &probes.devices),
+            &ctx.manifests.lock().unwrap(),
         );
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
@@ -1388,11 +1409,12 @@ pub fn run(
     }
 }
 
-fn advertise(
+pub(crate) fn advertise(
     cfg: &WorkerConfig,
     running: &[RunningJob],
     gov: Option<&Arc<governor::Runtime>>,
     generated: &[String],
+    manifests: &BTreeMap<String, ManifestAd>,
 ) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
     // Raw declarations. The accounted sum inside the governed arm
@@ -1479,6 +1501,7 @@ fn advertise(
                 } else {
                     vec![]
                 },
+                manifest: manifests.get(n).cloned(),
             })
             .collect(),
         allowed_submitters: cfg.allowed_submitters.clone(),
@@ -3797,15 +3820,36 @@ mod tests {
         let service = probe_configured_devices(&cfg, true);
         // The label appears iff the probe passed.
         assert_eq!(
-            advertise(&cfg, &[], None, &generated_labels(&cfg, &ok)).labels,
+            advertise(
+                &cfg,
+                &[],
+                None,
+                &generated_labels(&cfg, &ok),
+                &BTreeMap::new()
+            )
+            .labels,
             ["fast", "dev-kvm"]
         );
         assert_eq!(
-            advertise(&cfg, &[], None, &generated_labels(&cfg, &bad)).labels,
+            advertise(
+                &cfg,
+                &[],
+                None,
+                &generated_labels(&cfg, &bad),
+                &BTreeMap::new()
+            )
+            .labels,
             ["fast"]
         );
         assert_eq!(
-            advertise(&cfg, &[], None, &generated_labels(&cfg, &service)).labels,
+            advertise(
+                &cfg,
+                &[],
+                None,
+                &generated_labels(&cfg, &service),
+                &BTreeMap::new()
+            )
+            .labels,
             ["fast"],
             "CONTAINER_HOST advertised a device label"
         );
@@ -4412,7 +4456,7 @@ mod tests {
             ),
             Admission::Admitted(_, _)
         ));
-        let ad = advertise(&cfg, &running, Some(&gov), &[]);
+        let ad = advertise(&cfg, &running, Some(&gov), &[], &BTreeMap::new());
         assert_eq!((ad.running, ad.soak.as_ref().unwrap().running), (1, 2));
         let _ = std::fs::remove_dir_all(&state);
     }
@@ -4512,7 +4556,7 @@ mod tests {
             cpus: None,
         }];
         assert_eq!(
-            advertise(&cfg, &running, Some(&gov), &[]).free_memory_bytes,
+            advertise(&cfg, &running, Some(&gov), &[], &BTreeMap::new()).free_memory_bytes,
             150_000_000
         );
         let job: Job = serde_json::from_value(json!({
@@ -4535,6 +4579,19 @@ mod tests {
             _ => panic!("the accounted sum admitted what the host can't hold"),
         }
         assert_eq!(running.len(), 1);
+        let claims = BTreeMap::from([(
+            "p".to_string(),
+            ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            },
+        )]);
+        assert!(advertise(&cfg, &[], None, &[], &claims)
+            .profiles
+            .iter()
+            .any(|x| x.manifest.is_some()));
         let _ = std::fs::remove_dir_all(&state);
     }
 }

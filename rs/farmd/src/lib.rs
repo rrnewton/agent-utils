@@ -926,6 +926,25 @@ pub struct ProfileAd {
     /// Exact class:placement tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<String>,
+    /// Manifest claim, where the reference worker produced one.
+    /// Absent serializes as nothing; HTCondor carries none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ManifestAd>,
+}
+/// What a worker claims its profile manifest is. A claim, not a
+/// fact: the wrapper will re-derive it before any leased work, and
+/// leased eligibility stays false until that mode exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestAd {
+    /// Payload-free run-mode kind; only `hermetic` today.
+    pub mode: String,
+    /// Whether leased work may run; false until the lease exists.
+    pub leased: bool,
+    /// Profile fingerprint, 64 lowercase hex.
+    pub fingerprint: String,
+    /// Observed image digest, 64 lowercase hex.
+    pub image_digest: String,
 }
 
 /// A governed worker's live level, as advertised. Totals in the enclosing
@@ -1689,6 +1708,13 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                     && (p.network != "none" || ad.slots != 1 || ad.governor.is_some()))
                 || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
                 || !unique(&p.classes)
+                || p.manifest.as_ref().is_some_and(|m| {
+                    m.mode != "hermetic"
+                        || m.leased
+                        || !sha256_id(&m.fingerprint)
+                        || !sha256_id(&m.image_digest)
+                        || p.placements != ["foreground"]
+                })
         })
     {
         return Err(format!(
@@ -2482,6 +2508,50 @@ mod tests {
         ad.profiles[0].network = "none".into();
         ad.profiles[0].limits = "cpu-only".into();
         assert!(validate_ad(&ad).is_err());
+    }
+    #[test]
+    fn manifest_claim_is_all_or_nothing() {
+        let old = r#"{"labels":[],"profiles":[{"name":"p","classes":["ci"]}],"allowed_submitters":[],"slots":2,"cpus":2,"memory_bytes":10,"disk_bytes":20,"free_cpus":2,"free_memory_bytes":10,"free_disk_bytes":20,"running":0,"vetoed":false,"can_claim":true}"#;
+        let mut ad: Advertisement = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&ad).unwrap(), old);
+        ad.profiles[0].manifest = Some(ManifestAd {
+            mode: "hermetic".into(),
+            leased: false,
+            fingerprint: "a".repeat(64),
+            image_digest: "b".repeat(64),
+        });
+        validate_ad(&ad).unwrap();
+        for mutate in [
+            |a: &mut Advertisement| a.profiles[0].manifest.as_mut().unwrap().leased = true,
+            |a: &mut Advertisement| a.profiles[0].manifest.as_mut().unwrap().mode = "cached".into(),
+            |a: &mut Advertisement| {
+                a.profiles[0].manifest.as_mut().unwrap().fingerprint = "A".repeat(64)
+            },
+            |a: &mut Advertisement| {
+                a.profiles[0].placements = vec!["foreground".into(), "background".into()]
+            },
+        ] {
+            let mut a = ad.clone();
+            mutate(&mut a);
+            if a.profiles[0].placements.len() == 2 {
+                a.profiles[0].tokens = vec!["ci:foreground".into()];
+            }
+            assert!(validate_ad(&a).is_err());
+        }
+        assert!(serde_json::from_str::<ManifestAd>(r#"{"mode":"hermetic"}"#).is_err());
+        // Cap: 64 claims stay bounded.
+        ad.profiles = (0..64)
+            .map(|i| {
+                let mut p = ad.profiles[0].clone();
+                p.name = format!("p{i}");
+                p
+            })
+            .collect();
+        ad.labels = (0..64)
+            .map(|i| format!("l{i}-{}", "x".repeat(120)))
+            .collect();
+        ad.allowed_submitters = (0..256).map(|i| format!("s{i}")).collect();
+        assert!((serde_json::to_string(&ad).unwrap().len() as u64) < REQUEST_BODY_CAP);
     }
     #[test]
     fn peaks_parser_keeps_what_it_can_read() {

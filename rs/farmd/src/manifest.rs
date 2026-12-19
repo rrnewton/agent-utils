@@ -2506,7 +2506,7 @@ pub fn cache_hit(
 
 /// The one fingerprint producer. No configuration expresses cached
 /// or machine modes yet, so it produces hermetic manifests only and
-/// has no production caller or lease wiring in this slice. A loaded
+/// the reference worker advertises its claim; no lease wiring exists. A loaded
 /// configuration (`worker::load_config`) is its precondition: slots,
 /// trusted submitters and the governor's pids root are load's checks,
 /// and a hand-built config gets no promise here. The observed Digest
@@ -2531,6 +2531,35 @@ pub fn produce_profile_manifest(
     let manifest = produce_inspected(profile, &snapshot.image, cfg.governor.is_some())?;
     manifest.validate_host(executor::container_host_set())?;
     Ok(manifest)
+}
+/// One profile's advertisement claim, or why it has none.
+pub fn manifest_claim(
+    cfg: &crate::shared::WorkerConfig,
+    name: &str,
+) -> Result<crate::ManifestAd, String> {
+    let m = produce_profile_manifest(cfg, name)?;
+    Ok(crate::ManifestAd {
+        mode: m.mode.kind.clone(),
+        leased: false,
+        fingerprint: m.fingerprint()?,
+        image_digest: m.image_digest,
+    })
+}
+/// Wrapper agreement, wired to nothing live yet: re-derive the
+/// fingerprint from a loaded config and compare an expectation.
+pub fn fingerprint_agrees(
+    cfg: &crate::shared::WorkerConfig,
+    name: &str,
+    expected: &str,
+) -> Result<(), String> {
+    let got = produce_profile_manifest(cfg, name)?.fingerprint()?;
+    if got == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "manifest-fingerprint-mismatch: profile {name} re-derived {got}, expected {expected}"
+        ))
+    }
 }
 fn static_refusal(
     profile: &crate::shared::Profile,
@@ -2825,6 +2854,52 @@ mod producer_tests {
                 None
             );
         }
+        cfg.profiles.insert("ci".into(), profile.clone());
+        assert!(fingerprint_agrees(
+            &cfg,
+            "ci",
+            &produce_profile_manifest(&cfg, "ci")
+                .unwrap()
+                .fingerprint()
+                .unwrap()
+        )
+        .is_ok());
+        assert!(fingerprint_agrees(&cfg, "ci", &"0".repeat(64))
+            .unwrap_err()
+            .contains("mismatch"));
+        let claim = manifest_claim(&cfg, "ci").unwrap();
+        assert_eq!((claim.mode.as_str(), claim.leased), ("hermetic", false));
+        let mut h = profile.clone();
+        h.executor.kind = "host".into();
+        h.executor.image = None;
+        cfg.profiles.insert("h".into(), h);
+        assert!(manifest_claim(&cfg, "h")
+            .unwrap_err()
+            .contains("no-producer"));
+        let mut r = profile.clone();
+        r.executor.image = Some("img:latest".into());
+        cfg.profiles.insert("r".into(), r);
+        assert!(manifest_claim(&cfg, "r").is_err());
+        let claims = std::collections::BTreeMap::from([("ci".to_string(), claim.clone())]);
+        let ad = crate::worker::advertise(&cfg, &[], None, &[], &claims);
+        let ci = ad.profiles.iter().find(|x| x.name == "ci").unwrap();
+        assert_eq!(
+            ci.manifest.as_ref().unwrap().fingerprint,
+            "75b3f945247e797de058e2cbe403b6b515910118dea00813d33edd98efe362c5"
+        );
+        assert_eq!(ci.manifest.as_ref().unwrap().image_digest, "b".repeat(64));
+        assert_eq!(
+            ad.profiles
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ci", "h", "r"]
+        );
+        assert!(ad
+            .profiles
+            .iter()
+            .filter(|x| x.name != "ci")
+            .all(|x| x.manifest.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

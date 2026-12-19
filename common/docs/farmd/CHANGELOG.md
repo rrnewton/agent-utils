@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.36.0] - 2026-12-18
+
+### Added
+
+- The reference worker advertises a manifest claim (#3146): mode,
+  leased false, fingerprint, and observed image digest together, or
+  nothing. Nothing matches on it, and HTCondor carries no claim yet. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first and every persisted worker record still carrying a claim rewritten or removed, since an older server won't read a record carrying the claim.
+
 ## [0.35.0] - 2026-12-18
 
 ### Added
