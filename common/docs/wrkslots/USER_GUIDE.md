@@ -4247,7 +4247,20 @@ verification for that redirection and no attempt at the next
 one. Supervision already tainted its scope for exactly this
 case. An ordinary `umount` failure is a command that
 finished, so the remaining redirections still get their
-attempt. The same unbind runs in a create rollback, under
+attempt, and a fresh mount table judges the failure itself.
+A mount point doesn't go away when its bind does, and nothing
+removes it behind a problem, so a retry after a partial
+unbind repeats a finished `umount` and hears `not mounted`.
+A mount point the fresh table proves absent is already
+unbound, while a bind the table still shows, or a table that
+can't be read, keeps the original problem. A timeout earns
+no table read in its own attempt, since the helper may still
+hold the namespace; the retry is where a helper that
+eventually succeeded gets recognized. On the budgeted route
+the read draws on the removal pools like any other external
+call, and a spent pool there refuses by name rather than
+joining the problems. The same unbind runs in a create
+rollback, under
 the privileged command's own bound rather than a removal
 budget, and there any unbind problem ends the rollback
 before it deletes anything. The redirection record lives

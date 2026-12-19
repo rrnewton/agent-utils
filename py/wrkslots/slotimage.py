@@ -583,8 +583,11 @@ def run_bounded_text(
     own cleanup, and the Eden removal callers stop there after a
     privileged timeout rather than running anything further
     against the namespace.  A timed-out mount-table ``cat`` isn't
-    that shape: the unbind collects its ``ImageError`` and tries
-    the next redirection, because the read holds no mount lock.
+    that shape, because the read holds no mount lock: behind a
+    successful umount the unbind collects its ``ImageError`` as a
+    verification problem, behind an ordinary failure that
+    failure stands unjudged, and either way it tries the next
+    redirection.
     """
 
     process = subprocess.Popen(

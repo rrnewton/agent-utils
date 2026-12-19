@@ -7959,6 +7959,98 @@ def test_redirection_unbind_reaps_the_group_of_a_dying_wrapper(
     _assert_process_group_gone(pids)
 
 
+def _write_stateful_unbind_sudo(directory: Path, state: Path) -> None:
+    """Write the stateful scratch ``sudo`` of ``_stateful_unbind_stub``."""
+
+    path = directory / "sudo"
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"state = Path({str(state)!r})\n"
+        f"calls = Path({str(directory / 'sudo.calls')!r})\n"
+        "with calls.open('a', encoding='utf-8') as handle:\n"
+        "    handle.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "target = sys.argv[-1]\n"
+        "flag = next(\n"
+        "    (p for p in state.iterdir()\n"
+        "     if p.suffix != '.fail' and p.read_text() == target), None)\n"
+        "if flag is None:\n"
+        "    print(f'umount: {target}: not mounted.', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "fail = state / (flag.name + '.fail')\n"
+        "if fail.exists():\n"
+        "    fail.unlink()\n"
+        "    print('umount: target is busy', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "flag.unlink()\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def _stateful_unbind_stub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binds: Mapping[str, Path],
+    *,
+    unreadable_reads: int = 0,
+) -> tuple[Path, Path, list[tuple[bool, float | None]]]:
+    """A modeled kernel for the redirection unbind (#3187).
+
+    A flag file means the bind is mounted, ``umount`` of a present
+    bind clears it, and ``umount`` of an absent one exits 1 with
+    ``not mounted.``, which is what the real command says about a
+    mount point its bind already left.  A ``<name>.fail`` flag
+    makes that bind busy once.  The mount table comes from the
+    same flags, so it never disagrees with the stub kernel, and
+    ``unreadable_reads`` makes its first reads fail instead.
+    That's the state a stub that always succeeds can't model: a
+    retry repeating a finished unmount has to hear the refusal a
+    real retry hears.  A scratch ``sudo`` running as the caller
+    still can't show a real bind, a transient service or a root
+    helper, so this proves the callers' logic against a modeled
+    kernel rather than any of those.
+    """
+
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr(
+        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    )
+    state = tmp_path / "mounted"
+    state.mkdir()
+    for name, derived in binds.items():
+        (state / name).write_text(str(derived), encoding="utf-8")
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    _write_stateful_unbind_sudo(directory, state)
+    tables: list[tuple[bool, float | None]] = []
+
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append((fresh, timeout))
+        if len(tables) <= unreadable_reads:
+            raise slotimage.ImageError("cat failed to run: timed out")
+        return [
+            slotimage.MountEntry(
+                mount_point=Path(flag.read_text(encoding="utf-8")),
+                fstype="btrfs",
+                source="/dev/loop1",
+            )
+            for flag in sorted(state.iterdir())
+            if flag.suffix != ".fail"
+        ]
+
+    monkeypatch.setattr(slotimage, "verification_table", table)
+    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+    return state, directory, tables
+
+
+def _mounted_binds(state: Path) -> list[str]:
+    return sorted(flag.name for flag in state.iterdir() if flag.suffix != ".fail")
+
+
 def test_redirection_unbind_still_collects_ordinary_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7966,8 +8058,15 @@ def test_redirection_unbind_still_collects_ordinary_failures(
 
     A umount that exits nonzero finished, so nothing may still
     hold the namespace and the caller still deserves every
-    problem.  Both redirections take their attempt here, through
-    a real scratch ``sudo``, and neither earns a table read.
+    problem that stands.  Both redirections take their attempt
+    here, through the stateful scratch ``sudo``, and both are
+    busy once with their bind still in the table the failure
+    earns.  The table therefore excuses neither, and the
+    original busy failure is what the caller sees rather than a
+    still-mounted problem invented from the read.  Each read is
+    fresh and charged to the destructive pool between the
+    umounts, because the budgeted route doesn't get a free
+    external call for judging a failure.
     """
 
     config_dir = tmp_path / ".eden-state"
@@ -7983,31 +8082,79 @@ def test_redirection_unbind_still_collects_ordinary_failures(
          "other-out": {"form": "bind", "derived": str(second),
                        "target": str(tmp_path / "other-target")}},
     )
-    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
-    monkeypatch.setattr(
-        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    state, directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, {"buck-out": first, "other-out": second}
     )
-    directory = tmp_path / "bin"
-    directory.mkdir()
-    (directory / "sudo").write_text(
-        "#!/bin/sh\n"
-        f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
-        "echo 'umount: not mounted' >&2\n"
-        "exit 1\n"
-    )
-    (directory / "sudo").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+    (state / "buck-out.fail").write_text("busy once", encoding="utf-8")
+    (state / "other-out.fail").write_text("busy once", encoding="utf-8")
     budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
 
     with wrkslots_cli._eden_removal_budget_scope(budget):
         problems = wrkslots_cli._unbind_eden_redirections(config_dir)
 
     assert len(problems) == 2, problems
-    assert all("not mounted" in problem for problem in problems), problems
+    assert all("target is busy" in problem for problem in problems), problems
+    assert not any("still mounted" in problem for problem in problems), problems
+    assert _mounted_binds(state) == ["buck-out", "other-out"]
     calls = (directory / "sudo.calls").read_text(encoding="utf-8")
     assert calls.splitlines() == [
         f"-n umount {first}", f"-n umount {second}",
     ]
+    assert tables == [(True, 120.0), (True, 120.0)]
+    assert [label for label, _seconds in budget.calls] == [
+        f"umount {first}", "host mount table",
+        f"umount {second}", "host mount table",
+    ]
+
+
+def test_budget_refusal_for_the_unbind_table_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: a spent pool refuses, rather than joining the problems.
+
+    The umount fails ordinarily and its charge carries the
+    destructive pool past its end, so the read that would judge
+    the failure has no allowance at all.  Folding that refusal
+    into a problem would hand the removal a journal-shaped
+    answer where every other spent pool stops it by name, and
+    the removal's caller would never learn the pool ran out.
+    The table is never read, since a refused call doesn't run.
+    """
+
+    config_dir = tmp_path / ".eden-state"
+    derived = tmp_path / "buck-out"
+    derived.mkdir(parents=True)
+    config_dir.mkdir()
+    wrkslots_cli._record_eden_redirections(
+        config_dir,
+        {"buck-out": {"form": "bind", "derived": str(derived),
+                      "target": str(tmp_path / "target")}},
+    )
+    _state, _directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, {"buck-out": derived}
+    )
+    clock = _fake_clock(monkeypatch)
+
+    def slow_failure(
+        argv: list[str], *, sudo: bool = False, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        assert argv == ["umount", str(derived)] and sudo and timeout == 10.0
+        clock[0] += 15.0  # the allowance, and the reap behind it
+        raise worktreesimage.WorktreesImageError(
+            f"sudo -n umount {derived} failed: umount: not mounted."
+        )
+
+    monkeypatch.setattr(worktreesimage, "_run", slow_failure)
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
+    budget.destructive_seconds = wrkslots_cli._EDEN_DESTRUCTIVE_SECONDS - 10.0
+
+    with wrkslots_cli._eden_removal_budget_scope(budget), pytest.raises(
+        wrkslots_cli._EdenRemovalBudgetRefusal, match="pool=destructive"
+    ) as caught:
+        wrkslots_cli._unbind_eden_redirections(config_dir)
+
+    assert "budget spent before host mount table" in str(caught.value)
+    assert tables == []
 
 
 @pytest.mark.parametrize("timed_out", [True, False])
@@ -8027,8 +8174,14 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
     clean.  An ordinary unbind failure lost the record the
     same way, and both shapes have to stop before any
     deletion.  The retry at the end is what proves the record
-    still works rather than merely existing: the unbind runs
-    again from it, and only then does the storage go.
+    still works rather than merely existing, and it runs
+    against the stateful stub rather than one that always
+    succeeds.  That's the difference that matters for the
+    timeout, because the helper the operator waits for usually
+    does finish: the retry repeats a finished ``umount``, hears
+    ``not mounted``, and only the mount table can tell it the
+    bind is already gone.  The attempt that timed out reads no
+    table at all, which the recorded reads pin.
     """
 
     slot = tmp_path / "eden-a"
@@ -8048,35 +8201,20 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
                           "target": str(target)}}
     wrkslots_cli._record_eden_redirections(config_dir, forms)
     monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
-    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
-    monkeypatch.setattr(
-        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    state, directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, {"buck-out": derived}
     )
-    tables: list[float | None] = []
-
-    def table(
-        fresh: bool = False, timeout: float | None = None
-    ) -> list[slotimage.MountEntry]:
-        tables.append(timeout)
-        return []
-
-    monkeypatch.setattr(slotimage, "verification_table", table)
-    directory = tmp_path / "bin"
     pids: Path | None = None
     if timed_out:
         monkeypatch.setattr(slotimage, "TERM_GRACE_SECONDS", 0.2)
         monkeypatch.setattr(worktreesimage, "_SUDO_TIMEOUT_SECONDS", 8.0)
+        # The dying wrapper stands in for the first attempt
+        # alone; the retry goes back to the modeled kernel,
+        # whose flag the test clears the way a helper that
+        # eventually succeeded would have.
         pids = _dying_wrapper_stub(directory, "sudo", hang_on=str(derived))
     else:
-        directory.mkdir()
-        (directory / "sudo").write_text(
-            "#!/bin/sh\n"
-            f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
-            "echo 'umount: not mounted' >&2\n"
-            "exit 1\n"
-        )
-        (directory / "sudo").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+        (state / "buck-out.fail").write_text("busy once", encoding="utf-8")
     config = _direct_config(tmp_path)
 
     def rollback() -> tuple[str, ...]:
@@ -8091,7 +8229,11 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
     assert ("may still be running" in problems[0]) is timed_out
     if pids is not None:
         _assert_process_group_gone(pids)
-    assert tables == []
+    # A timeout earns no table read in its own attempt, while
+    # the ordinary busy failure earns the fresh read that still
+    # shows its bind and so keeps the problem.
+    assert tables == ([] if timed_out else [(True, None)])
+    assert _mounted_binds(state) == ["buck-out"]
     assert sorted(entry.name for entry in slot.iterdir()) == [
         ".eden-state", "buck-out-target", "checkout",
     ]
@@ -8099,21 +8241,206 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
     assert (target / "data").read_text(encoding="utf-8") == "x\n"
     assert derived.is_dir() and link.is_symlink()
 
-    # The retry a cleanup-failed journal drives: the helper has
-    # finished, the record names the bind again, and the storage
-    # goes only after that unbind verifies.
-    (directory / "sudo").write_text(
-        "#!/bin/sh\n"
-        f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
-    )
-    (directory / "sudo").chmod(0o755)
+    # The retry a cleanup-failed journal drives.  Behind a
+    # timeout the helper has finished and taken the bind with
+    # it, so the modeled kernel starts the retry with nothing
+    # mounted and answers the repeated umount the way the real
+    # command does; behind the busy failure the same stub simply
+    # lets the umount through.  Either way the record names the
+    # bind again, and the storage goes only after the table
+    # proves the mount point absent.
+    if timed_out:
+        (state / "buck-out").unlink()
+        _write_stateful_unbind_sudo(directory, state)
 
     assert rollback() == ()
 
+    assert _mounted_binds(state) == []
     calls = (directory / "sudo.calls").read_text(encoding="utf-8")
     assert calls.splitlines() == [f"-n umount {derived}"] * 2
-    assert tables == [None]
+    assert tables == [(True, None)] * (1 if timed_out else 2)
     assert not slot.exists() and not link.is_symlink()
+
+
+def _eden_rollback_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: Sequence[str]
+) -> tuple[Path, dict[str, Path], Path, Callable[[], tuple[str, ...]]]:
+    """One Eden slot's storage, and the rollback that removes it (#3187).
+
+    The derived symlink beside the binds is storage the rollback
+    unlinks only behind a clean unbind, so a kept slot shows up
+    there as well as in the slot itself.
+    """
+
+    slot = tmp_path / "eden-a"
+    (slot / ".eden-state").mkdir(parents=True)
+    (slot / "checkout").mkdir()
+    target = slot / "buck-out-target"
+    target.mkdir()
+    (target / "data").write_text("x\n", encoding="utf-8")
+    derived = {}
+    for name in names:
+        derived[name] = tmp_path / f"derived-{name}"
+        derived[name].mkdir()
+    link = tmp_path / "derived-link"
+    link.symlink_to(target)
+    wrkslots_cli._record_eden_redirections(
+        slot / ".eden-state",
+        {name: {"form": "bind", "derived": str(path), "target": str(target)}
+         for name, path in derived.items()},
+    )
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    config = _direct_config(tmp_path)
+
+    def rollback() -> tuple[str, ...]:
+        return wrkslots_cli._eden_remove_slot_storage(
+            config, slot, ["buck-out-target"],
+            [*(str(path) for path in derived.values()), str(link)],
+            mount=slot / "checkout",
+        )
+
+    return slot, derived, link, rollback
+
+
+def test_rollback_retry_finishes_a_partial_unbind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: a retry finishes what the first attempt started.
+
+    Two binds, and the second is busy once.  The first attempt
+    unmounts the first bind and keeps the storage behind the
+    second one's problem, which is exactly the state a review
+    probe got stuck in: the mount point outlives its bind, so
+    the retry repeated a finished ``umount``, heard ``not
+    mounted``, and by the second retry nothing was mounted at
+    all while the rollback still couldn't proceed.  The same
+    stateful ``sudo`` runs every attempt here, so the retry
+    hears that refusal for real and the fresh table is what
+    recognizes the bind as already unbound.  Only then does the
+    second bind go, and the storage behind it.
+    """
+
+    slot, derived, link, rollback = _eden_rollback_slot(
+        tmp_path, monkeypatch, ["a-out", "b-out"]
+    )
+    state, directory, tables = _stateful_unbind_stub(tmp_path, monkeypatch, derived)
+    (state / "b-out.fail").write_text("busy once", encoding="utf-8")
+
+    problems = rollback()
+
+    assert len(problems) == 1 and "b-out" in problems[0], problems
+    assert "target is busy" in problems[0]
+    assert _mounted_binds(state) == ["b-out"]
+    assert slot.is_dir() and link.is_symlink()
+    assert all(path.is_dir() for path in derived.values())
+
+    assert rollback() == ()
+
+    assert _mounted_binds(state) == []
+    assert not slot.exists() and not link.is_symlink()
+    calls = (directory / "sudo.calls").read_text(encoding="utf-8")
+    # The retry really did repeat the finished umount, and the
+    # table judged that failure rather than the loop skipping it.
+    assert calls.splitlines() == [
+        f"-n umount {derived['a-out']}", f"-n umount {derived['b-out']}",
+        f"-n umount {derived['a-out']}", f"-n umount {derived['b-out']}",
+    ]
+    assert tables == [(True, None)] * 4
+
+
+def test_rollback_retry_finishes_when_the_table_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: an unreadable table proves nothing, either way round.
+
+    One bind and two unreadable reads.  The first attempt's
+    ``umount`` is busy and the table can't judge it, so the
+    original busy problem stands rather than a verification
+    problem taking its place.  The retry unmounts the bind and
+    then can't verify it, which keeps the storage with nothing
+    mounted.  A further retry is where that finished work gets
+    recognized: ``umount`` says ``not mounted``, the table
+    reads at last, and it proves the mount point absent.
+    """
+
+    slot, derived, link, rollback = _eden_rollback_slot(
+        tmp_path, monkeypatch, ["buck-out"]
+    )
+    state, directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, derived, unreadable_reads=2
+    )
+    (state / "buck-out.fail").write_text("busy once", encoding="utf-8")
+
+    problems = rollback()
+
+    assert len(problems) == 1 and "target is busy" in problems[0], problems
+    assert "cannot verify" not in problems[0]
+    assert _mounted_binds(state) == ["buck-out"] and slot.is_dir()
+
+    problems = rollback()
+
+    assert len(problems) == 1 and "cannot verify redirection unbind" in problems[0]
+    assert _mounted_binds(state) == []
+    assert slot.is_dir() and link.is_symlink()
+
+    assert rollback() == ()
+
+    assert not slot.exists() and not link.is_symlink()
+    calls = (directory / "sudo.calls").read_text(encoding="utf-8")
+    assert calls.splitlines() == [f"-n umount {derived['buck-out']}"] * 3
+    assert tables == [(True, None)] * 3
+
+
+def test_removal_retry_removes_the_mount_points_a_partial_unbind_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the removal caller, which shares the unbind and the trap.
+
+    ``_clean_eden_derived_redirections`` returns any problem
+    before it removes a mount point, so a partial unbind there
+    left the finish journal repeating a finished unmount too.
+    The fix sits in the unbind both callers share, and this is
+    the budgeted half of it: the retry's table reads are fresh,
+    clipped and charged to the destructive pool, and the mount
+    points go only behind the clean run.
+    """
+
+    slot = tmp_path / "eden-a"
+    (slot / ".eden-state").mkdir(parents=True)
+    derived = {}
+    for name in ("a-out", "b-out"):
+        derived[name] = tmp_path / f"derived-{name}"
+        derived[name].mkdir()
+    target = slot / "buck-out-target"
+    wrkslots_cli._record_eden_redirections(
+        slot / ".eden-state",
+        {name: {"form": "bind", "derived": str(path), "target": str(target)}
+         for name, path in derived.items()},
+    )
+    state, _directory, tables = _stateful_unbind_stub(tmp_path, monkeypatch, derived)
+    (state / "b-out.fail").write_text("busy once", encoding="utf-8")
+    redirections = tuple(
+        wrkslots_cli._EdenDerivedRedirection(path, "bind", target)
+        for path in derived.values()
+    )
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
+
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        problems = wrkslots_cli._clean_eden_derived_redirections(slot, redirections)
+
+        assert len(problems) == 1 and "target is busy" in problems[0], problems
+        assert _mounted_binds(state) == ["b-out"]
+        assert all(path.is_dir() for path in derived.values())
+
+        assert wrkslots_cli._clean_eden_derived_redirections(slot, redirections) == ()
+
+    assert _mounted_binds(state) == []
+    assert not any(path.exists() for path in derived.values())
+    assert tables == [(True, 120.0)] * 4
+    assert [label for label, _seconds in budget.calls] == [
+        f"umount {derived['a-out']}", "host mount table",
+        f"umount {derived['b-out']}", "host mount table",
+    ] * 2
 
 
 @pytest.mark.parametrize("leader_ignores", [False, True])

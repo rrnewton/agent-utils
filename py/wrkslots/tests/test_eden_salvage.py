@@ -1553,6 +1553,12 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         # retry reads.
         "any unbind problem ends the rollback before it deletes anything",
         "only record the unbind reads",
+        # Keeping the record isn't enough on its own: a retry
+        # repeats a finished umount, so the table has to be
+        # able to tell it the bind is already gone.
+        "A mount point the fresh table proves absent is already unbound",
+        "keeps the original problem",
+        "A timeout earns no table read in its own attempt",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",
