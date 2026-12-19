@@ -646,6 +646,8 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
+import time
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -1691,13 +1693,17 @@ class _StubEdenSalvage(_StubEdenRemoval):
             return (0, REV, "")
         return super().__call__(argv)
 
-    def run_bytes(self, argv: Sequence[str]) -> tuple[int, bytes, str]:
+    def run_bytes(
+        self, argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
         self.calls.append(tuple(argv))
         assert "cat" in argv, argv
         path = argv[-1].removeprefix("path:")
         if path not in self.parents:
-            return (1, b"", f"{path}: no such file in rev")
-        return (0, self.parents[path][0], "")
+            return (1, 0, f"{path}: no such file in rev")
+        data = self.parents[path][0]
+        sink(data[:limit])
+        return (0, min(len(data), limit + 1), "")
 
 
 def _eden_agent_row(
@@ -2054,11 +2060,11 @@ def _fake_peer_table(
 ) -> list[list[str]]:
     entries = slotimage._parse_mount_table(mountinfo)
     monkeypatch.setattr(
-        slotimage, "verification_table", lambda: entries
+        slotimage, "verification_table", lambda fresh=False, timeout=None: entries
     )
     calls: list[list[str]] = []
 
-    def fake_run(argv: Sequence[str]) -> str:
+    def fake_run(argv: Sequence[str], timeout: float | None = None) -> str:
         calls.append(list(argv))
         return ""
 
@@ -2300,10 +2306,12 @@ def test_live_eden_remove_unmounts_copies_then_leaves_its_mount_to_eden(
     nested = mount / "nested"
     view = config.worktrees / "view"
     entries = slotimage._parse_mount_table(_peer_table((mount, nested, view)))
-    monkeypatch.setattr(slotimage, "verification_table", lambda: entries)
+    monkeypatch.setattr(
+        slotimage, "verification_table", lambda fresh=False, timeout=None: entries
+    )
     events: list[tuple[str, ...]] = []
 
-    def fake_run(argv: Sequence[str]) -> str:
+    def fake_run(argv: Sequence[str], timeout: float | None = None) -> str:
         events.append(tuple(argv))
         if list(argv) == ["umount", str(mount)]:
             raise slotimage.ImageError(
@@ -5753,6 +5761,7 @@ def _trap_every_eden_and_recursive_sink(monkeypatch: pytest.MonkeyPatch) -> list
         return sink
 
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", trap("_eden_runner"))
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", trap("_eden_bytes_runner"))
     monkeypatch.setattr(eden, "remove_sequence", trap("eden.remove_sequence"))
     monkeypatch.setattr(shutil, "rmtree", trap("shutil.rmtree"))
     monkeypatch.setattr(wrkslots_cli, "_remove_slot_directory", trap("_remove_slot_directory"))
@@ -5930,7 +5939,7 @@ def test_eden_remove_not_mounted_refused_as_before(
     assert wrkslots_cli._outstanding_journals(config) == []
 
 
-def test_eden_remove_sl_timeout_refuses_by_name(
+def test_eden_remove_runner_timeout_refuses_by_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Sapling call past the bound refuses by name (#2827)."""
@@ -5942,8 +5951,620 @@ def test_eden_remove_sl_timeout_refuses_by_name(
 
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", timing_out)
     with pytest.raises(wrkslots_cli.Refusal, match="timed out after 120"):
-        wrkslots_cli._eden_remove_sl(["sl", "-R", "/mount", "status"])
+        wrkslots_cli._eden_remove_runner(["sl", "-R", "/mount", "status"])
 
+# ------------------------------------- aggregate removal budget (#3187)
+
+
+class _BudgetStub:
+    """A stub runner whose calls cost fake-clock seconds (#3187).
+
+    A call whose cost fits the timeout it was given succeeds and
+    advances the clock by its cost.  One that doesn't advances it by
+    the timeout plus the group-termination grace, then times out the
+    way the real runner does, so no test here waits in real time.
+    """
+
+    def __init__(
+        self,
+        daemon: _StubEdenRemoval,
+        clock: list[float],
+        cost: Callable[[Sequence[str]], float],
+    ) -> None:
+        self.daemon = daemon
+        self.clock = clock
+        self.cost = cost
+        self.calls: list[tuple[tuple[str, ...], float]] = []
+
+    def __call__(
+        self, argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        assert timeout is not None, f"unbounded removal call: {argv}"
+        self.calls.append((tuple(argv), timeout))
+        cost = self.cost(argv)
+        if cost > timeout:
+            self.clock[0] += timeout + 10.0  # SIGTERM grace, then the reap
+            raise subprocess.TimeoutExpired(list(argv), timeout)
+        self.clock[0] += cost
+        return self.daemon(argv)
+
+
+def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    clock = [0.0]
+    monkeypatch.setattr(wrkslots_cli, "_wall_now", lambda: clock[0])
+    return clock
+
+
+def test_slow_calls_exhaust_the_aggregate_before_eden_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: every call fits its own cap, and the sum still refuses.
+
+    This is the case per-call caps can't catch, and the one a
+    caller's 600 s timeout found in practice.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenRemoval(mount)
+    clock = _fake_clock(monkeypatch)
+    stub = _BudgetStub(
+        daemon, clock, lambda argv: 119.0 if argv[0] == "sl" else 14.0
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    journal: dict[str, object] = {"removed": [], "removing": []}
+
+    with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal) as caught:
+        wrkslots_cli._finish_remove_paths(
+            config, record, journal, wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    message = str(caught.value)
+    assert "pool=pre-destructive" in message and "eden-a" in message
+    assert mount.is_dir() and journal["removing"] == []
+    assert not any(call[3:4] == ("remove",) for call, _t in stub.calls)
+    # Each successful call really was inside its own cap.
+    assert all(timeout <= 120.0 for _call, timeout in stub.calls)
+
+
+def test_hanging_eden_du_refuses_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: a failed ``du`` falls back to zero, a hung one refuses."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    _write_row(config, record)
+    clock = _fake_clock(monkeypatch)
+    stub = _BudgetStub(
+        _StubEdenRemoval(mount), clock,
+        lambda argv: 3600.0 if "du" in argv else 0.0,
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+
+    with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal) as caught:
+        wrkslots_cli._finish_remove_paths(
+            config, record, {"removed": [], "removing": []},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    assert "timed out after 15 seconds" in str(caught.value)
+    assert "du" in str(caught.value)
+    assert mount.is_dir() and slot_path.is_dir()
+    assert not any(call[3:4] == ("remove",) for call, _t in stub.calls)
+
+
+def test_hanging_eden_remove_keeps_the_removing_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 with #3076: the destructive hang stays recoverable.
+
+    The whole validate removal runs here, so ``_begin_finish`` is
+    the code that has to keep the journal, and the validate route
+    is the one that has to install a budget at all.
+    """
+
+    root, config, _record, slot_path, mount = _external_eden_validate_row(tmp_path)
+    mount.mkdir(parents=True)
+    clock = _fake_clock(monkeypatch)
+    stub = _BudgetStub(
+        _StubEdenRemoval(mount), clock,
+        lambda argv: 3600.0 if list(argv[3:4]) == ["remove"] else 0.0,
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    assert (
+        wrkslots_cli.main(
+            [
+                "--project-root", str(root),
+                "remove", "edenstuck",
+                "--coordinator-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+        != 0
+    )
+
+    # The sequence drew on the reserve, at ``eden remove``'s own cap.
+    assert [
+        timeout for call, timeout in stub.calls if call[3:4] == ("remove",)
+    ] == [180.0]
+    assert slot_path.is_dir()
+    journals = wrkslots_cli._outstanding_journals(config)
+    assert len(journals) == 1
+    _path, journal = wrkslots_cli._load_journal(config, selected_path=journals[0])
+    assert journal["removing"] == ["main"] and journal["removed"] == []
+
+
+def test_locked_calls_draw_on_the_tighter_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the lock hold refuses what the whole removal would allow."""
+
+    clock = _fake_clock(monkeypatch)
+    stub = _BudgetStub(
+        _StubEdenRemoval(tmp_path / "mount"), clock, lambda _argv: 119.0
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
+    token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
+    try:
+        with wrkslots_cli._eden_removal_budget_scope(budget):
+            for _ in range(2):
+                wrkslots_cli._eden_remove_runner(["sl", "-R", "/m", "status"])
+            with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal) as caught:
+                wrkslots_cli._eden_remove_runner(["sl", "-R", "/m", "status"])
+    finally:
+        wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
+
+    assert "pool=locked" in str(caught.value)
+    # The third call got the 2 s the locked pool had left, and the
+    # 10 s of termination grace counts against that pool too.
+    assert stub.calls[-1][1] == 2.0
+    assert budget.locked_seconds == 250.0
+    assert budget.pre_destructive_seconds == 250.0
+
+
+def test_eden_call_caps_and_the_destructive_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: daemon calls are bounded at last, and the reserve waits."""
+
+    _fake_clock(monkeypatch)
+    timeouts: list[float] = []
+
+    def record(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        assert timeout is not None
+        timeouts.append(timeout)
+        return (0, "", "")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", record)
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
+    base = ["eden", "--config-dir", "/slot/.eden-state"]
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        for argv in (
+            [*base, "info", "/m"], [*base, "list"],
+            [*base, "redirect", "list", "--mount", "/m", "--json"],
+            [*base, "du", "--json", "/m"], ["sl", "-R", "/m", "status"],
+            ["systemctl", "--user", "is-active", "edenfs@x.service"],
+            [*base, "stop"], [*base, "remove", "-y", "/m"],
+        ):
+            wrkslots_cli._eden_remove_runner(argv)
+        assert timeouts == [15.0, 15.0, 15.0, 15.0, 120.0, 20.0, 60.0, 180.0]
+        with pytest.raises(wrkslots_cli.StateError, match="unbudgeted"):
+            wrkslots_cli._eden_remove_runner([*base, "clone", "/a", "/b"])
+        # A proof that spent its whole pool still gets the reserve.
+        budget.pre_destructive_seconds = wrkslots_cli._EDEN_PRE_DESTRUCTIVE_SECONDS
+        wrkslots_cli._assert_eden_budget_before_removing()
+        with wrkslots_cli._eden_destructive_calls():
+            wrkslots_cli._eden_remove_runner([*base, "remove", "-y", "/m"])
+        assert timeouts[-1] == 180.0 and budget.phase == "pre-destructive"
+        # ...while no locked time left refuses before the journal.
+        budget.locked_seconds = wrkslots_cli._EDEN_LOCKED_SECONDS
+        token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
+        try:
+            with pytest.raises(
+                wrkslots_cli._EdenRemovalBudgetRefusal, match="pool=locked"
+            ):
+                wrkslots_cli._assert_eden_budget_before_removing()
+        finally:
+            wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
+
+
+def test_peer_unmount_and_table_clip_to_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: ``slotimage``'s own default, clipped, not a second number."""
+
+    config, record, _slot_path, mount = _current_eden_validate(tmp_path)
+    clock = _fake_clock(monkeypatch)
+    nested = mount / "nested"
+    entries = slotimage._parse_mount_table(_peer_table((mount, nested)))
+    seen: list[tuple[str, float | None]] = []
+
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        seen.append(("table", timeout))
+        clock[0] += 5.0
+        return entries
+
+    def run_on_host(argv: Sequence[str], timeout: float | None = None) -> str:
+        seen.append((argv[0], timeout))
+        clock[0] += 1.0
+        return ""
+
+    monkeypatch.setattr(slotimage, "verification_table", table)
+    monkeypatch.setattr(slotimage, "_run_on_host", run_on_host)
+    budget = wrkslots_cli._EdenRemovalBudget(slot=record.slot)
+    budget.pre_destructive_seconds = 880.0
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        wrkslots_cli._unmount_eden_peer_group(
+            str(mount), wrkslots_cli._eden_peer_managed_roots(config, record)
+        )
+    assert seen == [("table", 20.0), ("umount", 15.0)]
+    assert budget.pre_destructive_seconds == 886.0
+
+
+def test_budget_refusal_is_not_an_accounting_failure() -> None:
+    """#3187: 124 is for a failed query, never for a spent budget."""
+
+    def spent(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        raise wrkslots_cli._EdenRemovalBudgetRefusal("pool=locked")
+
+    with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal):
+        wrkslots_cli._accounting_runner(spent)(["sl", "log"])
+
+    def slow(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(list(argv), timeout or 0)
+
+    assert wrkslots_cli._accounting_runner(slow)(["sl", "log"])[0] == 124
+
+
+def test_classify_drafts_uses_the_injected_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: classification used to build its own runner and vanish."""
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenRemoval(mount)
+    seen: list[tuple[str, ...]] = []
+
+    def injected(argv: Sequence[str]) -> tuple[int, str, str]:
+        seen.append(tuple(argv))
+        return daemon(argv)
+
+    def trap(argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+        raise AssertionError(f"the plain runner saw a removal call: {argv}")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", trap)
+    wrkslots_cli._enumerate_eden_manifest(
+        config, record, record.checkouts[0], runner=injected
+    )
+    assert any("last(public(), 1000)" in argv for argv in seen)
+
+
+def test_recovery_budgets_are_one_per_journal(tmp_path: Path) -> None:
+    """#3187: a slow slot can't spend another slot's allowance."""
+
+    token = wrkslots_cli._EDEN_RECOVERY_BUDGETS.set({})
+    try:
+        first = wrkslots_cli._eden_recovery_budget(tmp_path / "a.journal", "a")
+        first.pre_destructive_seconds = 500.0
+        assert wrkslots_cli._eden_recovery_budget(tmp_path / "a.journal", "a") is first
+        other = wrkslots_cli._eden_recovery_budget(tmp_path / "b.journal", "b")
+        assert other is not first and other.pre_destructive_seconds == 0.0
+        # A scope restores the budget it covered.
+        with wrkslots_cli._eden_removal_budget_scope(first):
+            with wrkslots_cli._eden_removal_budget_scope(other):
+                assert wrkslots_cli._EDEN_REMOVAL_BUDGET.get() is other
+            assert wrkslots_cli._EDEN_REMOVAL_BUDGET.get() is first
+        assert wrkslots_cli._EDEN_REMOVAL_BUDGET.get() is None
+    finally:
+        wrkslots_cli._EDEN_RECOVERY_BUDGETS.reset(token)
+
+
+def test_legacy_seal_recovery_draws_on_its_journals_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187: the one locked route that still reached Eden unbounded.
+
+    A real validate batch leaves the seal and the paired finish,
+    both identities go back to the three-tuple mount-id form an
+    older journal carries, and recovery then runs through its real
+    handler.  The upgrade re-proves the checkout before
+    ``_recover_finish`` installs anything, so the seeded registry
+    is what proves the point: its locked pool has five seconds
+    left, every call the stub sees is clipped to that, and the
+    upgrade and the resume draw on the one object rather than a
+    fresh allowance each.  The stub also refuses an unbounded
+    call outright, which is what the plain runner used to hand it.
+    """
+
+    root, config, _record, slot_path, mount = _external_eden_validate_row(tmp_path)
+    mount.mkdir(parents=True)
+    daemon = _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    empty = lambda _paths, **_options: wrkslots_cli._ProcessPathCensus(  # noqa: E731
+        (), (), owner_cgroup_complete=True
+    )
+    monkeypatch.setattr(wrkslots_cli, "_capture_lsof_process_path_census", empty)
+    monkeypatch.setattr(wrkslots_cli, "_capture_same_uid_process_path_census", empty)
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_scoped_validation_run_cgroup_state",
+        lambda _record: ("empty", None, "stubbed empty owner cgroup"),
+    )
+
+    class Interrupted(RuntimeError):
+        pass
+
+    def interrupt(point: str) -> None:
+        if point == "after-finish-journal":
+            raise Interrupted
+
+    monkeypatch.setattr(wrkslots_cli, "_interrupt_for_test", interrupt)
+    with pytest.raises(Interrupted):
+        wrkslots_cli.main([
+            "--project-root", str(root), "remove-validate-batch",
+            "--coordinator-pid", str(os.getpid()), "--slot", "edenstuck=1",
+        ])
+    monkeypatch.setattr(wrkslots_cli, "_interrupt_for_test", lambda _point: None)
+
+    journals = wrkslots_cli._outstanding_journals(config)
+    assert len(journals) == 1
+    finish_path = journals[0]
+    seal_path = wrkslots_cli._validate_batch_seal_journal_path(config)
+    finish = json.loads(finish_path.read_text(encoding="utf-8"))
+    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    metadata = slot_path.stat()
+    legacy = [metadata.st_dev, metadata.st_ino, 865]
+    finish["private_census_identity"] = legacy
+    seal["targets"][0]["identity"] = legacy
+    finish_path.write_text(json.dumps(finish, indent=2) + "\n", encoding="utf-8")
+    seal_path.write_text(json.dumps(seal, indent=2) + "\n", encoding="utf-8")
+    # The journal an older build wrote has no append-only evidence
+    # naming the newer identity, as the lifecycle legacy case has it.
+    shutil.rmtree(wrkslots_cli._event_directory(config))
+
+    clock = _fake_clock(monkeypatch)
+    budgets: list[wrkslots_cli._EdenRemovalBudget | None] = []
+    inner = _BudgetStub(daemon, clock, lambda _argv: 0.0)
+
+    def recorded(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        budgets.append(wrkslots_cli._EDEN_REMOVAL_BUDGET.get())
+        return inner(argv, timeout=timeout)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", recorded)
+    real_upgrade = wrkslots_cli._upgrade_legacy_private_cleanup_identity
+    upgrades: list[int] = []
+
+    def upgrade(*args: object, **kwargs: object) -> tuple[int, int, int, str]:
+        upgrades.append(len(inner.calls))
+        return real_upgrade(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_upgrade_legacy_private_cleanup_identity", upgrade
+    )
+    budget = wrkslots_cli._EdenRemovalBudget(slot="edenstuck")
+    budget.locked_seconds = wrkslots_cli._EDEN_LOCKED_SECONDS - 5.0
+    token = wrkslots_cli._EDEN_RECOVERY_BUDGETS.set({finish_path: budget})
+    try:
+        code = wrkslots_cli.main([
+            "--project-root", str(root), "recover",
+            "--coordinator-pid", str(os.getpid()),
+        ])
+    finally:
+        wrkslots_cli._EDEN_RECOVERY_BUDGETS.reset(token)
+
+    assert code == 0
+    assert inner.calls, "recovery made no Eden calls"
+    # The upgrade's own proof comes first: info, then Sapling
+    # status, both clipped to the locked pool's last five seconds.
+    assert upgrades == [0], "the upgrade wasn't recovery's first Eden work"
+    assert inner.calls[0][0][3:4] == ("info",)
+    assert inner.calls[1][0][0] == "sl" and "status" in inner.calls[1][0]
+    assert all(timeout <= 5.0 for _call, timeout in inner.calls), inner.calls
+    assert budgets and all(item is budget for item in budgets)
+    assert not slot_path.exists() and not mount.exists()
+    assert not finish_path.exists() and not seal_path.exists()
+
+
+def _process_group_script(*, leader_ignores: bool = False, output: str = "") -> str:
+    """A leader whose child ignores SIGTERM, ready only once it does.
+
+    ``sys.argv[1]`` is the child's ready file and ``sys.argv[2]``
+    takes both process IDs, so a test synchronises on the group
+    existing rather than betting that Python starts within a few
+    seconds on a hot host.
+
+    Both processes sleep far longer than
+    ``_assert_process_group_gone`` will wait.  Matching lifetimes
+    made that assertion vacuous, because a survivor nobody killed
+    exited on its own just before the assertion complained; its
+    ``finally`` kills whatever a failing case leaves behind.
+    """
+
+    child = (
+        "import pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(sys.argv[1]).write_text('1'); time.sleep(600)"
+    )
+    return (
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if leader_ignores else "")
+        + f"child = subprocess.Popen([sys.executable, '-c', {child!r}, sys.argv[1]])\n"
+        "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\n"
+        "pathlib.Path(sys.argv[2]).write_text(f'{os.getpid()} {child.pid}')\n"
+        + output
+        + "time.sleep(600)\n"
+    )
+
+
+def _assert_process_group_gone(pids_file: Path) -> None:
+    pids = [int(item) for item in pids_file.read_text(encoding="utf-8").split()]
+    assert len(pids) == 2
+    try:
+        for pid in pids:
+            # Generous, because this waits on process exit rather
+            # than measuring how fast a loaded host reaps a group.
+            deadline = time.monotonic() + 60.0
+            while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not Path(f"/proc/{pid}").exists(), f"process {pid} survived"
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+
+@pytest.mark.parametrize("leader_ignores", [False, True])
+def test_stopping_a_group_kills_a_descendant_that_ignores_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leader_ignores: bool
+) -> None:
+    """#3187: one real group, since a stub can't prove a group died.
+
+    The polite leader is the case that matters, and it's the
+    ordinary one -- a Sapling or daemon client exits on SIGTERM
+    while its helper doesn't.  Asking ``poll()`` whether the group
+    still needs a SIGKILL reaps exactly that leader, so the answer
+    was always no and the helper kept the checkout.  The leader
+    reports itself ready on stdout, so nothing here waits on a
+    wall clock for Python to start.
+    """
+
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_REAP_SECONDS", 5.0)
+    pids_file = tmp_path / "pids"
+    process = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            _process_group_script(
+                leader_ignores=leader_ignores,
+                output="print('ready', flush=True)\n",
+            ),
+            str(tmp_path / "ready"), str(pids_file),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    assert process.stdout is not None
+    assert process.stdout.readline() == "ready\n"
+
+    wrkslots_cli._stop_process_group(process)
+
+    assert process.returncode is not None
+    _assert_process_group_gone(pids_file)
+
+
+def test_sl_cat_overshoot_kills_a_descendant_that_ignores_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the bytes runner's stop, through the runner itself.
+
+    An overshoot is what stops the group, so the timeout can stay
+    generous and a loaded host can't flake the case; the runner's
+    timeout path calls this same stop.  The leader takes SIGTERM
+    politely after writing past the reported size, which is the
+    shape where waiting on the leader used to return with its
+    helper still running.
+    """
+
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_REAP_SECONDS", 5.0)
+    pids_file = tmp_path / "pids"
+    _rc, total, _errors = wrkslots_cli._eden_bytes_runner(
+        [
+            sys.executable, "-c",
+            _process_group_script(output="os.write(1, b'y' * 100000)\n"),
+            str(tmp_path / "ready"), str(pids_file),
+        ],
+        1000, lambda _chunk: None, timeout=120.0,
+    )
+    assert total == 1001
+    _assert_process_group_gone(pids_file)
+
+
+def test_sl_cat_streams_under_the_reported_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: the known size bounds the cat before it spawns.
+
+    Real subprocesses here, because a stub can't prove the runner
+    doesn't buffer.  An exact file arrives in chunks while stderr
+    drains beside it, and a command that produces more than
+    Sapling reported stops at one byte past the size instead of
+    growing in memory.
+    """
+
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS", 0.2)
+    chunks: list[bytes] = []
+    script = (
+        "import os, sys\n"
+        "os.write(2, b'e' * 200000)\n"
+        "sys.stdout.buffer.write(b'x' * 200000)\n"
+    )
+    rc, total, errors = wrkslots_cli._eden_bytes_runner(
+        [sys.executable, "-c", script], 200000, chunks.append, timeout=30.0
+    )
+    assert (rc, total) == (0, 200000)
+    assert b"".join(chunks) == b"x" * 200000
+    assert max(len(chunk) for chunk in chunks) <= 64 * 1024
+    assert len(errors) == 64 * 1024
+
+    chunks.clear()
+    script = (
+        "import sys, time\n"
+        "sys.stdout.buffer.write(b'y' * 10000000); sys.stdout.buffer.flush()\n"
+        "time.sleep(60)\n"
+    )
+    _rc, total, _errors = wrkslots_cli._eden_bytes_runner(
+        [sys.executable, "-c", script], 1000, chunks.append, timeout=30.0
+    )
+    assert total == 1001 and b"".join(chunks) == b"y" * 1000
+
+
+def test_huge_symlink_parent_refuses_before_the_cat(tmp_path: Path) -> None:
+    """#3187: the one parent held in memory is judged by its size first."""
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        return (0, f"{5000:10d} l link\x00", "")
+
+    def trap(
+        argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
+        raise AssertionError(f"the cat spawned for a 5000-byte symlink: {argv}")
+
+    entry = wrkslots_cli._EdenFileEntry(
+        path="link", status="M", kind="symlink", sha256=None, size=1,
+        executable=False, copy_source=None, parent_filenode=None, target="x",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="5000-byte symlink"):
+        wrkslots_cli._enumerate_eden_parent(
+            runner, trap, tmp_path, "main", REV, entry
+        )
 
 def test_eden_resume_salvage_needed_names_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6019,7 +6640,9 @@ def _stub_image_storage(
         target.rmdir()
         target.symlink_to(source, target_is_directory=True)
 
-    def run(argv: list[str], *, sudo: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(
+        argv: list[str], *, sudo: bool = False, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
         if argv[:1] == ["umount"]:
             point = Path(argv[1])
             binds.pop(point, None)
@@ -6028,7 +6651,9 @@ def _stub_image_storage(
                 point.mkdir()
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    def table() -> list[slotimage.MountEntry]:
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
         return [
             slotimage.MountEntry(
                 mount_point=target, fstype="btrfs", source="/dev/loop1"

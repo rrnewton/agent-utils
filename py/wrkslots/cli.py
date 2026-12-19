@@ -25471,24 +25471,37 @@ def _end_item_deadline() -> None:
 
 def _stop_process_group(
     process: subprocess.Popen[str] | subprocess.Popen[bytes],
+    *,
+    drain: bool = True,
 ) -> None:
-    """Terminate, then kill, the process group of ``process``, and reap it."""
+    """Terminate, then kill, the process group of ``process``, and reap it.
 
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except OSError:
-        pass
-    try:
-        process.communicate(timeout=_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS)
+    The leader stays unreaped through the SIGKILL, because only an
+    unreaped leader keeps its process-group ID from being reused,
+    and asking whether the group still needs killing is exactly
+    what reaps it: ``poll()`` and ``wait()`` return the moment a
+    polite leader dies on SIGTERM, whatever descendant is still
+    ignoring it in the group (#3187).  So the grace is waited out
+    in full and the group is killed either way.  That costs the
+    grace on an error path that had already budgeted for it, and
+    it's the only shape that covers a descendant which closed the
+    pipes as well as one still holding them.  ``drain=False`` is for
+    the bytes runner, whose pipes must never be buffered; the
+    caller closes them itself.
+    """
+
+    if process.returncode is not None:
+        # Already reaped, so the group ID may name somebody else now.
         return
-    except subprocess.TimeoutExpired:
-        pass
-    # Only an unreaped leader keeps its process-group ID from being reused.
-    if process.poll() is None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGTERM)
+    time.sleep(_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS)
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+    if not drain:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=_AGENT_REMOVE_BATCH_REAP_SECONDS)
+        return
     try:
         process.communicate(timeout=_AGENT_REMOVE_BATCH_REAP_SECONDS)
     except subprocess.TimeoutExpired:
@@ -25624,15 +25637,42 @@ def _communicate_within(
             raise timeout_refusal from None
         raise _item_budget_refusal(what) from None
 
+    group_stopped = False
+
     def kill_group() -> None:
+        nonlocal group_stopped
         # The waiter thread owns communicate(); kill by group only.
+        # Never poll() to decide on the SIGKILL (#3187): polling is
+        # what reaps a leader that died politely on SIGTERM, while
+        # the waiter stays blocked as long as a descendant ignoring
+        # it holds the pipes.  Asking the waiter covers that shape
+        # and no more, so this isn't _stop_process_group's fix.  A
+        # descendant which closed stdout and stderr lets the waiter
+        # see end-of-file the moment the polite leader dies, and
+        # the waiter then reaps the leader, so the SIGKILL never
+        # goes out and that descendant can still outlive an
+        # item-budget timeout.  Closing that hole means draining
+        # the pipes here instead of in communicate(), and it's a
+        # tracked #3187 residual rather than something this comment
+        # should claim.  A waiter that finished has reaped the
+        # leader either way, so its group ID may name somebody else
+        # and nothing more is signalled.
+        #
+        # One completed cleanup is enough, because the exception
+        # path below asks again whenever the waiter is still alive,
+        # which is exactly the state an escaped descendant holding
+        # the pipes leaves behind.  The flag is set only at the end,
+        # so a cleanup an interrupt cut short can still run again.
+        if group_stopped or process.returncode is not None:
+            return
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGTERM)
         waiter.join(_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS)
-        if process.poll() is None:
+        if waiter.is_alive() and process.returncode is None:
             with contextlib.suppress(OSError):
                 os.killpg(process.pid, signal.SIGKILL)
             waiter.join(_AGENT_REMOVE_BATCH_REAP_SECONDS)
+        group_stopped = True
 
     try:
         while waiter.is_alive():
@@ -25678,7 +25718,7 @@ def _communicate_within(
                     raise _item_backstop_refusal(what) from None
                 raise _item_budget_refusal(what) from None
     except BaseException:
-        if process.poll() is None and waiter.is_alive():
+        if waiter.is_alive():
             kill_group()
         raise
     if failure:
@@ -41263,7 +41303,13 @@ def _assert_eden_checkout_safe(
     """Eden analogue of the git safety proof: daemon, revision, clean tree."""
 
     if runner is None:
-        runner = _eden_runner
+        # A budget in force bounds the proof whoever asked for it
+        # (#3187); outside one, a rebind keeps the plain runner.
+        runner = (
+            _eden_remove_runner
+            if _EDEN_REMOVAL_BUDGET.get() is not None
+            else _eden_runner
+        )
 
     path = _stored_path(config, checkout.path, "checkout path")
     slot_path = _eden_slot_path(config, path, checkout, slot_path)
@@ -41570,32 +41616,52 @@ def _eden_salvage_nodes(accounting: dict[str, object]) -> tuple[str, ...]:
     }))
 
 
-def _read_eden_parent_bytes(
+def _stream_eden_parent(
     bytes_runner: eden.BytesRunner,
     mount: Path,
     checkout_name: str,
     revision: str,
     path: str,
-) -> bytes:
-    """The pinned revision's bytes for exactly ``path`` (#3187).
+    size: int,
+    sink: Callable[[bytes], None],
+) -> None:
+    """Stream the pinned revision's ``path`` to ``sink`` (#3187).
 
-    ``path:`` names a plain repository path, so glob characters, a
-    space, a leading dash (behind ``--``) and a colon all stay the
-    path Sapling reported. The caller has already proved the path
-    is one versioned file where that matters, because ``sl cat``
-    of a directory concatenates its files.
+    ``size`` is the size Sapling already reported for the path, and
+    it bounds the call before anything spawns: the runner hands
+    over chunks, never buffers the file, and stops the process
+    group the moment the command produces more than that.  The cat
+    therefore costs a chunk of memory in enumeration and its bytes
+    on disk in salvage, and a ``sl cat`` that concatenates or
+    fetches something else can't grow without bound either.  That
+    bounds the cat, not the file: enumeration still keeps the
+    whole ``sl diff --git`` as the manifest's working-copy patch,
+    so a large modified or removed text file still costs its size
+    there, and the manifest shape is what a later slice would have
+    to change to fix it.  ``path:`` names a plain
+    repository path, so glob characters, a space, a leading dash
+    (behind ``--``) and a colon all stay the path Sapling reported.
+    The caller has already proved the path is one versioned file
+    where that matters, because ``sl cat`` of a directory
+    concatenates its files.
     """
 
-    rc, stdout, stderr = bytes_runner([
+    rc, total, stderr = bytes_runner([
         "sl", "--cwd", str(mount), "-R", str(mount), "cat",
         "-r", revision, "--", f"path:{path}",
-    ])
+    ], size, sink)
+    if total != size:
+        found = f"more than {size}" if total > size else f"{total}"
+        raise Refusal(
+            f"checkout {checkout_name} parent version of {path} is "
+            f"{found} bytes, not the {size} Sapling reported; "
+            "refusing Eden salvage"
+        )
     if rc != 0:
         raise Refusal(
             f"checkout {checkout_name} parent version of {path} cannot "
             f"be read: {stderr.strip()}; refusing Eden salvage"
         )
-    return stdout
 
 
 def _enumerate_eden_parent(
@@ -41636,24 +41702,36 @@ def _enumerate_eden_parent(
             "refusing Eden salvage"
         )
     record = records[0]
-    data = _read_eden_parent_bytes(
-        bytes_runner, mount, checkout_name, revision, entry.path
-    )
-    if len(data) != record.size:
+    symlink = record.flag == "l"
+    if symlink and record.size > 4096:
+        # Judged from the reported size, before the cat spawns: a
+        # symlink target is the one parent version enumeration has
+        # to hold, and no real one is longer than PATH_MAX.
         raise Refusal(
             f"checkout {checkout_name} parent version of {entry.path} "
-            f"is {len(data)} bytes, not the {record.size} Sapling "
-            "reported; refusing Eden salvage"
+            f"is a {record.size}-byte symlink target; refusing Eden salvage"
         )
-    symlink = record.flag == "l"
+    digest = hashlib.sha256()
+    target = bytearray()
+
+    def consume(chunk: bytes) -> None:
+        digest.update(chunk)
+        if symlink:
+            target.extend(chunk)
+
+    _stream_eden_parent(
+        bytes_runner, mount, checkout_name, revision, entry.path,
+        record.size, consume,
+    )
     return _EdenParentEntry(
         path=entry.path,
         kind="symlink" if symlink else "file",
-        sha256=hashlib.sha256(data).hexdigest(),
-        size=len(data),
+        sha256=digest.hexdigest(),
+        size=record.size,
         executable=record.flag == "x",
         target=(
-            data.decode("utf-8", "surrogateescape") if symlink else None
+            bytes(target).decode("utf-8", "surrogateescape")
+            if symlink else None
         ),
     )
 
@@ -41682,9 +41760,9 @@ def _enumerate_eden_manifest(
     """
 
     if runner is None:
-        runner = _eden_remove_sl
+        runner = _eden_remove_runner
     if bytes_runner is None:
-        bytes_runner = _eden_remove_sl_bytes
+        bytes_runner = _eden_remove_bytes_runner
     mount = _stored_path(config, checkout.path, "checkout path")
     slot_path = _record_slot_directory(config, record)
     config_dir = str(slot_path / ".eden-state")
@@ -41848,7 +41926,10 @@ def _enumerate_eden_manifest(
     )
     try:
         accounting = eden.classify_drafts(
-            _accounting_runner(_eden_runner, offline=True),
+            # The enumeration's own runner (#3187): this used to build
+            # a fresh one, so no stub and no removal budget ever saw
+            # the classification calls.
+            _accounting_runner(runner),
             str(mount), checkout.name, source_revision,
             own_nodes=own_nodes, own_author=own_author,
         )
@@ -42866,9 +42947,9 @@ def _salvage_eden_checkout(
     """
 
     if runner is None:
-        runner = _eden_remove_sl
+        runner = _eden_remove_runner
     if bytes_runner is None:
-        bytes_runner = _eden_remove_sl_bytes
+        bytes_runner = _eden_remove_bytes_runner
     if manifest is None:
         manifest = _enumerate_eden_manifest(
             config, record, checkout, runner=runner, bytes_runner=bytes_runner
@@ -42909,6 +42990,12 @@ def _salvage_eden_checkout(
                         source_revision=manifest.source_revision,
                         manifest=manifest,
                     )
+        except _EdenRemovalBudgetRefusal:
+            # A spent budget says nothing about this archive (#3187):
+            # moving a verified archive aside as ``.failed`` and
+            # re-salvaging on an empty budget would only destroy the
+            # proof a rerun needs.
+            raise
         except (Refusal, StateError, OSError):
             pass
         aside = final.with_name(final.name + ".failed")
@@ -42961,33 +43048,56 @@ def _salvage_eden_checkout(
                 # the revision is pinned and immutable, so bytes
                 # that hash differently mean something is wrong
                 # and the archive fails its check instead of
-                # recording a guess.
+                # recording a guess.  The recorded size bounds the
+                # cat before it spawns, and a file streams straight
+                # to its archive path, so this read never buffers a
+                # large parent; the manifest's working-copy patch
+                # is the copy that still can.
+                dest = staging.joinpath("parent", *parent_entry.path.split("/"))
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                parent_digest = hashlib.sha256()
+                writer = (
+                    None if parent_entry.kind == "symlink"
+                    else open(dest, "wb")
+                )
+
+                def consume(chunk: bytes) -> None:
+                    parent_digest.update(chunk)
+                    if writer is not None:
+                        writer.write(chunk)
+
                 try:
-                    data = _read_eden_parent_bytes(
+                    _stream_eden_parent(
                         bytes_runner, mount, checkout.name,
                         manifest.source_revision, parent_entry.path,
+                        parent_entry.size, consume,
                     )
+                except _EdenRemovalBudgetRefusal:
+                    raise
                 except Refusal as exc:
                     failure = (f"parent:{parent_entry.path}", str(exc))
-                    break
-                if (
-                    hashlib.sha256(data).hexdigest() != parent_entry.sha256
-                    or len(data) != parent_entry.size
-                ):
+                finally:
+                    if writer is not None:
+                        writer.flush()
+                        os.fsync(writer.fileno())
+                        writer.close()
+                if failure is None and parent_digest.hexdigest() != parent_entry.sha256:
                     failure = (
                         f"parent:{parent_entry.path}",
                         "parent version changed between enumeration "
                         "and salvage at a pinned revision; rerun "
                         "remove so the new state is judged",
                     )
+                if failure is not None:
+                    # A parent that didn't prove itself doesn't stay
+                    # in the archive as if it had.
+                    if writer is not None:
+                        dest.unlink(missing_ok=True)
                     break
-                dest = staging.joinpath("parent", *parent_entry.path.split("/"))
                 if parent_entry.kind == "symlink":
-                    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     assert parent_entry.target is not None
                     os.symlink(parent_entry.target, dest)
                 else:
-                    _write_eden_salvage_bytes(dest, data)
                     os.chmod(dest, 0o700 if parent_entry.executable else 0o600)
         if failure is None and manifest.wc_patch:
             _write_eden_salvage_bytes(staging / "working-copy.patch", manifest.wc_patch)
@@ -43024,6 +43134,10 @@ def _salvage_eden_checkout(
                     patch_infos.append({
                         "patch": patch_name, "patch_sha256": patch_digest,
                     })
+    except _EdenRemovalBudgetRefusal:
+        # The staging stays as an interrupted salvage, which the
+        # next run moves aside; it isn't a failed check (#3187).
+        raise
     except (OSError, Refusal) as exc:
         failure = ("copy", str(exc))
     receipt = _eden_receipt_payload(
@@ -43044,6 +43158,8 @@ def _salvage_eden_checkout(
                 staging, receipt, runner=runner, source=mount, full=True,
                 expected_parents=manifest.parents,
             )
+        except _EdenRemovalBudgetRefusal:
+            raise
         except (Refusal, StateError, OSError) as exc:
             # A read-back that itself raises (a receipt digest
             # mismatch, a scratch failure, a Sapling timeout)
@@ -43113,9 +43229,9 @@ def _assert_eden_salvage_current(
     """The clean re-check: fresh state still matches the salvage (#2824)."""
 
     if runner is None:
-        runner = _eden_remove_sl
+        runner = _eden_remove_runner
     if bytes_runner is None:
-        bytes_runner = _eden_remove_sl_bytes
+        bytes_runner = _eden_remove_bytes_runner
     manifest = _enumerate_eden_manifest(
         config, record, checkout, runner=runner, bytes_runner=bytes_runner
     )
@@ -43199,7 +43315,7 @@ def _find_eden_salvage_proof(
     """
 
     if runner is None:
-        runner = _eden_remove_sl
+        runner = _eden_remove_runner
     for root in roots:
         parent = _eden_archive_parent(config, record, root)
         if not parent.is_dir():
@@ -43282,7 +43398,7 @@ def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) 
     mount = _stored_path(config, checkout.path, "checkout path")
     slot_path = _record_slot_directory(config, record)
     config_dir = str(slot_path / ".eden-state")
-    rc, stdout, _stderr = _eden_runner(
+    rc, stdout, _stderr = _eden_remove_runner(
         ["eden", "--config-dir", config_dir, "list"]
     )
     return rc == 0 and str(mount) in eden.not_mounted_mounts(stdout)
@@ -43307,7 +43423,7 @@ def _eden_checkout_gone(config: Config, record: ActiveRecord, checkout: Checkout
     config_dir = _record_slot_directory(config, record) / ".eden-state"
     if config_dir.is_symlink() or not config_dir.is_dir():
         return False
-    rc, stdout, _stderr = _eden_runner(
+    rc, stdout, _stderr = _eden_remove_runner(
         ["eden", "--config-dir", str(config_dir), "list"]
     )
     return (
@@ -43336,10 +43452,25 @@ def _assert_checkout_safe(
     eden_slot_path: Path | None = None,
 ) -> Checkout:
     if checkout.vcs == "eden":
+        # One runner for the whole judgement (#3187).  Removal gets
+        # the budgeted runner, offline configuration included, and
+        # so does any caller with a budget already in force -- the
+        # way ``_checkout_remote_unchanged`` already reads it --
+        # because legacy seal recovery re-proves a checkout through
+        # here without naming itself a removal, under the locks.
+        # Finish accounting outside a budget isn't removal and keeps
+        # the plain one.  Either way the classification below runs
+        # through the same runner as the ledger capture, instead of
+        # building its own.
+        eden_runner: eden.Runner = (
+            _eden_remove_runner
+            if removal_eden or _EDEN_REMOVAL_BUDGET.get() is not None
+            else _eden_runner
+        )
         safe = _assert_eden_checkout_safe(
             config,
             checkout,
-            runner=_eden_remove_sl if removal_eden else None,
+            runner=eden_runner,
             slot_path=eden_slot_path,
         )
         if accounting and accounting_sink is not None:
@@ -43353,16 +43484,14 @@ def _assert_checkout_safe(
             try:
                 if eden_slot is None:
                     acct_entry = eden.classify_drafts(
-                        _accounting_runner(
-                            _eden_runner, offline=removal_eden
-                        ),
+                        _accounting_runner(eden_runner),
                         str(mount), safe.name, safe.head
                     )
                 else:
                     own_nodes = _eden_scoped_draft_nodes(
                         config, safe, slot=eden_slot,
                         generation=eden_generation,
-                        runner=_eden_remove_sl if removal_eden else _eden_runner,
+                        runner=eden_runner,
                         author=(
                             None if config.identity is None else
                             f"{config.identity.name} <{config.identity.email}>"
@@ -43372,9 +43501,7 @@ def _assert_checkout_safe(
                         slot_path=eden_slot_path,
                     )
                     acct_entry = eden.classify_drafts(
-                        _accounting_runner(
-                            _eden_runner, offline=removal_eden
-                        ),
+                        _accounting_runner(eden_runner),
                         str(mount), safe.name, safe.head,
                         own_nodes=own_nodes,
                         own_author=(
@@ -49514,7 +49641,15 @@ def _checkout_remote_unchanged(
             else slot_path or path.parent
         )
         config_dir = str(slot_path / ".eden-state")
-        rc, out, _err = _eden_runner(
+        # Removal routes skip Eden rows before they get here, but a
+        # budget in force still bounds the probe (#3187); outside a
+        # removal the reading keeps its old shape.
+        info_runner: eden.Runner = (
+            _eden_remove_runner
+            if _EDEN_REMOVAL_BUDGET.get() is not None
+            else _eden_runner
+        )
+        rc, out, _err = info_runner(
             ["eden", "--config-dir", config_dir, "info", str(path)]
         )
         if rc != 0:
@@ -54321,7 +54456,12 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
     # reporting blockers under an incoherent validate_root.
     _assert_validate_root_config_matches_rows(config, [state])
     mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
-    with _remote_containment_scope(mirror_root):
+    # The collector mirrors removal, so it takes removal's
+    # aggregate bound too (#3187); a spent budget lists as the
+    # blocker it would be.
+    with _remote_containment_scope(mirror_root), _eden_removal_budget_scope(
+        _EdenRemovalBudget(slot=record.slot)
+    ):
         blockers = _slot_blockers(config, record, _GitVcs())
     document: dict[str, object] = {
         "slot": record.slot,
@@ -54525,7 +54665,7 @@ def _reclaim_preconditions(
             else:
                 final.append(
                     _assert_eden_checkout_safe(
-                        config, checkout, runner=_eden_remove_sl, slot_path=slot_path
+                        config, checkout, runner=_eden_remove_runner, slot_path=slot_path
                     )
                 )
             continue
@@ -59283,24 +59423,116 @@ _EDEN_RUNNER_TIMEOUT_SECONDS = 120.0
 def _eden_runner(
     argv: Sequence[str], timeout: float | None = None
 ) -> tuple[int, str, str]:
-    done = subprocess.run(
-        list(argv), capture_output=True, text=True, check=False,
-        timeout=timeout, env=_local_git_env(_spawn_env(None)),
+    if timeout is None:
+        done = subprocess.run(
+            list(argv), capture_output=True, text=True, check=False,
+            timeout=timeout, env=_local_git_env(_spawn_env(None)),
+        )
+        return done.returncode, done.stdout, done.stderr
+    # A bounded call runs in its own session (#3187):
+    # ``subprocess.run(timeout=...)`` kills only the process it
+    # started, which leaves whatever Sapling or the daemon client
+    # spawned still holding the checkout.  The group machinery the
+    # item budget already uses sends SIGTERM, waits out the grace,
+    # then SIGKILLs and reaps -- without inheriting the item
+    # deadline, whose CPU budget a hanging daemon never spends.
+    process = subprocess.Popen(
+        list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=_local_git_env(_spawn_env(None)),
+        start_new_session=True,
     )
-    return done.returncode, done.stdout, done.stderr
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        _stop_process_group(process)
+        raise
+    return process.returncode, stdout, stderr
 
 
 def _eden_bytes_runner(
-    argv: Sequence[str], timeout: float | None = None
-) -> tuple[int, bytes, str]:
-    done = subprocess.run(
-        list(argv), capture_output=True, check=False,
-        timeout=timeout, env=_local_git_env(_spawn_env(None)),
+    argv: Sequence[str],
+    limit: int,
+    sink: Callable[[bytes], None],
+    timeout: float | None = None,
+) -> tuple[int, int, str]:
+    """Stream stdout to ``sink``, never past ``limit`` bytes (#3187).
+
+    The caller knows the size before anything spawns -- Sapling
+    reported it, or enumeration recorded it -- so the file itself
+    is never buffered here: stdout and stderr drain together in
+    chunks (a child filling one pipe can't deadlock the other),
+    stderr keeps only its first 64 KiB, and the moment stdout
+    passes ``limit`` the whole process group stops and the count
+    reads one past it.  The leader stays unreaped while the pipes
+    are open, which is what keeps its group id safe to signal when
+    a descendant is the thing still holding them.
+    """
+
+    process = subprocess.Popen(
+        list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=_local_git_env(_spawn_env(None)),
+        start_new_session=True,
     )
-    return (
-        done.returncode, done.stdout,
-        done.stderr.decode("utf-8", "replace"),
-    )
+    assert process.stdout is not None and process.stderr is not None
+    deadline = None if timeout is None else time.monotonic() + timeout
+    total = 0
+    errors = bytearray()
+
+    def stop() -> None:
+        # No communicate(): draining the pipes of a group that
+        # ignores SIGTERM would buffer exactly what this runner
+        # exists to bound.  The shared helper still waits out the
+        # grace with the leader unreaped and then kills the group,
+        # since waiting on the leader here would return the moment
+        # it died politely and leave its helper running (#3187).
+        _stop_process_group(process, drain=False)
+
+    selector = selectors.DefaultSelector()
+    try:
+        for stream in (process.stdout, process.stderr):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            wait = None
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise subprocess.TimeoutExpired(list(argv), timeout or 0)
+            for key, _mask in selector.select(wait):
+                try:
+                    chunk = os.read(key.fd, 64 * 1024)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.fileobj is process.stderr:
+                    if len(errors) < 64 * 1024:
+                        errors.extend(chunk[: 64 * 1024 - len(errors)])
+                    continue
+                if total + len(chunk) > limit:
+                    sink(chunk[: limit - total])
+                    total = limit + 1
+                    stop()
+                    return (
+                        process.returncode or 0, total,
+                        errors.decode("utf-8", "replace"),
+                    )
+                sink(chunk)
+                total += len(chunk)
+        if deadline is None:
+            process.wait()
+        else:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except BaseException:
+        if process.returncode is None:
+            stop()
+        raise
+    finally:
+        selector.close()
+        process.stdout.close()
+        process.stderr.close()
+    return process.returncode, total, errors.decode("utf-8", "replace")
 
 
 def _eden_manager_runner(
@@ -59457,51 +59689,324 @@ def _eden_salvage_before_locks(
     return tuple(proofs)
 
 
-def _eden_remove_sl(argv: Sequence[str]) -> tuple[int, str, str]:
-    """Run one Sapling call on the Eden removal path (#2827).
+#: One slot's Eden removal budget (#3187).  Per-call caps alone
+#: couldn't bound a removal -- five slow-but-successful Sapling
+#: calls passed a caller's 600 s timeout, and the daemon calls had
+#: no cap at all -- so every Sapling, Eden, ``systemctl`` and
+#: peer-unmount call of one slot's removal draws on shared pools,
+#: checkouts included.  The destructive reserve is untouched until
+#: the ``removing`` journal write, because a single pool would let
+#: enumeration spend nearly everything and then start ``eden
+#: remove`` with seconds left.  External calls made while the
+#: mutation locks are held also draw on the much tighter locked
+#: pool, counted separately.  File copying and hashing stay
+#: outside: those are this process's own work, and the item budget
+#: already speaks for them.  Nothing here reuses the item deadline,
+#: whose CPU budget a hanging daemon never spends.
+#: A caller wrapping ``wrkslots remove`` in its own timeout needs
+#: one above the pre-destructive and destructive pools together,
+#: cleanup grace included, or the caller stays the thing that
+#: kills the command.  There's deliberately no flag to raise these:
+#: an operator raising the bound back into a hang isn't a remedy,
+#: and a real removal refusing on a healthy host is the evidence a
+#: follow-up would need.
+_EDEN_PRE_DESTRUCTIVE_SECONDS = 900.0
+_EDEN_DESTRUCTIVE_SECONDS = 300.0
+_EDEN_LOCKED_SECONDS = 240.0
 
-    Commit cloud and prefetch are off, the service timeout aligns
-    to the call bound, and the call itself is bounded at the
-    accounting cap: a timeout refuses by name instead of holding
-    the registry locks through a network wait.
+#: Per-call caps under those totals (#3187).  Sapling keeps
+#: ``_EDEN_RUNNER_TIMEOUT_SECONDS``, probes match
+#: ``eden.INFO_TIMEOUT_SECONDS`` -- a probe that needs longer isn't
+#: answering -- and the daemon unit matches
+#: ``eden.MANAGER_PROBE_TIMEOUT_SECONDS``.  Peer unmounts and the
+#: host mount table clip ``slotimage.RUN_TIMEOUT_SECONDS``, and the
+#: redirection unbind clips the sudo bound ``worktreesimage``
+#: already had, so no second number here can drift from either.
+_EDEN_REMOVE_SECONDS = 180.0
+_EDEN_STOP_SECONDS = 60.0
+
+
+class _EdenRemovalBudgetRefusal(Refusal):
+    """A removal budget ran out, or a bounded call timed out (#3187).
+
+    Its own type because several callers turn a ``Refusal`` into a
+    failed check or a failed query.  A spent budget has to stop the
+    removal by name instead, so those callers re-raise this one.
+    """
+
+
+@dataclasses.dataclass
+class _EdenRemovalBudget:
+    """The three pools of one slot's Eden removal (#3187)."""
+
+    slot: str
+    phase: str = "pre-destructive"
+    pre_destructive_seconds: float = 0.0
+    destructive_seconds: float = 0.0
+    locked_seconds: float = 0.0
+    calls: list[tuple[str, float]] = dataclasses.field(default_factory=list)
+
+    def _pool(self, phase: str) -> tuple[float, float]:
+        if phase == "destructive":
+            return _EDEN_DESTRUCTIVE_SECONDS, self.destructive_seconds
+        return _EDEN_PRE_DESTRUCTIVE_SECONDS, self.pre_destructive_seconds
+
+    def _charge(
+        self, label: str, phase: str, locked: bool, seconds: float
+    ) -> None:
+        self.calls.append((label, seconds))
+        if phase == "destructive":
+            self.destructive_seconds += seconds
+        else:
+            self.pre_destructive_seconds += seconds
+        if locked:
+            self.locked_seconds += seconds
+
+    def _spent(self) -> str:
+        return (
+            f"spent pre-destructive {self.pre_destructive_seconds:g}/"
+            f"{_EDEN_PRE_DESTRUCTIVE_SECONDS:g}s, destructive "
+            f"{self.destructive_seconds:g}/{_EDEN_DESTRUCTIVE_SECONDS:g}s, "
+            f"locked {self.locked_seconds:g}/{_EDEN_LOCKED_SECONDS:g}s"
+            + (f" for slot {self.slot}" if self.slot else "")
+        )
+
+    def _refusal(self, what: str, phase: str, pool: str) -> _EdenRemovalBudgetRefusal:
+        if phase == "destructive":
+            state = (
+                "the finish journal keeps its ``removing`` intent, so "
+                "'wrkslots recover' resumes the removal"
+            )
+        else:
+            state = "nothing destructive followed and the slot is kept"
+        return _EdenRemovalBudgetRefusal(
+            f"{what}; phase={phase}, pool={pool}, {self._spent()}; "
+            f"{state}. remedy: check Sapling and the slot's Eden daemon "
+            "on this host, then rerun; the bound has no flag to raise it"
+        )
+
+
+#: The budget governing this context's Eden removal, if any.  A
+#: context variable the way ``_ACTIVE_REMOVE_LOCK_BUDGET`` and
+#: ``_ITEM_DEADLINE`` already are, so the runners keep the shape
+#: every stub already knows.
+_EDEN_REMOVAL_BUDGET: contextvars.ContextVar[_EdenRemovalBudget | None] = (
+    contextvars.ContextVar("wrkslots_eden_removal_budget", default=None)
+)
+
+#: Recovery's budgets, one per journal path (#3187): a slow slot
+#: can't spend another slot's allowance, and one journal's pre-lock
+#: salvage and its locked resume share the same object.
+_EDEN_RECOVERY_BUDGETS: contextvars.ContextVar[
+    dict[Path, _EdenRemovalBudget] | None
+] = contextvars.ContextVar("wrkslots_eden_recovery_budgets", default=None)
+
+
+@contextlib.contextmanager
+def _eden_removal_budget_scope(
+    budget: _EdenRemovalBudget,
+) -> Iterator[_EdenRemovalBudget]:
+    """Install ``budget`` for one removal, restoring any outer one."""
+
+    token = _EDEN_REMOVAL_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _EDEN_REMOVAL_BUDGET.reset(token)
+
+
+def _eden_recovery_budget(path: Path, slot: str) -> _EdenRemovalBudget:
+    budgets = _EDEN_RECOVERY_BUDGETS.get()
+    if budgets is None:
+        return _EdenRemovalBudget(slot=slot)
+    return budgets.setdefault(path, _EdenRemovalBudget(slot=slot))
+
+@contextlib.contextmanager
+def _eden_destructive_calls() -> Iterator[None]:
+    """Draw on the destructive reserve, for one removal sequence.
+
+    Scoped to the sequence rather than sticky: a second checkout's
+    probes are pre-destructive work again, and its sequence takes
+    the reserve share the first one left.
+    """
+
+    budget = _EDEN_REMOVAL_BUDGET.get()
+    if budget is None:
+        yield
+        return
+    previous = budget.phase
+    budget.phase = "destructive"
+    try:
+        yield
+    finally:
+        budget.phase = previous
+
+
+def _assert_eden_budget_before_removing() -> None:
+    """Refuse before the ``removing`` journal write (#3187).
+
+    A proof that overran its pool, a spent destructive reserve, or
+    no locked time left for ``eden remove`` all refuse here, while
+    the journal still says nothing destructive began.  A proof that
+    spent exactly its pool passes: the reserve exists for exactly
+    that removal.
+    """
+
+    budget = _EDEN_REMOVAL_BUDGET.get()
+    if budget is None:
+        return
+    if budget.pre_destructive_seconds > _EDEN_PRE_DESTRUCTIVE_SECONDS:
+        pool = "pre-destructive"
+    elif budget.destructive_seconds >= _EDEN_DESTRUCTIVE_SECONDS:
+        pool = "destructive"
+    elif _MUTATION_LOCKS_HELD.get() and (
+        budget.locked_seconds >= _EDEN_LOCKED_SECONDS
+    ):
+        pool = "locked"
+    else:
+        return
+    raise budget._refusal(
+        "Eden removal budget spent before the removing journal write",
+        "pre-destructive",
+        pool,
+    )
+
+
+_EdenCallResult = TypeVar("_EdenCallResult")
+
+
+def _eden_budgeted_external(
+    label: str, cap: float, run: Callable[[float], _EdenCallResult]
+) -> _EdenCallResult:
+    """Run one external call under the budget in force (#3187).
+
+    The call gets the smallest of its own cap and whatever its
+    pools have left.  ``_MUTATION_LOCKS_HELD`` says whether it also
+    draws on the locked pool; a second flag could only disagree
+    with the first.  The charge is the whole ``_wall_now`` reading
+    across the call, group-termination grace included, because the
+    locks are still held while this process waits for a group to
+    die and a budget that excluded its own cleanup wouldn't bound
+    the lock hold.  With no budget installed the call still takes
+    its per-call cap, so a direct internal route never runs a
+    daemon unbounded.
+    """
+
+    budget = _EDEN_REMOVAL_BUDGET.get() or _EdenRemovalBudget(slot="")
+    phase = budget.phase
+    locked = _MUTATION_LOCKS_HELD.get()
+    total, spent = budget._pool(phase)
+    pool_left = total - spent
+    locked_left = _EDEN_LOCKED_SECONDS - budget.locked_seconds
+    allowance = min(cap, pool_left, locked_left if locked else cap)
+    if locked and locked_left <= cap and locked_left <= pool_left:
+        pool = "locked"
+    elif pool_left <= cap:
+        pool = phase
+    else:
+        pool = f"per-call ({phase})"
+    if allowance <= 0:
+        raise budget._refusal(
+            f"Eden removal budget spent before {label}", phase, pool
+        )
+    started = _wall_now()
+    try:
+        result = run(allowance)
+    except subprocess.TimeoutExpired:
+        budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
+        raise budget._refusal(
+            f"Eden removal call timed out after {allowance:g} seconds: {label}",
+            phase,
+            pool,
+        ) from None
+    except BaseException:
+        budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
+        raise
+    budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
+    return result
+
+
+def _eden_call_cap(argv: Sequence[str]) -> float:
+    """The per-call cap of one removal call, or a programming error.
+
+    Fail closed on a call nobody budgeted: a new Eden subcommand on
+    this path has to choose its cap here, not inherit a guess.
+    """
+
+    if argv[:1] == ["sl"]:
+        return _EDEN_RUNNER_TIMEOUT_SECONDS
+    if argv[:1] == ["systemctl"]:
+        return eden.MANAGER_PROBE_TIMEOUT_SECONDS
+    if argv[:1] == ["eden"]:
+        rest = list(
+            argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:]
+        )
+        if rest[:1] == ["remove"]:
+            return _EDEN_REMOVE_SECONDS
+        if rest[:1] == ["stop"]:
+            return _EDEN_STOP_SECONDS
+        if rest[:1] in (["info"], ["list"], ["du"]) or rest[:2] == [
+            "redirect",
+            "list",
+        ]:
+            return eden.INFO_TIMEOUT_SECONDS
+    raise StateError(
+        f"unbudgeted Eden removal call: {' '.join(list(argv)[:6])}; "
+        "give it a cap in _eden_call_cap"
+    )
+
+
+def _eden_remove_runner(argv: Sequence[str]) -> tuple[int, str, str]:
+    """The one runner for Eden removal (#2827, #3187).
+
+    Sapling gets the offline configuration, with commit cloud and
+    prefetch off and the service timeout aligned to its cap; every
+    Eden call keeps the ``--config-dir`` its caller built, since the
+    user's default instance is never touched.  The call draws on
+    the slot's aggregate budget, and a timeout refuses by name
+    instead of holding the registry locks through a network wait or
+    a hung daemon.
     """
 
     command = _eden_offline_argv(argv)
-    try:
-        if eden._runner_accepts_timeout(_eden_runner):
-            return _eden_runner(command, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)
-        return _eden_runner(command)
-    except subprocess.TimeoutExpired:
-        raise Refusal(
-            f"Eden Sapling call timed out after "
-            f"{_EDEN_RUNNER_TIMEOUT_SECONDS:g} seconds: "
-            f"{' '.join(list(argv)[:6])}; the slot is unchanged"
-        ) from None
-    except OSError as exc:
-        raise Refusal(f"Eden Sapling call failed: {exc}") from exc
+
+    def run(timeout: float) -> tuple[int, str, str]:
+        try:
+            if eden._runner_accepts_timeout(_eden_runner):
+                return _eden_runner(command, timeout=timeout)
+            return _eden_runner(command)
+        except OSError as exc:
+            raise Refusal(f"Eden removal call failed: {exc}") from exc
+
+    return _eden_budgeted_external(
+        " ".join(list(argv)[:6]), _eden_call_cap(argv), run
+    )
 
 
-def _eden_remove_sl_bytes(argv: Sequence[str]) -> tuple[int, bytes, str]:
-    """``_eden_remove_sl`` for binary parent content (#3187).
+def _eden_remove_bytes_runner(
+    argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+) -> tuple[int, int, str]:
+    """``_eden_remove_runner`` for binary parent content (#3187).
 
-    The offline configuration and the per-call bound match the
-    text runner exactly; only the capture differs, because parent
-    bytes can't travel through ``text=True``.
+    The offline configuration, the cap and the budget match the text
+    runner exactly; only the capture differs, because parent bytes
+    can't travel through ``text=True`` and shouldn't sit in memory
+    at all.  ``limit`` is the size the caller already knows.
     """
 
     command = _eden_offline_argv(argv)
-    try:
-        if eden._runner_accepts_timeout(_eden_bytes_runner):
-            return _eden_bytes_runner(command, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)
-        return _eden_bytes_runner(command)
-    except subprocess.TimeoutExpired:
-        raise Refusal(
-            f"Eden Sapling call timed out after "
-            f"{_EDEN_RUNNER_TIMEOUT_SECONDS:g} seconds: "
-            f"{' '.join(list(argv)[:6])}; the slot is unchanged"
-        ) from None
-    except OSError as exc:
-        raise Refusal(f"Eden Sapling call failed: {exc}") from exc
+
+    def run(timeout: float) -> tuple[int, int, str]:
+        try:
+            if eden._runner_accepts_timeout(_eden_bytes_runner):
+                return _eden_bytes_runner(command, limit, sink, timeout=timeout)
+            return _eden_bytes_runner(command, limit, sink)
+        except OSError as exc:
+            raise Refusal(f"Eden removal call failed: {exc}") from exc
+
+    return _eden_budgeted_external(
+        " ".join(list(argv)[:6]), _eden_call_cap(argv), run
+    )
 
 
 def _accounting_runner(
@@ -59511,7 +60016,10 @@ def _accounting_runner(
 
     Only accounting calls get the 120 s cap, converted to a failed
     result the accounting refuses on; slow lifecycle operations
-    (clone, remove, salvage bundle) keep the unbounded runner.
+    (clone, remove, salvage bundle) keep their own runner.  A spent
+    removal budget isn't a failed query (#3187), though: it stops
+    the removal by name, so it propagates rather than becoming
+    return code 124 for a caller to tolerate.
     """
 
     accepts_timeout = eden._runner_accepts_timeout(runner)
@@ -59523,6 +60031,8 @@ def _accounting_runner(
             return runner(argv)
         try:
             return runner(argv, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)  # type: ignore[call-arg]
+        except _EdenRemovalBudgetRefusal:
+            raise
         except subprocess.TimeoutExpired:
             return (
                 124, "",
@@ -60554,6 +61064,22 @@ def _eden_peer_managed_roots(
     )
 
 
+def _eden_host_mount_entries() -> list[slotimage.MountEntry]:
+    """The host mount table, charged to the removal budget (#3187).
+
+    In a coordinator box the read is an external call through the
+    user manager, and under supervision it's a killable child, so
+    it takes a clipped timeout like any other call here.  A plain
+    ``/proc`` read still gets charged for the time it took.
+    """
+
+    return _eden_budgeted_external(
+        "host mount table",
+        slotimage.RUN_TIMEOUT_SECONDS,
+        lambda timeout: slotimage.verification_table(timeout=timeout),
+    )
+
+
 def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
     """Unmount every FUSE peer copy of ``mount`` on the host (#1805).
 
@@ -60568,7 +61094,7 @@ def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
     """
 
     try:
-        entries = slotimage.verification_table()
+        entries = _eden_host_mount_entries()
     except slotimage.ImageError as exc:
         raise Refusal(
             f"cannot read the host mount table to unmount Eden peers of "
@@ -60589,7 +61115,15 @@ def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
         )
     for point in order:
         try:
-            slotimage._run_on_host(["umount", point])
+            # ``slotimage``'s own default, clipped to the pools
+            # (#3187); its timeout arrives as an ``ImageError``
+            # naming the umount, which the refusal below keeps.
+            def unmount(timeout: float, point: str = point) -> str:
+                return slotimage._run_on_host(["umount", point], timeout=timeout)
+
+            _eden_budgeted_external(
+                f"umount {point}", slotimage.RUN_TIMEOUT_SECONDS, unmount
+            )
         except slotimage.ImageError as exc:
             raise Refusal(
                 f"cannot unmount Eden peer {point} of {mount}: {exc}"
@@ -60732,7 +61266,13 @@ def _load_eden_redirection_forms(
 
 
 def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
-    """Unmount bind-form redirections; verify each target is gone."""
+    """Unmount bind-form redirections; verify each target is gone.
+
+    This runs inside ``eden.remove_sequence``'s cleanup and in a
+    create rollback.  Only the first carries a removal budget
+    (#3187), so only the first clips the umount and the table read
+    that verifies it; a rollback keeps its old bounds.
+    """
 
     problems: list[str] = []
     forms = _load_eden_redirection_forms(config_dir)
@@ -60745,14 +61285,32 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
             # unbound and removed the mount point (#3076).
             continue
         try:
-            worktreesimage._run(["umount", derived], sudo=True)
+            if _EDEN_REMOVAL_BUDGET.get() is None:
+                worktreesimage._run(["umount", derived], sudo=True)
+            else:
+                def unbind(
+                    timeout: float, derived: str = derived
+                ) -> subprocess.CompletedProcess[str]:
+                    return worktreesimage._run(
+                        ["umount", derived], sudo=True, timeout=timeout
+                    )
+
+                _eden_budgeted_external(
+                    f"umount {derived}", worktreesimage._SUDO_TIMEOUT_SECONDS, unbind
+                )
+        except _EdenRemovalBudgetRefusal:
+            raise
         except worktreesimage.WorktreesImageError as exc:
             problems.append(
                 f"cannot unbind redirection {repo_path} at {derived}: {exc}"
             )
             continue
         try:
-            table = slotimage.verification_table()
+            table = (
+                slotimage.verification_table()
+                if _EDEN_REMOVAL_BUDGET.get() is None
+                else _eden_host_mount_entries()
+            )
         except slotimage.ImageError as exc:
             problems.append(f"cannot verify redirection unbind: {exc}")
             continue
@@ -85708,8 +86266,49 @@ def _upgrade_legacy_private_cleanup_identity(
     *,
     recovery_kind: _ValidateBatchSealRecoveryKind,
 ) -> tuple[int, int, int, str]:
-    """Enroll a pre-file-handle journal only after revalidating its whole checkout."""
+    """Enroll a pre-file-handle journal only after revalidating its whole checkout.
 
+    A paired finish's re-proof reaches Eden -- ``eden info`` and
+    ``sl status`` for a validate row -- under the mutation locks,
+    and recovery gets here before ``_recover_finish`` installs
+    anything, while seal recovery after a refused finish and
+    grouped targets each carry journals of their own (#3187).  So
+    the upgrade installs its paired journal's budget itself, the
+    same object that journal's resume draws on, rather than a
+    fresh allowance or whichever budget a caller happened to hold.
+    Seal-only targets make no Eden calls, since their re-proof is
+    the Git one below, and a row with no Eden checkout has nothing
+    to bound.
+    """
+
+    if (
+        recovery_kind is _ValidateBatchSealRecoveryKind.PAIRED_FINISH
+        and any(checkout.vcs == "eden" for checkout in record.checkouts)
+    ):
+        with _eden_removal_budget_scope(
+            _eden_recovery_budget(
+                _journal_path_for_slot(config, record.slot), record.slot
+            )
+        ):
+            return _upgrade_legacy_private_cleanup_identity_in_budget(
+                config, record, path, original_mode, expected,
+                recovery_kind=recovery_kind,
+            )
+    return _upgrade_legacy_private_cleanup_identity_in_budget(
+        config, record, path, original_mode, expected,
+        recovery_kind=recovery_kind,
+    )
+
+
+def _upgrade_legacy_private_cleanup_identity_in_budget(
+    config: Config,
+    record: ActiveRecord,
+    path: Path,
+    original_mode: int,
+    expected: _PrivateCleanupIdentity,
+    *,
+    recovery_kind: _ValidateBatchSealRecoveryKind,
+) -> tuple[int, int, int, str]:
     if len(expected) != 3:
         raise StateError("only a legacy mount-id identity can be upgraded")
     observed = _private_cleanup_path_identity(
@@ -89061,6 +89660,14 @@ def _finish_remove_paths(
     In unit-proof mode every fence step takes the one-shot unmount.
     """
 
+    if _record_is_eden(record) and _EDEN_REMOVAL_BUDGET.get() is None:
+        # The command routes install one budget per slot before any
+        # Eden work (#3187); a direct internal route still gets an
+        # aggregate bound for the finish itself, never a bare one.
+        with _eden_removal_budget_scope(_EdenRemovalBudget(slot=record.slot)):
+            return _finish_remove_paths(
+                config, record, journal, vcs, finish, journal_path=journal_path
+            )
     policy = _removal_policy(config, journal_path, journal)
     context_unit_proof = (
         finish.private_cleanup is not None and finish.private_cleanup.unit_proof
@@ -89172,7 +89779,7 @@ def _finish_remove_paths_in_policy(
             ) and _eden_checkout_gone(config, record, checkout)
             not_mounted = False
             if record.slot_type == "agent" and not gone:
-                rc_l, list_out, _e = _eden_runner(
+                rc_l, list_out, _e = _eden_remove_runner(
                     ["eden", "--config-dir", config_dir, "list"]
                 )
                 not_mounted = (
@@ -89203,7 +89810,7 @@ def _finish_remove_paths_in_policy(
                         config, record, checkout, proof, full_verify=True
                     )
                 else:
-                    rc, status, stderr = _eden_remove_sl(
+                    rc, status, stderr = _eden_remove_runner(
                         ["sl", "-R", str(mount), "status"]
                     )
                     if rc != 0:
@@ -89211,7 +89818,7 @@ def _finish_remove_paths_in_policy(
                     # The full node, never `sl id`'s 12-char short
                     # hash (#2827): comparing the short form with
                     # the recorded full head never matched.
-                    rc2, ident, _e = _eden_remove_sl(
+                    rc2, ident, _e = _eden_remove_runner(
                         ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
                     )
                     if rc2 != 0:
@@ -89282,7 +89889,7 @@ def _finish_remove_paths_in_policy(
                     receipt = _load_eden_receipt(proof.archive_dir)
                     backing = Path(proof.manifest.backing_repo)
                     verification = _verify_eden_archive(
-                        proof.archive_dir, receipt, runner=_eden_remove_sl,
+                        proof.archive_dir, receipt, runner=_eden_remove_runner,
                         source=backing if backing.exists() else mount,
                         full=True,
                         expected_parents=proof.manifest.parents,
@@ -89304,7 +89911,7 @@ def _finish_remove_paths_in_policy(
                 redirections = _eden_derived_redirections(config, slot_path)
                 orphaned_before = 0
             else:
-                rc, out, stderr = _eden_runner(
+                rc, out, stderr = _eden_remove_runner(
                     ["eden", "--config-dir", config_dir, "redirect", "list",
                      "--mount", str(mount), "--json"]
                 )
@@ -89315,7 +89922,11 @@ def _finish_remove_paths_in_policy(
                     slot_path,
                     tuple(item.target for item in eden.parse_redirections(out)),
                 )
-                rc, out, _e = _eden_runner(
+                # A ``du`` that fails still falls back to zero
+                # orphaned bytes; a ``du`` that hangs refuses by
+                # name (#3187), because a tolerance for an answer
+                # isn't a tolerance for no answer.
+                rc, out, _e = _eden_remove_runner(
                     ["eden", "--config-dir", config_dir, "du", "--json", str(mount)]
                 )
                 orphaned_before = eden.parse_orphaned_bytes(out) if rc == 0 else 0
@@ -89326,20 +89937,25 @@ def _finish_remove_paths_in_policy(
             # Git removal does (#995): no fence stands for Eden, so
             # ``removing`` is the only durable proof that a refusal or
             # a death from here on is a half-retired slot (#3076).
+            # The pools are judged while refusing still leaves a
+            # journal that says nothing destructive began (#3187);
+            # from the write on, the sequence draws the reserve.
+            _assert_eden_budget_before_removing()
             removing.add(checkout.name)
             journal["removing"] = sorted(removing)
             _write_journal(config, journal, journal_path=journal_path)
-            problems = eden.remove_sequence(
-                _eden_runner,
-                config_dir,
-                str(mount),
-                tuple(str(item.derived) for item in redirections),
-                orphaned_before,
-                already_removed=gone,
-                cleanup=functools.partial(
-                    _clean_eden_derived_redirections, slot_path, redirections
-                ),
-            )
+            with _eden_destructive_calls():
+                problems = eden.remove_sequence(
+                    _eden_remove_runner,
+                    config_dir,
+                    str(mount),
+                    tuple(str(item.derived) for item in redirections),
+                    orphaned_before,
+                    already_removed=gone,
+                    cleanup=functools.partial(
+                        _clean_eden_derived_redirections, slot_path, redirections
+                    ),
+                )
             if problems:
                 raise Refusal("Eden removal incomplete: " + "; ".join(problems))
             removed.add(checkout.name)
@@ -93227,6 +93843,43 @@ def _cmd_remove_in_scope(
     emit: bool,
     agent_batch: _AgentRemoveBatchContext | None,
 ) -> int:
+    """One slot's removal, under one Eden budget (#3187).
+
+    The budget opens before the pre-lock salvage and the same object
+    carries through prepared validation, the locked phase and the
+    tail, so no phase gets a fresh allowance for work the earlier
+    phases already spent.  Every route arrives here per slot --
+    a plain remove, a batch or retirement item, and each validate
+    item its batch driver starts -- and validate removal needs one
+    too, since its probes and ``eden remove`` are exactly the calls
+    that had no bound.  ``--no-lock-budget`` waives none of it: that
+    flag is about lock waiting and the item budget, and an escape
+    hatch that restored an unbounded daemon would mean nothing.
+    A deferred tail re-enters this same object (see the grouped
+    member and the private cleanup context).
+    """
+
+    budget = _EdenRemovalBudget(slot=str(getattr(args, "slot", "")))
+    if private_cleanup is not None:
+        private_cleanup.eden_budget = budget
+    with _eden_removal_budget_scope(budget):
+        return _cmd_remove_budgeted(
+            args,
+            private_cleanup=private_cleanup,
+            validation_removal_proof=validation_removal_proof,
+            emit=emit,
+            agent_batch=agent_batch,
+        )
+
+
+def _cmd_remove_budgeted(
+    args: argparse.Namespace,
+    *,
+    private_cleanup: _PrivateCleanupContext | None,
+    validation_removal_proof: _ValidationRemovalProof | None,
+    emit: bool,
+    agent_batch: _AgentRemoveBatchContext | None,
+) -> int:
     config = _load_config(args.project_root, args.machine)
     _assert_not_retire_frozen(config, "remove")
     _validate_name(args.slot, "slot")
@@ -94369,12 +95022,21 @@ def _cmd_remove_in_scope(
         deferred = prepared_deferred_finish
         context = finish_context
 
+        # The tail runs after the group's scan, outside this
+        # removal's scope; it re-enters the same budget object
+        # rather than starting a fresh allowance (#3187).
+        member_budget = _EDEN_REMOVAL_BUDGET.get() or _EdenRemovalBudget(
+            slot=record.slot
+        )
+
         def finish_member() -> int:
-            return _finish_removal_tail(
-                config, args, agent_batch, deferred, context, record,
-                coordinator=coordinator, runner=runner, handoff_writer=handoff_writer,
-                proof_fd=proof_fd, wait_deadline=wait_deadline, emit=emit,
-            )
+            with _eden_removal_budget_scope(member_budget):
+                return _finish_removal_tail(
+                    config, args, agent_batch, deferred, context, record,
+                    coordinator=coordinator, runner=runner,
+                    handoff_writer=handoff_writer,
+                    proof_fd=proof_fd, wait_deadline=wait_deadline, emit=emit,
+                )
 
         agent_batch.defer_member(config, deferred, finish_context, finish_member)
         return 0
@@ -95137,9 +95799,13 @@ def _remove_validate_batch_grouped(
                     _release_prepared_deletion_hold(prepared)
                 raise
             try:
-                _grouped_journal = _delete_prepared_private_finish(
-                    config, prepared, _grouped_current, _grouped_finish
-                )
+                with _eden_removal_budget_scope(
+                    private_cleanup.eden_budget
+                    or _EdenRemovalBudget(slot=slot)
+                ):
+                    _grouped_journal = _delete_prepared_private_finish(
+                        config, prepared, _grouped_current, _grouped_finish
+                    )
             except Refusal as exc:
                 with _fenced_finish_locks(
                     config,
@@ -101671,6 +102337,20 @@ def _recover_finish(
     this process itself is removing needs no second hold.
     """
 
+    if _EDEN_REMOVAL_BUDGET.get() is None:
+        # This journal's own budget (#3187) -- the object its
+        # pre-lock salvage already drew on, where it ran one.  A
+        # validate journal never went through that pass, so it
+        # starts here, still per journal rather than per command.
+        slot = raw.get("slot")
+        with _eden_removal_budget_scope(
+            _eden_recovery_budget(path, slot if isinstance(slot, str) else "")
+        ):
+            return _recover_finish(
+                config, path, raw, state, coordinator,
+                processes=processes, live_use_recheck=live_use_recheck,
+                discard_stale_image_copy=discard_stale_image_copy,
+            )
     recorded = _finish_journal_owner(raw)
     if recorded is not None and recorded != _read_process_identity(os.getpid()):
         hold = _finish_deletion_hold(path, nonblocking=True)
@@ -101816,28 +102496,33 @@ def _recover_eden_salvage_before_locks(
         )
         if gate is None:
             continue
-        for checkout in eden_checkouts:
-            if (
-                checkout.name in removed_names
-                or _eden_not_mounted(config, record, checkout)
-                or (
-                    checkout.name in removing_names
-                    and _eden_checkout_gone(config, record, checkout)
+        # One budget per journal (#3187), shared with this
+        # journal's locked resume below.
+        with _eden_removal_budget_scope(
+            _eden_recovery_budget(journal_path, record.slot)
+        ):
+            for checkout in eden_checkouts:
+                if (
+                    checkout.name in removed_names
+                    or _eden_not_mounted(config, record, checkout)
+                    or (
+                        checkout.name in removing_names
+                        and _eden_checkout_gone(config, record, checkout)
+                    )
+                ):
+                    continue
+                manifest = _enumerate_eden_manifest(config, record, checkout)
+                if not manifest.needed:
+                    continue
+                if _find_eden_salvage_proof(
+                    config, record, checkout, roots, digest=manifest.digest,
+                    expected_parents=manifest.parents,
+                ) is not None:
+                    continue
+                _salvage_eden_checkout(
+                    config, record, checkout, gate=gate,
+                    archive_root=roots[0], manifest=manifest,
                 )
-            ):
-                continue
-            manifest = _enumerate_eden_manifest(config, record, checkout)
-            if not manifest.needed:
-                continue
-            if _find_eden_salvage_proof(
-                config, record, checkout, roots, digest=manifest.digest,
-                expected_parents=manifest.parents,
-            ) is not None:
-                continue
-            _salvage_eden_checkout(
-                config, record, checkout, gate=gate,
-                archive_root=roots[0], manifest=manifest,
-            )
 
 
 def _recover_eden_salvage_proofs(
@@ -121793,6 +122478,9 @@ class _PrivateCleanupContext:
     # collects the step timings and counts for the result line.
     unit_proof: bool = False
     unit_proof_report: dict[str, object] = dataclasses.field(default_factory=dict)
+    # This slot's Eden removal budget (#3187), set when its remove
+    # starts so a grouped second pass re-enters the same object.
+    eden_budget: _EdenRemovalBudget | None = None
 
 
 @dataclasses.dataclass
@@ -126068,6 +126756,33 @@ def _refuse_unremovable_cargo_home_before_lock(config: Config) -> None:
 
 
 def _cmd_recover(
+    args: argparse.Namespace,
+    *,
+    ownerless_batch_cleanup: _OwnerlessValidationBatchContext | None = None,
+    emit: bool = True,
+) -> int:
+    """Recover, with one Eden budget per journal (#3187).
+
+    The registry lives for this command alone, so a later command
+    in the same process never inherits a spent budget, and a slow
+    slot can't spend another slot's allowance within this one.  A
+    paired-finish recursion shares the registry it already has.
+    """
+
+    if _EDEN_RECOVERY_BUDGETS.get() is not None:
+        return _cmd_recover_budgeted(
+            args, ownerless_batch_cleanup=ownerless_batch_cleanup, emit=emit
+        )
+    token = _EDEN_RECOVERY_BUDGETS.set({})
+    try:
+        return _cmd_recover_budgeted(
+            args, ownerless_batch_cleanup=ownerless_batch_cleanup, emit=emit
+        )
+    finally:
+        _EDEN_RECOVERY_BUDGETS.reset(token)
+
+
+def _cmd_recover_budgeted(
     args: argparse.Namespace,
     *,
     ownerless_batch_cleanup: _OwnerlessValidationBatchContext | None = None,

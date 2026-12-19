@@ -7,10 +7,13 @@ no verdict depends on real wall time.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -380,3 +383,87 @@ def test_communicate_within_lets_a_command_finish_with_a_live_reading_just_under
     assert outcome == (b"", b"")
     assert reading.reads >= 1
     assert child.process.returncode == 0
+
+
+def test_communicate_within_stops_the_group_once_when_an_escaped_child_holds_the_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the exception path doesn't spend the cleanup a second time.
+
+    The child leaves the group and keeps stdout and stderr, so the waiter
+    stays blocked in ``communicate()`` after the group is dead.  That was
+    exactly the state in which the exception path ran ``kill_group()``
+    again, grace and reap waits included.  The injected wall clock expires
+    the allowance at the first live reading, and the verdict is the signals
+    sent, so no elapsed time here proves anything.
+    """
+
+    clocks = FakeClocks().install(monkeypatch)
+
+    def expire(pid: int) -> float:
+        clocks.wall = 10.0
+        return 0.0
+
+    monkeypatch.setattr(cli, "_live_pid_cpu_seconds", expire)
+    monkeypatch.setattr(cli, "_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(cli, "_AGENT_REMOVE_BATCH_REAP_SECONDS", 0.2)
+    pids_file = tmp_path / "pids"
+    script = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(600)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')\n"
+        "time.sleep(600)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(pids_file)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        # Synchronise on the escaped child existing, not on startup speed.
+        deadline = time.monotonic() + 60.0
+        while not pids_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        leader_pid, child_pid = (
+            int(item) for item in pids_file.read_text(encoding="utf-8").split()
+        )
+        assert leader_pid == process.pid
+        signals: list[tuple[int, int]] = []
+        real_killpg = os.killpg
+
+        def recording(pgid: int, signum: int) -> None:
+            signals.append((pgid, signum))
+            real_killpg(pgid, signum)
+
+        monkeypatch.setattr(os, "killpg", recording)
+        refusal = cli.Refusal("the injected wall refusal")
+        with pytest.raises(cli.Refusal) as caught:
+            cli._communicate_within(
+                process,
+                None,
+                seconds=1.0,
+                what="the escaped-child command",
+                timeout_refusal=refusal,
+            )
+        assert caught.value is refusal
+        assert signals == [
+            (process.pid, signal.SIGTERM),
+            (process.pid, signal.SIGKILL),
+        ]
+    finally:
+        if child_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=60.0)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()

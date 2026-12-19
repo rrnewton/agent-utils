@@ -484,6 +484,53 @@ def test_host_handoff_reports_remote_peer_disconnect_after_retry(
     assert "nothing was changed" in str(caught.value)
 
 
+def test_host_handoff_retry_shares_one_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: a clipped allowance can't be spent twice.
+
+    A peer unmount arrives here with whatever its removal budget
+    had left.  Giving the retry that full timeout again would let
+    a first attempt that hangs for nearly all of it before
+    disconnecting nearly double the locked hold, and the budget
+    would only learn about it afterwards.
+    """
+
+    clock = [0.0]
+    seen: list[float] = []
+
+    def slow_then_fine(argv: object, *, timeout: float = 120.0) -> str:
+        seen.append(timeout)
+        if len(seen) == 1:
+            clock[0] += 6.5
+            raise slotimage.ImageError("systemd-run exited 1: Remote peer disconnected")
+        return "ran\n"
+
+    monkeypatch.setattr(slotimage, "_wall_now", lambda: clock[0])
+    monkeypatch.setattr(slotimage, "_via_user_manager", lambda anchor=None: True)
+    monkeypatch.setattr(slotimage, "_user_manager_argv", lambda argv: list(argv))
+    monkeypatch.setattr(slotimage, "_run", slow_then_fine)
+    assert slotimage._run_on_host(["umount", "/x"], timeout=7.0) == "ran\n"
+    assert seen == [7.0, 0.5]
+
+    # An allowance the first attempt spent outright starts no
+    # second attempt at all, and says why.
+    seen.clear()
+    clock[0] = 0.0
+
+    def slower(argv: object, *, timeout: float = 120.0) -> str:
+        seen.append(timeout)
+        clock[0] += 7.5
+        raise slotimage.ImageError("systemd-run exited 1: Remote peer disconnected")
+
+    monkeypatch.setattr(slotimage, "_run", slower)
+    with pytest.raises(slotimage.ImageError) as caught:
+        slotimage._run_on_host(["umount", "/x"], timeout=7.0)
+    assert seen == [7.0]
+    assert "timed out after 7 seconds" in str(caught.value)
+    assert "disconnected first" in str(caught.value)
+
+
 def test_owned_mount_lines_are_excluded_from_use_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     # Owned lines are keyed by mount point and device (MAJOR:MINOR), never by a
     # rendered source path, and only a whole-file-system mount (root "/") counts.
