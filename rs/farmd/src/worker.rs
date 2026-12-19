@@ -4672,6 +4672,23 @@ mod tests {
         ))
         .unwrap_err()
         .contains("machine-governed-unproven"));
+        let mut big = machine.clone();
+        big["executor"]["machine"]["cpus"] = json!(64);
+        assert!(load_config(&write(
+            "big.json",
+            json!({"m":big,"h":{"argv":["/bin/true"],"classes":["ci"]}}),
+            false
+        ))
+        .unwrap_err()
+        .contains("machine-over-box"));
+        let mut pin = machine.clone();
+        pin["cpuset"] = json!(true);
+        assert!(load_config(&write(
+            "pin.json",
+            json!({"m":pin,"h":{"argv":["/bin/true"],"classes":["ci"]}}),
+            false
+        ))
+        .is_err());
         let text = std::fs::read_to_string(&f).unwrap();
         let back: WorkerConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(
