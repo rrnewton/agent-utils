@@ -5903,7 +5903,10 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
                 .steps
                 .iter()
                 .any(|x| x.pid_namespace_opt_out_reason.is_some())
-            || std::env::var_os("DAGRUN_DELEGATED_UNBOXED").is_some())
+            || std::env::var_os("DAGRUN_DELEGATED_UNBOXED").is_some()
+            || !matches!(&cgroups,Some(m) if m.enabled())
+            || std::env::var("XDG_RUNTIME_DIR").ok().as_deref()
+                != Some(&format!("/run/user/{}", unsafe { libc::getuid() })))
     {
         eprintln!("bus-masking-placement-refused");
         return RunResult::default();
