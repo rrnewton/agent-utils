@@ -101,3 +101,5 @@ Python. `DAGRUN_ENGINE=python` selects a paired tool's Python edition explicitly
 and checks both editions for development and links the dispatchers as `./bin`; a consumer that
 skips the build can create that link itself (`ln -s common/bin bin`). Landing operations
 additionally require authorization from the consuming repository's own rules.
+
+- `strict-disk-usage` — put a dev server into strict nested-image disk encapsulation and prove it stays there.
