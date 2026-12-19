@@ -3454,6 +3454,39 @@ def _verify_registered(
     raise SandboxError(f"slot {slot!r} is not registered in {control}; refusing the root launch")
 
 
+def _proven_build_cache(trusted: Mapping[str, str]) -> str | None:
+    """The configured build cache, only when it proves itself an image.
+
+    Config comes from the trusted project root, never the spec. The path
+    must sit on a loop-device mount by longest mount, so an unmounted or
+    spoofed directory under /mnt earns nothing. System-prefix refusals in
+    the caller still apply on top of this.
+    """
+    config = Path(trusted["project_root"]) / ".wrkslots.yml"
+    try:
+        text = config.read_text(errors="ignore")
+    except OSError:
+        return None
+    import re as _re
+    m = _re.search(r"^build_cache_root:\s*(\S+)", text, _re.M)
+    if not m or m.group(1) in ("none", "null"):
+        return None
+    cache = os.path.realpath(m.group(1))
+    mounts = []
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts = line.split()
+            if len(parts) > 2:
+                mounts.append((parts[1], parts[0]))
+    except OSError:
+        return None
+    hits = [(k, src) for k, src in mounts if cache == k or cache.startswith(k.rstrip("/") + "/")]
+    if not hits:
+        return None
+    longest, source = max(hits, key=lambda hit: len(hit[0]))
+    return cache if source.startswith("/dev/loop") else None
+
+
 def _allowed_roots(
     trusted: Mapping[str, str], view: Mapping[str, object], uid: int
 ) -> list[str]:
@@ -3469,6 +3502,9 @@ def _allowed_roots(
     if trusted.get("slot_path"):
         roots.append(trusted["slot_path"])
     roots.append(str(Path(str(view["home_layer"])).parent))
+    cache = _proven_build_cache(trusted)
+    if cache:
+        roots.append(cache)
     roots.append(f"/run/user/{uid}/wrkslots")
     try:
         roots.append(f"/var/facebook/credentials/{pwd.getpwuid(uid).pw_name}")

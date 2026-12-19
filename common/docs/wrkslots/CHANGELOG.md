@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.4] - 2026-12-18
+
+### Fixed
+
+- Root isolation trusts a configured build cache root only when it proves itself a loop-mounted image, read from the trusted project config. Unmounted or spoofed directories earn nothing, and system-prefix refusals still apply.
+
 ## [0.17.3] - 2026-12-18
 
 ### Fixed
