@@ -21922,8 +21922,14 @@ def test_grouped_batch_later_census_failure_reports_and_continues(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # A census refusal on a later slot retains that slot (fenced, journal
-    # kept) and the batch still reports and completes the others.
+    # A census refusal on a later slot rolls that slot's prepared
+    # finish back (#3187), as the grouped census, revalidate and
+    # deletion refusals already did, and the batch still reports and
+    # completes the others.  Keeping the journal and fence instead
+    # stranded the slot behind the batch seal, which made the
+    # refusal's own advice -- rerun with a larger
+    # ``--census-seconds`` -- false, since the rerun met both.  The
+    # Eden case proves the deadline shape; this is the Git fence.
     project, _repository, _remote = make_project(tmp_path)
     slots = ("slot01", "slot02", "slot03")
     slot_paths = prepare_dead_validate_slots(project, slots)
@@ -21964,12 +21970,20 @@ def test_grouped_batch_later_census_failure_reports_and_continues(
     assert {row["slot"] for row in report["retained"]} == {"slot02"}
     assert "stub recheck census refused" in report["retained"][0]["reason"]
     config = wrkslots._load_config(str(project), "testhost")
-    assert wrkslots._finish_journal_path(config, "slot02").is_file()
-    assert list(slot_paths["slot02"].parent.glob(".slot02.fenced.*"))
+    assert not wrkslots._finish_journal_path(config, "slot02").exists()
+    assert wrkslots._outstanding_journals(config) == []
+    assert wrkslots._validate_batch_seal_journals(config) == []
+    assert not list(slot_paths["slot02"].parent.glob(".slot02.fenced.*"))
+    assert slot_paths["slot02"].is_dir()
+    assert {row["slot"] for row in active_slots(project) if isinstance(row, dict)} == {
+        "slot02"
+    }
     assert not slot_paths["slot01"].exists()
     assert not slot_paths["slot03"].exists()
 
-    # A second recover retires the retained slot and the seal.
+    # The rerun the refusal invites is what proves the rollback:
+    # recovery has no journal to finish, so a clean batch for the
+    # retained slot removes it from the start.
     monkeypatch.setattr(
         wrkslots,
         "_capture_same_uid_process_path_census",
@@ -21985,13 +21999,21 @@ def test_grouped_batch_later_census_failure_reports_and_continues(
             [
                 "--project-root",
                 str(project),
-                "recover",
+                "remove-validate-batch",
                 "--coordinator-pid",
                 str(os.getpid()),
+                "--slot",
+                "slot02=1",
+                "--format",
+                "json",
             ]
         )
         == 0
     )
+    rerun = json.loads(capsys.readouterr().out)
+    assert [row["slot"] for row in rerun["removed"]] == ["slot02"]
+    assert rerun["retained"] == []
+    assert not slot_paths["slot02"].exists()
     assert not wrkslots._validate_batch_seal_journal_path(config).exists()
     assert active_slots(project) == []
 
@@ -33994,7 +34016,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.21.9\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.21.10\ncommit ")
 
     repaired = _repair(project)
 
