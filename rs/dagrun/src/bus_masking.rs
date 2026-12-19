@@ -127,3 +127,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    #[test]
+    fn intermediate_symlink_refuses() {
+        let root = std::env::temp_dir().join(format!("l{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/systemd")).unwrap();
+        let _s: Vec<_> = SOCKETS
+            .iter()
+            .map(|x| std::os::unix::net::UnixListener::bind(root.join("real").join(x)).unwrap())
+            .collect();
+        std::os::unix::fs::symlink(root.join("real"), root.join("run")).unwrap();
+        assert!(apply_paths(
+            &SOCKETS
+                .iter()
+                .map(|x| format!("{}/run/{x}", root.display()))
+                .collect::<Vec<_>>()
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
