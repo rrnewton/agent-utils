@@ -353,7 +353,7 @@ class _FakeMounts:
         monkeypatch.setattr(slotimage, "mount_table", self.table)
 
     def table(
-        self, mountinfo: Path = Path("/proc/self/mountinfo")
+        self, mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
     ) -> list[slotimage.MountEntry]:
         return [*self.extra_entries, *self.binds.values()]
 
@@ -3069,7 +3069,7 @@ class _FakeLayoutHost:
         monkeypatch.setattr(slotimage, "mount_table", self.table)
 
     def table(
-        self, mountinfo: Path = Path("/proc/self/mountinfo")
+        self, mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
     ) -> list[slotimage.MountEntry]:
         entries = list(self.binds.values())
         if self.image_mounted:
@@ -4175,23 +4175,43 @@ def test_a_failed_layout_switch_puts_back_only_the_records_it_dropped(
     assert set(after) == {"s1", "s9"}
     assert after["s1"].subvolume == "s1"
 
+def _logging_program_stubs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str
+) -> Callable[[], list[tuple[str, ...]]]:
+    """Real scratch executables that log their argv (#3187).
+
+    A bounded ``_run`` spawns its own session and reaps the group,
+    so patching ``subprocess.run`` would miss the command entirely
+    -- the same stub that hid the unbounded reap in the first place.
+    """
+
+    directory = tmp_path / "bin"
+    directory.mkdir(exist_ok=True)
+    log = directory / "calls.log"
+    for name in names:
+        path = directory / name
+        path.write_text(f'#!/bin/sh\necho "{name} $@" >> {log}\n')
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+
+    def seen() -> list[tuple[str, ...]]:
+        if not log.exists():
+            return []
+        return [tuple(line.split()) for line in log.read_text().splitlines()]
+
+    return seen
+
+
 def test_run_wraps_privileged_commands_in_host_namespace(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[str, ...]] = []
-
-    def fake_run(
-        argv: list[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
-        seen.append(tuple(argv))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
+    calls = _logging_program_stubs(tmp_path, monkeypatch, "systemd-run", "sudo", "true")
     monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
     monkeypatch.setattr(
         "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
     )
-    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
     worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
+    seen = calls()
     assert seen[0][:8] == (
         "systemd-run",
         "--user",
@@ -4203,14 +4223,12 @@ def test_run_wraps_privileged_commands_in_host_namespace(
         "--",
     )
     assert seen[0][8:11] == ("sudo", "-n", "mount")
-    seen.clear()
     monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
     worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
-    assert seen[0][:3] == ("sudo", "-n", "mount")
-    seen.clear()
+    assert calls()[1][:3] == ("sudo", "-n", "mount")
     monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
     worktreesimage._run(["true"], timeout=5)
-    assert seen[0] == ("true",)
+    assert calls()[2] == ("true",)
 
 
 def test_host_mount_table_reads_host_namespace(
@@ -4277,23 +4295,15 @@ def test_host_mount_table_refuses_when_host_unreadable(
 
 
 def test_run_wraps_privileged_when_namespace_indeterminate(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[str, ...]] = []
-
-    def fake_run(
-        argv: list[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
-        seen.append(tuple(argv))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
+    calls = _logging_program_stubs(tmp_path, monkeypatch, "systemd-run", "sudo")
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: None)
     monkeypatch.setattr(
         "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
     )
-    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
     worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
-    assert seen[0][:8] == (
+    assert calls()[0][:8] == (
         "systemd-run",
         "--user",
         "--wait",
@@ -4303,7 +4313,6 @@ def test_run_wraps_privileged_when_namespace_indeterminate(
         "PrivateMounts=no",
         "--",
     )
-
 
 def test_bind_private_verifies_host_privacy(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

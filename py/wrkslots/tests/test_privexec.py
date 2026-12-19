@@ -139,6 +139,7 @@ def test_slot_image_exec_points_and_probe_refuse_before_anything_runs(
     canary: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr("wrkslots.slotimage.subprocess.run", _reached)
+    monkeypatch.setattr("wrkslots.slotimage.subprocess.Popen", _reached)
     helper = slotimage._privileged_argv()  # a builder: it runs nothing, so it never refuses
     assert helper[:2][-1] == "-n" and Path(helper[0]).name == "sudo"
     with pytest.raises(slotimage.ImageError, match=_starts("slotimage._run")):
@@ -168,7 +169,9 @@ def test_worktrees_image_sudo_command_refuses_before_anything_runs(
     canary: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", _reached)
+    monkeypatch.setattr("wrkslots.slotimage.subprocess.Popen", _reached)
     monkeypatch.setattr(supervise, "run_command", _reached)
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
     site = "worktreesimage._run"
     with pytest.raises(worktreesimage.WorktreesImageError, match=_starts(site)):
         worktreesimage._run(["btrfs", "qgroup", "show", "/nonexistent"], sudo=True)
