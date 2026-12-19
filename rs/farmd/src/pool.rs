@@ -7058,8 +7058,9 @@ mod tests {
             command_timeout_secs: 60,
             capacity_staleness_secs: Some(3600),
         });
-        let requirements = |class: &str, placement: &str| {
-            let job: Job = serde_json::from_value(json!({"schema": JOB_SCHEMA, "id": "job1",
+        let requirements =
+            |class: &str, placement: &str, holds: &[crate::htcondor::GivebackHold]| {
+                let job: Job = serde_json::from_value(json!({"schema": JOB_SCHEMA, "id": "job1",
                 "sequence": 1, "submitter": "me", "body_sha256": "c".repeat(64),
                 "spec": {"idempotency_key": "job1", "label": "job1", "class": class,
                     "profile": "check", "input": {"kind": "none"},
@@ -7072,15 +7073,46 @@ mod tests {
                 "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
                 "artifacts": [], "missing_outputs": [], "stale_rejections": [],
                 "result_reason": null, "exit_code": null, "progress": null}))
-            .unwrap();
-            let text = scheduler.submit_text(&job, 0, 0, 2);
-            text.lines()
-                .find_map(|l| l.strip_prefix("requirements = "))
-                .unwrap_or_else(|| panic!("no requirements in the submit text:\n{text}"))
-                .to_string()
+                .unwrap();
+                let text = scheduler.submit_text(&job, 0, 0, 2, holds);
+                text.lines()
+                    .find_map(|l| l.strip_prefix("requirements = "))
+                    .unwrap_or_else(|| panic!("no requirements in the submit text:\n{text}"))
+                    .to_string()
+            };
+        let req_fg = requirements("ci", "foreground", &[]);
+        let req_bg = requirements("batch", "background", &[]);
+        // Giveback holds, an hour out in each direction for the same
+        // reason the staleness cases are: podman startup on a hot
+        // machine shouldn't be part of the test, so the live hold
+        // refuses an hour from now and the expired one refused two
+        // hours ago. The backoff arithmetic itself is pinned beside
+        // the hold, where no clock runs at all.
+        let giveback = crate::htcondor::Giveback {
+            kind: crate::htcondor::GivebackKind::ManifestClaimMismatch,
+            observed: None,
         };
-        let req_fg = requirements("ci", "foreground");
-        let req_bg = requirements("batch", "background");
+        let refused = now + 3600;
+        let req_held = requirements(
+            "ci",
+            "foreground",
+            &[crate::htcondor::GivebackHold::new(
+                "ep1",
+                giveback.clone(),
+                1,
+                refused as u64,
+            )],
+        );
+        let req_expired = requirements(
+            "ci",
+            "foreground",
+            &[crate::htcondor::GivebackHold::new(
+                "ep1",
+                giveback,
+                1,
+                (now - 7200) as u64,
+            )],
+        );
 
         let mut cases: Vec<(&str, String, Ad, Ad, &str)> = Vec::new();
         let mut add = |name: &'static str, expr: &str, my: Ad, target: Ad, want: &'static str| {
@@ -7745,6 +7777,49 @@ mod tests {
                 ("FarmUnreadyProfiles", None),
                 ("FarmReadyObserved", None),
             ]),
+            "true",
+        );
+        // A giveback hold keeps the job off the node that refused it
+        // and off nothing else. The slot ad carries no manifest
+        // terms, which is the old-cron shape: the elvis makes the
+        // hold defined rather than undefined, so the backoff is what
+        // settles it. A publication inside the future-skew margin
+        // is still the ad that refused, one past it is a fact the
+        // refusal couldn't have seen, and an expired hold releases
+        // on `time()` alone.
+        add(
+            "giveback-hold-refusing-node",
+            &req_held,
+            job_my.clone(),
+            r(&[]),
+            "false",
+        );
+        add(
+            "giveback-hold-other-node",
+            &req_held,
+            job_my.clone(),
+            r(&[("FarmNode", s("ep2"))]),
+            "true",
+        );
+        add(
+            "giveback-hold-stale-publication",
+            &req_held,
+            job_my.clone(),
+            r(&[("FarmManifestsObserved", n(refused + 30))]),
+            "false",
+        );
+        add(
+            "giveback-hold-new-publication",
+            &req_held,
+            job_my.clone(),
+            r(&[("FarmManifestsObserved", n(refused + 31))]),
+            "true",
+        );
+        add(
+            "giveback-hold-expired",
+            &req_expired,
+            job_my.clone(),
+            r(&[]),
             "true",
         );
         // The manifest terms, over a rendered cron ad for a
