@@ -1090,59 +1090,8 @@ impl HtCondorScheduler {
                     })
                     .count() as u64
             };
-            let mut profiles: Vec<ProfileAd> = Vec::new();
-            let mut profile_ambiguous = false;
-            for tok in fg["FarmProfiles"]
-                .as_str()
-                .unwrap_or("")
-                .split(',')
-                .filter(|t| !t.is_empty())
-            {
-                health::check_deadline(deadline, "parsing ads")?;
-                if profiles.len() > 64 {
-                    break; // past a record's cap; validation drops it
-                }
-                let mut parts: Vec<&str> = tok.split(':').collect();
-                if parts.len() == 3 {
-                    parts.insert(2, "foreground");
-                }
-                if !matches!(parts.len(), 3 | 4)
-                    || !safe_id(parts[0])
-                    || !CLASSES.contains(&parts[1])
-                    || !matches!(parts[2], "foreground" | "background")
-                    || !NETWORKS.contains(&parts[3])
-                {
-                    continue;
-                }
-                // Grouped by name alone: two records with one name
-                // used to vanish in validation, where a network
-                // disagreement is ambiguity the operator should see,
-                // the way a tier disagreement already reads.
-                match profiles.iter_mut().find(|p| p.name == parts[0]) {
-                    Some(p) if p.network != parts[3] => profile_ambiguous = true,
-                    Some(p) => {
-                        if !p.classes.iter().any(|c| c == parts[1]) {
-                            p.classes.push(parts[1].into());
-                        }
-                        if !p.placements.iter().any(|c| c == parts[2]) {
-                            p.placements.push(parts[2].into());
-                        }
-                        let tok = format!("{}:{}", parts[1], parts[2]);
-                        if !p.tokens.contains(&tok) {
-                            p.tokens.push(tok);
-                        }
-                    }
-                    None => profiles.push(ProfileAd {
-                        name: parts[0].into(),
-                        classes: vec![parts[1].into()],
-                        placements: vec![parts[2].into()],
-                        network: parts[3].into(),
-                        limits: executor::LIMITS_CGROUP.into(),
-                        tokens: vec![format!("{}:{}", parts[1], parts[2])],
-                        manifest: None,
-                    }),
-                }
-            }
+            let (profiles, profile_ambiguous) =
+                parse_profile_tokens(fg["FarmProfiles"].as_str().unwrap_or(""), deadline)?;
             if profile_ambiguous {
                 ambiguous_nodes.push(node);
                 continue;
@@ -1625,6 +1574,60 @@ pub(crate) fn priced_disk(disk: u64, upload: u64, log_cap: u64) -> u64 {
     )
 }
 
+fn parse_profile_tokens(
+    tokens: &str,
+    deadline: Option<Instant>,
+) -> Result<(Vec<ProfileAd>, bool), String> {
+    let mut profiles: Vec<ProfileAd> = Vec::new();
+    let mut profile_ambiguous = false;
+    for tok in tokens.split(',').filter(|t| !t.is_empty()) {
+        health::check_deadline(deadline, "parsing ads")?;
+        if profiles.len() > 64 {
+            break; // past a record's cap; validation drops it
+        }
+        let mut parts: Vec<&str> = tok.split(':').collect();
+        if parts.len() == 3 {
+            parts.insert(2, "foreground");
+        }
+        if !matches!(parts.len(), 3 | 4)
+            || !safe_id(parts[0])
+            || !CLASSES.contains(&parts[1])
+            || !matches!(parts[2], "foreground" | "background")
+            || !NETWORKS.contains(&parts[3])
+        {
+            continue;
+        }
+        // Grouped by name alone: two records with one name
+        // used to vanish in validation, where a network
+        // disagreement is ambiguity the operator should see,
+        // the way a tier disagreement already reads.
+        match profiles.iter_mut().find(|p| p.name == parts[0]) {
+            Some(p) if p.network != parts[3] => profile_ambiguous = true,
+            Some(p) => {
+                if !p.classes.iter().any(|c| c == parts[1]) {
+                    p.classes.push(parts[1].into());
+                }
+                if !p.placements.iter().any(|c| c == parts[2]) {
+                    p.placements.push(parts[2].into());
+                }
+                let tok = format!("{}:{}", parts[1], parts[2]);
+                if !p.tokens.contains(&tok) {
+                    p.tokens.push(tok);
+                }
+            }
+            None => profiles.push(ProfileAd {
+                name: parts[0].into(),
+                classes: vec![parts[1].into()],
+                placements: vec![parts[2].into()],
+                network: parts[3].into(),
+                limits: executor::LIMITS_CGROUP.into(),
+                tokens: vec![format!("{}:{}", parts[1], parts[2])],
+                manifest: None,
+            }),
+        }
+    }
+    Ok((profiles, profile_ambiguous))
+}
 fn profile_token(profile: &str, class: &str, placement: &str, network: &str) -> String {
     format!("{profile}:{class}:{placement}:{network}")
 }
@@ -4512,5 +4515,19 @@ mod tests {
             mutate(&mut a);
             assert!(governed_band(&a, Some(120), now).is_none(), "{a}");
         }
+    }
+    #[test]
+    fn htcondor_profiles_carry_no_manifest_claim() {
+        let (profiles, ambiguous) = parse_profile_tokens(
+            "ci:ci:foreground:none,ci:batch:foreground:none,host:ci:none,bad",
+            None,
+        )
+        .unwrap();
+        assert!(!ambiguous);
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().all(|p| p.manifest.is_none()));
+        assert!(!serde_json::to_string(&profiles)
+            .unwrap()
+            .contains("manifest"));
     }
 }

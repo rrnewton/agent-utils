@@ -2854,6 +2854,7 @@ mod producer_tests {
                 None
             );
         }
+        cfg.profiles.insert("ci".into(), profile.clone());
         assert!(fingerprint_agrees(
             &cfg,
             "ci",
