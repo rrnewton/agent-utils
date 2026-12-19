@@ -111,7 +111,7 @@ def stores(mnt):
     out = {}
     conf = HOME/".config/containers/storage.conf"
     graph = (find(conf.read_text(errors="ignore"),"graphroot") or "").strip(chr(34)) or None if conf.exists() else None
-    out["podman"] = {"graphroot":graph,"on_mounted_image":bool(graph and under(graph,list(mnt))),
+    out["podman"] = {"graphroot":graph,"on_mounted_image":bool(graph and on_image(graph,mnt)),
                      "default_store_still_present":(HOME/".local/share/containers/storage").exists()}
     state = HOME/".local/state/farmd"
     out["farmd"] = {"state":str(state) if state.exists() else None,
@@ -131,7 +131,7 @@ def io_sample(seconds, mnt):
     base = pathlib.Path("/sys/fs/cgroup/user.slice")
     def read():
         out = {}
-        for f in base.glob("*/*/io.stat"):
+        for f in base.rglob("io.stat"):
             vals = {}
             for l in f.read_text(errors="ignore").splitlines():
                 p = l.split(); vals[p[0]] = dict(x.split("=") for x in p[1:])
@@ -161,7 +161,12 @@ else: report["eden_checkouts"]="daemon not running; not asked"
 for t in a.team:
     n,r=t.split("=",1); report["teams"].append(team(n,r,mnt))
 fleet=agents(a.team,mnt)
-report["agents"]={"total":len(fleet),"outside_slots":[r for r in fleet if not r["cwd_in_slot"]],
+roots={t.split("=",1)[0]:t.split("=",1)[1] for t in a.team}
+for r in fleet:
+    r["team"]=next((n for n,root in roots.items() if r["cwd"].startswith(root)),"unattributed")
+report["agents"]={"by_team":{n:{"total":sum(1 for r in fleet if r["team"]==n),
+    "outside_slots":sum(1 for r in fleet if r["team"]==n and not r["cwd_in_slot"])} for n in list(roots)+["unattributed"]},
+    "total":len(fleet),"outside_slots":[r for r in fleet if not r["cwd_in_slot"]],
                   "with_open_files_outside":[r for r in fleet if r["open_outside_designated"]]}
 if a.io: report["io"]=io_sample(a.io,mnt)
 print(json.dumps(report,indent=1))
