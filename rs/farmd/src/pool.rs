@@ -708,11 +708,8 @@ fn publish_manifests_once(
 /// The fact's write, with the snapshot's cleanup: a failed write
 /// removes the old fact where it can, rather than leaving a
 /// promise this pass just failed to resolve.
-fn write_manifest_fact(
-    path: &Path,
-    body: &[u8],
-    write: &dyn Fn(&Path, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
+type FactWriter<'a> = &'a dyn Fn(&Path, &[u8]) -> Result<(), String>;
+fn write_manifest_fact(path: &Path, body: &[u8], write: FactWriter) -> Result<(), String> {
     if let Err(why) = write(path, body) {
         let _ = std::fs::remove_file(path);
         return Err(format!("manifest fact didn't write: {why}"));
