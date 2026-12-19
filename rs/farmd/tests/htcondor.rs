@@ -2856,8 +2856,10 @@ fn malformed_transfers_do_not_wedge_the_launcher() {
     let mut cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
     cfg["profiles"]["check"]["executor"] = json!({"kind": "podman",
-        "binary": "/nonexistent/podman",
-        "image": format!("localhost/x@sha256:{}", "a".repeat(64))});
+        "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+        // The manifest thread probes the runtime at startup, and
+        // no fixture owes it a real one.
+        "binary": "/nonexistent/farmd-fixture-podman"});
     cfg["slots"] = json!(2);
     std::fs::write(&f.worker, cfg.to_string()).unwrap();
     let root = f.dir.join("execute");
@@ -2941,7 +2943,7 @@ D=pathlib.Path("%%D%%"); MODE="%%MODE%%"
 a=sys.argv[1:]
 while a[:1] in (["--root"],["--runroot"]): a=a[2:]
 if a[:1]==["info"]:
- # The launcher's readiness sweep probes too, without a spawn risk;
+ # The launcher's readiness sweep and manifest thread probe too, without a spawn risk;
  # slowinfo is about the wrapper's plan probes alone.
  if "slowinfo" in MODE and os.environ.get("FARMD_SPAWN_RISK") and not (D/"info-seen").exists():
   (D/"info-seen").write_text(""); time.sleep(2)

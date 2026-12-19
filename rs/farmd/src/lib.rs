@@ -1043,8 +1043,8 @@ pub struct ProfileAd {
     /// first.
     #[serde(default = "image_ready_default", skip_serializing_if = "is_true")]
     pub image_ready: bool,
-    /// Manifest claim, where the reference worker produced one.
-    /// Absent serializes as nothing; HTCondor carries none yet.
+    /// Manifest claim, where the worker or its launcher produced
+    /// one. Absent serializes as nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<ManifestAd>,
 }
@@ -1062,6 +1062,18 @@ pub struct ManifestAd {
     pub fingerprint: String,
     /// Observed image digest, 64 lowercase hex.
     pub image_digest: String,
+}
+impl ManifestAd {
+    /// The whole claim or none of it: hermetic, unleased, and both
+    /// hashes spelled as hashes. Every reader judges this one way --
+    /// the advertisement check, the capacity cron, the ad parser --
+    /// so a claim one of them kept can't be a shape another drops.
+    pub(crate) fn valid(&self) -> bool {
+        self.mode == "hermetic"
+            && !self.leased
+            && sha256_id(&self.fingerprint)
+            && sha256_id(&self.image_digest)
+    }
 }
 
 /// A governed worker's live level, as advertised. Totals in the enclosing
@@ -1849,13 +1861,9 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                     && (p.network != "none" || ad.slots != 1 || ad.governor.is_some()))
                 || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
                 || !unique(&p.classes)
-                || p.manifest.as_ref().is_some_and(|m| {
-                    m.mode != "hermetic"
-                        || m.leased
-                        || !sha256_id(&m.fingerprint)
-                        || !sha256_id(&m.image_digest)
-                        || p.placements != ["foreground"]
-                })
+                || p.manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.valid() || p.placements != ["foreground"])
         })
     {
         return Err(format!(
