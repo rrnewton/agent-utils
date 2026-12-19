@@ -363,7 +363,12 @@ fn check(path: &Path) -> Result<Checked, String> {
             if veto.parent() != Some(capacity.as_path())
                 || matches!(
                     veto.file_name().and_then(|n| n.to_str()),
-                    Some("governor-fact.json" | "declared.json" | "readiness.json") | None
+                    Some(
+                        "governor-fact.json"
+                            | "declared.json"
+                            | "readiness.json"
+                            | "manifests.json"
+                    ) | None
                 )
             {
                 return Err(bad_pool(format!(
@@ -933,6 +938,303 @@ fn correct_readiness_from_result(
     publish_readiness_updates(cfg, shared, updates, now, true);
 }
 
+/// The launcher's manifest fact, beside the governor fact and the
+/// declared snapshot (#3146 validate-spool-typed-request-design).
+///
+/// A dedicated slow thread publishes it and the capacity cron only
+/// reads it, because resolving images inside a thirty-second cron
+/// would make a slow runtime look like a dead node. Each publication
+/// carries its own observation time, a digest of the exact worker
+/// config bytes it judged, and one entry per configured profile: a
+/// hermetic claim where the producer resolved one, and the reason
+/// it didn't where it couldn't. Keeping the reason in the file
+/// matters on the node, since an absent entry could mean an old
+/// launcher, a torn publication, or a profile somebody deleted;
+/// the reason never reaches the ad, where runtime words don't
+/// belong. Host, Docker, cpuset, soak, and background profiles
+/// have no producer today, so they publish that refusal rather
+/// than a promise the executor never made, and one bad image leaves
+/// ordinary work on the node alone.
+///
+/// The numbers: the thread publishes at startup, every five
+/// minutes, and when the config bytes change on its minute check.
+/// Image inspection gets twenty seconds per profile and two minutes
+/// for the whole pass, so a wedged runtime empties eligibility
+/// before the reader's fifteen-minute staleness bound rather than
+/// holding the thread forever. Nothing matches on a claim yet --
+/// no `START` term, no submit requirement, no lease -- so this is
+/// advertisement only, in the same shape the reference worker
+/// already sends.
+const MANIFESTS_SCHEMA: &str = "farmd/manifests-fact/v1";
+const MANIFEST_PUBLISH_EVERY: Duration = Duration::from_secs(5 * 60);
+const MANIFEST_CHECK_EVERY: Duration = Duration::from_secs(60);
+const MANIFEST_PER_PROFILE: Duration = Duration::from_secs(20);
+const MANIFEST_TOTAL: Duration = Duration::from_secs(2 * 60);
+/// Sixty-four bounded entries fit far inside this; past it the
+/// cron treats the file as torn rather than reading it whole.
+const MANIFESTS_FILE_CAP: u64 = 256 << 10;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestsFact {
+    schema: String,
+    /// When the pass started, so a claim resolved near its end
+    /// doesn't get two minutes of youth it didn't earn.
+    observed_secs: u64,
+    /// SHA-256 of the exact worker config bytes the pass parsed.
+    config_sha256: String,
+    /// A list, not a map: JSON objects swallow a duplicate key,
+    /// and a duplicate profile is exactly what the cron must see.
+    profiles: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestEntry {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<ManifestAd>,
+    /// Why this profile has no claim, cleaned and truncated where
+    /// it was produced. Node-local diagnosis, never advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unavailable: Option<String>,
+}
+
+/// How one profile's claim is resolved. Production is
+/// [`crate::manifest::manifest_claim`] and nothing else -- the
+/// launcher invents no defaults of its own, since fingerprinting a
+/// promise the executor never made is worse than no claim. The seam
+/// exists so fixtures can drive timeouts and refusals without a
+/// runtime that actually wedges.
+type ManifestResolver =
+    Arc<dyn Fn(&WorkerConfig, &str) -> Result<ManifestAd, String> + Send + Sync>;
+
+fn manifest_resolver() -> ManifestResolver {
+    Arc::new(crate::manifest::manifest_claim)
+}
+
+/// Whether a claim may stand beside this configured profile today.
+/// The producer already refuses every other shape, so this isn't a
+/// second producer; it's what lets the cron refuse a file claiming
+/// a hermetic manifest for a host or soaking profile, which no
+/// launcher produced whatever its digest says.
+fn manifest_profile(p: &worker::Profile) -> bool {
+    p.executor.kind == "podman"
+        && !p.cpuset
+        && p.placements == ["foreground"]
+        && !p.classes.iter().any(|c| c == "soak")
+}
+
+/// One bounded publication pass, returning the config digest it
+/// judged. `elapsed` is the pass clock, named so a fixture can
+/// spend the total bound without sleeping through it.
+///
+/// Config that won't load publishes nothing and removes nothing:
+/// the state directory lives in the config nobody could parse, and
+/// the file already there empties itself at the cron, by digest
+/// once the config changes and by age where it doesn't. A write
+/// that fails removes the old file where it can, the snapshot's
+/// rule, since a leftover would keep promising an image this pass
+/// just failed to resolve until staleness caught it.
+fn publish_manifests_once(
+    config: &Path,
+    observed_secs: u64,
+    per_profile: Duration,
+    total: Duration,
+    elapsed: &dyn Fn() -> Duration,
+    resolve: &ManifestResolver,
+) -> Result<String, String> {
+    let (cfg, config_sha256) = worker::load_config_hashed(config)?;
+    let mut profiles = Vec::new();
+    for (name, profile) in &cfg.profiles {
+        let entry = match total.checked_sub(elapsed()).filter(|d| !d.is_zero()) {
+            None => ManifestEntry {
+                name: name.clone(),
+                manifest: None,
+                unavailable: Some(
+                    "manifest-timeout: the total publication bound was spent before this profile"
+                        .into(),
+                ),
+            },
+            Some(remaining) => {
+                let bound = per_profile.min(remaining);
+                match resolve_bounded(&cfg, name, bound, resolve) {
+                    Ok(claim) if claim.valid() && manifest_profile(profile) => ManifestEntry {
+                        name: name.clone(),
+                        manifest: Some(claim),
+                        unavailable: None,
+                    },
+                    Ok(_) => ManifestEntry {
+                        name: name.clone(),
+                        manifest: None,
+                        unavailable: Some(
+                            "manifest-claim-invalid: the resolver returned a claim no reader may keep"
+                                .into(),
+                        ),
+                    },
+                    Err(why) => ManifestEntry {
+                        name: name.clone(),
+                        manifest: None,
+                        unavailable: Some(truncate_str(
+                            &clean_text(if why.trim().is_empty() {
+                                "manifest-unavailable: the resolver gave no reason"
+                            } else {
+                                why.trim()
+                            }),
+                            300,
+                        )),
+                    },
+                }
+            }
+        };
+        profiles.push(entry);
+    }
+    let fact = ManifestsFact {
+        schema: MANIFESTS_SCHEMA.into(),
+        observed_secs,
+        config_sha256: config_sha256.clone(),
+        profiles,
+    };
+    let path = cfg.state_dir.join("capacity/manifests.json");
+    let body = serde_json::to_string(&fact).map_err(|e| e.to_string())?;
+    if let Err(why) = atomic_write(&path, body.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("manifest fact didn't write: {why}"));
+    }
+    Ok(config_sha256)
+}
+
+/// One profile's resolution, waited on for `bound` at most.
+///
+/// The producer is synchronous and its preflight makes up to three
+/// runtime calls, each bounded at fifteen seconds by the executor,
+/// so no deadline passed in here could preempt it at twenty. The
+/// resolution therefore runs on a thread of its own and this stops
+/// waiting when the bound is spent. Said plainly: the abandoned
+/// thread isn't killed, and a later profile in the same pass can
+/// overlap it for a while. It finishes on the executor's own bounds
+/// -- three calls at fifteen seconds, spawning included only where
+/// the host itself isn't wedged -- its answer goes to a receiver
+/// nobody holds, and the total bound caps how many a pass can leave
+/// behind. What the bound protects is the publication and the node,
+/// not the runtime process the executor already bounds.
+fn resolve_bounded(
+    cfg: &WorkerConfig,
+    name: &str,
+    bound: Duration,
+    resolve: &ManifestResolver,
+) -> Result<ManifestAd, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (cfg, name, resolve) = (cfg.clone(), name.to_string(), resolve.clone());
+    std::thread::Builder::new()
+        .name("farmd-manifest".into())
+        .spawn(move || {
+            let _ = tx.send(resolve(&cfg, &name));
+        })
+        .map_err(|e| format!("manifest-resolver-unavailable: the thread didn't spawn: {e}"))?;
+    match rx.recv_timeout(bound) {
+        Ok(answer) => answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "manifest-timeout: resolution didn't finish within {bound:?}"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("manifest-resolver-unavailable: the resolver thread died".into())
+        }
+    }
+}
+
+/// The slow thread: publish, then check the config bytes every
+/// minute and publish again on a change or at five minutes,
+/// whichever comes first. It doesn't ride the ten-second declared
+/// heartbeat, because image inspection isn't a heartbeat and a
+/// wedged runtime shouldn't take the snapshot's freshness with it.
+///
+/// The minute check reads the config only to hash it, and that hash
+/// is a hint: the pass reads the config again and binds its claims
+/// to the bytes it parsed, so an edit between check and pass can
+/// cost a publication, never a claim about bytes nobody judged. If
+/// the config changes during inspection the digest won't match the
+/// cron's, and the cron emits empty until the next pass. That's
+/// the safe race. A failed pass retries at the next check rather
+/// than waiting five minutes on a config somebody already fixed.
+fn manifest_thread(config: PathBuf, resolve: ManifestResolver) {
+    let mut published: Option<(Instant, String)> = None;
+    loop {
+        let seen = std::fs::read(&config).ok().map(|b| sha256_hex(&b));
+        let due = published.as_ref().is_none_or(|(at, digest)| {
+            at.elapsed() >= MANIFEST_PUBLISH_EVERY || seen.as_deref() != Some(digest.as_str())
+        });
+        if due {
+            let started = Instant::now();
+            match publish_manifests_once(
+                &config,
+                crate::now_ms() / 1000,
+                MANIFEST_PER_PROFILE,
+                MANIFEST_TOTAL,
+                &|| started.elapsed(),
+                &resolve,
+            ) {
+                Ok(digest) => published = Some((started, digest)),
+                Err(why) => eprintln!("farmd launcher: manifest fact didn't publish: {why}"),
+            }
+        }
+        std::thread::sleep(MANIFEST_CHECK_EVERY);
+    }
+}
+
+/// The manifest terms one capacity ad carries: the tokens, when
+/// they were observed, and the config digest they're bound to, or
+/// the empty set with no time and no digest.
+///
+/// The file is judged whole. Missing, torn, oversize, stale,
+/// future-dated, bound to another config, or carrying a duplicate,
+/// unknown, missing, or misshapen entry all read the same way,
+/// because none of them is a publication this launcher made about
+/// this config. A config whose profile set the file doesn't cover
+/// exactly can't be the config it was judged against, whatever the
+/// digest field claims. Ordinary capacity doesn't veto on any of
+/// it; the claims simply disappear, which is also what a node with
+/// no resolvable image honestly advertises.
+fn manifest_terms(cfg: &WorkerConfig, config_sha256: &str, now: u64) -> (String, u64, String) {
+    let empty = (String::new(), 0, String::new());
+    let Some(bytes) = crate::htcondor::read_cap(
+        &cfg.state_dir.join("capacity/manifests.json"),
+        MANIFESTS_FILE_CAP,
+    )
+    .filter(|b| b.len() as u64 <= MANIFESTS_FILE_CAP) else {
+        return empty;
+    };
+    let Ok(fact) = serde_json::from_slice::<ManifestsFact>(&bytes) else {
+        return empty;
+    };
+    if fact.schema != MANIFESTS_SCHEMA
+        || fact.config_sha256 != config_sha256
+        || !sha256_id(&fact.config_sha256)
+        || !crate::htcondor::manifest_fresh(fact.observed_secs, now)
+        || fact.profiles.len() != cfg.profiles.len()
+    {
+        return empty;
+    }
+    let mut seen = BTreeSet::new();
+    let mut tokens = Vec::new();
+    for entry in &fact.profiles {
+        let Some(profile) = cfg.profiles.get(&entry.name) else {
+            return empty;
+        };
+        if !safe_id(&entry.name) || !seen.insert(entry.name.as_str()) {
+            return empty;
+        }
+        match (&entry.manifest, &entry.unavailable) {
+            (Some(claim), None) if claim.valid() && manifest_profile(profile) => {
+                tokens.push(crate::htcondor::manifest_token(&entry.name, claim));
+            }
+            (None, Some(why)) if !why.is_empty() && why.len() <= 300 => {}
+            _ => return empty,
+        }
+    }
+    (tokens.join(","), fact.observed_secs, fact.config_sha256)
+}
+
 /// The startd-cron capacity ad: what this box promises right now, in
 /// the units `START` compares requests against. The veto closes
 /// admission before matching rather than in the wrapper, where a
@@ -947,12 +1249,22 @@ fn correct_readiness_from_result(
 /// `capacity/readiness.json`, which both startds see through the
 /// read-only capacity mount, and the cron republishes the probes'
 /// own dates rather than its own.
+///
+/// The manifest terms ride along on every run, empty set included.
+/// Omitting them where the fact is missing or invalid would leave
+/// whether an old eligible value survives to how HTCondor drops
+/// vanished cron attributes, and that's not a question eligibility
+/// should turn on. Both startds run this cron, so both ads carry
+/// the same string; the parser is what believes only the foreground
+/// partitionable one.
 pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
-    let cfg = worker::load_config(worker_config)?;
-    Ok(capacity_ad_from(&cfg, crate::now_ms() / 1000))
+    // One read: the digest the fact is judged against has to be
+    // the config this ad's own numbers came from.
+    let (cfg, digest) = worker::load_config_hashed(worker_config)?;
+    Ok(capacity_ad_from(&cfg, &digest, crate::now_ms() / 1000))
 }
 
-fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
+fn capacity_ad_from(cfg: &WorkerConfig, config_sha256: &str, observed: u64) -> String {
     let presence_budget = worker::resolve_presence_budget(cfg, observed.saturating_mul(1000));
     let vetoed = cfg.veto_file.as_ref().is_some_and(|v| v.exists())
         || presence_budget.as_ref().is_some_and(|b| b.vetoed);
@@ -1056,12 +1368,17 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
             "FarmGpuMemoryBytes = {total_gpu}\nFarmFreeGpuMemoryBytes = {free_gpu}\n"
         ));
     }
+    let (manifests, manifests_observed, manifests_digest) =
+        manifest_terms(cfg, config_sha256, observed);
     format!(
         "{band}{extra}FarmDeclaredCpuMillicores = {}\nFarmDeclaredMemoryBytes = {}\nFarmDeclaredBackgroundBytes = {}\nFarmDeclaredDiskBytes = {}\nFarmDeclaredSlots = {}\nFarmDeclaredBackgroundSlots = {}\nFarmEnvelopeDiskBytes = {}\nFarmCapacityObserved = {capacity_observed}\n\
          FarmVetoed = {}\n\
          FarmEnvelopeCpus = {}\n\
          FarmEnvelopeMemoryMiB = {}\n\
          FarmEnvelopeDiskKiB = {}\n\
+         FarmManifests = \"{manifests}\"\n\
+         FarmManifestsObserved = {manifests_observed}\n\
+         FarmManifestsConfigDigest = \"{manifests_digest}\"\n\
          FarmSlots = {}\n\
          FarmReadyProfiles = \"{}\"\n\
          FarmUnreadyProfiles = \"{}\"\n\
@@ -1907,6 +2224,9 @@ pub struct Launcher {
     program: PathBuf,
     governor: Option<Arc<governor::Runtime>>,
     readiness: Arc<ReadinessShared>,
+    /// The producer, named here so a fixture's launcher resolves
+    /// no real runtime. Production is always `manifest_claim`.
+    manifests: ManifestResolver,
 }
 
 impl Launcher {
@@ -1927,6 +2247,7 @@ impl Launcher {
             program: std::env::current_exe().map_err(|e| e.to_string())?,
             governor: None,
             readiness: Arc::new(ReadinessShared::default()),
+            manifests: manifest_resolver(),
         })
     }
 
@@ -1988,6 +2309,14 @@ impl Launcher {
         // running, where absence publishes no ready profile until
         // the first sweep below lands.
         let _ = std::fs::remove_file(cfg.state_dir.join("capacity/readiness.json"));
+        // The manifest fact clears at the same moment, for the same
+        // reason. A restarted launcher mustn't advertise yesterday's
+        // image behind today's process, and absence already reads
+        // as the empty set at the cron, so no placeholder has to
+        // stand in while the first pass resolves. Clearing it any
+        // earlier would let a second launcher erase a live node's
+        // eligibility before it refused the socket.
+        let _ = std::fs::remove_file(cfg.state_dir.join("capacity/manifests.json"));
         // A risk file that outlived the last launcher is custody
         // nobody proved. The envelope it belonged to isn't in the
         // file, so each one holds the whole node as bound until
@@ -2095,6 +2424,20 @@ impl Launcher {
                 }
             });
         }
+        // The manifest thread starts only now, with ownership
+        // proved and the old fact gone. Its first pass can take two
+        // minutes on a wedged runtime; the socket answers
+        // throughout, and the cron emits the empty set until a
+        // publication lands.
+        {
+            let (config, resolve) = (self.config.clone(), self.manifests.clone());
+            if let Err(e) = std::thread::Builder::new()
+                .name("farmd-manifests".into())
+                .spawn(move || manifest_thread(config, resolve))
+            {
+                eprintln!("farmd launcher: the manifest thread didn't spawn: {e}");
+            }
+        }
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let (state, root) = (state.clone(), root.clone());
@@ -2107,6 +2450,7 @@ impl Launcher {
                 program: self.program.clone(),
                 governor: governor.clone(),
                 readiness: self.readiness.clone(),
+                manifests: self.manifests.clone(),
             };
             std::thread::spawn(move || me.handle(stream, &root, &state));
         }
@@ -3129,6 +3473,7 @@ mod tests {
             "CCB_ADDRESS = [2001:db8::2]:19618",
             "PRIVATE_NETWORK_NAME = ep1-private",
             "STARTD_CRON_AUTOPUBLISH = If_Changed",
+            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest\n",
             "WANT_VACATE = True",
             "NumDynamicSlots < FarmSlots",
             ">= -30",
@@ -3395,6 +3740,12 @@ mod tests {
             ),
             (
                 |w: &mut Value| {
+                    w["veto_file"] = json!("/srv/pool/ep1/farmd-state/capacity/manifests.json");
+                },
+                "capacity cron",
+            ),
+            (
+                |w: &mut Value| {
                     w["state_dir"] = json!("/srv/pool/ep1/shared/state");
                     w["veto_file"] = json!("/srv/pool/ep1/shared/state/capacity/veto");
                 },
@@ -3463,7 +3814,7 @@ mod tests {
         wv["state_dir"] = json!(d.join("state"));
         let w: WorkerConfig = serde_json::from_value(wv).unwrap();
         let path = w.state_dir.join("capacity/declared.json");
-        let ad = |w: &WorkerConfig| capacity_ad_from(w, 1000);
+        let ad = |w: &WorkerConfig| capacity_ad_from(w, &"c".repeat(64), 1000);
         // Absent, torn, empty, misshapen, extra, mistyped, and undated
         // all read the same way: vetoed, with no time to be fresh by.
         for body in [
@@ -3549,8 +3900,10 @@ mod tests {
         assert_eq!(v["cpu"], 8000, "{v}");
         assert_eq!(v["memory"], w.memory_bytes, "{v}");
         assert!(v["observed_secs"].as_u64().is_some_and(|t| t > 0), "{v}");
-        assert!(capacity_ad_from(&w, v["observed_secs"].as_u64().unwrap())
-            .contains("FarmVetoed = False"));
+        assert!(
+            capacity_ad_from(&w, &"c".repeat(64), v["observed_secs"].as_u64().unwrap())
+                .contains("FarmVetoed = False")
+        );
         // Deletion and corruption heal on the next publication, which
         // is what the heartbeat is for; neither needs an admission.
         for break_it in [None, Some("torn")] {
@@ -3558,9 +3911,15 @@ mod tests {
                 None => std::fs::remove_file(&path).unwrap(),
                 Some(body) => std::fs::write(&path, body).unwrap(),
             }
-            assert!(capacity_ad_from(&w, crate::now_ms() / 1000).contains("FarmVetoed = True"));
+            assert!(
+                capacity_ad_from(&w, &"c".repeat(64), crate::now_ms() / 1000)
+                    .contains("FarmVetoed = True")
+            );
             snapshot(&w, &seeded);
-            assert!(capacity_ad_from(&w, crate::now_ms() / 1000).contains("FarmVetoed = False"));
+            assert!(
+                capacity_ad_from(&w, &"c".repeat(64), crate::now_ms() / 1000)
+                    .contains("FarmVetoed = False")
+            );
         }
     }
 
@@ -3601,7 +3960,7 @@ mod tests {
             if let Some(body) = body {
                 std::fs::write(&path, body).unwrap();
             }
-            capacity_ad_from(&w, 1000)
+            capacity_ad_from(&w, &"c".repeat(64), 1000)
         };
         // Absent, torn, extra at either level, a field missing, a
         // code or key outside its closed shape, an unsafe name, a
@@ -3888,7 +4247,7 @@ mod tests {
         let body = std::fs::read_to_string(w.state_dir.join("capacity/readiness.json")).unwrap();
         assert!(!body.contains("secret-store"), "{body}");
         assert!(parse_readiness(&body).is_some(), "{body}");
-        let a = capacity_ad_from(&w, 1030);
+        let a = capacity_ad_from(&w, &"c".repeat(64), 1030);
         assert!(
             a.contains("FarmReadyProfiles = \"alpha,beta\"\n")
                 && a.contains("FarmUnreadyProfiles = \"cold:image-absent,dock:launcher-container-required,hosty:launcher-container-required\"\n")
@@ -4063,10 +4422,480 @@ mod tests {
             if let Some(body) = body {
                 std::fs::write(&path, body).unwrap();
             }
-            let a = capacity_ad_from(&w, now);
+            let a = capacity_ad_from(&w, &"c".repeat(64), now);
             assert!(a.contains("FarmVetoed = True"), "{body:?}: {a}");
             assert!(!a.contains("FarmBandCpuMillicores"), "{body:?}: {a}");
         }
+    }
+
+    #[test]
+    fn a_manifest_pass_resolves_what_it_can_and_names_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        // The production resolver over a fake runtime, so this
+        // judges the wiring rather than a claim the fixture typed:
+        // one image resolves, one is absent, and a host profile has
+        // no producer. The node stays unvetoed throughout, because
+        // ordinary work doesn't depend on any of it.
+        let d = dir("manifest-pass");
+        let info = r#"{"version":{"Version":"1"},"host":{"security":{"rootless":true},"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpu","memory","pids"]},"store":{"graphRoot":"/x","graphDriverName":"overlay"}}"#;
+        let script = |name: &str, image: &str| {
+            let bin = d.join(name);
+            std::fs::write(
+                &bin,
+                format!("#!/bin/sh\ncase \"$1\" in info) echo '{info}';; image) {image};; *) exit 9;; esac\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let good = script("podman-good", r#"cat "$0.inspect""#);
+        std::fs::write(
+            d.join("podman-good.inspect"),
+            format!(
+                r#"[{{"Os":"linux","Architecture":"x86_64","Size":123,"Digest":"sha256:{}","RepoDigests":["img@sha256:{}"]}}]"#,
+                "b".repeat(64),
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        let bad = script("podman-bad", "echo no-such-image >&2; exit 1");
+        let profile = |bin: &Path| {
+            json!({"argv": ["/bin/true", "{checkout}"], "classes": ["ci"],
+                "executor": {"kind": "podman",
+                    "image": format!("img@sha256:{}", "a".repeat(64)),
+                    "binary": bin.to_string_lossy()}})
+        };
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["state_dir"] = json!(d.join("state"));
+        w["profiles"] = json!({"bad": profile(&bad), "check": profile(&good),
+            "hosty": {"argv": ["/bin/true"], "classes": ["ci"]}});
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        let publish = || {
+            publish_manifests_once(
+                &config,
+                1000,
+                MANIFEST_PER_PROFILE,
+                MANIFEST_TOTAL,
+                &|| Duration::ZERO,
+                &manifest_resolver(),
+            )
+            .unwrap()
+        };
+        let digest = publish();
+        assert_eq!(digest, sha256_hex(&std::fs::read(&config).unwrap()));
+        let fact: Value = serde_json::from_str(
+            &std::fs::read_to_string(d.join("state/capacity/manifests.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fact["schema"], MANIFESTS_SCHEMA, "{fact}");
+        assert_eq!(fact["observed_secs"], 1000, "{fact}");
+        assert_eq!(fact["config_sha256"], digest, "{fact}");
+        let names: Vec<&str> = fact["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bad", "check", "hosty"], "{fact}");
+        assert!(
+            fact["profiles"][0]["unavailable"]
+                .as_str()
+                .is_some_and(|r| r.contains("image-absent")),
+            "{fact}"
+        );
+        let claim = &fact["profiles"][1]["manifest"];
+        assert_eq!(claim["mode"], "hermetic", "{fact}");
+        assert_eq!(claim["leased"], false, "{fact}");
+        assert_eq!(claim["image_digest"], "b".repeat(64), "{fact}");
+        assert!(
+            claim["fingerprint"].as_str().is_some_and(sha256_id),
+            "{fact}"
+        );
+        assert!(
+            fact["profiles"][2]["unavailable"]
+                .as_str()
+                .is_some_and(|r| r.contains("no-producer")),
+            "{fact}"
+        );
+        // The cron beside a fresh declared snapshot: the claim
+        // travels, the reasons don't, and nothing vetoes.
+        std::fs::write(
+            d.join("state/capacity/declared.json"),
+            json!({"cpu": 0, "memory": 0, "background": 0, "disk": 0, "slots": 0,
+                   "background_slots": 0, "observed_secs": 1000})
+            .to_string(),
+        )
+        .unwrap();
+        let (cfg, _) = worker::load_config_hashed(&config).unwrap();
+        let ad = capacity_ad_from(&cfg, &digest, 1000);
+        let token = format!(
+            "check:hermetic:false:{}:{}",
+            claim["fingerprint"].as_str().unwrap(),
+            "b".repeat(64)
+        );
+        assert!(
+            ad.contains(&format!("FarmManifests = \"{token}\"\n")),
+            "{ad}"
+        );
+        assert!(ad.contains("FarmManifestsObserved = 1000\n"), "{ad}");
+        assert!(
+            ad.contains(&format!("FarmManifestsConfigDigest = \"{digest}\"\n")),
+            "{ad}"
+        );
+        assert!(ad.contains("FarmVetoed = False"), "{ad}");
+        assert!(
+            !ad.contains("image-absent") && !ad.contains("no-producer") && !ad.contains("bad:"),
+            "{ad}"
+        );
+        // An edit empties the ad until the next pass judges the new
+        // bytes. That's the race a config change during inspection
+        // lands in, and it closes rather than advertising a claim
+        // about a config nobody runs anymore.
+        w["labels"] = json!(["linux", "other"]);
+        std::fs::write(&config, w.to_string()).unwrap();
+        let (cfg, edited) = worker::load_config_hashed(&config).unwrap();
+        assert_ne!(edited, digest);
+        let ad = capacity_ad_from(&cfg, &edited, 1000);
+        assert!(
+            ad.contains("FarmManifests = \"\"\nFarmManifestsObserved = 0\nFarmManifestsConfigDigest = \"\"\n"),
+            "{ad}"
+        );
+        assert!(ad.contains("FarmVetoed = False"), "{ad}");
+        assert_eq!(publish(), edited);
+        let ad = capacity_ad_from(&cfg, &edited, 1000);
+        assert!(
+            ad.contains(&format!("FarmManifests = \"{token}\"\n")),
+            "{ad}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_fact_is_judged_whole_or_not_at_all() {
+        let d = dir("manifest-fact-judged");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["profiles"]["hosty"] =
+            json!({"argv": ["/guest"], "classes": ["ci"], "executor": {"kind": "host"}});
+        wv["profiles"]["mixed"] = json!({"argv": ["/guest"], "classes": ["ci"],
+            "placements": ["foreground", "background"],
+            "executor": {"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64))}});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        std::fs::create_dir_all(w.state_dir.join("capacity")).unwrap();
+        std::fs::write(
+            w.state_dir.join("capacity/declared.json"),
+            json!({"cpu": 0, "memory": 0, "background": 0, "disk": 0, "slots": 0,
+                   "background_slots": 0, "observed_secs": 10000})
+            .to_string(),
+        )
+        .unwrap();
+        let claim = json!({"mode": "hermetic", "leased": false,
+            "fingerprint": "a".repeat(64), "image_digest": "b".repeat(64)});
+        let valid = || {
+            json!({"schema": MANIFESTS_SCHEMA, "observed_secs": 10000,
+                "config_sha256": "c".repeat(64),
+                "profiles": [{"name": "check", "manifest": claim.clone()},
+                             {"name": "hosty", "unavailable": "manifest-no-producer: host"},
+                             {"name": "mixed", "unavailable": "manifest-background-unmodelled"}]})
+        };
+        let path = w.state_dir.join("capacity/manifests.json");
+        let ad_with = |body: Option<String>| {
+            let _ = std::fs::remove_file(&path);
+            if let Some(body) = body {
+                std::fs::write(&path, body).unwrap();
+            }
+            capacity_ad_from(&w, &"c".repeat(64), 10000)
+        };
+        let token = format!("check:hermetic:false:{}:{}", "a".repeat(64), "b".repeat(64));
+        // The edges of the window, inside it: fifteen minutes old
+        // and thirty seconds ahead both still count.
+        for observed in [10000, 10000 - 900, 10000 + 30] {
+            let mut v = valid();
+            v["observed_secs"] = json!(observed);
+            let ad = ad_with(Some(v.to_string()));
+            assert!(
+                ad.contains(&format!("FarmManifests = \"{token}\"\n"))
+                    && ad.contains(&format!("FarmManifestsObserved = {observed}\n")),
+                "t={observed}: {ad}"
+            );
+        }
+        // No profile resolves is a publication, not an absence: the
+        // set is empty and the time and digest still say who judged
+        // what, which is how an operator tells it from a dead thread.
+        let mut v = valid();
+        v["profiles"][0] = json!({"name": "check", "unavailable": "image-absent: x"});
+        let ad = ad_with(Some(v.to_string()));
+        assert!(
+            ad.contains("FarmManifests = \"\"\nFarmManifestsObserved = 10000\n")
+                && ad.contains(&format!(
+                    "FarmManifestsConfigDigest = \"{}\"\n",
+                    "c".repeat(64)
+                )),
+            "{ad}"
+        );
+        let mutated = |f: &dyn Fn(&mut Value)| {
+            let mut v = valid();
+            f(&mut v);
+            v.to_string()
+        };
+        let claimed = |name: &str| {
+            json!({"name": name, "manifest": {"mode": "hermetic", "leased": false,
+                "fingerprint": "a".repeat(64), "image_digest": "b".repeat(64)}})
+        };
+        for (name, body) in [
+            ("missing", None),
+            ("empty", Some(String::new())),
+            ("torn", Some("{\"schema\":".into())),
+            ("oversize", Some(" ".repeat(300 << 10))),
+            (
+                "stale",
+                Some(mutated(&|v| v["observed_secs"] = json!(10000 - 901))),
+            ),
+            (
+                "future",
+                Some(mutated(&|v| v["observed_secs"] = json!(10000 + 31))),
+            ),
+            (
+                "digest-mismatch",
+                Some(mutated(&|v| v["config_sha256"] = json!("d".repeat(64)))),
+            ),
+            (
+                "schema",
+                Some(mutated(&|v| v["schema"] = json!("farmd/manifests-fact/v0"))),
+            ),
+            (
+                "duplicate",
+                Some(mutated(&|v| v["profiles"][1]["name"] = json!("check"))),
+            ),
+            (
+                "unknown",
+                Some(mutated(&|v| v["profiles"][1]["name"] = json!("nope"))),
+            ),
+            (
+                "missing-profile",
+                Some(mutated(&|v| {
+                    v["profiles"].as_array_mut().unwrap().pop();
+                })),
+            ),
+            (
+                "partial-claim",
+                Some(mutated(&|v| {
+                    v["profiles"][0]["manifest"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("fingerprint");
+                })),
+            ),
+            (
+                "leased",
+                Some(mutated(&|v| {
+                    v["profiles"][0]["manifest"]["leased"] = json!(true)
+                })),
+            ),
+            (
+                "cached",
+                Some(mutated(&|v| {
+                    v["profiles"][0]["manifest"]["mode"] = json!("cached")
+                })),
+            ),
+            (
+                "uppercase-hex",
+                Some(mutated(&|v| {
+                    v["profiles"][0]["manifest"]["fingerprint"] = json!("A".repeat(64))
+                })),
+            ),
+            (
+                "both",
+                Some(mutated(&|v| v["profiles"][0]["unavailable"] = json!("x"))),
+            ),
+            (
+                "neither",
+                Some(mutated(&|v| {
+                    v["profiles"][1]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("unavailable");
+                })),
+            ),
+            ("extra-field", Some(mutated(&|v| v["x"] = json!(1)))),
+            (
+                "host-claim",
+                Some(mutated(&|v| v["profiles"][1] = claimed("hosty"))),
+            ),
+            (
+                "background-claim",
+                Some(mutated(&|v| v["profiles"][2] = claimed("mixed"))),
+            ),
+            (
+                "empty-reason",
+                Some(mutated(&|v| v["profiles"][1]["unavailable"] = json!(""))),
+            ),
+            (
+                "long-reason",
+                Some(mutated(&|v| {
+                    v["profiles"][1]["unavailable"] = json!("x".repeat(301))
+                })),
+            ),
+        ] {
+            let ad = ad_with(body);
+            assert!(
+                ad.contains(
+                    "FarmManifests = \"\"\nFarmManifestsObserved = 0\nFarmManifestsConfigDigest = \"\"\n"
+                ),
+                "{name}: {ad}"
+            );
+            // A bad fact never vetoes ordinary capacity.
+            assert!(ad.contains("FarmVetoed = False"), "{name}: {ad}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_pass_keeps_its_per_profile_and_total_bounds() {
+        let d = dir("manifest-bounds");
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["state_dir"] = json!(d.join("state"));
+        let profile = json!({"argv": ["/bin/true"], "classes": ["ci"],
+            "executor": {"kind": "podman",
+                "image": format!("img@sha256:{}", "a".repeat(64))}});
+        w["profiles"] = json!({"a": profile, "b": profile.clone(), "c": profile});
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        let claim = |leased: bool| ManifestAd {
+            mode: "hermetic".into(),
+            leased,
+            fingerprint: "a".repeat(64),
+            image_digest: "b".repeat(64),
+        };
+        let entries = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(d.join("state/capacity/manifests.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        // One resolution wedges far past its bound. The pass stops
+        // waiting for it, the next profile still resolves, and a
+        // claim no reader may keep doesn't publish as one.
+        let wedged: ManifestResolver = Arc::new(move |_, name| match name {
+            "a" => {
+                std::thread::sleep(Duration::from_secs(60));
+                Err("too late".into())
+            }
+            "b" => Ok(claim(false)),
+            _ => Ok(claim(true)),
+        });
+        publish_manifests_once(
+            &config,
+            1000,
+            Duration::from_secs(1),
+            MANIFEST_TOTAL,
+            &|| Duration::ZERO,
+            &wedged,
+        )
+        .unwrap();
+        let v = entries();
+        assert!(
+            v["profiles"][0]["unavailable"]
+                .as_str()
+                .is_some_and(|r| r.contains("manifest-timeout")),
+            "{v}"
+        );
+        assert_eq!(v["profiles"][1]["manifest"]["mode"], "hermetic", "{v}");
+        assert!(
+            v["profiles"][2]["unavailable"]
+                .as_str()
+                .is_some_and(|r| r.contains("manifest-claim-invalid")),
+            "{v}"
+        );
+        // The total bound, spent on the pass's own clock so nothing
+        // here sleeps through two minutes: each resolution costs
+        // seventy seconds of it, and the third profile never starts.
+        let clock = Arc::new(Mutex::new(Duration::ZERO));
+        let spent = clock.clone();
+        let slow: ManifestResolver = Arc::new(move |_, _| {
+            *spent.lock().unwrap() += Duration::from_secs(70);
+            Ok(ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            })
+        });
+        publish_manifests_once(
+            &config,
+            1000,
+            MANIFEST_PER_PROFILE,
+            MANIFEST_TOTAL,
+            &|| *clock.lock().unwrap(),
+            &slow,
+        )
+        .unwrap();
+        let v = entries();
+        assert_eq!(*clock.lock().unwrap(), Duration::from_secs(140), "{v}");
+        assert!(v["profiles"][1]["manifest"].is_object(), "{v}");
+        assert!(
+            v["profiles"][2]["unavailable"]
+                .as_str()
+                .is_some_and(|r| r.contains("total publication bound")),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn a_restarted_launcher_advertises_no_stale_manifest() {
+        // Ownership, then the clearing, then the thread. While the
+        // first pass is still resolving, the cron emits the empty
+        // set over a fresh declared snapshot; a second launcher
+        // that refuses the live socket erases nothing.
+        let d = dir("manifest-launcher");
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["state_dir"] = json!(d.join("state"));
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        let capacity = d.join("state/capacity");
+        std::fs::create_dir_all(&capacity).unwrap();
+        let stale = json!({"schema": MANIFESTS_SCHEMA, "observed_secs": 1,
+            "config_sha256": "c".repeat(64),
+            "profiles": [{"name": "check", "manifest": {"mode": "hermetic",
+                "leased": false, "fingerprint": "a".repeat(64),
+                "image_digest": "b".repeat(64)}}]});
+        std::fs::write(capacity.join("manifests.json"), stale.to_string()).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release = Mutex::new(Some(release_rx));
+        let socket = d.join("launcher/launcher.sock");
+        let mut launcher =
+            Launcher::new(&config, "ep1", &socket, &d.join("execute"), None).unwrap();
+        launcher.manifests = Arc::new(move |_, _| {
+            let _ = entered_tx.send(());
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Err("image-absent: fake".into())
+        });
+        std::thread::spawn(move || launcher.serve().unwrap());
+        entered_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the manifest thread didn't start its first pass");
+        assert!(!capacity.join("manifests.json").exists());
+        let ad = capacity_ad(&config).unwrap();
+        assert!(ad.contains("FarmManifests = \"\"\n"), "{ad}");
+        assert!(ad.contains("FarmVetoed = False"), "{ad}");
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !capacity.join("manifests.json").exists() {
+            assert!(Instant::now() < deadline, "no manifest fact landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let published = std::fs::read_to_string(capacity.join("manifests.json")).unwrap();
+        assert!(published.contains("image-absent: fake"), "{published}");
+        let second = Launcher::new(&config, "ep1", &socket, &d.join("execute"), None).unwrap();
+        let e = second.serve().unwrap_err();
+        assert!(e.contains("launcher-live"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(capacity.join("manifests.json")).unwrap(),
+            published
+        );
     }
 
     #[test]
@@ -4209,6 +5038,9 @@ mod tests {
         )
         .unwrap();
         launcher.program = stub;
+        // No real runtime in a fixture: the manifest thread resolves
+        // through this, the way launches run the stub above.
+        launcher.manifests = Arc::new(|_, _| Err("image-absent: fixture".into()));
         std::thread::spawn(move || launcher.serve().unwrap());
         for _ in 0..200 {
             if socket.exists() {
@@ -4898,7 +5730,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let ad = capacity_ad_from(&w, 221);
+        let ad = capacity_ad_from(&w, &"c".repeat(64), 221);
         assert!(
             ad.contains("FarmVetoed = False")
                 && ad.contains("FarmBandSource = \"fallback\"")
@@ -4921,7 +5753,7 @@ mod tests {
             serde_json::to_string(&future).unwrap(),
         )
         .unwrap();
-        let ad = capacity_ad_from(&w, 221);
+        let ad = capacity_ad_from(&w, &"c".repeat(64), 221);
         assert!(
             ad.contains("FarmVetoed = False")
                 && ad.contains("FarmBandSource = \"fallback\"")
@@ -5241,7 +6073,7 @@ mod tests {
                 serde_json::to_string(&f).unwrap(),
             )
             .unwrap();
-            rendered_ad(&capacity_ad_from(&w, now_ms / 1000))
+            rendered_ad(&capacity_ad_from(&w, &"c".repeat(64), now_ms / 1000))
         };
         let node = rendered_ad(&node_attrs(&w, "ep1", "internal"));
         let mut machine = node.clone();
@@ -5265,6 +6097,11 @@ mod tests {
             "{machine:?}"
         );
         assert_eq!(machine["FarmReadyObserved"], now.to_string(), "{machine:?}");
+        // No manifest fact stands on this node, and the cron still
+        // rendered all three terms. The cases below lean on that.
+        assert_eq!(machine["FarmManifests"], "\"\"", "{machine:?}");
+        assert_eq!(machine["FarmManifestsObserved"], "0", "{machine:?}");
+        assert_eq!(machine["FarmManifestsConfigDigest"], "\"\"", "{machine:?}");
 
         // Staleness is the generator's parameter, and an hour keeps
         // podman startup on a hot machine from becoming part of the
@@ -5979,6 +6816,91 @@ mod tests {
             ]),
             "true",
         );
+        // The manifest terms, over the rendered cron ad. No submit
+        // requirement asks for a fingerprint yet -- leased work
+        // doesn't exist, and inventing its requirement in production
+        // would be the wrong slice -- so these cases pin what the
+        // rendered terms have to support when one does: the empty
+        // set is defined rather than undefined or an error, and the
+        // token the cron's own encoder spells matches exactly, on a
+        // fresh foreground ad alone.
+        let token = crate::htcondor::manifest_token(
+            "check",
+            &ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            },
+        );
+        let wants_manifest = format!(
+            "(FarmPlacement ?: \"foreground\") =?= \"foreground\" && (time() - FarmManifestsObserved) >= -30 && (time() - FarmManifestsObserved) <= 900 && member({token:?}, split(FarmManifests ?: \"\", \",\"))"
+        );
+        add(
+            "manifests-empty-is-defined",
+            "FarmManifests =?= \"\" && FarmManifestsObserved =?= 0 && FarmManifestsConfigDigest =?= \"\"",
+            m(&[]),
+            ordinary.clone(),
+            "true",
+        );
+        add(
+            "manifests-empty-matches-nothing",
+            &wants_manifest,
+            m(&[]),
+            ordinary.clone(),
+            "false",
+        );
+        let claimed = |over: &[(&str, Option<String>)]| {
+            let mut base = vec![
+                ("FarmManifests", s(&token)),
+                ("FarmManifestsObserved", n(now)),
+                ("FarmManifestsConfigDigest", s(&"c".repeat(64))),
+            ];
+            base.extend(over.iter().cloned());
+            m(&base)
+        };
+        add(
+            "manifests-exact-foreground",
+            &wants_manifest,
+            claimed(&[]),
+            ordinary.clone(),
+            "true",
+        );
+        add(
+            "manifests-background-refused",
+            &wants_manifest,
+            claimed(&[("FarmPlacement", s("background"))]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "manifests-wrong-fingerprint",
+            &wants_manifest,
+            claimed(&[(
+                "FarmManifests",
+                s(&token.replace(&"a".repeat(64), &"d".repeat(64))),
+            )]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "manifests-stale",
+            &wants_manifest,
+            claimed(&[("FarmManifestsObserved", n(now - 7200))]),
+            ordinary.clone(),
+            "false",
+        );
+        add(
+            "manifests-absent-old-cron",
+            &wants_manifest,
+            m(&[
+                ("FarmManifests", None),
+                ("FarmManifestsObserved", None),
+                ("FarmManifestsConfigDigest", None),
+            ]),
+            ordinary.clone(),
+            "false",
+        );
         assert_eq!(
             cases.iter().map(|c| c.0).collect::<BTreeSet<_>>().len(),
             cases.len(),
@@ -6139,7 +7061,7 @@ done < "$dir/names"
             observed * 1000,
         );
         std::fs::write(&pfile, serde_json::to_vec(&idle).unwrap()).unwrap();
-        let ad_idle = capacity_ad_from(&cfg, observed);
+        let ad_idle = capacity_ad_from(&cfg, &"c".repeat(64), observed);
         assert!(ad_idle.contains("FarmVetoed = False\n"), "{ad_idle}");
         assert!(ad_idle.contains("FarmEnvelopeCpus = 12\n"), "{ad_idle}");
         assert!(
@@ -6168,7 +7090,7 @@ done < "$dir/names"
             observed * 1000,
         );
         std::fs::write(&pfile, serde_json::to_vec(&active).unwrap()).unwrap();
-        let ad_active = capacity_ad_from(&cfg, observed);
+        let ad_active = capacity_ad_from(&cfg, &"c".repeat(64), observed);
         assert!(ad_active.contains("FarmVetoed = False\n"), "{ad_active}");
         assert!(ad_active.contains("FarmEnvelopeCpus = 6\n"), "{ad_active}");
         assert!(
@@ -6193,7 +7115,7 @@ done < "$dir/names"
         paused_ctrl.apply_action("pause-1h", observed * 1000);
         let paused = tray::presence_snapshot_for(Some(0), &paused_ctrl, observed * 1000);
         std::fs::write(&pfile, serde_json::to_vec(&paused).unwrap()).unwrap();
-        let ad_paused = capacity_ad_from(&cfg, observed);
+        let ad_paused = capacity_ad_from(&cfg, &"c".repeat(64), observed);
         assert!(ad_paused.contains("FarmVetoed = True\n"), "{ad_paused}");
         assert!(ad_paused.contains("FarmEnvelopeCpus = 0\n"), "{ad_paused}");
         assert!(ad_paused.contains("FarmBudgetPercent = 0\n"), "{ad_paused}");
