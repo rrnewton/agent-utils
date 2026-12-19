@@ -5,6 +5,7 @@ the spec and their own files. One test per review finding: trusted
 roots only, resolve-strict paths, spec policy refused, the seal.
 """
 
+import hashlib
 import inspect
 import json
 import os
@@ -72,6 +73,12 @@ def test_unregistered_and_forged_claims_are_refused(tmp_path: Path) -> None:
     assert isinstance(view, dict)
     trusted = sandbox._verify_registered(document, view, os.getuid())
     assert trusted["slot_path"] == str(control / "slots" / "s1")
+    # The cache subdirectory is derived from these, so they come from
+    # the registry row and the resolved project, never the spec.
+    assert trusted["slot"] == "s1"
+    root = Path(os.path.realpath(tmp_path))
+    digest = hashlib.sha256(str(root).encode()).hexdigest()[:8]
+    assert trusted["project_slug"] == f"{root.name}-{digest}"
     registered = document["registered"]
     assert isinstance(registered, dict)
     registered["slot"] = "ghost"

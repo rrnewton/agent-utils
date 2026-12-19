@@ -5,11 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.5] - 2026-12-18
+
+### Fixed
+
+- Root isolation trusts only one slot's build-cache subdirectory on a proven loop image, never the configured base or a sibling cache. The helper is version 4 and needs `yamlconfig.py` installed beside it, since it parses the tracked configuration with the real YAML parser rather than a copy.
+
 ## [0.17.4] - 2026-12-18
 
 ### Fixed
 
-- Root isolation trusts a configured build cache root only when it proves itself a loop-mounted image, read from the trusted project config. Unmounted or spoofed directories earn nothing, and system-prefix refusals still apply.
+- Root isolation began trusting a configured build cache on a loop-mounted image, read from the trusted project config. The security review found that scope too wide; 0.17.5 narrows it to one slot,.
 
 ## [0.17.3] - 2026-12-18
 

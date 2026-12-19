@@ -56,6 +56,7 @@ import contextlib
 import ctypes
 import dataclasses
 import errno as _errno
+import hashlib
 import json
 import os
 import re
@@ -67,7 +68,7 @@ import tempfile
 import random
 import time
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, Protocol, Sequence, cast
 
 ISOLATIONS = ("userns", "cgroup", "root")
 COORDINATOR_SCOPES = ("worktrees", "project")
@@ -3354,8 +3355,11 @@ def _verify_registered(
     the password database, slot and project paths from the registry row
     compared exactly, control from the claim after an ownership check.
     Registry reads are nofollow, nonblocking, regular-file only.
-    Returns {"home", "control", "slot_path", "project_root"} (slot keys
-    empty for a coordinator box).
+    Returns the home, control, slot path and project root, plus the
+    verified slot name and its build-cache project slug (#2946) — the
+    helper derives the one cache subdirectory a slot may bind from
+    these, never from the spec. Slot keys are empty for a coordinator
+    box, which is exactly why a box gets no cache.
     """
 
     import pwd
@@ -3373,7 +3377,8 @@ def _verify_registered(
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
         raise SandboxError("the root launcher control directory is not the invoking user's; refusing")
     try:
-        home = pwd.getpwuid(uid).pw_dir
+        entry = pwd.getpwuid(uid)
+        home, user = entry.pw_dir, entry.pw_name
     except KeyError as exc:
         raise SandboxError(f"invoking uid {uid} has no passwd entry") from exc
     claimed_home = os.path.realpath(str(view.get("home", "")))
@@ -3383,13 +3388,21 @@ def _verify_registered(
         raise SandboxError("the root view home is not the invoking user's passwd home; refusing")
     derived_project = str(Path(control).parent)
     if registered.get("kind") == "box":
-        return {"home": home, "control": control, "slot_path": "", "project_root": derived_project}
+        return {
+            "home": home, "user": user, "control": control, "slot_path": "",
+            "project_root": derived_project, "slot": "", "project_slug": "",
+        }
     if registered.get("kind") != "slot":
         raise SandboxError("the root launcher spec names an unknown registration kind; refusing")
     slot = registered.get("slot")
     slot_path = registered.get("slot_path")
-    if not isinstance(slot, str) or not slot or not isinstance(slot_path, str):
+    if not isinstance(slot, str) or not isinstance(slot_path, str):
         raise SandboxError("the root launcher spec names no slot; refusing")
+    if _SLOT_NAME_RE.fullmatch(slot) is None:
+        # The name becomes a path component below the build cache, so
+        # a registry row naming "../s2" must refuse here rather than
+        # widen what the box can bind.
+        raise SandboxError(f"the root launcher spec names an invalid slot {slot!r}; refusing")
     claimed_project = registered.get("project_root")
     # The registry's project root is the control directory's parent; a
     # claimed root is accepted only when the row resolves exactly under
@@ -3447,48 +3460,221 @@ def _verify_registered(
                     if resolved == claimed or resolved.startswith(claimed + "/"):
                         return {
                             "home": home,
+                            "user": user,
                             "control": control,
                             "slot_path": claimed,
                             "project_root": base,
+                            "slot": slot,
+                            "project_slug": _project_slug(base),
                         }
     raise SandboxError(f"slot {slot!r} is not registered in {control}; refusing the root launch")
 
 
-def _proven_build_cache(trusted: Mapping[str, str]) -> str | None:
-    """The configured build cache, only when it proves itself an image.
+#: The slot naming rule the CLI validates with, mirrored because this
+#: file runs standalone: one path component, never a traversal.
+_SLOT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
-    Config comes from the trusted project root, never the spec. The path
-    must sit on a loop-device mount by longest mount, so an unmounted or
-    spoofed directory under /mnt earns nothing. System-prefix refusals in
-    the caller still apply on top of this.
+
+def _project_slug(project_root: str) -> str:
+    """This project's directory under a build cache base (#2946).
+
+    The resolved project root's name plus a short hash of its path,
+    exactly as the CLI derives it, so the helper and the launcher name
+    the same subdirectory.
     """
-    config = Path(trusted["project_root"]) / ".wrkslots.yml"
+
+    root = Path(os.path.realpath(project_root))
+    digest = hashlib.sha256(str(root).encode()).hexdigest()[:8]
+    return f"{root.name}-{digest}"
+
+
+class _YamlConfig(Protocol):
+    YamlError: type[Exception]
+
+    def load_document(self, text: str) -> tuple[object, str]: ...
+
+
+_YAMLCONFIG: _YamlConfig | None = None
+_YAMLCONFIG_TRIED = False
+
+
+def _yamlconfig_beside(helper: Path) -> Path | None:
+    """The YAML parser installed beside this helper, when it is trusted.
+
+    This file runs standalone with ``-I -S``, so the package isn't
+    importable and a second parser here would drift from the real one.
+    The sibling is code the helper executes while it still holds
+    CAP_SYS_ADMIN in its permitted set, so it must be a regular file
+    with the helper's own owner, in a directory with that owner, and
+    neither may be group- or world-writable. Anything else earns no
+    cache rather than a guessed parse.
+    """
+
+    sibling = helper.parent / "yamlconfig.py"
     try:
-        text = config.read_text(errors="ignore")
+        helper_info = os.lstat(helper)
+        parent_info = os.lstat(helper.parent)
+        info = os.lstat(sibling)
     except OSError:
         return None
-    import re as _re
-    m = _re.search(r"^build_cache_root:\s*(\S+)", text, _re.M)
-    if not m or m.group(1) in ("none", "null"):
+    if not (
+        stat.S_ISREG(helper_info.st_mode)
+        and stat.S_ISDIR(parent_info.st_mode)
+        and stat.S_ISREG(info.st_mode)
+    ):
         return None
-    cache = os.path.realpath(m.group(1))
-    mounts = []
+    if info.st_uid != helper_info.st_uid or parent_info.st_uid != helper_info.st_uid:
+        return None
+    if stat.S_IMODE(info.st_mode) & 0o022 or stat.S_IMODE(parent_info.st_mode) & 0o022:
+        return None
+    return sibling
+
+
+def _yamlconfig_module() -> _YamlConfig | None:
+    global _YAMLCONFIG, _YAMLCONFIG_TRIED
+    if _YAMLCONFIG_TRIED:
+        return _YAMLCONFIG
+    _YAMLCONFIG_TRIED = True
+    sibling = _yamlconfig_beside(Path(__file__).resolve())
+    if sibling is None:
+        return None
     try:
-        for line in Path("/proc/mounts").read_text().splitlines():
-            parts = line.split()
-            if len(parts) > 2:
-                mounts.append((parts[1], parts[0]))
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_wrkslots_yamlconfig", sibling)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:
+        return None
+    _YAMLCONFIG = cast(_YamlConfig, module)
+    return _YAMLCONFIG
+
+
+def _trusted_project_config(project_root: str) -> Mapping[str, object] | None:
+    """The tracked project configuration, read as the CLI reads it.
+
+    No-follow, nonblocking, regular file only, UTF-8, and the real
+    YAML subset parser: duplicate keys at any depth, anchors, tabs and
+    a second document all refuse the whole file, while quotes,
+    comments and the JSON spelling mean what they mean in the CLI.
+    The local override can't set the cache, so it isn't read here.
+    """
+
+    path = Path(os.path.realpath(project_root)) / ".wrkslots.yml"
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        )
     except OSError:
         return None
-    hits = [(k, src) for k, src in mounts if cache == k or cache.startswith(k.rstrip("/") + "/")]
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(descriptor, 64 * 1024):
+            total += len(chunk)
+            if total > _SPEC_BYTES_LIMIT:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeError:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    module = _yamlconfig_module()
+    if module is None:
+        return None
+    try:
+        value, _format = module.load_document(text)
+    except (module.YamlError, ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    return {str(key): item for key, item in value.items()}
+
+
+def _proven_build_cache(
+    trusted: Mapping[str, str], mounts_text: str | None = None
+) -> str | None:
+    """One slot's build cache subdirectory, only on a proven image.
+
+    ``build_cache_root`` is a base, and the box binds only
+    ``<base>/<project-slug>/<slot>`` (#2946), so that subdirectory is
+    the whole of the trust: the base itself and every sibling cache
+    stay outside the allowed roots. The slot and slug come from the
+    registry verification, never the spec, and a coordinator box has
+    neither, so it gets no cache.
+
+    The configured path takes the CLI's meaning — ``~``, ``$HOME`` and
+    ``$USER`` from the passwd entry, a relative path against the
+    project root, ``none`` off — and then has to prove itself. A
+    system base (``/var``, ``/opt``, ``/srv`` and the rest of the claim
+    prefixes) earns nothing, and neither does a symlink anywhere in
+    the path, since the slot's own name pointing at a sibling is
+    exactly the widening this refuses. The mount proof picks the
+    topmost longest mount, escapes unescaped, and asks for an exact
+    ``/dev/loopN``: a tmpfs stacked over the image is what the path
+    sits on, and a partition or a lookalike device isn't the image
+    the host mounted. Environment and scratch fallbacks aren't
+    trusted here; the environment is the caller's, and scratch under
+    the passwd home is already an allowed root.
+    """
+
+    slot, slug = trusted.get("slot", ""), trusted.get("project_slug", "")
+    if _SLOT_NAME_RE.fullmatch(slot) is None:
+        return None
+    if slug != _project_slug(trusted["project_root"]):
+        return None
+    raw = _trusted_project_config(trusted["project_root"])
+    if raw is None:
+        return None
+    value = raw.get("build_cache_root")
+    if not isinstance(value, str) or value == "none" or "\x00" in value:
+        return None
+    project = Path(os.path.realpath(trusted["project_root"]))
+    expanded = Path(expand_path(value, trusted.get("home", ""), trusted.get("user", "")))
+    base = os.path.normpath(str(expanded if expanded.is_absolute() else project / expanded))
+    if base.startswith("/"):
+        base = "/" + base.lstrip("/")
+    if base == "/" or any(
+        base == prefix or base.startswith(prefix + "/") for prefix in _CLAIM_PREFIXES
+    ):
+        return None
+    cache = f"{base}/{slug}/{slot}"
+    if os.path.realpath(cache) != cache:
+        return None
+    if mounts_text is None:
+        try:
+            mounts_text = Path("/proc/mounts").read_text(
+                encoding="utf-8", errors="surrogateescape"
+            )
+        except OSError:
+            return None
+    hits: list[tuple[int, int, str]] = []
+    for index, line in enumerate(mounts_text.splitlines()):
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source, point = _unescape(parts[0]), _unescape(parts[1])
+        if cache == point or cache.startswith(point.rstrip("/") + "/"):
+            hits.append((len(point), index, source))
     if not hits:
         return None
-    longest, source = max(hits, key=lambda hit: len(hit[0]))
-    return cache if source.startswith("/dev/loop") else None
-
+    source = max(hits)[2]
+    return cache if re.fullmatch(r"/dev/loop[0-9]+", source) else None
 
 def _allowed_roots(
-    trusted: Mapping[str, str], view: Mapping[str, object], uid: int
+    trusted: Mapping[str, str],
+    view: Mapping[str, object],
+    uid: int,
+    mounts_text: str | None = None,
 ) -> list[str]:
     """Roots from TRUSTED data only: passwd home, registry slot/project,
     control, the per-slot state directory, the box `/tmp`, and the
@@ -3502,7 +3688,7 @@ def _allowed_roots(
     if trusted.get("slot_path"):
         roots.append(trusted["slot_path"])
     roots.append(str(Path(str(view["home_layer"])).parent))
-    cache = _proven_build_cache(trusted)
+    cache = _proven_build_cache(trusted, mounts_text)
     if cache:
         roots.append(cache)
     roots.append(f"/run/user/{uid}/wrkslots")
@@ -3927,8 +4113,11 @@ def userns_helper(spec: Mapping[str, object], command: Sequence[str]) -> list[st
 #: Version 3 is the first whose strict build reads the mount table once
 #: per build; version 2 helpers take minutes to build a view on hosts
 #: with many home entries and mounts, which looks like a hang (#2191),
-#: so they must refuse rather than run.
-_HELPER_VERSION = "3"
+#: so they must refuse rather than run. Version 4 is the first whose
+#: build-cache trust names one slot's subdirectory on a proven image,
+#: parsed by the checked yamlconfig.py beside it; a version 3 copy
+#: may trust the whole configured base, so it must refuse too.
+_HELPER_VERSION = "4"
 
 
 def _installed_helper_version(path: Path) -> str | None:
@@ -3953,10 +4142,21 @@ def root_helper() -> list[str]:
 
     script = Path(__file__).resolve()
     if _INSTALLED_HELPER.is_file():
+        reinstall = (
+            "Reinstall both files as root with: "
+            f"sudo install -o root -g root -m 0755 {script} {_INSTALLED_HELPER} && "
+            f"sudo install -o root -g root -m 0644 {script.parent / 'yamlconfig.py'} "
+            f"{_INSTALLED_HELPER.parent / 'yamlconfig.py'}"
+        )
         if _installed_helper_version(_INSTALLED_HELPER) != _HELPER_VERSION:
             raise SandboxError(
                 f"installed root helper {_INSTALLED_HELPER} is not version {_HELPER_VERSION}; refusing. "
-                f"Reinstall it as root with: sudo install -o root -g root -m 0755 {script} {_INSTALLED_HELPER}"
+                + reinstall
+            )
+        if _yamlconfig_beside(_INSTALLED_HELPER) is None:
+            raise SandboxError(
+                f"installed root helper {_INSTALLED_HELPER} has no trusted yamlconfig.py "
+                "beside it; refusing. " + reinstall
             )
         script = _INSTALLED_HELPER
     elif os.environ.get("WRKSLOTS_ALLOW_CHECKOUT_HELPER") != "1":

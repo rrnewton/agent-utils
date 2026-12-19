@@ -55,7 +55,7 @@ def test_pre_packaging_repository_command_still_runs() -> None:
     )
 
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.startswith("wrkslots 0.17.4\ncommit ")
+    assert completed.stdout.startswith("wrkslots 0.17.5\ncommit ")
 
 
 def test_every_command_help_explains_effect_and_inputs() -> None:
@@ -386,6 +386,10 @@ def test_root_helper_is_a_fixed_stdin_argv(
     installed = tmp_path / "installed-sandbox.py"
     installed.write_text(f'_HELPER_VERSION = "{sandbox._HELPER_VERSION}"\n', encoding="utf-8")
     monkeypatch.setattr(sandbox, "_INSTALLED_HELPER", installed)
+    # Version 4 installs the checked YAML parser beside the helper.
+    with pytest.raises(sandbox.SandboxError, match="yamlconfig"):
+        sandbox.root_helper()
+    (tmp_path / "yamlconfig.py").write_text("", encoding="utf-8")
     assert sandbox.root_helper() == [
         "sudo", "-n", "--", interpreter, "-I", "-B", "-S", str(installed), "enter-root"
     ]
