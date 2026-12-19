@@ -1222,6 +1222,9 @@ pub struct JobManifest {
     /// gateway payloads. The worker checks kind and network agree with
     /// its profile before running; a disagreement is a bug, not a mode.
     pub mode: String,
+    /// Executor kind repeated; machine isn't cacheable/reproducible.
+    #[serde(default = "default_executor")]
+    pub executor: String,
     /// Requirement labels. Keyed conservatively: a label may select
     /// hardware (a CPU feature) the platform string does not name.
     pub requirements: Vec<String>,
@@ -1236,6 +1239,9 @@ pub struct JobManifest {
     pub outputs: Vec<OutputDecl>,
 }
 
+fn default_executor() -> String {
+    "podman".into()
+}
 fn safe_mount(s: &str) -> bool {
     s.starts_with('/')
         && s.len() > 1
@@ -1317,7 +1323,7 @@ impl JobManifest {
     /// cache. Everything else about a hit (verification, expiry, who
     /// asks) is [`cache_hit`]'s.
     pub fn cacheable(&self) -> bool {
-        self.mode == "hermetic" && self.network == "none"
+        self.executor != "machine" && self.mode == "hermetic" && self.network == "none"
     }
 
     /// What kind of evidence this job's result is, validating first so
@@ -1328,6 +1334,7 @@ impl JobManifest {
         Ok(match self.mode.as_str() {
             "cached" => ResultCredit::NonHermeticCached,
             "buck-re" => ResultCredit::RemoteExecution,
+            _ if self.executor == "machine" => ResultCredit::UndeclaredNetwork,
             _ if self.network == "none" => ResultCredit::Reproducible,
             _ => ResultCredit::UndeclaredNetwork,
         })
@@ -2545,6 +2552,26 @@ pub fn manifest_claim(
         image_digest: m.image_digest,
     })
 }
+/// Machine fingerprint over its separate record.
+pub fn machine_fingerprint(m: &executor::MachineShape, argv: &[String]) -> String {
+    let mut e = Enc::domain("farmd/machine-manifest/v1");
+    e.u64(executor::MACHINE_DELEGATION_VERSION)
+        .u64(executor::MACHINE_BUS_MASKING_VERSION)
+        .str(&m.platform)
+        .hash(&m.guest_sha256)
+        .hash(&m.kernel_sha256)
+        .u64(m.cpus)
+        .u64(m.memory_bytes)
+        .u64(m.disk_bytes)
+        .count(argv.len());
+    for a in argv {
+        e.str(
+            &a.replace("{checkout}", "/checkout")
+                .replace("{work}", "/work"),
+        );
+    }
+    sha256_hex(&e.0)
+}
 /// Wrapper agreement, wired to nothing live yet: re-derive the
 /// fingerprint from a loaded config and compare an expectation.
 pub fn fingerprint_agrees(
@@ -2900,6 +2927,18 @@ mod producer_tests {
             .iter()
             .filter(|x| x.name != "ci")
             .all(|x| x.manifest.is_none()));
+        let shape = executor::MachineShape {
+            guest_sha256: "a".repeat(64),
+            kernel_sha256: "b".repeat(64),
+            platform: "linux/amd64".into(),
+            cpus: 8,
+            memory_bytes: 1 << 30,
+            disk_bytes: 1 << 31,
+        };
+        let fp = machine_fingerprint(&shape, &["/bin/true".into()]);
+        let mut changed = shape.clone();
+        changed.kernel_sha256 = "c".repeat(64);
+        assert_ne!(fp, machine_fingerprint(&changed, &["/bin/true".into()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

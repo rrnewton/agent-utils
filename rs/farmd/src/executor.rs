@@ -1023,6 +1023,27 @@ pub fn probe_identity(identity: &Identity) -> Result<IdentitySeen, String> {
 /// `oci-runner` (doctor/inspect only; jobs refuse, limits unenforced).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Disposable-machine shape, dark until the executor exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineShape {
+    /// Guest image digest, 64 lowercase hex.
+    pub guest_sha256: String,
+    /// Kernel digest.
+    pub kernel_sha256: String,
+    /// Platform, e.g. linux/amd64.
+    pub platform: String,
+    /// Virtual CPUs, at least eight.
+    pub cpus: u64,
+    /// Memory bytes.
+    pub memory_bytes: u64,
+    /// Disk bytes.
+    pub disk_bytes: u64,
+}
+/// Delegation recipe version farmd owns.
+pub const MACHINE_DELEGATION_VERSION: u64 = 1;
+/// Bus-masking version; bumps when masking lands/changes.
+pub const MACHINE_BUS_MASKING_VERSION: u64 = 1;
 pub struct Executor {
     /// Executor kind.
     #[serde(default = "host_kind")]
@@ -1101,6 +1122,9 @@ pub struct Executor {
     /// assumptions it hasn't got.
     #[serde(default = "limits_default", skip_serializing_if = "limits_is_default")]
     pub limits: String,
+    /// Machine shape, machine kind only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineShape>,
 }
 
 impl Default for Executor {
@@ -1122,6 +1146,7 @@ impl Default for Executor {
             systempaths_unconfined: false,
             delegated_cgroup: false,
             limits: limits_default(),
+            machine: None,
         }
     }
 }
@@ -1491,7 +1516,45 @@ impl Executor {
                     return bad("bad runtime binary".into());
                 }
             }
+            "machine" => {
+                let Some(m) = &self.machine else {
+                    return bad("machine needs its shape".into());
+                };
+                if self.image.is_some()
+                    || self.binary.is_some()
+                    || self.storage_root.is_some()
+                    || !self.devices.is_empty()
+                    || self.identity.is_some()
+                    || !self.capabilities.is_empty()
+                    || self.build_mount
+                    || !self.empty_mounts.is_empty()
+                    || self.writable_rootfs
+                    || self.seccomp != seccomp_default()
+                    || self.unmask_proc
+                    || self.systempaths_unconfined
+                    || self.delegated_cgroup
+                    || self.limits != limits_default()
+                {
+                    return bad("machine takes no container fields or grants".into());
+                }
+                if ![&m.guest_sha256, &m.kernel_sha256].iter().all(|x| {
+                    x.len() == 64
+                        && x.bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                }) || m.platform.is_empty()
+                    || m.cpus < 8
+                    || m.memory_bytes == 0
+                    || m.disk_bytes == 0
+                    || !argv.first().is_some_and(|a| a.starts_with('/'))
+                    || argv.iter().any(|a| a.contains("{job_id}"))
+                {
+                    return bad("machine shape needs digests, platform, eight CPUs, memory, disk, absolute in-guest argv".into());
+                }
+            }
             other => return bad(format!("unknown executor kind {other:?}")),
+        }
+        if self.kind != "machine" && self.machine.is_some() {
+            return bad("machine fields are machine only".into());
         }
         // Network and governor cross-checks live in `load_config`,
         // which can see them; the allowlist and kind refuse here.
@@ -2157,6 +2220,9 @@ impl Executor {
                 },
                 if cpuset { "opted in" } else { "off" }
             )),
+            "machine" => {
+                lines.push(format!("  machine {:?}; jobs refuse: machine-executor-unproven", self.machine));
+            }
             "oci-runner" => {
                 let image = self.image.clone().unwrap_or_default();
                 match self.call(&["oci".into(), "inspect".into(), image.clone()]) {
@@ -2913,6 +2979,9 @@ pub fn plan(
     cpus: Option<&[u32]>,
     governed: Option<&GovernedJob>,
 ) -> Result<Plan, String> {
+    if ex.kind == "machine" {
+        return Err("machine-executor-unproven: the disposable-machine executor doesn't exist yet; jobs refuse".into());
+    }
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     let expand = |w: &str, c: &str| -> Vec<String> {
         argv.iter()

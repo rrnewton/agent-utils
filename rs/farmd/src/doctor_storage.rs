@@ -382,7 +382,11 @@ fn image_stores(cfg: &WorkerConfig) -> ImageStores<'_> {
     for (name, p) in &cfg.profiles {
         match &p.executor.storage_root {
             Some(root) => roots.entry(root).or_default().push(name),
-            None if matches!(p.executor.kind.as_str(), "podman" | "docker" | "oci-runner") => {
+            None if matches!(
+                p.executor.kind.as_str(),
+                "podman" | "docker" | "oci-runner" | "machine"
+            ) =>
+            {
                 unrooted.push((name, &p.executor.kind))
             }
             None => {}

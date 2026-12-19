@@ -1674,6 +1674,13 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
     if let Some((name, _)) = cfg
         .profiles
         .iter()
+        .find(|(_, p)| p.executor.kind == "machine")
+    {
+        return Err(format!("machine-scheduler-unproven: profile {name} names a disposable machine; no scheduler proof there"));
+    }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
         .find(|(_, p)| !p.executor.devices.is_empty())
     {
         return Err(format!(
@@ -3740,6 +3747,12 @@ pub(crate) fn wrapper_admission<'a>(
             job.spec.profile
         )
     })?;
+    if profile.executor.kind == "machine" {
+        return Err(format!(
+            "machine-scheduler-unproven: profile {} names a disposable machine",
+            job.spec.profile
+        ));
+    }
     if !profile.executor.devices.is_empty() {
         return Err(format!(
             "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",

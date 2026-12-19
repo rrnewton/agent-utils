@@ -421,7 +421,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         // cgroup to pin, an oci-runner's limits are unenforced, and a
         // wall-timeout-only container creates no cgroup at all.
         if p.cpuset
-            && (p.executor.kind == "oci-runner"
+            && (matches!(p.executor.kind.as_str(), "oci-runner" | "machine")
                 || p.executor.wall_timeout_only()
                 || (p.executor.kind == "host" && cfg.governor.is_none()))
         {
@@ -517,6 +517,23 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             .map(|(name, _)| name)
         {
             return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+        }
+    }
+    for (name, p) in &cfg.profiles {
+        if p.executor.kind == "machine" {
+            if p.network != "none" || cfg.allowed_submitters.is_empty() {
+                return Err(format!("machine-trusted-network-none: profile {name}"));
+            }
+            if cfg.governor.is_some() {
+                return Err(format!("machine-governed-unproven: profile {name}"));
+            }
+            if p.executor.machine.as_ref().is_some_and(|m| {
+                m.cpus.saturating_mul(1000) > cfg.millicores()
+                    || m.memory_bytes > cfg.memory_bytes
+                    || m.disk_bytes > cfg.disk_bytes
+            }) {
+                return Err(format!("machine-over-box: profile {name}"));
+            }
         }
     }
     let resolved = cfg.governor.as_ref().map(|g| g.resolve()).transpose()?;
@@ -1487,6 +1504,7 @@ pub(crate) fn advertise(
         profiles: cfg
             .profiles
             .iter()
+            .filter(|(_, p)| p.executor.kind != "machine")
             .map(|(n, p)| ProfileAd {
                 name: n.clone(),
                 classes: p.classes.clone(),

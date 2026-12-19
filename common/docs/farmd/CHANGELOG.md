@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.0] - 2026-12-19
+
+### Added
+
+- A dark disposable-machine kind (#3146): schema and refusal everywhere, no executor, advertisement, matching, cache, or credit.
+
 ## [0.36.0] - 2026-12-18
 
 ### Added
