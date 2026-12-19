@@ -6436,9 +6436,12 @@ mod tests {
             std::fs::write(scratch.join("farmd-job.log"), "stub\n").unwrap();
             (scratch, d.join(format!("risk-{name}")))
         };
-        let run = |scratch: &Path, risk: &Path, bound: Duration, gone: bool| {
+        let run = |scratch: &Path, risk: &Path, bound: Duration, gone: bool, reclaim: bool| {
             let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let _peer = (!gone).then_some(peer);
+            let want = Declared::default();
+            want.reclaim
+                .store(reclaim, std::sync::atomic::Ordering::SeqCst);
             run_wrapper(
                 &stub,
                 &d.join("worker.json"),
@@ -6447,7 +6450,7 @@ mod tests {
                 bound,
                 &stream,
                 risk,
-                &Declared::default(),
+                &want,
                 None,
             )
         };
@@ -6462,7 +6465,7 @@ mod tests {
         // exit 0 included, or the fence would spend the attempt it
         // exists to keep.
         let (s, risk) = answered("clean", "could_not_run", refused, giveback.clone());
-        let out = run(&s, &risk, Duration::from_secs(60), false);
+        let out = run(&s, &risk, Duration::from_secs(60), false, false);
         assert_eq!((out.0, out.3), (0, false), "{out:?}");
         assert!(result(&s).get("giveback").is_some(), "{}", result(&s));
         // Normal exit beside a retained record, eviction beside
@@ -6491,7 +6494,7 @@ mod tests {
             if name != "normal" {
                 std::fs::write(s.join("hang"), "").unwrap();
             }
-            let out = run(&s, &risk, bound, gone);
+            let out = run(&s, &risk, bound, gone, false);
             assert_eq!((out.0, out.3), (75, true), "{name}: {out:?}");
             let r = result(&s);
             assert_eq!(r["outcome"], "could_not_run", "{name}: {r}");
@@ -6505,6 +6508,30 @@ mod tests {
                 "{name}: {why}"
             );
         }
+        // The proved reclaim stop itself, which comes first and
+        // doesn't call `custody_refusal`: it rewrites the whole
+        // result through `refuse_scratch` instead, so the custody
+        // sentence in what it writes is the only thing that keeps
+        // the coordinator from reading it as attempt-free beside
+        // a held envelope. The hanging stub with the reclaim flag already
+        // set reaches that branch on the first poll. The exact
+        // reason is pinned here and judged again beside `bg-reclaim`
+        // in the HTCondor fixture, so the pair can't drift apart.
+        let (s, risk) = answered("reclaim", "could_not_run", refused, giveback.clone());
+        std::fs::create_dir_all(s.join("farmd-attempt")).unwrap();
+        std::fs::write(s.join("farmd-attempt/container.json"), "{}").unwrap();
+        std::fs::write(s.join("hang"), "").unwrap();
+        let out = run(&s, &risk, Duration::from_secs(60), false, true);
+        assert_eq!((out.0, out.3), (0, true), "{out:?}");
+        let r = result(&s);
+        assert_eq!(r["outcome"], "could_not_run", "{r}");
+        assert_eq!(r["generation"], 1, "{r}");
+        assert!(r.get("giveback").is_none(), "{r}");
+        assert_eq!(
+            r["reason"],
+            "background-reclaim: higher work needs this box; the wrapper stopped its container first; container-custody-unproven: envelope held the profile this box has isn't the one its ad promised; nothing spawned",
+            "{r}"
+        );
         // Custody doesn't rewrite what already spends its attempt:
         // a job that ran keeps its outcome, and an ordinary
         // could-not-run keeps the timings only it measured.
@@ -6516,7 +6543,7 @@ mod tests {
         );
         std::fs::create_dir_all(s.join("farmd-attempt")).unwrap();
         std::fs::write(s.join("farmd-attempt/container.json"), "{}").unwrap();
-        let out = run(&s, &risk, Duration::from_secs(60), false);
+        let out = run(&s, &risk, Duration::from_secs(60), false, false);
         assert_eq!((out.0, out.3), (0, true), "{out:?}");
         assert_eq!(result(&s)["outcome"], "failed", "{}", result(&s));
         assert_eq!(result(&s)["exit_code"], 1, "{}", result(&s));
@@ -6529,7 +6556,7 @@ mod tests {
                                 "verify_ms": 0}}),
         );
         std::fs::write(&risk, "").unwrap();
-        let out = run(&s, &risk, Duration::from_secs(60), false);
+        let out = run(&s, &risk, Duration::from_secs(60), false, false);
         assert!(out.3, "{out:?}");
         assert_eq!(result(&s)["reason"], "bundle-hash-mismatch: x");
         assert!(result(&s).get("timings").is_some(), "{}", result(&s));
