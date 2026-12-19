@@ -5,8 +5,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import cast
 from pathlib import Path
 
@@ -16,6 +17,82 @@ from wrkslots import eden, slotimage
 
 REV = "a" * 40
 DIGEST = "b" * 64
+
+
+def _present_nodes(argv: Sequence[str]) -> list[str]:
+    """The nodes a batched ``present(a) + present(b)`` revset names."""
+
+    args = list(argv)
+    if "-r" not in args:
+        return []
+    return re.findall(r"present\(([^)]+)\)", args[args.index("-r") + 1])
+
+
+def _classify_store_response(
+    argv: Sequence[str], *,
+    descriptions: Mapping[str, str] | None = None,
+    authors: Mapping[str, str] | None = None,
+    successors: Mapping[str, Sequence[str]] | None = None,
+    hidden_subjects: Mapping[str, str] | None = None,
+    hidden_successors: Mapping[str, Sequence[tuple[str, int]]] | None = None,
+    public_nodes: Sequence[str] | set[str] | None = None,
+) -> tuple[int, str, str] | None:
+    """Answer one batched classification query from a scripted store (#3187).
+
+    The queries put the interesting part in the template now, so a
+    stub that dispatched on the revision set alone can't tell them
+    apart. This recognises them by their markers -- ``revset(`` for
+    the per-node successors, ``|json`` with ``subject=`` or with a
+    description, and the ``public() & (`` revset -- and renders
+    what real Sapling renders, which the map for this slice probed:
+    a node the store doesn't hold produces no row at all, and a
+    known node with no successor may produce one with nothing
+    after its hash. Anything else returns None, so the stub keeps
+    answering the stack, the census and the public history itself.
+    """
+
+    args = list(argv)
+    if "-r" not in args or "-T" not in args:
+        return None
+    revset = args[args.index("-r") + 1]
+    template = args[args.index("-T") + 1]
+    requested = _present_nodes(args)
+    if "revset('successors" in template:
+        rows = []
+        for node in requested:
+            if "--hidden" in args:
+                hidden = (hidden_successors or {}).get(node)
+                if hidden is None:
+                    continue
+                tokens = [f"{item}|{rev}" for item, rev in hidden]
+            else:
+                visible = (successors or {}).get(node)
+                if visible is None:
+                    continue
+                tokens = list(visible)
+            rows.append(" ".join([node, *tokens]) + " \n")
+        return (0, "".join(rows), "")
+    if "|json" in template and "subject=" in template:
+        return (0, "".join(
+            json.dumps({"node": node, "subject": (hidden_subjects or {})[node]})
+            + "\n"
+            for node in requested if node in (hidden_subjects or {})
+        ), "")
+    if "|json" in template:
+        return (0, "".join(
+            json.dumps({
+                "node": node,
+                "author": (authors or {}).get(node, ""),
+                "desc": (descriptions or {})[node],
+            }) + "\n"
+            for node in requested if node in (descriptions or {})
+        ), "")
+    if revset.startswith("public() & ("):
+        return (0, "".join(
+            f"{node}\n" for node in requested
+            if node in set(public_nodes or ())
+        ), "")
+    return None
 
 
 def _eden_obj() -> dict[str, object]:
@@ -1554,6 +1631,25 @@ class _StubEdenRemoval:
         self.calls: list[tuple[str, ...]] = []
         self.live = True
 
+    def _classify(
+        self, argv: Sequence[str], head: str
+    ) -> tuple[int, str, str] | None:
+        """The one-node store this stub always implied (#3187).
+
+        Every ``sl log`` used to answer with the head, which the
+        per-node queries read as its own successor, its description
+        and a public node. The batched queries need that stated per
+        node, since a bare hash isn't a row any of them can use.
+        """
+
+        requested = _present_nodes(argv)
+        return _classify_store_response(
+            argv,
+            descriptions={node: head for node in requested},
+            successors={node: (node,) for node in requested},
+            public_nodes=tuple(requested),
+        )
+
     def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
         _fail_on_default_instance(argv)
         self.calls.append(tuple(argv))
@@ -1563,6 +1659,9 @@ class _StubEdenRemoval:
             if "id" in argv:
                 # Real Sapling prints the 12-char short hash (#2827).
                 return (0, REV[:12], "")
+            classified = self._classify(argv, REV)
+            if classified is not None:
+                return classified
             return (0, REV, "")
         rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
         if rest[:1] == ["info"]:
@@ -1689,6 +1788,9 @@ class _StubEdenSalvage(_StubEdenRemoval):
             if "id" in argv:
                 return (0, ("b" * 40)[:12], "")
             if "log" in argv:
+                classified = self._classify(argv, "b" * 40)
+                if classified is not None:
+                    return classified
                 return (0, "b" * 40, "")
             return (0, REV, "")
         return super().__call__(argv)
@@ -4310,16 +4412,19 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
+        classified = _classify_store_response(args, descriptions={
+            landed_node: "landed work\nDifferential Revision: D123\n",
+            open_node: "on review\nDifferential Revision: D999\n",
+            loose_node: "loose work\n",
+        })
+        if classified is not None:
+            return classified
         if "draft() & ::." in args:
             return (0, f"{landed_node}\n{open_node}\n{loose_node}\n", "")
         if any("public()" in item for item in args):
             return (0, "landed work\nDifferential Revision: D123\n", "")
         if "bookmark()" in args:
             return (0, f"{open_node}\n", "")
-        if landed_node in args:
-            return (0, "landed work\nDifferential Revision: D123\n", "")
-        if open_node in args:
-            return (0, "on review\nDifferential Revision: D999\n", "")
         return (0, "loose work\n", "")
 
     entry = eden.classify_drafts(runner, "/slot/checkout", "main", "d" * 40)
@@ -4330,6 +4435,11 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
     # #2072: a local bookmark without a revision is not open.
     def bookmarked(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
+        classified = _classify_store_response(
+            args, descriptions={loose_node: "loose work\n"}
+        )
+        if classified is not None:
+            return classified
         if "draft() & ::." in args:
             return (0, f"{loose_node}\n", "")
         if "bookmark()" in args:
@@ -4340,6 +4450,11 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
     # Stale/prose trailer: open by the weaker contract, and salvage
     # bundles open as well as unaccounted (cli draft_nodes).
     def trailer(argv: Sequence[str]) -> tuple[int, str, str]:
+        classified = _classify_store_response(argv, descriptions={
+            loose_node: "see Differential Revision: D999 in prose\n",
+        })
+        if classified is not None:
+            return classified
         if "draft() & ::." in list(argv):
             return (0, f"{loose_node}\n", "")
         if any("public()" in x for x in argv):
@@ -4381,6 +4496,11 @@ def test_finish_accounting_counts_eden_drafts(
             )
         if "status" in args:
             return (0, "", "")
+        classified = _classify_store_response(args, descriptions={
+            landed_node: "landed\nDifferential Revision: D7\n",
+        })
+        if classified is not None:
+            return classified
         if "draft() & ::." in args:
             return (0, f"{landed_node}\n", "")
         if any("public()" in item for item in args):
@@ -4416,12 +4536,15 @@ def test_classify_drafts_scoped_to_own_nodes() -> None:
         if "-r" in args:
             revset = args[args.index("-r") + 1]
             revsets.append(revset)
-            if revset.startswith("successors("):
-                return (0, f"{own_node}\n", "")
+            classified = _classify_store_response(
+                args,
+                descriptions={own_node: "own loose work\n"},
+                successors={own_node: (own_node,)},
+            )
+            if classified is not None:
+                return classified
             if revset == "draft()":
                 return (0, f"{own_node}\n{other_node}\n", "")
-            if revset.startswith("public() &"):
-                return (0, "", "")
             if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
@@ -4446,11 +4569,13 @@ def test_classify_drafts_scoped_follows_amend_successor() -> None:
         args = list(argv)
         if "-r" in args:
             revset = args[args.index("-r") + 1]
-            if revset.startswith("successors("):
-                assert old_node in revset
-                return (0, f"{new_node}\n", "")
-            if revset.startswith("public() &"):
-                return (0, "", "")
+            classified = _classify_store_response(
+                args,
+                descriptions={new_node: "amended loose work\n"},
+                successors={old_node: (new_node,)},
+            )
+            if classified is not None:
+                return classified
             if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
@@ -4509,6 +4634,15 @@ def _scoped_runner(own_node: str, other_node: str) -> eden.Runner:
             )
         if "status" in args:
             return (0, "", "")
+        classified = _classify_store_response(
+            args,
+            descriptions={own_node: "own loose work\n"},
+            successors={
+                node: (own_node,) for node in _present_nodes(args)
+            },
+        )
+        if classified is not None:
+            return classified
         if "-r" in args:
             revset = args[args.index("-r") + 1]
             if revset == "draft() & ::.":
@@ -4517,8 +4651,6 @@ def _scoped_runner(own_node: str, other_node: str) -> eden.Runner:
                 return (0, f"{own_node}\n", "")
             if revset == "draft()":
                 return (0, f"{own_node}\n{other_node}\n", "")
-            if revset.startswith("public() &"):
-                return (0, "", "")
             if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
@@ -4623,15 +4755,14 @@ def test_classify_drafts_names_hidden_own_node() -> None:
     node = "a" * 40
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
-        args = list(argv)
-        if "--hidden" in args:
-            return (0, f"{node}\nhidden work\n", "")
-        revset = args[args.index("-r") + 1] if "-r" in args else ""
-        if revset.startswith("successors(present("):
-            return (0, "", "")
-        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
-            return (0, "", "")
-        return (0, "", "")
+        # No visible row, a hidden subject, and a hidden successor
+        # set whose newest is the node itself.
+        classified = _classify_store_response(
+            argv,
+            hidden_subjects={node: "hidden work"},
+            hidden_successors={node: ((node, 1),)},
+        )
+        return classified if classified is not None else (0, "", "")
 
     entry = eden.classify_drafts(runner, "/m", "main", node, own_nodes=(node,))
     assert entry["hidden"] == [(node, "hidden work")]
@@ -4658,15 +4789,13 @@ def test_classify_drafts_public_without_revision_is_landed() -> None:
     node = "a" * 40
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
-        args = list(argv)
-        revset = args[args.index("-r") + 1] if "-r" in args else ""
-        if revset.startswith("successors(present("):
-            return (0, f"{node}\n", "")
-        if revset.startswith("public() &"):
-            return (0, f"{node}\n", "")
-        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
-            return (0, "", "")
-        return (0, "landed silently\n", "")
+        classified = _classify_store_response(
+            argv,
+            descriptions={node: "landed silently\n"},
+            successors={node: (node,)},
+            public_nodes=(node,),
+        )
+        return classified if classified is not None else (0, "", "")
 
     entry = eden.classify_drafts(runner, "/m", "main", node, own_nodes=(node,))
     assert [n for n, _s in entry["landed"]] == [node]  # type: ignore[attr-defined]
@@ -4678,17 +4807,13 @@ def test_classify_drafts_labels_foreign_ancestor() -> None:
     node = "a" * 40
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
-        args = list(argv)
-        revset = args[args.index("-r") + 1] if "-r" in args else ""
-        if revset.startswith("successors(present("):
-            return (0, f"{node}\n", "")
-        if revset.startswith("public() &"):
-            return (0, "", "")
-        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
-            return (0, "", "")
-        if "{author}" in args:
-            return (0, "Other Lane <other@example.invalid>", "")
-        return (0, "foreign base\n", "")
+        classified = _classify_store_response(
+            argv,
+            descriptions={node: "foreign base\n"},
+            authors={node: "Other Lane <other@example.invalid>"},
+            successors={node: (node,)},
+        )
+        return classified if classified is not None else (0, "", "")
 
     entry = eden.classify_drafts(
         runner, "/m", "main", node, own_nodes=(node,),
@@ -4761,6 +4886,39 @@ class _EdenDraftStub:
             return (0, f"{self.username}\n", "")
         revset = args[args.index("-r") + 1] if "-r" in args else ""
         template = args[args.index("-T") + 1] if "-T" in args else ""
+        # Batched classification (#3187), from the same store the
+        # per-node branches below answered from: successors stay
+        # inclusive and carry the map's rewrites, a hidden node
+        # with no rewrite produces no visible row, and no hidden
+        # successor is ever named, since the first branch below
+        # always shadowed that query and returned nothing for it.
+        requested = _present_nodes(args)
+
+        def visible(node: str) -> tuple[str, ...] | None:
+            if node in self.hidden_nodes and node not in self.successors_map:
+                return None
+            return tuple(dict.fromkeys(
+                (node, *self.successors_map.get(node, ()))
+            ))
+
+        classified = _classify_store_response(
+            args,
+            descriptions={
+                node: self.subjects.get(node, "") for node in requested
+            },
+            authors=self.authors,
+            successors={
+                node: seen for node in requested
+                if (seen := visible(node)) is not None
+            },
+            hidden_subjects={
+                node: self.subjects.get(node, "")
+                for node in self.hidden_nodes
+            },
+            public_nodes=self.public_nodes,
+        )
+        if classified is not None:
+            return classified
         if revset.startswith(
             ("successors(", "predecessors(", "descendants(", "public() & (")
         ):
@@ -5531,13 +5689,144 @@ def test_draft_ledger_tmp_leftover_names_manual_remedy(tmp_path: Path) -> None:
 
 
 def test_hidden_query_failure_refuses_not_drops() -> None:
-    """A failed hidden query is an error, never an unknown node."""
+    """A failed hidden query is an error, never an unknown node (#3187).
 
-    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
-        return (1, "", "daemon boom")
+    The failure asymmetry survives batching, and this checks both
+    halves of it. The subject query decides whether a hidden draft
+    exists, so its failure refuses by name. The successor query
+    only improves the name in that refusal, so the same failure
+    there leaves the recorded node named rather than dropping it
+    or refusing the whole classification.
+    """
+    node = "a" * 40
+
+    def subjects_fail(argv: Sequence[str]) -> tuple[int, str, str]:
+        args = list(argv)
+        template = args[args.index("-T") + 1] if "-T" in args else ""
+        if "subject=" in template:
+            return (1, "", "daemon boom")
+        classified = _classify_store_response(args)
+        return classified if classified is not None else (0, "", "")
 
     with pytest.raises(eden.EdenError, match="hidden query failed"):
-        eden.hidden_node_subject(runner, "/m", "a" * 40)
+        eden.classify_drafts(
+            subjects_fail, "/m", "main", node, own_nodes=(node,)
+        )
+
+    def successors_fail(argv: Sequence[str]) -> tuple[int, str, str]:
+        args = list(argv)
+        template = args[args.index("-T") + 1] if "-T" in args else ""
+        if "--hidden" in args and "revset('successors" in template:
+            return (1, "", "daemon boom")
+        classified = _classify_store_response(
+            args, hidden_subjects={node: "hidden work"}
+        )
+        return classified if classified is not None else (0, "", "")
+
+    entry = eden.classify_drafts(
+        successors_fail, "/m", "main", node, own_nodes=(node,)
+    )
+    assert entry["hidden"] == [(node, "hidden work")]
+
+
+
+def test_classify_drafts_batches_250_ledger_nodes() -> None:
+    """250 ledger nodes cost chunk calls, not a call a node (#3187).
+
+    The store holds 240 visible nodes and 10 hidden ones with a
+    newer hidden successor each, and the ledger repeats a hidden
+    node and a visible one. Recording every argv lets this assert
+    the chunk sizes rather than only a total, which is what stops a
+    later edit quietly going back to a call a node while keeping
+    the total plausible for small ledgers. The classification
+    assertions ride along, because batching is only worth having
+    if the ledger's order, the duplicate hidden node, the trailer
+    short-circuit before the public query and the newest hidden
+    successor's name all survive it.
+    """
+    nodes = [f"{index + 1:040x}" for index in range(250)]
+    visible, hidden = nodes[:240], nodes[240:]
+    newest = {node: f"{1000 + index:040x}" for index, node in enumerate(hidden)}
+    descriptions = {node: f"loose {index}\n" for index, node in enumerate(visible)}
+    for node in visible[:30]:
+        descriptions[node] = "landed work\nDifferential Revision: D123\n"
+    descriptions[visible[30]] = "landed silently\n"
+    descriptions[visible[31]] = "on review\nDifferential Revision: D999\n"
+    descriptions[visible[32]] = "foreign base\n"
+    seen: list[list[str]] = []
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        args = list(argv)
+        seen.append(args)
+        classified = _classify_store_response(
+            args,
+            descriptions=descriptions,
+            authors={visible[32]: "Other Lane <other@example.invalid>"},
+            successors={node: (node,) for node in visible},
+            hidden_subjects={
+                **{node: "hidden recorded" for node in hidden},
+                **{node: "hidden newest" for node in newest.values()},
+            },
+            hidden_successors={
+                node: ((node, 1), (newest[node], 2)) for node in hidden
+            },
+            public_nodes=(visible[30],),
+        )
+        if classified is not None:
+            return classified
+        if "last(public(), 1000)" in args:
+            return (0, "landed work\nDifferential Revision: D123\n", "")
+        raise AssertionError(f"unexpected Sapling call: {args}")
+
+    entry = eden.classify_drafts(
+        runner, "/m", "main", visible[0],
+        own_nodes=tuple([*nodes, hidden[-1], visible[0]]),
+        own_author="Own Lane <own@example.invalid>",
+    )
+
+    def chunks(marker: str, *, hidden_query: bool | None = None) -> list[list[str]]:
+        found = []
+        for args in seen:
+            template = args[args.index("-T") + 1] if "-T" in args else ""
+            revset = args[args.index("-r") + 1] if "-r" in args else ""
+            if marker not in template and marker not in revset:
+                continue
+            if hidden_query is not None and ("--hidden" in args) != hidden_query:
+                continue
+            if marker == "|json" and "subject=" in template:
+                continue
+            found.append(_present_nodes(args))
+        return found
+
+    assert chunks("revset('successors", hidden_query=False) == [
+        nodes[:200], nodes[200:],
+    ]
+    assert chunks("subject=") == [
+        hidden, [newest[node] for node in hidden],
+    ]
+    assert chunks("revset('successors", hidden_query=True) == [hidden]
+    assert chunks("|json") == [visible[:200], visible[200:]]
+    # The 30 trailer-landed nodes never reach the public query.
+    assert chunks("public() & (") == [visible[30:230], visible[230:]]
+    assert len(seen) == 10, seen
+    assert [n for n, _s in entry["landed"]] == [*visible[:30], visible[30]]  # type: ignore[attr-defined]
+    assert [n for n, _s in entry["open"]] == [visible[31]]  # type: ignore[attr-defined]
+    assert [n for n, _s in entry["foreign"]] == [visible[32]]  # type: ignore[attr-defined]
+    expected_hidden = [(newest[node], "hidden newest") for node in hidden]
+    assert entry["hidden"] == [*expected_hidden, expected_hidden[-1]]
+    assert entry["hidden_own"][0] == (  # type: ignore[index]
+        hidden[0], newest[hidden[0]], "hidden newest",
+    )
+    assert len(entry["unaccounted"]) == 11 + 208  # type: ignore[arg-type]
+
+    # An empty ledger asks Sapling nothing but the public history,
+    # since real Sapling rejects an empty revision set outright.
+    seen.clear()
+    empty = eden.classify_drafts(
+        runner, "/m", "main", visible[0], own_nodes=()
+    )
+    assert empty["unaccounted"] == [] and len(seen) == 1
+    assert "last(public(), 1000)" in seen[0]
 
 
 def test_scoped_finish_ignores_store_wide_journal(tmp_path: Path) -> None:
@@ -5605,25 +5894,28 @@ def test_classify_shared_store_counts_only_own(tmp_path: Path) -> None:
         if "-r" in args:
             revset = args[args.index("-r") + 1]
             revsets.append(revset)
+            classified = _classify_store_response(
+                args,
+                descriptions={
+                    landed_node: "landed work\nDifferential Revision: D123\n",
+                    open_node: "on review\nDifferential Revision: D999\n",
+                    loose_node: "loose work\n",
+                },
+                successors={
+                    node: (node,)
+                    for node in (landed_node, open_node, loose_node)
+                },
+            )
+            if classified is not None:
+                return classified
             if revset == "draft() & ::.":
                 return (0, f"{landed_node}\n{open_node}\n{loose_node}\n", "")
             if revset == "draft()":
                 return (0, "".join(f"{n}\n" for n in foreign), "")
-            if revset.startswith("successors("):
-                node = revset.removeprefix("successors(present(").removesuffix("))")
-                if node == revset:
-                    node = revset.removeprefix("successors(").removesuffix(")")
-                return (0, f"{node}\n", "")
-            if revset.startswith("public() &"):
-                return (0, "", "")
             if revset in ("public()", "last(public(), 1000)"):
                 return (0, "landed work\nDifferential Revision: D123\n", "")
             if revset == "bookmark()":
                 return (0, f"{open_node}\n", "")
-            if revset == landed_node:
-                return (0, "landed work\nDifferential Revision: D123\n", "")
-            if revset == open_node:
-                return (0, "on review\nDifferential Revision: D999\n", "")
             return (0, "loose work\n", "")
         return (0, "loose work\n", "")
 
@@ -5645,6 +5937,92 @@ def test_classify_shared_store_counts_only_own(tmp_path: Path) -> None:
     assert [n for n, _s in ledger_entry["unaccounted"]] == [loose_node]  # type: ignore[attr-defined]
     assert "draft()" not in revsets
     assert not any(node in str(ledger_entry) for node in foreign)
+
+
+
+def test_real_sl_batched_classify_hidden_chain_and_forging_desc(
+    tmp_path: Path,
+) -> None:
+    """One batched classify over real Sapling, awkward nodes together (#3187).
+
+    A stub can only render what the code expects, so this is the
+    case that proves the templates themselves. The ledger holds an
+    amended-then-hidden chain beside a visible draft whose subject
+    forges a JSON row and carries a quote, a tab and a non-ASCII
+    letter, with a prose differential revision below it -- prose,
+    because a site hook refuses a real trailer in a scratch repo,
+    and prose is exactly the case batching must not narrow away.
+    Classification has to name the hidden successor rather than
+    the recorded predecessor, recover the forged subject exactly,
+    and refuse by name once an unknown hash joins the same ledger.
+    """
+    sl = shutil.which("sl")
+    if sl is None:
+        pytest.skip("sl is not available")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["HOME"] = str(home)
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Test <t@example.invalid>", *args],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Test <t@example.invalid>",
+             *[str(item) for item in argv[1:]]],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        return (result.returncode, result.stdout, result.stderr)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run("init", str(repo))
+
+    def commit(name: str, message: str, *extra: str) -> str:
+        (repo / name).write_text(f"{name}\n")
+        run("-R", str(repo), "add", str(repo / name))
+        run("-R", str(repo), "commit", *extra, "-m", message)
+        return run("-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    base = commit("a.txt", "base")
+    recorded = commit("b.txt", "chain original")
+    (repo / "b.txt").write_text("amended\n")
+    run("-R", str(repo), "amend", "-m", "chain amended")
+    amended = run("-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    assert amended != recorded
+    run("-R", str(repo), "goto", base)
+    run("-R", str(repo), "hide", amended)
+    subject = (
+        '{"node":"' + "f" * 40 + '","desc":"forged"} "quoted"\tcaf\u00e9'
+    )
+    visible = commit(
+        "c.txt",
+        subject + "\n\nsee Differential Revision: D999 in prose\n",
+        "--user", 'Other "Q" <other@x.invalid>',
+    )
+
+    entry = eden.classify_drafts(
+        runner, str(repo), "main", visible,
+        own_nodes=(recorded, visible),
+        own_author="Test <t@example.invalid>",
+    )
+    assert entry["hidden"] == [(amended, "chain amended")]
+    assert entry["hidden_own"] == [(recorded, amended, "chain amended")]
+    assert entry["open"] == [(visible, subject)]
+    assert entry["landed"] == [] and entry["foreign"] == []
+
+    unknown = "f" * 40
+    with pytest.raises(eden.EdenError, match="not known to the store"):
+        eden.classify_drafts(
+            runner, str(repo), "main", visible,
+            own_nodes=(recorded, visible, unknown),
+        )
 
 
 def _candidate_store_runner(
