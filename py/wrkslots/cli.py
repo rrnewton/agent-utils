@@ -60052,8 +60052,8 @@ class _EdenRemovalBudget:
     # ``None`` is a journal nobody has read into this budget yet,
     # which isn't an empty journal.
     peer_unmounts: list[str] = dataclasses.field(default_factory=list)
-    journal_removed: tuple[str, ...] | None = ()
-    journal_removing: tuple[str, ...] | None = ()
+    journal_removed: tuple[str, ...] | None = None
+    journal_removing: tuple[str, ...] | None = None
 
     def _note_journal(
         self, removed: Sequence[str], removing: Sequence[str]
@@ -61661,7 +61661,17 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
     This runs inside ``eden.remove_sequence``'s cleanup and in a
     create rollback.  Only the first carries a removal budget
     (#3187), so only the first clips the umount and the table read
-    that verifies it; a rollback keeps its old bounds.
+    that verifies it; a rollback keeps its old bounds.  A
+    timed-out umount stops the loop either way, because the bound
+    only brings the caller back: outside the host namespace the
+    command is a transient service under the user manager rather
+    than a member of the client's process group, and a root
+    command can outlive ``sudo``, so the helper may still hold
+    the mount namespace when the timeout arrives.  Supervision
+    taints its scope for exactly that case, and this is the
+    unsupervised shape of it.  An ordinary umount failure is a
+    command that finished, so the remaining redirections still
+    get their attempt and the caller still sees every problem.
     """
 
     problems: list[str] = []
@@ -61690,6 +61700,17 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
                 )
         except _EdenRemovalBudgetRefusal:
             raise
+        except worktreesimage.WorktreesImageTimeout as exc:
+            # No table read for this redirection and no attempt at
+            # the next one (#3187): the cleanup returns this
+            # problem, the sequence returns it in turn, and the
+            # removal refuses with its journal standing.
+            problems.append(
+                f"cannot unbind redirection {repo_path} at {derived}: {exc}; "
+                "the privileged umount may still be running, so no further "
+                "redirections were unbound"
+            )
+            break
         except worktreesimage.WorktreesImageError as exc:
             problems.append(
                 f"cannot unbind redirection {repo_path} at {derived}: {exc}"

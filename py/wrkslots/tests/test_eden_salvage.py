@@ -1541,7 +1541,13 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "bounds calls rather than the lock hold",
         "hang a plain read under the mutation locks",
         "reserve isn't clipped by that proof pool",
-        "whole process group under a bound",
+        # The caller bound, not a helper that's always gone: a
+        # transient service isn't in the client's group, and a
+        # root command can outlive sudo.
+        "process group the caller can reach under a bound",
+        "privileged helper may outlive the refusal",
+        "nothing further runs against the mount namespace",
+        "no attempt at the next one",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",
