@@ -5214,6 +5214,10 @@ fn run_exit_code(result_ok: bool, no_result: usize) -> i32 {
 }
 
 fn cmd_pin_run(rest: &[String]) -> i32 {
+    if std::env::var_os("DAGRUN_BUS_MASKING").is_some() {
+        eprintln!("bus-masking-pin-run-refused");
+        return 3;
+    }
     let mut cores: Option<i64> = None;
     let mut tag = "pin-run".to_string();
     let mut command: Vec<String> = Vec::new();

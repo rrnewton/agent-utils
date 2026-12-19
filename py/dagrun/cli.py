@@ -2505,6 +2505,7 @@ def _run_single_step(
 
 
 def _cmd_pin_run(ns: argparse.Namespace) -> int:
+    if "DAGRUN_BUS_MASKING" in os.environ: print("bus-masking-pin-run-refused",file=sys.stderr); return 3
     """Reserve K collision-free cores, box the command's whole subtree onto them,
     run it, and RELEASE on exit (normal or failure).
 

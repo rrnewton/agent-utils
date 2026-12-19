@@ -3266,6 +3266,8 @@ def run_dag_limited(
     # door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
     # planner is not a bad report, it is a RecursionError here and a stack-overflow abort (core
     # dump) in the Rust edition.
+    if "DAGRUN_BUS_MASKING" in os.environ and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not pid_namespaces or any(x.pid_namespace_opt_out_reason for x in cfg.steps) or os.environ.get("DAGRUN_DELEGATED_UNBOXED")):
+        print("bus-masking-placement-refused",file=sys.stderr); return RunResult(ok=False,wall_s=0.0)
     structural = graph_structure_violations(cfg)
     if structural:
         print(

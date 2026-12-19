@@ -5891,6 +5891,18 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
     // door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
     // planner is not a bad report, it is a stack-overflow abort (core dump) in this edition and a
     // RecursionError in the Python edition.
+    if std::env::var_os("DAGRUN_BUS_MASKING").is_some()
+        && (std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() != Some("1")
+            || !pid_namespaces
+            || cfg
+                .steps
+                .iter()
+                .any(|x| x.pid_namespace_opt_out_reason.is_some())
+            || std::env::var_os("DAGRUN_DELEGATED_UNBOXED").is_some())
+    {
+        eprintln!("bus-masking-placement-refused");
+        return RunResult::default();
+    }
     let structural = graph_structure_violations(cfg);
     if !structural.is_empty() {
         eprintln!(
