@@ -1062,9 +1062,11 @@ pub struct ProfileAd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<ManifestAd>,
 }
-/// What a worker claims its profile manifest is. A claim, not a
-/// fact: the wrapper will re-derive it before any leased work, and
-/// leased eligibility stays false until that mode exists.
+/// What a worker claims its profile manifest is, and the same whole
+/// claim a pinned HTCondor envelope expects. A claim, not a fact:
+/// the launcher and the wrapper re-derive it before pinned work
+/// runs, while leased eligibility stays false until that mode
+/// exists and no submit path pins one yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestAd {
@@ -1080,7 +1082,8 @@ pub struct ManifestAd {
 impl ManifestAd {
     /// The whole claim or none of it: hermetic, unleased, and both
     /// hashes spelled as hashes. Every reader judges this one way --
-    /// the advertisement check, the capacity cron, the ad parser --
+    /// the advertisement check, the capacity cron, the ad parser,
+    /// a pinned record and envelope --
     /// so a claim one of them kept can't be a shape another drops.
     pub(crate) fn valid(&self) -> bool {
         self.mode == "hermetic"
