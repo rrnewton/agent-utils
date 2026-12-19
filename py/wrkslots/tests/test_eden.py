@@ -1811,6 +1811,17 @@ class _LockRecordingRunner:
         self.calls.append((tuple(argv), wrkslots_cli._MUTATION_LOCKS_HELD.get()))
         return self.daemon(argv)
 
+    def run_bytes(
+        self, argv: Sequence[str], limit: int, sink: Callable[[bytes], None]
+    ) -> tuple[int, int, str]:
+        self.calls.append((tuple(argv), wrkslots_cli._MUTATION_LOCKS_HELD.get()))
+        run_bytes = getattr(self.daemon, "run_bytes", None)
+        assert run_bytes is not None, f"bytes call without a stub: {argv}"
+        return cast("tuple[int, int, str]", run_bytes(argv, limit, sink))
+
+    def locked(self) -> list[tuple[str, ...]]:
+        return [argv for argv, locked in self.calls if locked]
+
     def enumerations(self) -> list[bool]:
         # One enumeration runs two status forms and the clean check
         # a third, so ``--copies`` is the call only an enumeration
@@ -1858,10 +1869,10 @@ def test_clean_removal_enumerates_once_before_the_locks(
 
     A clean removal enumerated four times, because a clean
     checkout made no salvage proof and each later phase started
-    again. Salvage reads the plan now, which takes it to three
-    rather than the two the plan hoped for: reclaim and the finish
-    still re-prove under the locks, and moving those out is the
-    deferral slice's work. This test counts enumerations directly,
+    again. Salvage reads the plan, and slice 3b defers the finish,
+    which leaves two: the pre-lock pass and the full re-proof
+    immediately before ``eden remove``, neither under the locks.
+    This test counts enumerations directly,
     so a later refactor that reintroduces a pass fails loudly, and
     it records the lock state beside each one because the total
     alone wouldn't say where the remaining passes run.
@@ -1886,7 +1897,8 @@ def test_clean_removal_enumerates_once_before_the_locks(
 
     assert _remove_eden_a(root) == 0
 
-    assert runner.enumerations() == [False, True, True]
+    assert runner.enumerations() == [False, False]
+    assert runner.locked() == []
     assert wrkslots_cli._load_active(config).slots == ()
     archived = wrkslots_cli._load_archive(config).records
     assert [row["slot"] for row in archived] == ["eden-a"]
@@ -1916,10 +1928,10 @@ def test_salvaged_removal_carries_its_proof_in_the_plan(
 ) -> None:
     """#3187 slice 3a: a moved revision's proof rides in the plan.
 
-    The count doesn't improve here, since a proof already spared
-    salvage its enumeration, and that's worth pinning rather than
-    claiming: the slice must not add a pass to the salvaged route
-    while it removes one from the clean route.
+    Slice 3a didn't improve the count here, since a proof already
+    spared salvage its enumeration; deferral takes reclaim's
+    locked pass away and leaves the pre-lock salvage and the
+    unlocked full read-back.
     """
 
     root = _eden_project(tmp_path)
@@ -1931,7 +1943,8 @@ def test_salvaged_removal_carries_its_proof_in_the_plan(
 
     assert _remove_eden_a(root) == 0
 
-    assert runner.enumerations() == [False, True, True]
+    assert runner.enumerations() == [False, False]
+    assert runner.locked() == []
     assert len(seen) == 1
     finished, context = seen[0]
     plan = context.eden_plan
@@ -2093,7 +2106,7 @@ def test_a_prepared_fallback_still_salvages_lock_free(
 
     assert prepared == [True]
     # The pre-lock salvage, then the fallback's own, both unlocked;
-    # reclaim and the finish still re-prove under the locks.
+    # The plan doesn't reconcile, so this route stays inline.
     assert salvage_lock_states == [False, False]
     assert runner.enumerations() == [False, False, True, True]
     finished, context = seen[0]
@@ -2286,8 +2299,9 @@ def test_a_not_mounted_checkout_rides_in_the_plan(
 
     Salvage doesn't probe the mount again or enumerate anything,
     the durable evidence says the reading ran before the locks, and
-    the fresh removal still refuses in the handoff tail's daemon
-    check exactly as it did before the plan existed.
+    the fresh removal still refuses before any journal -- by name
+    in the locked phase now, where the handoff tail's daemon check
+    used to refuse it.
     """
 
     class _NotMounted(_StubEdenRemoval):
@@ -2322,7 +2336,7 @@ def test_a_not_mounted_checkout_rides_in_the_plan(
         "--expected-generation", "1",
         "--coordinator-authorized",
     )
-    with pytest.raises(wrkslots_cli.Refusal, match="daemon does not answer"):
+    with pytest.raises(wrkslots_cli.Refusal, match="is not mounted"):
         args.handler(args)
 
     assert runner.enumerations() == []
@@ -3184,6 +3198,9 @@ def test_validate_remove_finishes_a_checkout_eden_already_removed(
     daemon = _StubEdenGone(mount)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
     monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    # The private finish defers now (#3187), so its fresh census
+    # really runs; stub it the way the lifecycle batch tests do.
+    _stub_batch_censuses(monkeypatch)
     assert not mount.exists() and wrkslots_cli._outstanding_journals(config) == []
 
     assert (
@@ -6474,7 +6491,7 @@ def test_eden_remove_not_mounted_refused_as_before(
         "1",
         "--coordinator-authorized",
     )
-    with pytest.raises(wrkslots_cli.Refusal, match="daemon does not answer"):
+    with pytest.raises(wrkslots_cli.Refusal, match="is not mounted"):
         args.handler(args)
     assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
         "eden-a"
@@ -7836,3 +7853,1041 @@ def test_eden_alias_cli_json_run_and_refusals(
         code, _out, err = main(*args)
         assert code == 3, (args, err)
         assert message in err, (args, err)
+
+# ------------------------------- deferred Eden finish (#3187 slice 3b)
+
+
+def _install_lock_recording(
+    monkeypatch: pytest.MonkeyPatch, daemon: _StubEdenRemoval
+) -> _LockRecordingRunner:
+    runner = _LockRecordingRunner(daemon)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", runner.run_bytes)
+    return runner
+
+
+def _stub_batch_censuses(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, ...]]:
+    """Empty censuses, with every same-UID target recorded (#3187)."""
+
+    seen: list[tuple[Path, ...]] = []
+
+    def shared(paths: Sequence[Path], **_options: object) -> object:
+        return wrkslots_cli._ProcessPathCensus((), (), owner_cgroup_complete=True)
+
+    def fresh(paths: Sequence[Path], **_options: object) -> object:
+        seen.append(tuple(paths))
+        return wrkslots_cli._ProcessPathCensus((), ())
+
+    monkeypatch.setattr(wrkslots_cli, "_capture_process_path_census", shared)
+    monkeypatch.setattr(wrkslots_cli, "_capture_lsof_process_path_census", shared)
+    monkeypatch.setattr(wrkslots_cli, "_capture_same_uid_process_path_census", fresh)
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_scoped_validation_run_cgroup_state",
+        lambda _record: ("empty", None, "stubbed empty owner cgroup"),
+    )
+    return seen
+
+
+class _MultiMountStub(_StubEdenRemoval):
+    """Clean stub daemons for several mounts, chosen by argv (#3187)."""
+
+    def __init__(self, mounts: Sequence[Path]) -> None:
+        super().__init__(mounts[0])
+        self.daemons = {str(mount): _StubEdenRemoval(mount) for mount in mounts}
+        self.by_config = {
+            str(mount.parent / ".eden-state"): str(mount) for mount in mounts
+        }
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        self.calls.append(tuple(argv))
+        if argv[0] == "systemctl":
+            return (0, "", "")
+        mount = next(
+            (item for item in self.daemons if item in argv),
+            self.by_config.get(argv[2]) if len(argv) > 2 else None,
+        )
+        assert mount is not None, argv
+        return self.daemons[mount](argv)
+
+
+def test_no_sapling_or_eden_call_runs_under_the_mutation_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b: no runner call reaches Sapling or Eden locked.
+
+    Clean, salvaged and plain validate removals each record every
+    argv the two Eden runners carry beside the lock state, the bytes
+    runner included, and the salvaged case carries a tracked parent
+    so that runner really runs.  The name promises only what those
+    wrappers can see.  Git, lsof, the peer unmount and a direct
+    ``subprocess`` call are all invisible here, and the locked phase
+    really does still run some of them, so this test doesn't prove
+    it judges the registry alone.  What it keeps true is narrower
+    and worth keeping: a Sapling or Eden judgement that creeps back
+    under the locks through the budgeted runners shows up by argv.
+    """
+
+    # Clean agent, with no handoff finish recorded.
+    root = _eden_project(tmp_path / "clean")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path / "clean")
+    record = dataclasses.replace(record, handoff=None)
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    runner = _install_lock_recording(monkeypatch, _StubEdenRemoval(mount))
+    assert _remove_eden_a(root) == 0
+    assert runner.calls and runner.locked() == [], runner.locked()
+    assert runner.enumerations() == [False, False]
+    assert wrkslots_cli._load_active(config).slots == ()
+
+    # Salvaged agent: a modified tracked file, so enumeration and
+    # the archive read parent bytes through the bytes runner.
+    root = _eden_project(tmp_path / "salvaged")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path / "salvaged")
+    (mount / "a.txt").write_text("working\n")
+    daemon = _StubEdenSalvage(
+        mount, status="M a.txt\n", parents={"a.txt": (b"parent a\n", " ")}
+    )
+    runner = _install_lock_recording(monkeypatch, daemon)
+    assert _remove_eden_a(root) == 0
+    assert runner.locked() == [], runner.locked()
+    assert runner.enumerations() == [False, False]
+    assert any("cat" in argv for argv, _locked in runner.calls), runner.calls
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert len(list(config.control.rglob("wrkslots-salvage/**/receipt.json"))) == 1
+
+    # Plain validate, which had no plan and no finish clean check.
+    root, _upstream = _absent_project(tmp_path / "validate")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = _eden_validate_record(config, "/backing/repo")
+    record = dataclasses.replace(
+        record,
+        owner=dataclasses.replace(
+            wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+        ),
+    )
+    _write_row(config, record)
+    slot_path = wrkslots_cli._slot_directory(config, "edenstuck", "validate")
+    mount = slot_path / "checkout"
+    (slot_path / ".eden-state").mkdir(parents=True)
+    mount.mkdir()
+    runner = _install_lock_recording(monkeypatch, _StubEdenRemoval(mount))
+    assert wrkslots_cli.main([
+        "--project-root", str(root), "remove", "edenstuck",
+        "--coordinator-pid", str(os.getpid()), "--expected-generation", "1",
+    ]) == 0
+    assert runner.calls and runner.locked() == [], runner.locked()
+    # The clean check ran before the locks and again in the finish.
+    assert len([argv for argv, _l in runner.calls if argv[0] == "sl"]) >= 2
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+def test_change_after_the_journal_refuses_and_keeps_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b: the window deferral widens, judged in full.
+
+    The checkout dirties after the journal is durable and before
+    the unlocked deletion.  Nothing destructive has followed, so
+    the refusal clears the prepared journal under re-taken locks
+    -- the rule the inline finish always applied, and the one that
+    keeps a batch driver from stopping on it -- and a rerun
+    salvages the new state and removes the slot.
+    """
+
+    class _Dirty(_StubEdenRemoval):
+        dirty = False
+
+        def __init__(self, mount: Path) -> None:
+            super().__init__(mount)
+            store = mount / ".hg" / "store"
+            store.mkdir(parents=True, exist_ok=True)
+            (store / "00changelog.i").write_bytes(b"source store\n")
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            if argv[0] == "sl" and ("clone" in argv or "init" in argv):
+                self.calls.append(tuple(argv))
+                store = Path(argv[-1]) / ".hg" / "store"
+                store.mkdir(parents=True, exist_ok=True)
+                (store / "00changelog.i").write_bytes(b"scratch store\n")
+                return (0, "", "")
+            if argv[0] == "sl" and "status" in argv and self.dirty:
+                self.calls.append(tuple(argv))
+                text = "? notes.txt\n"
+                return (0, text.replace("\n", "\x00") if "--print0" in argv else text, "")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _Dirty(mount)
+    runner = _install_lock_recording(monkeypatch, daemon)
+    real_delete = wrkslots_cli._delete_prepared_deferred_finish
+    journals_at_delete: list[int] = []
+
+    def dirty_then_delete(*args: object, **kwargs: object) -> object:
+        journals_at_delete.append(len(wrkslots_cli._outstanding_journals(config)))
+        if not daemon.dirty:
+            daemon.dirty = True
+            (mount / "notes.txt").write_text("after the journal\n")
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_delete_prepared_deferred_finish", dirty_then_delete
+    )
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage needed"):
+        args.handler(args)
+    assert journals_at_delete == [1]
+    assert runner.locked() == []
+    assert mount.is_dir() and (mount / "notes.txt").exists()
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["eden-a"]
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert not any(call[3:4] == ("remove",) for call, _l in runner.calls)
+
+    assert _remove_eden_a(root) == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+    receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
+    assert len(receipts) == 1
+    assert (receipts[0].parent / "files" / "notes.txt").read_text() == (
+        "after the journal\n"
+    )
+
+
+def test_a_failed_draft_capture_still_refuses_a_clean_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b: enumeration alone refuses fewer things.
+
+    A recorded ``last_error`` doesn't stop salvage's census, so
+    the plan is clean and the fresh enumeration is clean too.  The
+    handoff tail's scoped accounting is what refuses it, and this
+    proves the unlocked finish really runs that tail instead of
+    dropping it with the locked phase.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    ledger = wrkslots_cli._eden_draft_ledger_path(config, record.checkouts[0])
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger,
+        eden.DraftLedger(
+            slot="eden-a", checkout="main", generation=1, nodes=(),
+            captured_at="2026-11-15T00:00:00Z",
+            last_error="Sapling accounting failed: boom",
+        ),
+    )
+    runner = _install_lock_recording(monkeypatch, _StubEdenRemoval(mount))
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="failed draft capture"):
+        args.handler(args)
+    assert runner.locked() == []
+    assert mount.is_dir()
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert not any(call[3:4] == ("remove",) for call, _l in runner.calls)
+
+
+def test_validate_head_moved_after_the_journal_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b: validate's clean check pins the journaled head.
+
+    The finish made no clean check for validate at all before this
+    slice, and a check that accepted any clean revision would
+    archive a head nobody journaled, since completion compares
+    this slot's record exactly.
+    """
+
+    class _Moved(_StubEdenRemoval):
+        revision = REV
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            if argv[0] == "eden" and "info" in argv:
+                self.calls.append(tuple(argv))
+                return (0, json.dumps({
+                    "mount": self.mount, "state_dir": "/state",
+                    "backing_repo": "/backing/repo",
+                    "checked_out_revision": self.revision,
+                }), "")
+            return super().__call__(argv)
+
+    root, config, _record, _slot_path, mount = _external_eden_validate_row(tmp_path)
+    mount.mkdir(parents=True)
+    daemon = _Moved(mount)
+    runner = _install_lock_recording(monkeypatch, daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    real_delete = wrkslots_cli._delete_prepared_deferred_finish
+
+    def move_then_delete(*args: object, **kwargs: object) -> object:
+        daemon.revision = "b" * 40
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_delete_prepared_deferred_finish", move_then_delete
+    )
+    args = _cli_args(
+        root, "remove", "edenstuck", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="journaled revision"):
+        args.handler(args)
+    assert runner.locked() == []
+    assert mount.is_dir()
+    assert wrkslots_cli._outstanding_journals(config) == []
+
+    monkeypatch.setattr(wrkslots_cli, "_delete_prepared_deferred_finish", real_delete)
+    assert wrkslots_cli.main([
+        "--project-root", str(root), "remove", "edenstuck",
+        "--coordinator-pid", str(os.getpid()), "--expected-generation", "1",
+    ]) == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+def test_a_not_mounted_plan_never_deletes_a_remounted_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b, from the cold review: current state still decides.
+
+    The plan's not-mounted reading is a reading from before the
+    locks, and a checkout mounted and dirtied after it used to
+    depend entirely on the locked reclaim re-proof noticing.
+    Deferral keeps something stronger than a re-probe: a fresh
+    not-mounted agent refuses by name in the locked phase, before
+    any journal, so the unlocked proof never runs and nothing can
+    delete work the plan never enumerated.  A rerun judges the
+    mounted checkout from the start.
+    """
+
+    class _Remounted(_StubEdenRemoval):
+        mounted = False
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            rest = list(
+                argv[3:] if len(argv) > 2 and argv[1] == "--config-dir"
+                else argv[1:]
+            )
+            if not self.mounted and rest[:1] == ["list"]:
+                self.calls.append(tuple(argv))
+                return (0, f"{self.mount} (not mounted)\n", "")
+            if not self.mounted and rest[:1] == ["info"]:
+                self.calls.append(tuple(argv))
+                return (1, "", "daemon down")
+            if self.mounted and argv[0] == "sl" and "status" in argv:
+                self.calls.append(tuple(argv))
+                return (0, "? notes.txt\n", "")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _Remounted(mount)
+    runner = _install_lock_recording(monkeypatch, daemon)
+    real_begin = wrkslots_cli._begin_finish
+
+    def remount_then_begin(*args: object, **kwargs: object) -> object:
+        # Mounted and dirtied after the pre-lock pass, inside the
+        # locked window the old reclaim re-proof used to cover.
+        daemon.mounted = True
+        (mount / "notes.txt").write_text("remounted work\n")
+        return real_begin(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", remount_then_begin)
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="is not mounted"):
+        args.handler(args)
+    assert runner.locked() == []
+    assert mount.is_dir() and (mount / "notes.txt").exists()
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["eden-a"]
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert not any(call[3:4] == ("remove",) for call, _l in runner.calls)
+
+
+def _second_eden_agent(
+    config: wrkslots_cli.Config, first: wrkslots_cli.ActiveRecord
+) -> Path:
+    slot_path = wrkslots_cli._slot_directory(config, "eden-b", "agent")
+    mount = slot_path / "checkout"
+    (slot_path / ".eden-state").mkdir(parents=True)
+    mount.mkdir()
+    record = dataclasses.replace(
+        first, slot="eden-b", agent="agent-eden-b",
+        checkouts=(dataclasses.replace(
+            first.checkouts[0],
+            path=mount.relative_to(config.root).as_posix(),
+        ),),
+    )
+    _write_row(config, record)
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(config, record.checkouts[0]),
+        eden.DraftLedger(
+            slot="eden-b", checkout="main", generation=1, nodes=(),
+            captured_at="2026-11-15T00:00:00Z", last_error=None,
+        ),
+    )
+    return mount
+
+
+def test_grouped_eden_members_run_their_tail_without_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b: no scan walks an Eden mount, no seal chmods it.
+
+    Two Eden members would be a group of two for Git.  The scan and
+    the seal are trapped outright here, so a member joining them in
+    any form fails, while each journal still carries ``x.group``
+    for recovery's sibling classification.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    first, mount_a = _eden_agent_row(config, tmp_path)
+    mount_b = _second_eden_agent(config, first)
+    runner = _install_lock_recording(
+        monkeypatch, _MultiMountStub([mount_a, mount_b])
+    )
+
+    def trapped(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("an Eden member joined the group scan or seal")
+
+    monkeypatch.setattr(wrkslots_cli._AgentRemoveBatchContext, "scan_group", trapped)
+    monkeypatch.setattr(wrkslots_cli._AgentRemoveBatchContext, "seal_group", trapped)
+    groups: list[object] = []
+    real_delete = wrkslots_cli._delete_prepared_deferred_finish
+
+    def recording_delete(*args: object, **kwargs: object) -> object:
+        prepared = cast("wrkslots_cli._PreparedDeferredFinish", args[1])
+        extension = prepared.journal.get("x")
+        groups.append(
+            extension.get("group") if isinstance(extension, dict) else None
+        )
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_delete_prepared_deferred_finish", recording_delete
+    )
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-agent-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot=eden-a=1", "--slot=eden-b=1", "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert [row["slot"] for row in payload["removed"]] == ["eden-a", "eden-b"]
+    assert payload["refused"] == []
+    assert len(groups) == 2 and all(group is not None for group in groups)
+    assert runner.locked() == [], runner.locked()
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+def test_validate_batch_defers_serial_and_grouped_eden_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b: private cleanup censuses the canonical slot.
+
+    The grouped case is the one that used to delete an Eden slot
+    inline and then report it retained as not fenced or removed.
+    Census targets are recorded, so this also proves no census was
+    pointed at a fence nobody stood; the same-UID census reads
+    ``/proc`` and stats its target, and it never walks the mount.
+    """
+
+    for label, slots in (("serial", ["eden-a"]), ("grouped", ["eden-a", "eden-b"])):
+        root = _eden_project(tmp_path / label)
+        config = wrkslots_cli._load_config(str(root), "node-a")
+        mounts: list[Path] = []
+        slot_paths: list[Path] = []
+        for slot in slots:
+            record = _eden_validate_record(config, "/backing/repo", slot=slot)
+            record = dataclasses.replace(
+                record,
+                owner=dataclasses.replace(
+                    wrkslots_cli._read_process_identity(os.getpid()),
+                    pid=2_147_483_647,
+                ),
+            )
+            _write_row(config, record)
+            slot_path = wrkslots_cli._slot_directory(config, slot, "validate")
+            mount = slot_path / "checkout"
+            (slot_path / ".eden-state").mkdir(parents=True)
+            mount.mkdir()
+            mounts.append(mount)
+            slot_paths.append(slot_path)
+        runner = _install_lock_recording(monkeypatch, _MultiMountStub(mounts))
+        censused = _stub_batch_censuses(monkeypatch)
+        monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+        code = wrkslots_cli.main([
+            "--project-root", str(root), "remove-validate-batch",
+            "--coordinator-pid", str(os.getpid()),
+            *[f"--slot={slot}=1" for slot in slots], "--format", "json",
+        ])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0, payload
+        assert [row["slot"] for row in payload["removed"]] == slots, payload
+        assert payload["retained"] == [], payload
+        assert runner.calls and runner.locked() == [], (label, runner.locked())
+        assert censused, label
+        assert all(
+            path in slot_paths for paths in censused for path in paths
+        ), censused
+        assert wrkslots_cli._load_active(config).slots == ()
+        assert not any(path.exists() for path in slot_paths)
+
+
+def test_private_eden_refusal_clears_its_journal_and_restores_the_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b: a batch item's refusal doesn't poison the batch."""
+
+    class _Dirty(_StubEdenRemoval):
+        dirty = False
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            if argv[0] == "sl" and "status" in argv and self.dirty:
+                self.calls.append(tuple(argv))
+                return (0, "? notes.txt\n", "")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = _eden_validate_record(config, "/backing/repo", slot="eden-a")
+    record = dataclasses.replace(
+        record,
+        owner=dataclasses.replace(
+            wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+        ),
+    )
+    _write_row(config, record)
+    slot_path = wrkslots_cli._slot_directory(config, "eden-a", "validate")
+    mount = slot_path / "checkout"
+    (slot_path / ".eden-state").mkdir(parents=True)
+    mount.mkdir()
+    slot_path.chmod(0o755)
+    original_mode = slot_path.stat().st_mode & 0o7777
+    daemon = _Dirty(mount)
+    _install_lock_recording(monkeypatch, daemon)
+    _stub_batch_censuses(monkeypatch)
+    real_delete = wrkslots_cli._delete_prepared_private_finish
+
+    def dirty_then_delete(*args: object, **kwargs: object) -> object:
+        daemon.dirty = True
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_delete_prepared_private_finish", dirty_then_delete
+    )
+    # The mode at the journal clear itself, since seal retirement
+    # later would restore it even if the helper hadn't.
+    modes_at_clear: list[tuple[int, int, bool]] = []
+    real_clear = wrkslots_cli._clear_prepared_eden_journal_locked
+
+    def recording_clear(*args: object, **kwargs: object) -> object:
+        before = slot_path.stat().st_mode & 0o7777
+        cleared = real_clear(*args, **kwargs)  # type: ignore[arg-type]
+        modes_at_clear.append(
+            (before, slot_path.stat().st_mode & 0o7777, bool(cleared))
+        )
+        return cleared
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_clear_prepared_eden_journal_locked", recording_clear
+    )
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()), "--slot=eden-a=1",
+        "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed"] == [] and len(payload["retained"]) == 1, payload
+    assert "uncommitted Sapling changes" in payload["retained"][0]["reason"]
+    assert code != 0 or payload["retained"]
+    assert mount.is_dir()
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert wrkslots_cli._validate_batch_seal_journals(config) == []
+    assert slot_path.stat().st_mode & 0o7777 == original_mode
+    assert modes_at_clear == [(0o700, original_mode, True)], modes_at_clear
+
+
+def test_failure_after_eden_remove_recovers_from_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b with #3076: ``removing`` still owns the slot.
+
+    The deferred deletion takes the checkout and then refuses for
+    its still-active daemon unit.  That journal isn't the prepared
+    one a pre-destructive refusal clears, so it stays, the refusal
+    names recovery rather than a rerun, and recovery — inline and
+    bounded by the locked pool — finishes the removal.
+    """
+
+    class _ActiveUnit(_StubEdenRemoval):
+        active = True
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            if "is-active" in argv and self.active:
+                self.calls.append(tuple(argv))
+                return (0, "active\n", "")
+            return super().__call__(argv)
+
+    root, config, _record, slot_path, mount = _external_eden_validate_row(tmp_path)
+    mount.mkdir(parents=True)
+    daemon = _ActiveUnit(mount)
+    runner = _install_lock_recording(monkeypatch, daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    args = _cli_args(
+        root, "remove", "edenstuck", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="wrkslots recover"):
+        args.handler(args)
+    assert runner.locked() == []
+    assert not mount.exists() and slot_path.is_dir()
+    journals = wrkslots_cli._outstanding_journals(config)
+    assert len(journals) == 1
+    _path, journal = wrkslots_cli._load_journal(config, selected_path=journals[0])
+    assert journal["removing"] == ["main"] and journal["removed"] == []
+
+    daemon.active = False
+    assert wrkslots_cli.main([
+        "--project-root", str(root), "recover",
+        "--coordinator-pid", str(os.getpid()),
+    ]) == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert not slot_path.exists()
+    assert wrkslots_cli._outstanding_journals(config) == []
+
+
+def test_deletion_flock_refuses_recover_while_other_slots_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3187 slice 3b: busy for this slot, free for every other.
+
+    The removal pauses inside its unlocked deletion, on an event
+    rather than a clock.  A heartbeat for another slot completes, which
+    it couldn't do behind the registry locks, and a child
+    ``recover`` -- a real process, since the flock is reentrant
+    within one and recovery won't ask about its own remover --
+    refuses busy instead of finishing the same slot beside a live
+    remover.  The child installs the stub daemon itself, so no
+    real daemon is reached.
+    """
+
+    import threading
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    first, mount = _eden_agent_row(config, tmp_path)
+    mount_b = _second_eden_agent(config, first)
+    state = wrkslots_cli._load_active(config)
+    neighbor = wrkslots_cli._find_record(state, "eden-b")
+    neighbor = dataclasses.replace(
+        neighbor, owner=wrkslots_cli._read_process_identity(os.getpid())
+    )
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, neighbor),
+        action="slot-created", slot="eden-b", evidence={},
+    )
+    runner = _install_lock_recording(
+        monkeypatch, _MultiMountStub([mount, mount_b])
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    real_delete = wrkslots_cli._finish_remove_paths
+
+    def blocking_delete(*args: object, **kwargs: object) -> object:
+        entered.set()
+        assert release.wait(timeout=300)  # hang guard only
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", blocking_delete)
+    results: list[int] = []
+    remover = threading.Thread(target=lambda: results.append(_remove_eden_a(root)))
+    remover.start()
+    try:
+        assert entered.wait(timeout=120), "remove never reached its deletion"
+        assert wrkslots_cli.main([
+            "--project-root", str(root), "heartbeat", "eden-b",
+            "--agent", "agent-eden-b", "--owner-pid", str(os.getpid()),
+            "--expected-generation", "1",
+        ]) == 0
+        assert wrkslots_cli._find_record(
+            wrkslots_cli._load_active(config), "eden-b"
+        ).heartbeat_at != neighbor.heartbeat_at
+        assert remover.is_alive()
+        py_root = Path(wrkslots_cli.__file__).resolve().parents[1]
+        script = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(py_root)!r}); "
+            "from wrkslots import cli; "
+            "from wrkslots.tests.test_eden import _StubEdenRemoval; "
+            "from wrkslots.tests.idle_validation_host import ("
+            "no_eden_mounts, no_retained_cgroup_members, no_validation_runs, "
+            "whole_host_process_view); "
+            f"cli._eden_runner = _StubEdenRemoval(Path({str(mount)!r})); "
+            "cli._unmount_eden_peer_group = lambda *a: None; "
+            "cli._validation_run_host_evidence = no_validation_runs; "
+            "cli._retained_unit_cgroup_members = no_retained_cgroup_members; "
+            "cli._assert_host_process_view = whole_host_process_view; "
+            "cli._eden_host_mount_table = no_eden_mounts; "
+            "raise SystemExit(cli.main(sys.argv[1:]))"
+        )
+        child = subprocess.run(
+            [
+                sys.executable, "-c", script,
+                "--project-root", str(root), "recover",
+                "--coordinator-pid", str(os.getpid()),
+            ],
+            text=True, capture_output=True, check=False, timeout=180,
+        )
+        assert child.returncode == 75, (child.stdout, child.stderr)
+        assert remover.is_alive()
+        assert mount.is_dir()
+    finally:
+        release.set()
+        remover.join(timeout=180)
+    assert results == [0]
+    assert runner.locked() == []
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["eden-b"]
+
+
+def _validate_batch_project(
+    tmp_path: Path, slots: Sequence[str]
+) -> tuple[Path, wrkslots_cli.Config, list[Path], list[Path]]:
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    mounts: list[Path] = []
+    slot_paths: list[Path] = []
+    for slot in slots:
+        record = _eden_validate_record(config, "/backing/repo", slot=slot)
+        record = dataclasses.replace(
+            record,
+            owner=dataclasses.replace(
+                wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+            ),
+        )
+        _write_row(config, record)
+        slot_path = wrkslots_cli._slot_directory(config, slot, "validate")
+        mount = slot_path / "checkout"
+        (slot_path / ".eden-state").mkdir(parents=True)
+        mount.mkdir()
+        mounts.append(mount)
+        slot_paths.append(slot_path)
+    return root, config, mounts, slot_paths
+
+
+def _budget_checked_censuses(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fresh_hook: Callable[[tuple[Path, ...]], None] | None = None,
+) -> None:
+    """Empty censuses that still judge the shared deadline (#3187).
+
+    A census stub that never reads the budget would make every
+    budget test below vacuous, so each one calls
+    ``remaining_seconds`` the way the real census does.
+    """
+
+    def shared(paths: Sequence[Path], **options: object) -> object:
+        budget = options.get("budget")
+        if isinstance(budget, wrkslots_cli._ReadOnlyCommandBudget):
+            budget.remaining_seconds()
+        return wrkslots_cli._ProcessPathCensus((), (), owner_cgroup_complete=True)
+
+    def fresh(paths: Sequence[Path], **options: object) -> object:
+        if fresh_hook is not None:
+            fresh_hook(tuple(paths))
+        budget = options.get("budget")
+        assert isinstance(budget, wrkslots_cli._ReadOnlyCommandBudget)
+        budget.remaining_seconds()
+        return wrkslots_cli._ProcessPathCensus((), ())
+
+    monkeypatch.setattr(wrkslots_cli, "_capture_process_path_census", shared)
+    monkeypatch.setattr(wrkslots_cli, "_capture_lsof_process_path_census", shared)
+    monkeypatch.setattr(wrkslots_cli, "_capture_same_uid_process_path_census", fresh)
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_scoped_validation_run_cgroup_state",
+        lambda _record: ("empty", None, "stubbed empty owner cgroup"),
+    )
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+
+def _offset_monotonic(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """A wall clock this test can jump, with no real wait (#3187).
+
+    Only the offset is invented: every deadline, pause and refusal
+    still reads the production clock, so a jump inside a deletion
+    is exactly what a slow daemon does to a wall deadline.
+    """
+
+    offset = [0.0]
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + offset[0])
+    return offset
+
+
+def test_census_budget_does_not_pay_for_eden_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b review: a slow daemon isn't a slow census.
+
+    The grouped case is the review probe.  Two slots share a
+    180-second census deadline, the first deletion takes 1,000
+    seconds of wall time on the injected clock, and the second
+    item's fresh census used to refuse and strand it behind its
+    journal and the batch seal.  The serial case is the same bug
+    in milder form, where a slow pre-lock ``sl status`` starved
+    the fresh census that followed it.  Nothing waits here; the
+    clock jumps where a real daemon would spend the time.
+    """
+
+    offset = _offset_monotonic(monkeypatch)
+    root, config, mounts, slot_paths = _validate_batch_project(
+        tmp_path / "grouped", ["eden-a", "eden-b"]
+    )
+    runner = _install_lock_recording(monkeypatch, _MultiMountStub(mounts))
+    _budget_checked_censuses(monkeypatch)
+    real_finish = wrkslots_cli._finish_remove_paths
+    deletions: list[int] = []
+
+    def slow_first_deletion(*args: object, **kwargs: object) -> object:
+        result = real_finish(*args, **kwargs)  # type: ignore[arg-type]
+        deletions.append(1)
+        if len(deletions) == 1:
+            offset[0] += 1000.0
+        return result
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", slow_first_deletion)
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot=eden-a=1", "--slot=eden-b=1", "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert [row["slot"] for row in payload["removed"]] == ["eden-a", "eden-b"]
+    assert payload["retained"] == [], payload
+    assert len(deletions) == 2
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert wrkslots_cli._validate_batch_seal_journals(config) == []
+    assert not any(path.exists() for path in slot_paths)
+    assert runner.locked() == []
+
+    # Serial: the pre-lock clean check spends the time instead.
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", real_finish)
+    offset[0] = 0.0
+    root, config, mounts, slot_paths = _validate_batch_project(
+        tmp_path / "serial", ["eden-a"]
+    )
+    runner = _install_lock_recording(monkeypatch, _MultiMountStub(mounts))
+    _budget_checked_censuses(monkeypatch)
+    real_plan = wrkslots_cli._eden_salvage_before_locks
+
+    def slow_plan(*args: object, **kwargs: object) -> object:
+        result = real_plan(*args, **kwargs)  # type: ignore[arg-type]
+        offset[0] += 1000.0
+        return result
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_salvage_before_locks", slow_plan)
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot=eden-a=1", "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert [row["slot"] for row in payload["removed"]] == ["eden-a"], payload
+    assert payload["retained"] == [], payload
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert wrkslots_cli._validate_batch_seal_journals(config) == []
+    assert runner.locked() == []
+
+
+def test_grouped_census_refusal_rolls_its_item_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b review: the belt behind the paused deadline.
+
+    Here the fresh census itself spends the allowance, which no
+    pause should excuse.  The driver used to continue past that
+    refusal alone, so the slot stayed behind a prepared journal
+    and the batch seal while the refusal told the operator to
+    rerun with a larger ``--census-seconds``.  It rolls the item
+    back now, and the rerun below is what proves the advice.
+    """
+
+    offset = _offset_monotonic(monkeypatch)
+    root, config, mounts, slot_paths = _validate_batch_project(
+        tmp_path, ["eden-a", "eden-b"]
+    )
+    _install_lock_recording(monkeypatch, _MultiMountStub(mounts))
+    slow = [True]
+
+    def spend_the_allowance(paths: tuple[Path, ...]) -> None:
+        # The grouped census covers both slots; the fresh one after
+        # it is the census that really is too slow.
+        if slow[0] and len(paths) == 1:
+            offset[0] += 1000.0
+
+    _budget_checked_censuses(monkeypatch, fresh_hook=spend_the_allowance)
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot=eden-a=1", "--slot=eden-b=1", "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code != 0, payload
+    assert [row["slot"] for row in payload["removed"]] == ["eden-a"], payload
+    assert [row["slot"] for row in payload["retained"]] == ["eden-b"], payload
+    assert "--census-seconds" in payload["retained"][0]["reason"]
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["eden-b"]
+    assert slot_paths[1].is_dir() and mounts[1].is_dir()
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert wrkslots_cli._validate_batch_seal_journals(config) == []
+
+    slow[0] = False
+    offset[0] = 0.0
+    code = wrkslots_cli.main([
+        "--project-root", str(root), "remove-validate-batch",
+        "--coordinator-pid", str(os.getpid()),
+        "--slot=eden-b=1", "--format", "json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert [row["slot"] for row in payload["removed"]] == ["eden-b"], payload
+    assert wrkslots_cli._load_active(config).slots == ()
+
+
+def test_holder_entering_after_the_caller_check_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3187 slice 3b review: the tail's use check, restored.
+
+    A real process enters the clean slot inside ``_begin_finish``,
+    after the caller's locked check has already passed, and the
+    removal used to delete the slot under it.  ``--no-lock-budget``
+    is the route that lost a fresh scan rather than only directory
+    identity.  The holder sits in the in-slot checkout, so this
+    also shows the bounded /proc census sees a legacy mount's user
+    without walking that mount, and no lsof starts in the tail.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    slot_path = wrkslots_cli._record_slot_directory(config, record)
+    runner = _install_lock_recording(monkeypatch, _StubEdenRemoval(mount))
+    real_begin = wrkslots_cli._begin_finish
+    holders: list[subprocess.Popen[bytes]] = []
+    lsof_after_journal: list[Path] = []
+    real_lsof = wrkslots_cli._lsof_slot_use
+
+    def begin_with_holder(*args: object, **kwargs: object) -> object:
+        if not holders:
+            holders.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(120)"],
+                    cwd=mount,
+                )
+            )
+            assert os.readlink(f"/proc/{holders[0].pid}/cwd") == str(mount)
+        return real_begin(*args, **kwargs)  # type: ignore[arg-type]
+
+    def recording_lsof(*args: object, **kwargs: object) -> object:
+        if holders and wrkslots_cli._outstanding_journals(config):
+            lsof_after_journal.append(cast("Path", args[1]))
+        return real_lsof(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", begin_with_holder)
+    monkeypatch.setattr(wrkslots_cli, "_lsof_slot_use", recording_lsof)
+    try:
+        code = _remove_eden_a(root, "--no-lock-budget")
+        captured = capsys.readouterr()
+        assert code != 0, (captured.out, captured.err)
+        assert f"live process {holders[0].pid} uses slot" in (
+            captured.out + captured.err
+        )
+        assert [row.slot for row in wrkslots_cli._load_active(config).slots] == [
+            "eden-a"
+        ]
+        assert mount.is_dir() and slot_path.is_dir()
+        assert wrkslots_cli._outstanding_journals(config) == []
+        assert not any("remove" in argv for argv, _locked in runner.calls)
+        assert lsof_after_journal == []
+        assert holders[0].poll() is None
+    finally:
+        for holder in holders:
+            holder.kill()
+            holder.wait()
+
+    # The refusal kept no journal, so the rerun it invites works.
+    assert _remove_eden_a(root, "--no-lock-budget") == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert not slot_path.exists()
+
+
+def test_unused_validate_plans_pay_no_clean_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187 slice 3b review: no Sapling time for a discarded plan.
+
+    A proof manifest, a unit-proof teardown and a row mixing Git
+    with Eden all keep the inline finish, so their pre-lock clean
+    check bought nothing.  The runners are trapped, which is what
+    makes "no check" more than a reading of the branch.
+    """
+
+    _root, config, _mounts, _slots = _validate_batch_project(tmp_path, ["eden-a"])
+    record = wrkslots_cli._load_active(config).slots[0]
+
+    def trapped(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("an unused validate plan ran an Eden call")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", trapped)
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", trapped)
+    coordinator = wrkslots_cli._read_process_identity(os.getpid())
+    mixed = dataclasses.replace(
+        record,
+        checkouts=(
+            *record.checkouts,
+            dataclasses.replace(record.checkouts[0], name="other", vcs="git"),
+        ),
+    )
+    for subject, may_defer in ((record, False), (mixed, True)):
+        assert wrkslots_cli._eden_salvage_before_locks(
+            config,
+            subject,
+            argparse.Namespace(),
+            coordinator=coordinator,
+            handoff_writer=None,
+            salvage_archive_root=None,
+            agent_batch=None,
+            validate_plan_may_defer=may_defer,
+        ) is None

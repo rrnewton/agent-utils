@@ -10348,6 +10348,15 @@ def _lock_scope_fingerprint(
 ) -> _LockScopeFingerprint:
     heads: list[tuple[str, str, str]] = []
     for checkout in record.checkouts:
+        if checkout.vcs == "eden":
+            # A Git call on an Eden mount answers nothing this
+            # fingerprint may trust (#3187): it ran lock-free at
+            # preparation and again under the locks, where an
+            # argv-recording Sapling test couldn't see it.  The
+            # record digest covers the recorded head, and the
+            # unlocked finish re-enumerates the checkout itself.
+            heads.append((checkout.name, "", checkout.remote_url_sha256))
+            continue
         path = _stored_path(config, checkout.path, "checkout path")
         try:
             head = vcs.head(path)
@@ -41426,22 +41435,25 @@ class _EdenCheckoutPlan:
     A mounted agent checkout carries its manifest, clean or not, and
     the salvage proof where the gated path made one; a not-mounted
     one carries neither, because there was no working copy to
-    enumerate.  There's deliberately no ``gone`` state here: a gone
-    agent checkout still refuses in enumeration, exactly as it did
-    before this plan existed, and validate doesn't get a plan yet
-    (see ``_eden_salvage_before_locks``).  The redirection and
-    ``du`` probes don't ride along either, since nothing reads them
+    enumerate.  ``gone`` is validate's state alone (#3187 slice 3b):
+    a gone agent checkout still refuses in enumeration, exactly as
+    it did before this plan existed, while a validate checkout
+    Eden already removed has no working copy to judge.  A mounted
+    validate checkout carries no manifest either, because its
+    judgement is the clean check, not an enumeration; the head
+    that check read is what the unlocked finish pins.  The
+    redirection and ``du`` probes don't ride along either, since nothing reads them
     before the finish and the finish has to re-probe them anyway,
     so carrying them would be dead weight that looks like evidence.
     """
 
     checkout_name: str
-    mount_state: Literal["mounted", "not-mounted"]
+    mount_state: Literal["mounted", "not-mounted", "gone"]
     manifest: _EdenManifest | None
     proof: _EdenSalvageProof | None
-    # The enumerated revision for a mounted checkout, and the
-    # recorded head for a not-mounted one, which is all that pass
-    # could read.
+    # The enumerated or clean-checked revision for a mounted
+    # checkout, and the recorded head for a not-mounted or gone
+    # one, which is all that pass could read.
     head: str
 
 
@@ -41455,7 +41467,11 @@ class _EdenRemovalPlan:
     a safe fallback rather than a new authority: the digest binds
     it to the exact record that pass read, a checkout it doesn't
     cover keeps the old code path untouched, and nothing about it
-    reaches the journal.  Recovery therefore has no plan, by
+    reaches the journal.  Deferral asks more of it than coverage
+    (``_eden_deferred_plan``), but the plan still isn't the
+    authority that deletes: the unlocked finish re-proves the
+    checkout in full immediately before ``eden remove``.
+    Recovery therefore has no plan, by
     construction, and re-derives what it needs from the archives.
     """
 
@@ -41497,9 +41513,9 @@ def _eden_plan_after_reclaim_evidence(
     included.  It still checks the evidence record differs from the
     judged one in the handoff alone, and a plan that didn't cover
     that record leaves the finish without one.  ``_begin_finish``
-    can still refresh a salvaged checkout's head after this, so the
-    digest names the record the finish receives, not the one the
-    journal ends up carrying.
+    refreshes heads after this and rebinds the plan across that
+    refresh explicitly (``_eden_plan_after_head_refresh``), so the
+    digest here names the record the finish receives.
     """
 
     covering = _eden_plan_covering(plan, record)
@@ -54350,6 +54366,7 @@ def _remove_preconditions(
     owner_consented: bool = False,
     agent_batch: _AgentRemoveBatchContext | None = None,
     ignore_invoking_ancestry: bool = False,
+    check_use: bool = True,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     if record.handoff is None:
         raise Refusal(
@@ -54392,18 +54409,19 @@ def _remove_preconditions(
         raise Refusal(
             f"slot {record.slot} changed after its handoff was recorded; preserve it for inspection"
         )
-    _assert_slot_unused(
-        slot_path,
-        _record_for_slot_use_check(
-            record,
-            validate_complete=False,
-            allow_live_validate_owner=False,
-            owner_consented=owner_consented,
-        ),
-        live_use_recheck=live_use_recheck,
-        ignore_invoking_ancestry=ignore_invoking_ancestry,
-        **_agent_batch_use_check(agent_batch, slot_path),
-    )
+    if check_use:
+        _assert_slot_unused(
+            slot_path,
+            _record_for_slot_use_check(
+                record,
+                validate_complete=False,
+                allow_live_validate_owner=False,
+                owner_consented=owner_consented,
+            ),
+            live_use_recheck=live_use_recheck,
+            ignore_invoking_ancestry=ignore_invoking_ancestry,
+            **_agent_batch_use_check(agent_batch, slot_path),
+        )
     return slot_path, final_checkouts
 
 
@@ -54644,6 +54662,7 @@ def _reclaim_preconditions(
     finish: _FinishContext,
     *,
     check_use: bool = True,
+    eden_deferred: _EdenRemovalPlan | None = None,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     """Recheck everything a reclaim depends on; return the slot path and current checkouts.
 
@@ -54651,6 +54670,16 @@ def _reclaim_preconditions(
     caller that runs this whole check again, use check included, before the
     path fence under the same registry-lock hold (_begin_finish, whose
     _begin_or_resume_path_fence does).
+
+    ``eden_deferred`` is the complete plan ``_begin_finish`` already
+    reconciled (``_eden_deferred_plan``), and it changes only what
+    this locked phase asks of Eden (#3187 slice 3b): heads come
+    from the plan, a fresh not-mounted agent refuses by name, and
+    neither the enumeration nor the handoff tail runs here.  The
+    unlocked finish owes both judgements in full before ``eden
+    remove``, so nothing is dropped; every other mode keeps the
+    body below untouched, which is what leaves the path fence,
+    direct calls and inline routes alone.
     """
 
     _assert_record_paths(config, record)
@@ -54714,6 +54743,34 @@ def _reclaim_preconditions(
     eden_proofs = {proof.checkout_name: proof for proof in finish.eden_salvage}
     for checkout in record.checkouts:
         if checkout.vcs == "eden":
+            if eden_deferred is not None:
+                planned = eden_deferred.checkout(checkout.name)
+                if planned is None:  # _eden_deferred_plan proved it
+                    raise StateError(
+                        f"deferred Eden plan does not name checkout {checkout.name}"
+                    )
+                if record.slot_type == "agent" and planned.mount_state != "mounted":
+                    # A fresh removal never deletes a working copy
+                    # nobody could enumerate.  That's stricter than
+                    # the parent in one shape (#3187): a
+                    # multi-checkout agent with one salvaged sibling
+                    # skipped the handoff tail, whose daemon check
+                    # refused the rest, and accepted a not-mounted
+                    # sibling on the probe alone.  Real records hold
+                    # one Eden checkout, and refusing before the
+                    # journal is the safe answer either way, rather
+                    # than letting the finish's resume branch verify
+                    # a receipt this slot never had.
+                    raise Refusal(
+                        f"checkout {checkout.name} is not mounted "
+                        "(eden list, before the locks), so its Eden "
+                        "daemon does not answer for a mounted "
+                        "checkout; the slot is unchanged and nothing "
+                        "was removed. remedy: remount the checkout "
+                        "or repair its daemon, then rerun remove"
+                    )
+                final.append(dataclasses.replace(checkout, head=planned.head))
+                continue
             proof = eden_proofs.get(checkout.name)
             if proof is not None:
                 final.append(
@@ -54803,7 +54860,16 @@ def _reclaim_preconditions(
                 "restore the recorded remote before reclaim"
             )
         final.append(dataclasses.replace(checkout, head=head))
-    if record.slot_type == "validate":
+    if eden_deferred is not None:
+        # The handoff tail's judgement -- the plain clean check,
+        # scoped draft accounting with its last_error and unjudged
+        # refusals, discarded unaccounted, head pinning -- runs in
+        # the unlocked finish, after the fresh enumeration and
+        # before the removal sequence (#3187).  Enumeration alone
+        # refuses fewer things, so skipping it here without that
+        # recheck would weaken the removal.
+        pass
+    elif record.slot_type == "validate":
         if finish.salvage:
             raise StateError("validate slot unexpectedly records salvage evidence")
     elif finish.salvage:
@@ -59694,6 +59760,7 @@ def _eden_salvage_before_locks(
     handoff_writer: ProcessIdentity | None,
     salvage_archive_root: Path | None,
     agent_batch: _AgentRemoveBatchContext | None,
+    validate_plan_may_defer: bool = True,
 ) -> _EdenRemovalPlan | None:
     """Salvage Eden work lock-free, or refuse before any lock (#2824).
 
@@ -59713,18 +59780,25 @@ def _eden_salvage_before_locks(
 
     The readings come back as a plan (#3187) rather than only the
     proofs, so the clean manifest this pass computed isn't thrown
-    away. Validate deliberately gets no plan yet. Nothing would
-    consume one while the locked phases still enumerate as they
-    do today -- ``_removal_salvage`` returns immediately for
-    validate -- so probing here would only add daemon calls and
-    move a dirty or down-daemon refusal ahead of the admission,
-    journal and seal checks that own it now, which differ across
-    the plain, batch and private-cleanup routes. The deferral
-    slice has to write that judgement into its unlocked phase
-    anyway, and it should bring the plan with it.
+    away. Validate gets its plan here too, now that the unlocked
+    finish carries its clean check: gone, or the head the clean
+    check read.  A validate checkout that refuses that check --
+    dirt, a down daemon -- gets no plan at all rather than a
+    refusal from here, because the checks that own that refusal
+    differ across the plain, batch and private-cleanup routes
+    (admission and the use check, a seal and shared census, a
+    target identity), and the locked inline path still refuses it
+    in its own site and order.  Only a checkout this pass could
+    judge clean defers, and the finish judges it again.  A validate
+    shape ``_eden_deferred_plan`` would discard anyway -- a proof
+    manifest or a unit-proof teardown, which ``validate_plan_may_defer``
+    names, and a row mixing Git with Eden -- gets no clean check here
+    at all, since salvage reads no validate plan and the check's
+    Sapling time would buy nothing.  An agent row keeps its plan
+    either way, because salvage reads that one.
     """
 
-    if record is None or record.slot_type != "agent":
+    if record is None:
         return None
     eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
     if not eden_checkouts:
@@ -59736,6 +59810,46 @@ def _eden_salvage_before_locks(
             continue
         if raw.get("kind") == "finish" and raw.get("slot") == record.slot:
             return None
+    if record.slot_type == "validate":
+        if not validate_plan_may_defer or not _record_is_eden(record):
+            return None
+        planned_validate: list[_EdenCheckoutPlan] = []
+        for checkout in eden_checkouts:
+            try:
+                if _eden_checkout_gone(config, record, checkout):
+                    planned_validate.append(
+                        _EdenCheckoutPlan(
+                            checkout_name=checkout.name,
+                            mount_state="gone",
+                            manifest=None,
+                            proof=None,
+                            head=checkout.head,
+                        )
+                    )
+                    continue
+                safe = _assert_eden_checkout_safe(
+                    config, checkout, runner=_eden_remove_runner,
+                    slot_path=_record_slot_directory(config, record),
+                )
+            except _EdenRemovalBudgetRefusal:
+                # A spent budget judged nothing, and the locked
+                # path would only spend from the same empty pool;
+                # its refusal here is the honest one.
+                raise
+            except Refusal:
+                return None
+            planned_validate.append(
+                _EdenCheckoutPlan(
+                    checkout_name=checkout.name,
+                    mount_state="mounted",
+                    manifest=None,
+                    proof=None,
+                    head=safe.head,
+                )
+            )
+        return _EdenRemovalPlan(_record_sha256(record), tuple(planned_validate))
+    if record.slot_type != "agent":
+        return None
     # Record order throughout, with a not-mounted checkout kept as
     # its own reading instead of dropped (#3187).  ``manifests``
     # stays the mounted subset the gate below judges.
@@ -89780,6 +89894,101 @@ def _validate_subvolume_delete_first(
     return True
 
 
+def _assert_deferred_eden_slot_unused(
+    config: Config, slot_path: Path, record: ActiveRecord, finish: _FinishContext
+) -> None:
+    """The handoff tail's use check, in a form that never walks a mount (#3187).
+
+    ``_begin_finish`` passes ``check_use=False`` to reclaim, so the
+    tail's check was the only process judgement after a clean
+    agent's enumeration, and it was a real one on non-batch routes:
+    ``--no-lock-budget`` and a host without lsof both got a fresh
+    scan there, while a batch item got directory identity.  Dropping
+    it deleted the slot under a holder who entered after the
+    caller's check, which is the review probe this restores it for.
+    Salvaged and validate routes don't gain a check, because they
+    never had a tail and mutation locks never stopped a holder
+    entering them either.
+
+    The form is batch identity where a batch supplied the evidence,
+    plus a bounded ``/proc`` census of the slot on every route.
+    That census reads working directories, roots, executables,
+    descriptors, mappings and the owner cgroup, with mount tables
+    dropped for the reason ``_agent_batch_fresh_use`` names, and it
+    stats only the slot directory itself.  Nothing here starts
+    ``lsof +D`` or descends a tree, so a legacy in-slot Eden mount
+    isn't walked; a holder inside that mount still shows up,
+    because it's under the slot path.  Links this user may not read
+    are no evidence, as they aren't to lsof run as this user, and a
+    recorded slot-scoped owner cgroup no longer ends the check early
+    the way the ordinary check's scoped phase could.
+
+    The slot is the only target, exactly as the tail had it.  The
+    usual external mount isn't added yet, because the daemon
+    exemption can name the slot's ``.eden-state`` and its daemon's
+    command line but can't yet name that mount's legitimate holders,
+    so a census of it would refuse on the daemon ``eden remove`` is
+    about to stop.  A holder who only sits in the external checkout
+    therefore still isn't seen here; the fresh enumeration before
+    this catches what it changed.
+    """
+
+    _assert_discarded_copies_unused()
+    ignore_invoking_ancestry = _finish_ignores_invoking_ancestry(finish, record)
+    try:
+        current_directory = Path.cwd().resolve(strict=True)
+    except OSError as exc:
+        raise Refusal(f"cannot establish the current working directory: {exc}") from exc
+    if _path_is_within(current_directory, slot_path) and not ignore_invoking_ancestry:
+        raise Refusal(
+            f"the wrkslots process is running from inside slot {slot_path}; "
+            "change directory and retry"
+        )
+    use_record = _record_for_slot_use_check(
+        record,
+        validate_complete=False,
+        allow_live_validate_owner=False,
+        owner_consented=finish.owner_consented,
+    )
+    if finish.agent_batch is not None:
+        finish.agent_batch.observe(
+            slot_path, use_record, canonical_path=slot_path,
+            capture_generation=False,
+        )
+    seconds = (
+        finish.agent_batch.proc_scan_seconds
+        if finish.agent_batch is not None
+        else _proc_scan_bound_seconds(config)
+    )
+    while True:
+        observation = _run_bounded_scan(
+            lambda _cancel: _agent_batch_fresh_use(
+                slot_path,
+                use_record,
+                capture_generation=finish.live_use_recheck is not None,
+                ignore_invoking_ancestry=ignore_invoking_ancestry,
+                mount_tables=False,
+            ),
+            seconds=seconds,
+            on_timeout=lambda: Refusal(
+                "process use is indeterminate because the /proc scan of "
+                f"Eden slot {slot_path} exceeded its {seconds:g}-second "
+                "CPU work budget; the slot is unchanged, so retry when "
+                "the host is quieter"
+            ),
+        )
+        if observation is None:
+            return
+        if finish.live_use_recheck is not None and finish.live_use_recheck.wait_for_exit(
+            observation.pid,
+            start_ticks=observation.start_ticks,
+            proc_root=observation.proc_root,
+            revalidate=observation.revalidate,
+        ):
+            continue
+        raise observation.refusal
+
+
 def _finish_remove_paths(
     config: Config,
     record: ActiveRecord,
@@ -89895,6 +90104,191 @@ def _finish_remove_paths_in_policy(
         # An entry teardown cannot take refuses while the checkout
         # still stands, never after Eden has taken it (#3076).
         _assert_eden_slot_entries(record, slot_path)
+
+        def judge_agent_checkout(checkout: Checkout, mount: Path) -> None:
+            # The clean re-check immediately before eden remove
+            # (#2824): a salvaged checkout must still match its
+            # archive exactly, with the archive read back in
+            # full; anything else that needs salvage refuses.
+            # No salvage runs under the locks, on any route
+            # (#2827): a fresh removal salvaged before the
+            # locks, so reaching here without a proof means
+            # the checkout changed since the pre-lock pass
+            # or this is a journaled resume whose checkout
+            # changed after its journal. Either way the
+            # refusal keeps the slot; the caller settles a
+            # prepared journal nothing destructive followed.
+            proof = next(
+                (
+                    item for item in finish.eden_salvage
+                    if item.checkout_name == checkout.name
+                ),
+                None,
+            )
+            if proof is not None:
+                _assert_eden_salvage_current(
+                    config, record, checkout, proof, full_verify=True
+                )
+            else:
+                rc, status, stderr = _eden_remove_runner(
+                    ["sl", "-R", str(mount), "status"]
+                )
+                if rc != 0:
+                    raise Refusal(f"Eden salvage status failed: {stderr.strip()}")
+                # The full node, never `sl id`'s 12-char short
+                # hash (#2827): comparing the short form with
+                # the recorded full head never matched.
+                rc2, ident, _e = _eden_remove_runner(
+                    ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+                )
+                if rc2 != 0:
+                    raise Refusal(
+                        f"Eden salvage revision read failed for checkout "
+                        f"{checkout.name}: {_e.strip()}; slot unchanged"
+                    )
+                current = ident.strip()
+                if eden.salvage_needed(status, current, checkout.head):
+                    dirty = [
+                        line[2:]
+                        for line in status.splitlines()
+                        if len(line) > 2 and line[1] == " "
+                    ]
+                    paths = dirty or [checkout.path]
+                    next_step = (
+                        "then run 'wrkslots recover' (the journal "
+                        "is retained)"
+                        if finish.journaled_resume
+                        else "then rerun remove"
+                    )
+                    raise Refusal(
+                        f"Eden salvage needed for {', '.join(paths)}; "
+                        "slot unchanged; rerun remove with "
+                        "--coordinator-authorized on the dead-owner "
+                        "path so Eden salvage preserves it, or "
+                        "return the checkout to a clean tree at "
+                        "its recorded revision, "
+                        f"{next_step}"
+                    )
+                # Clean by status and revision: a draft
+                # appearing after the reclaim re-check still
+                # refuses (enumeration proves none is
+                # unaccounted).
+                manifest = _enumerate_eden_manifest(config, record, checkout)
+                if manifest.needed:
+                    raise Refusal(
+                        f"Eden salvage needed for checkout "
+                        f"{checkout.name}; slot unchanged; rerun "
+                        "remove with --coordinator-authorized on "
+                        "the dead-owner path so Eden salvage "
+                        "preserves it, then rerun remove"
+                    )
+
+        # A deferred finish (#3187) owes every judgement the locked
+        # phase used to make, and it makes them all before anything
+        # destructive: a private census asserted, mounts re-probed
+        # rather than trusted from the plan, a full fresh
+        # enumeration (the archive read back in full where one
+        # exists), the handoff tail a clean agent still owes, and
+        # validate's clean check pinned to the journaled head, which
+        # the finish never made at all before this slice.  The tail
+        # brings its own use check with it, because reclaim runs
+        # with ``check_use=False`` and that check was the only
+        # process judgement after the enumeration; it runs here in
+        # a form that doesn't walk the mount, since the ordinary
+        # check's lsof ``+D`` would descend a legacy in-slot one.
+        # That locked lsof hasn't gone away, though -- see the note
+        # on the caller's check -- so the locked phase still isn't
+        # registry work alone.
+        deferred_plan = (
+            _eden_deferred_plan(record, finish)
+            if not removing and not removed and not _MUTATION_LOCKS_HELD.get()
+            else None
+        )
+        deferred_gone: dict[str, bool] = {}
+        if deferred_plan is not None:
+            if finish.private_cleanup is not None:
+                fresh = finish.private_cleanup.fresh_census
+                if fresh is None:
+                    raise StateError(
+                        "deferred private Eden finish has no fresh census"
+                    )
+                fresh.assert_slot_unused(
+                    slot_path,
+                    _record_for_slot_use_check(
+                        record,
+                        validate_complete=finish.validate_complete,
+                        allow_live_validate_owner=finish.allow_live_validate_owner,
+                        owner_consented=finish.owner_consented,
+                    ),
+                    ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                        finish, record
+                    ),
+                )
+            for checkout, planned in zip(
+                record.checkouts, deferred_plan.checkouts, strict=True
+            ):
+                mount = _stored_path(config, checkout.path, "checkout path")
+                gone_now = _eden_checkout_gone(config, record, checkout)
+                if record.slot_type == "validate":
+                    if planned.mount_state == "gone" and not gone_now:
+                        raise Refusal(
+                            f"checkout {checkout.name} was gone before "
+                            "the locks and stands again; the slot is "
+                            "unchanged and nothing was removed. "
+                            "remedy: inspect it, then rerun remove so "
+                            "the new state is judged from the start"
+                        )
+                    deferred_gone[checkout.name] = gone_now
+                    if not gone_now:
+                        safe = _assert_eden_checkout_safe(
+                            config, checkout, runner=_eden_remove_runner,
+                            slot_path=slot_path,
+                        )
+                        if safe.head != checkout.head:
+                            raise Refusal(
+                                f"checkout {checkout.name} moved from "
+                                f"its journaled revision {checkout.head} "
+                                f"to {safe.head} after the journal; the "
+                                "slot is unchanged and nothing was "
+                                "removed. remedy: rerun remove so the "
+                                "new revision is judged and journaled"
+                            )
+                    continue
+                if gone_now or _eden_not_mounted(config, record, checkout):
+                    # The resume branch below verifies a receipt
+                    # standalone, but this is a fresh removal: the
+                    # locked reclaim would have refused a checkout
+                    # it couldn't enumerate, and deferral must not
+                    # turn that into a deletion (#3187).
+                    raise Refusal(
+                        f"checkout {checkout.name} stopped being "
+                        "mounted after the finish journal; the slot "
+                        "is unchanged and nothing was removed. "
+                        "remedy: remount the checkout or repair its "
+                        "daemon, then rerun remove"
+                    )
+                deferred_gone[checkout.name] = False
+                judge_agent_checkout(checkout, mount)
+            if record.slot_type == "agent" and not finish.eden_salvage:
+                # Exactly the tail reclaim used to return, in its
+                # order: enumeration alone refuses fewer things than
+                # scoped accounting does, a recorded last_error and
+                # related unjudged candidates included, and the use
+                # check still comes last.  Only that check's form
+                # changes, so it can't walk the mount.
+                _remove_preconditions(
+                    config,
+                    record,
+                    vcs,
+                    live_use_recheck=finish.live_use_recheck,
+                    owner_consented=finish.owner_consented,
+                    agent_batch=finish.agent_batch,
+                    ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                        finish, record
+                    ),
+                    check_use=False,
+                )
+                _assert_deferred_eden_slot_unused(config, slot_path, record, finish)
         for checkout in record.checkouts:
             if checkout.name in removed:
                 continue
@@ -89912,10 +90306,14 @@ def _finish_remove_paths_in_policy(
             # redirect/du probes below) can only fail; go straight to
             # the removal sequence, which verifies the mount is gone.
             gone = (
-                record.slot_type == "validate" or checkout.name in removing
-            ) and _eden_checkout_gone(config, record, checkout)
+                deferred_gone[checkout.name]
+                if deferred_plan is not None
+                else (
+                    record.slot_type == "validate" or checkout.name in removing
+                ) and _eden_checkout_gone(config, record, checkout)
+            )
             not_mounted = False
-            if record.slot_type == "agent" and not gone:
+            if deferred_plan is None and record.slot_type == "agent" and not gone:
                 rc_l, list_out, _e = _eden_remove_runner(
                     ["eden", "--config-dir", config_dir, "list"]
                 )
@@ -89923,82 +90321,11 @@ def _finish_remove_paths_in_policy(
                     rc_l == 0
                     and str(mount) in eden.not_mounted_mounts(list_out)
                 )
-            if record.slot_type == "agent" and not not_mounted and not gone:
-                # The clean re-check immediately before eden remove
-                # (#2824): a salvaged checkout must still match its
-                # archive exactly, with the archive read back in
-                # full; anything else that needs salvage refuses.
-                # No salvage runs under the locks, on any route
-                # (#2827): a fresh removal salvaged before the
-                # locks, so reaching here without a proof means
-                # the checkout changed inside the locked window
-                # or this is a journaled resume whose checkout
-                # changed after its journal. Either way the
-                # refusal keeps the slot (and any journal).
-                proof = next(
-                    (
-                        item for item in finish.eden_salvage
-                        if item.checkout_name == checkout.name
-                    ),
-                    None,
-                )
-                if proof is not None:
-                    _assert_eden_salvage_current(
-                        config, record, checkout, proof, full_verify=True
-                    )
-                else:
-                    rc, status, stderr = _eden_remove_runner(
-                        ["sl", "-R", str(mount), "status"]
-                    )
-                    if rc != 0:
-                        raise Refusal(f"Eden salvage status failed: {stderr.strip()}")
-                    # The full node, never `sl id`'s 12-char short
-                    # hash (#2827): comparing the short form with
-                    # the recorded full head never matched.
-                    rc2, ident, _e = _eden_remove_runner(
-                        ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
-                    )
-                    if rc2 != 0:
-                        raise Refusal(
-                            f"Eden salvage revision read failed for checkout "
-                            f"{checkout.name}: {_e.strip()}; slot unchanged"
-                        )
-                    current = ident.strip()
-                    if eden.salvage_needed(status, current, checkout.head):
-                        dirty = [
-                            line[2:]
-                            for line in status.splitlines()
-                            if len(line) > 2 and line[1] == " "
-                        ]
-                        paths = dirty or [checkout.path]
-                        next_step = (
-                            "then run 'wrkslots recover' (the journal "
-                            "is retained)"
-                            if finish.journaled_resume
-                            else "then rerun remove"
-                        )
-                        raise Refusal(
-                            f"Eden salvage needed for {', '.join(paths)}; "
-                            "slot unchanged; rerun remove with "
-                            "--coordinator-authorized on the dead-owner "
-                            "path so Eden salvage preserves it, or "
-                            "return the checkout to a clean tree at "
-                            "its recorded revision, "
-                            f"{next_step}"
-                        )
-                    # Clean by status and revision: a draft
-                    # appearing after the reclaim re-check still
-                    # refuses (enumeration proves none is
-                    # unaccounted).
-                    manifest = _enumerate_eden_manifest(config, record, checkout)
-                    if manifest.needed:
-                        raise Refusal(
-                            f"Eden salvage needed for checkout "
-                            f"{checkout.name}; slot unchanged; rerun "
-                            "remove with --coordinator-authorized on "
-                            "the dead-owner path so Eden salvage "
-                            "preserves it, then rerun remove"
-                        )
+            if (
+                deferred_plan is None
+                and record.slot_type == "agent" and not not_mounted and not gone
+            ):
+                judge_agent_checkout(checkout, mount)
             elif record.slot_type == "agent" and (not_mounted or gone):
                 # A resume after eden remove verifies the salvage
                 # receipt standalone before teardown proceeds
@@ -91443,7 +91770,269 @@ def _finish_state_update(
     _release_unit_proof_hold(config, record.machine, record.slot, record.generation)
 
 
+def _eden_deferred_plan(
+    record: ActiveRecord, finish: _FinishContext
+) -> _EdenRemovalPlan | None:
+    """The plan a deferred Eden finish may stand on, or None (#3187).
+
+    Coverage alone isn't enough to skip locked work.  A covering
+    plan can still be missing a checkout, or hold a needed
+    manifest without its proof, and a fallback salvage puts a
+    proof in ``eden_salvage`` that the plan doesn't hold, so this
+    checks every checkout and reconciles the two proof sets by
+    identity: the proofs the finish carries must be the very
+    objects the plan carries.  Anything short of that -- an
+    uncovered or mismatched record, a fallback proof, Git salvage
+    beside Eden, a validation proof manifest, unit-proof -- keeps
+    the inline locked path under the locked pool, with today's
+    judgements in today's sites.
+    """
+
+    if not _record_is_eden(record) or finish.salvage:
+        return None
+    if finish.validation_removal_proof is not None:
+        return None
+    if finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
+        return None
+    plan = _eden_plan_covering(finish.eden_plan, record)
+    if plan is None:
+        return None
+    if [item.checkout_name for item in plan.checkouts] != [
+        item.name for item in record.checkouts
+    ]:
+        return None
+    proofs = {proof.checkout_name: proof for proof in finish.eden_salvage}
+    if len(proofs) != len(finish.eden_salvage):
+        return None
+    for checkout, planned in zip(record.checkouts, plan.checkouts, strict=True):
+        proof = proofs.pop(checkout.name, None)
+        if proof is not planned.proof or not planned.head:
+            return None
+        if record.slot_type == "validate":
+            if (
+                planned.manifest is not None
+                or planned.proof is not None
+                or planned.mount_state not in ("mounted", "gone")
+            ):
+                return None
+            continue
+        if record.slot_type != "agent":
+            return None
+        if planned.mount_state == "not-mounted":
+            if planned.manifest is not None or planned.proof is not None:
+                return None
+            continue
+        if planned.mount_state != "mounted" or planned.manifest is None:
+            return None
+        manifest = planned.manifest
+        if (
+            manifest.checkout_name != checkout.name
+            or manifest.source_revision != planned.head
+        ):
+            return None
+        if manifest.needed != (planned.proof is not None):
+            return None
+        if planned.proof is not None and (
+            planned.proof.checkout_name != checkout.name
+            or planned.proof.manifest is not manifest
+            or planned.proof.digest != manifest.digest
+            or planned.proof.source_revision != planned.head
+        ):
+            return None
+    return None if proofs else plan
+
+
+def _eden_plan_after_head_refresh(
+    plan: _EdenRemovalPlan,
+    record: ActiveRecord,
+    final_record: ActiveRecord,
+) -> _EdenRemovalPlan:
+    """The plan bound to the record the journal carries (#3187).
+
+    ``_begin_finish`` writes the refreshed heads into the record
+    after reclaim, so a plan bound to the record reclaim received
+    names neither the journaled record nor the one the unlocked
+    tail gets whenever a checkout moved.  This consumes that
+    refresh explicitly rather than assuming it: only checkout
+    heads may have changed, and each must now be the head the plan
+    recorded for it, or the slice has a programming error and
+    says so before any journal exists.
+    """
+
+    expected = tuple(
+        dataclasses.replace(checkout, head=planned.head)
+        for checkout, planned in zip(
+            record.checkouts, plan.checkouts, strict=True
+        )
+    )
+    if final_record != dataclasses.replace(record, checkouts=expected):
+        raise StateError(
+            "deferred Eden head refresh does not match its plan; "
+            "nothing was journaled"
+        )
+    return dataclasses.replace(
+        plan, record_sha256=_record_sha256(final_record)
+    )
+
+
+def _private_finish_path(
+    config: Config, record: ActiveRecord, journal: Mapping[str, object]
+) -> Path:
+    """Where one private finish's tree stands (#3187).
+
+    The canonical slot for Eden, which stands no fence, and the
+    fenced path otherwise.  The same-UID census this path feeds
+    reads ``/proc`` -- link targets, maps, mount tables, argv and
+    environ -- and stats the target itself for its device; it
+    never walks the tree, so an Eden mount isn't descended.  Its
+    closure proof is weaker here than behind a fence, since a
+    canonical name can be entered again, which is why the finish
+    asserts the census and then re-judges the checkout clean
+    immediately before ``eden remove`` instead of trusting either
+    one alone.
+    """
+
+    if _record_is_eden(record):
+        return _record_slot_directory(config, record)
+    return _finish_fenced_slot(config, record, journal)
+
+
+def _clear_prepared_eden_journal_locked(
+    config: Config,
+    prepared: _PreparedPrivateFinish | _PreparedDeferredFinish,
+) -> bool:
+    """Clear a prepared Eden journal nothing destructive followed (#3187).
+
+    The caller holds the mutation locks again and this removal's
+    deletion flock throughout.  The journal on disk must still be
+    the prepared one this removal wrote, the canonical directory
+    must stand, no fence may exist, and ``removing`` and
+    ``removed`` must both be empty -- the same rule the inline
+    finish always applied, which is why a pre-destructive refusal
+    doesn't have to keep the journal.  Keeping it would wedge
+    batches, whose driver stops on an interrupted journal, and
+    break reruns for no safety gain.  A private target gets its
+    mode back first, as a fence rollback gives it; anything that
+    can't prove all of this keeps the journal for recovery.
+    """
+
+    try:
+        path, journal = _load_journal(config, selected_path=prepared.journal_path)
+    except (OSError, Refusal, StateError):
+        return False
+    if path != prepared.journal_path or not _finish_journals_equal(
+        config, journal, prepared.journal
+    ):
+        return False
+    canonical = _record_slot_directory(config, prepared.record)
+    fenced = _finish_fenced_slot(config, prepared.record, journal)
+    if (
+        journal.get("phase") != "prepared"
+        or not canonical.is_dir()
+        or canonical.is_symlink()
+        or fenced.exists()
+        or fenced.is_symlink()
+        or _as_list(journal["removed"], "journal.removed")
+        or _as_list(journal.get("removing", []), "journal.removing")
+    ):
+        return False
+    private_identity = _finish_private_census_identity(journal)
+    if private_identity is not None:
+        try:
+            _restore_private_cleanup_path(
+                canonical,
+                _as_int(journal.get("original_mode"), "finish journal.original_mode"),
+                private_identity,
+                allow_missing=False,
+            )
+        except (OSError, Refusal, StateError):
+            return False
+    _clear_journal(config, journal, journal_path=prepared.journal_path)
+    _discard_finish_deletion_lock(prepared.journal_path)
+    return not prepared.journal_path.exists()
+
+
+class _EdenJournalKept(Refusal):
+    """A prepared Eden journal recovery still owns (#3187)."""
+
+
+def _eden_journal_kept_refusal(
+    refusal: Refusal, prepared: _PreparedPrivateFinish | _PreparedDeferredFinish
+) -> Refusal:
+    """``refusal`` with the journal's real next step named (#3187)."""
+
+    return _EdenJournalKept(
+        f"{refusal}; the finish journal {prepared.journal_path.name} "
+        "is kept, so a rerun of remove would refuse on its own "
+        "journal: run 'wrkslots recover' to finish or roll back "
+        "this removal"
+    )
+
+
+def _settle_deferred_eden_refusal(
+    config: Config,
+    prepared: _PreparedDeferredFinish,
+    refusal: Refusal,
+) -> Refusal:
+    """Clear or keep one deferred Eden journal after a refusal (#3187).
+
+    Only a refusal settles this way.  A kill or an unexpected
+    error keeps the journal always, which is what recovery is
+    for, and so does a busy lock during the cleanup itself.
+    """
+
+    _pause_item_deadline()
+    try:
+        with _fenced_finish_locks(
+            config, "settle the refused finish", prepared.journal_path,
+            sealed=False,
+        ):
+            _refuse_partial_state(config, allow_validate_batch_seals=True)
+            if _clear_prepared_eden_journal_locked(config, prepared):
+                return refusal
+    except (OSError, Refusal, StateError):
+        pass
+    return _eden_journal_kept_refusal(refusal, prepared)
+
+
 def _begin_finish(
+    config: Config,
+    state: ActiveState,
+    record: ActiveRecord,
+    finish: _FinishContext,
+    *,
+    journal_path: Path,
+    defer_private_census: bool = False,
+    defer_deletion: bool = False,
+    event_writer: _EventWriter | None = None,
+    previous_state: ActiveState | None = None,
+) -> _PreparedPrivateFinish | _PreparedDeferredFinish | None:
+    # An Eden item's census deadline pauses across this (#3187):
+    # the locked reclaim and journal capture no census under it,
+    # and an inline Eden finish in here would otherwise charge the
+    # daemon's whole deletion to the next item's census.  A Git
+    # item keeps its timing, since its finish can capture a census
+    # under the same budget and that census must be charged.
+    budget = (
+        finish.private_cleanup.census_budget
+        if finish.private_cleanup is not None and _record_is_eden(record)
+        else None
+    )
+    with _census_paused(budget):
+        return _begin_finish_timed(
+            config,
+            state,
+            record,
+            finish,
+            journal_path=journal_path,
+            defer_private_census=defer_private_census,
+            defer_deletion=defer_deletion,
+            event_writer=event_writer,
+            previous_state=previous_state,
+        )
+
+
+def _begin_finish_timed(
     config: Config,
     state: ActiveState,
     record: ActiveRecord,
@@ -91470,18 +92059,34 @@ def _begin_finish(
     if not finish.prepared_lock_free:
         _load_archive(config, require_repository=False)
     _assert_not_held(config, record)
+    if defer_private_census and finish.private_cleanup is None:
+        raise StateError("only a private cleanup can defer its fresh census")
+    # Eden defers only on a complete, reconciled plan (#3187); a
+    # route that never ran the pre-lock pass, a fallback proof and
+    # a dirty validate checkout all keep the inline locked finish.
+    eden_plan = (
+        _eden_deferred_plan(record, finish)
+        if defer_private_census or defer_deletion
+        else None
+    )
     # The path fence below always runs _reclaim_preconditions again, use
     # check included, before it renames the slot (_begin_or_resume_path_fence),
     # within this registry-lock hold; a /proc scan here, seconds earlier,
-    # would decide nothing that one does not.
+    # would decide nothing that one does not.  Eden stands no fence,
+    # so a deferred clean agent's use check runs in the unlocked
+    # finish's handoff tail instead, where it always ran, in the
+    # mount-safe form that branch names (#3187).
     _slot_path, final_checkouts = _reclaim_preconditions(
         config,
         record,
         vcs,
         finish,
         check_use=False,
+        eden_deferred=eden_plan,
     )
     final_record = dataclasses.replace(record, checkouts=final_checkouts)
+    if eden_plan is not None:
+        eden_plan = _eden_plan_after_head_refresh(eden_plan, record, final_record)
     state = _replace_record(state, final_record)
     _write_active_state(
         config,
@@ -91537,9 +92142,29 @@ def _begin_finish(
         _interrupt_for_test("after-unit-proof-hold")
     _write_journal(config, journal, journal_path=journal_path, event_writer=event_writer)
     _interrupt_for_test("after-finish-journal")
+    if eden_plan is not None:
+        # No fence stands for Eden (#3187): the journal above is
+        # the durable intent, and the deletion flock is taken
+        # here, still inside the caller's registry lock scope, so
+        # no window exists where a remover is live but unflocked.
+        # The checkout stays canonical and mutable, which is why
+        # the unlocked finish re-proves it in full rather than
+        # trusting this plan, and why a pre-destructive refusal
+        # there can still clear this journal.
+        deletion_hold = _finish_deletion_hold(journal_path)
+        deletion_hold.__enter__()
+        if finish.private_cleanup is None:
+            _interrupt_for_test("after-finish-fence")
+        if finish.private_cleanup is not None:
+            return _PreparedPrivateFinish(
+                final_record, journal, journal_path,
+                deletion_hold=deletion_hold, eden_plan=eden_plan,
+            )
+        return _PreparedDeferredFinish(
+            final_record, journal, journal_path,
+            deletion_hold=deletion_hold, eden_plan=eden_plan,
+        )
     if (defer_private_census or defer_deletion) and not _record_is_eden(final_record):
-        if defer_private_census and finish.private_cleanup is None:
-            raise StateError("only a private cleanup can defer its fresh census")
         try:
             journal, _fenced_slot = _begin_or_resume_path_fence(
                 config,
@@ -91642,6 +92267,13 @@ def _rollback_prepared_private_finish(
 
     try:
         journal = dict(_load_prepared_private_finish(config, prepared))
+        if prepared.eden_plan is not None:
+            # No fence to roll back (#3187): the shared
+            # pre-destructive rule restores the mode and clears the
+            # journal, or keeps both for recovery by name.
+            if _clear_prepared_eden_journal_locked(config, prepared):
+                return
+            raise _eden_journal_kept_refusal(refusal, prepared)
         _rollback_path_fence(
             config,
             prepared.record,
@@ -91649,7 +92281,14 @@ def _rollback_prepared_private_finish(
             _GitVcs(),
             journal_path=prepared.journal_path,
         )
+    except _EdenJournalKept:
+        raise
     except (Refusal, StateError) as rollback:
+        if prepared.eden_plan is not None:
+            raise _eden_journal_kept_refusal(
+                Refusal(f"{refusal}; its journal could not be settled: {rollback}"),
+                prepared,
+            ) from rollback
         raise Refusal(
             f"{refusal}; deferred path-fence rollback failed: {rollback}; "
             "run 'wrkslots recover'"
@@ -91733,7 +92372,7 @@ def _revalidate_prepared_private_finish(
         private_cleanup.target.original_mode,
         private_cleanup.target.identity,
     )
-    fenced_slot = _finish_fenced_slot(config, current, raw)
+    fenced_slot = _private_finish_path(config, current, raw)
     if (
         _private_cleanup_fence_identity(config, fenced_slot)
         != private_cleanup.target.identity
@@ -91762,7 +92401,20 @@ def _delete_prepared_private_finish(
     """
 
     raw = _load_prepared_private_finish(config, prepared)
-    with _finish_deletion_hold(prepared.journal_path):
+    if prepared.eden_plan is not None:
+        finish = dataclasses.replace(finish, eden_plan=prepared.eden_plan)
+    # The census deadline pauses across a deferred Eden deletion
+    # (#3187): the Eden branch only asserts the fresh census it was
+    # handed, so charging its daemon time would let one item's
+    # removal refuse the next item's census.  A Git deletion can
+    # still capture a closure census under the budget, so it isn't
+    # paused.
+    budget = (
+        finish.private_cleanup.census_budget
+        if prepared.eden_plan is not None and finish.private_cleanup is not None
+        else None
+    )
+    with _finish_deletion_hold(prepared.journal_path), _census_paused(budget):
         return _finish_remove_paths(
             config,
             current,
@@ -91771,6 +92423,28 @@ def _delete_prepared_private_finish(
             finish,
             journal_path=prepared.journal_path,
         )
+
+
+def _record_changed_after_deletion(
+    prepared: _PreparedPrivateFinish | _PreparedDeferredFinish,
+) -> Refusal:
+    """Completion found another record, with the real next step (#3187).
+
+    The deletion already ran and the journal stays, so a rerun of
+    remove would only refuse on its own journal.  Recovery isn't a
+    cure on its own either, because it records completion only
+    while the active record matches the journaled one, and the text
+    says both things rather than naming neither.
+    """
+
+    return Refusal(
+        f"slot {prepared.record.slot} changed during its out-of-lock "
+        f"deletion; the deletion already ran and the finish journal "
+        f"{prepared.journal_path.name} is kept, so don't rerun remove: "
+        "inspect what changed the record, then run 'wrkslots recover', "
+        "which records the completion only when the active record "
+        "again matches the journaled one"
+    )
 
 
 def _complete_prepared_private_finish(
@@ -91785,9 +92459,10 @@ def _complete_prepared_private_finish(
 ) -> None:
     """Record one out-of-lock private deletion under the mutation locks.
 
-    Only this slot's record is compared with the fenced record, as in
-    ``_complete_deferred_finish``: other slots may legitimately have
-    changed while the deletion ran unlocked. The process and hold
+    Only this slot's record is compared with the prepared record, as
+    in ``_complete_deferred_finish``: other slots -- a sibling's
+    draft ledger included -- may legitimately have changed while
+    the deletion ran unlocked. The process and hold
     re-checks the deferred completion keeps run here too (#1735
     review).
     """
@@ -91803,9 +92478,7 @@ def _complete_prepared_private_finish(
     state = next(item for item in states if item.machine == config.machine)
     current = _find_record(state, prepared.record.slot)
     if _record_to_obj(current) != _record_to_obj(prepared.record):
-        raise Refusal(
-            f"slot {prepared.record.slot} changed during its out-of-lock deletion"
-        )
+        raise _record_changed_after_deletion(prepared)
     _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
     _assert_not_held(config, current)
     _finish_state_update(
@@ -91843,6 +92516,8 @@ def _delete_prepared_deferred_finish(
         raise Refusal(
             f"deferred finish journal changed before its out-of-lock deletion: {path}"
         )
+    if prepared.eden_plan is not None:
+        finish = dataclasses.replace(finish, eden_plan=prepared.eden_plan)
     with _finish_deletion_hold(prepared.journal_path):
         return _finish_remove_paths(
             config,
@@ -91869,7 +92544,13 @@ def _complete_deferred_finish(
     Only this slot's record is compared with the fenced record: other slots
     may legitimately have been admitted or removed while the lock was
     released for the deletion, so the global only-this-slot-changed check
-    of the locked path does not apply here.
+    of the locked path does not apply here.  A sibling's draft ledger
+    changing in the window is fine for the same reason (#3187): the
+    fresh enumeration read sibling ledgers when it ran, so a draft a
+    sibling claimed meanwhile stopped being this slot's to bundle, and
+    nothing in completion depends on it.  The record comparison is
+    also why validate's clean check pins the journaled head rather
+    than accepting any clean revision.
     """
 
     path, journal = _load_journal(config, selected_path=prepared.journal_path)
@@ -91883,9 +92564,7 @@ def _complete_deferred_finish(
     state = next(item for item in states if item.machine == config.machine)
     current = _find_record(state, prepared.record.slot)
     if _record_to_obj(current) != _record_to_obj(prepared.record):
-        raise Refusal(
-            f"slot {prepared.record.slot} changed during its out-of-lock deletion"
-        )
+        raise _record_changed_after_deletion(prepared)
     _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
     _assert_not_held(config, current)
     _finish_state_update(
@@ -94430,8 +95109,13 @@ def _cmd_remove_budgeted(
     # Eden salvage runs here, before any global lock (#2824):
     # salvage under the locks froze every heartbeat on the host
     # behind one Sapling network wait (#2827). Only the gated
-    # dead-owner path salvages; the rest refuse here by name.
-    with _agent_batch_item_deadline(agent_batch):
+    # dead-owner path salvages; the rest refuse here by name.  A
+    # private cleanup's census deadline pauses across it (#3187),
+    # since this pass captures no census and a slow ``sl status``
+    # mustn't starve the fresh census that follows it.
+    with _agent_batch_item_deadline(agent_batch), _census_paused(
+        None if private_cleanup is None else private_cleanup.census_budget
+    ):
         eden_plan = _eden_salvage_before_locks(
             config,
             _preflight_record,
@@ -94440,6 +95124,10 @@ def _cmd_remove_budgeted(
             handoff_writer=handoff_writer,
             salvage_archive_root=salvage_archive_root,
             agent_batch=agent_batch,
+            validate_plan_may_defer=(
+                validation_removal_proof is None
+                and not (private_cleanup is not None and private_cleanup.unit_proof)
+            ),
         )
     # A plain remove of one agent slot is a guarded item too (#1367
     # piece 2b): it validates lock-free and commits one record, like a
@@ -94895,13 +95583,11 @@ def _cmd_remove_budgeted(
             # The snapshot the handoff-read check loads anyway, kept
             # for reclaim evidence below (#3187): folding it there
             # must not scan the log a second time under the locks.
-            # Validate has no handoff read and gets none, so the
-            # evidence a validate removal synthesizes isn't refreshed.
-            prior_events = (
-                _load_events(config, record.machine)
-                if record.slot_type == "agent"
-                else ()
-            )
+            # Validate brings one too now that its judgement defers,
+            # so evidence an earlier attempt synthesized can refresh
+            # instead of archiving that attempt's story; the global
+            # validation above already memoized the chain.
+            prior_events = _load_events(config, record.machine)
             _assert_handoff_read(config, record, slot_path, events=prior_events)
             if private_cleanup is not None:
                 if private_cleanup.target.path != slot_path:
@@ -94929,6 +95615,21 @@ def _cmd_remove_budgeted(
                 agent_batch.census.assert_slot_unused(
                     slot_path, _census_record(record), ignore_current_process=False
                 )
+            # Deferring the Eden finish doesn't make this locked phase
+            # registry work alone, and nothing should claim it does
+            # (#3187 slice 3b review).  What left is Sapling and Eden:
+            # no call reaches the daemon from here on a deferred route.
+            # What stayed is this check, which is identity for a batch
+            # and a shared census for a private cleanup, but on
+            # the non-batch routes -- ``--no-lock-budget`` and plain
+            # validate among them -- it still runs unbounded
+            # ``lsof +D`` over the slot, legacy in-slot mount
+            # included, plus a /proc scan.  Beside it the phase makes other repositories' Git
+            # worktree calls while it validates global state and
+            # storage, and a 15-second liveness call in admission.
+            # Bounding or replacing that lsof is its own change, with
+            # its own refusal messages to keep, so this slice leaves
+            # it standing and slice 5 owes the issue the same sentence.
             _assert_slot_unused(
                 slot_path,
                 _record_for_slot_use_check(
@@ -95172,7 +95873,7 @@ def _cmd_remove_budgeted(
             # same-UID census and completion run in the batch's second pass.
             private_cleanup.prepared_finish = prepared_private_finish
             return 0
-        fenced_slot = _finish_fenced_slot(
+        fenced_slot = _private_finish_path(
             config,
             prepared_private_finish.record,
             prepared_private_finish.journal,
@@ -95309,11 +96010,19 @@ def _cmd_remove_budgeted(
             )
     if (
         prepared_deferred_finish is not None
+        and prepared_deferred_finish.eden_plan is None
         and agent_batch is not None
         and agent_batch.group is not None
     ):
         # A grouped member stops here, fenced and journaled (#1201): the
         # batch scans every member's fence at once, then runs this rest.
+        # An Eden member never joins that scan (#3187), which walks a
+        # fenced tree's inodes and seals it mode 0 -- at a canonical
+        # Eden slot it would walk the mount and break the daemon.  It
+        # runs its tail immediately below instead, keeping x.group in
+        # its journal so recovery still classifies siblings together,
+        # and the batch reports it in the fencing pass as it did when
+        # it finished inline.
         assert finish_context is not None
         deferred = prepared_deferred_finish
         context = finish_context
@@ -95378,9 +96087,23 @@ def _finish_removal_tail(
                 deleted_journal = _delete_prepared_deferred_finish(
                     config, prepared_deferred_finish, finish_context
                 )
+            except Refusal as exc:
+                if prepared_deferred_finish.eden_plan is not None:
+                    # A pre-destructive Eden refusal clears its
+                    # prepared journal under re-taken locks, as the
+                    # inline finish always did (#3187); anything
+                    # destructive keeps it and the refusal says so.
+                    settled = _settle_deferred_eden_refusal(
+                        config, prepared_deferred_finish, exc
+                    )
+                    _release_prepared_deletion_hold(prepared_deferred_finish)
+                    raise settled from exc
+                _release_prepared_deletion_hold(prepared_deferred_finish)
+                raise
             except BaseException:
                 # The journal stays for the next recovery pass, but
-                # this removal is over: drop its deletion flock.
+                # this removal is over: drop its deletion flock.  A
+                # kill or an unexpected error keeps it always.
                 _release_prepared_deletion_hold(prepared_deferred_finish)
                 raise
             # After the fence (#2146): the completion take waits the
@@ -95946,14 +96669,28 @@ def _remove_validate_batch_grouped(
             )
         else:
             if private_cleanup.prepared_finish is None:
-                retained.append(
-                    {
-                        "slot": slot,
-                        "generation": generation,
-                        "reason": "validate batch prepare produced no fence "
-                        "for this slot; it was not fenced or removed",
-                    }
+                # An Eden item without a complete plan can still
+                # finish inline (#3187).  Saying it was retained
+                # unremoved was already false before deferral, so
+                # the registry decides what this pass reports.
+                still_active = any(
+                    row.slot == slot and row.generation == generation
+                    for row in _load_active_snapshot(
+                        config, require_repository=False
+                    ).slots
                 )
+                if still_active:
+                    retained.append(
+                        {
+                            "slot": slot,
+                            "generation": generation,
+                            "reason": "validate batch prepare produced "
+                            "no prepared finish for this slot, and it "
+                            "is still active",
+                        }
+                    )
+                else:
+                    removed.append({"slot": slot, "generation": generation})
                 continue
             prepared_slots.append((slot, generation))
     if not prepared_slots:
@@ -95963,7 +96700,7 @@ def _remove_validate_batch_grouped(
         prepared = contexts[slot].prepared_finish
         assert prepared is not None
         fenced_paths.append(
-            _finish_fenced_slot(config, prepared.record, prepared.journal)
+            _private_finish_path(config, prepared.record, prepared.journal)
         )
     try:
         grouped_census = _capture_same_uid_process_path_census(
@@ -96011,28 +96748,49 @@ def _remove_validate_batch_grouped(
         private_cleanup = contexts[slot]
         prepared = private_cleanup.prepared_finish
         assert prepared is not None
-        if completion_index > 0:
-            # A user who entered a later fence after the grouped census
-            # is caught by a fresh per-slot census right before its
-            # deletion; the first completion still relies on the grouped
-            # census it immediately follows.  A refusal here retains this
-            # slot (still fenced, journal kept) and later slots continue.
-            _fenced_path = _finish_fenced_slot(
-                config, prepared.record, prepared.journal
-            )
-            try:
+        try:
+            if completion_index > 0:
+                # A user who entered a later fence after the grouped
+                # census is caught by a fresh per-slot census right
+                # before its deletion; the first completion still
+                # relies on the grouped census it immediately follows.
+                _fenced_path = _private_finish_path(
+                    config, prepared.record, prepared.journal
+                )
                 private_cleanup.fresh_census = (
                     _capture_same_uid_process_path_census(
                         (_fenced_path,), budget=census_budget
                     )
                 )
                 census_count += 1
-                census_budget.remaining_seconds()
-            except Refusal as exc:
-                retained.append(
-                    {"slot": slot, "generation": generation, "reason": str(exc)}
-                )
-                continue
+            census_budget.remaining_seconds()
+        except Refusal as exc:
+            # Roll the prepared finish back, as the grouped census,
+            # the revalidate and the deletion refusals already do
+            # (#3187).  Continuing instead stranded this slot behind
+            # its journal and the batch seal, which made the census
+            # refusal's own advice -- rerun with a larger
+            # ``--census-seconds`` -- false, since the rerun meets
+            # both.  The census deadline pauses across Eden work now,
+            # so this is the belt behind that: a census that really
+            # did spend the allowance still leaves a clean rerun,
+            # while a rollback that can't prove its conditions keeps
+            # the journal and names recovery instead.
+            try:
+                with _fenced_finish_locks(
+                    config,
+                    "roll back after the fresh census",
+                    prepared.journal_path,
+                ):
+                    if prepared.journal_path.exists():
+                        _rollback_prepared_private_finish(config, prepared, exc)
+                    _release_prepared_deletion_hold(prepared)
+            except Refusal as rollback:
+                exc = rollback
+            retained.append(
+                {"slot": slot, "generation": generation, "reason": str(exc)}
+            )
+            continue
         finish = _FinishContext(
             mode="remove",
             actor="coordinator",
@@ -96042,7 +96800,6 @@ def _remove_validate_batch_grouped(
             live_use_recheck=live_use_recheck,
         )
         try:
-            census_budget.remaining_seconds()
             # Queues without the configuration locks (#2833); the SHA gate pins the
             # values judged below: it is part of the validation-removal path,
             # judged from the configuration's layout and salvage policy.
@@ -96056,7 +96813,7 @@ def _remove_validate_batch_grouped(
                     _refuse_partial_state(
                         config, allow_validate_batch_seals=True
                     )
-                    _recheck_fenced_path = _finish_fenced_slot(
+                    _recheck_fenced_path = _private_finish_path(
                         config, prepared.record, prepared.journal
                     )
                     if (
@@ -97279,6 +98036,7 @@ def _agent_batch_fresh_use(
     capture_generation: bool,
     proc_root: Path = Path("/proc"),
     ignore_invoking_ancestry: bool = False,
+    mount_tables: bool = True,
 ) -> _LiveUseObservation | None:
     """Scan /proc once for current use of ``slot_path`` without starting lsof.
 
@@ -97288,6 +98046,15 @@ def _agent_batch_fresh_use(
     the surviving threads of a zombie thread-group leader, which readdir
     hides.  It stops at the first use found; the caller may wait for that
     exact process generation and then repeat the whole scan.
+
+    ``mount_tables`` False drops that one observer for an Eden slot
+    (#3187).  A mount reference never refuses an Eden slot on its
+    own, because the daemon exemption below clears it, exactly as
+    the ordinary check clears it.  Reading mount tables first also
+    hid the direct uses behind them: a legacy in-slot mount appears
+    in nearly every process's table, so this scan used to stop at
+    ``mount=`` and never read that process's working directory at
+    all.  The shared walk keeps its own replay shape untouched.
     """
 
     base = str(slot_path)
@@ -97350,7 +98117,8 @@ def _agent_batch_fresh_use(
                 raise Refusal(
                     f"live process {pid} remains in recorded owner cgroup {cgroup}"
                 )
-        uses.extend(mount_verdicts.uses(pid_dir))
+        if mount_tables:
+            uses.extend(mount_verdicts.uses(pid_dir))
         if not uses:
             for name in ("cwd", "root", "exe"):
                 target = _readable_link_target(
@@ -118276,6 +119044,10 @@ class _ReadOnlyCommandBudget:
     # (or slots) and the phase, so a timeout names the slot, the phase,
     # the failure shape and the next step.  Empty keeps the bare text.
     census_context: str = ""
+    # Pauses nest through one outermost interval (`paused`), so work
+    # one pause already excludes isn't credited back twice.
+    _pause_depth: int = 0
+    _paused_since: float | None = None
 
     @classmethod
     def start(
@@ -118308,13 +119080,49 @@ class _ReadOnlyCommandBudget:
             f"next step: {next_step}"
         )
 
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        """Don't charge one stretch of non-census work to the deadline.
+
+        The deadline's a wall reading, so everything between two
+        censuses used to pay for itself out of the census allowance
+        (#3187 slice 3b review): a grouped validate batch spent its
+        180 seconds for two slots on each item's pre-lock ``sl
+        status`` and then a full Eden deletion whose own pools allow
+        900 + 300, and the next item's census refused on time no
+        census had used.  Pausing extends the deadline by the
+        outermost interval when it ends.  Callers pause only around
+        work that captures no census under this budget, since a
+        census inside a pause wouldn't be charged either; the byte
+        and observation bounds keep counting regardless, because
+        only time is what the other work spends.
+        """
+
+        if self._pause_depth == 0:
+            self._paused_since = time.monotonic()
+        self._pause_depth += 1
+        try:
+            yield
+        finally:
+            self._pause_depth -= 1
+            if self._pause_depth == 0 and self._paused_since is not None:
+                self.deadline += max(0.0, time.monotonic() - self._paused_since)
+                self._paused_since = None
+
     def remaining_seconds(self) -> float:
         now = time.monotonic()
-        remaining = self.deadline - now
+        # Inside a pause the deadline hasn't been extended yet, so
+        # the interval so far counts here instead.  No census should
+        # run in one, but a check that lands there mustn't refuse on
+        # the paused work's time.
+        deadline = self.deadline
+        if self._paused_since is not None:
+            deadline += max(0.0, now - self._paused_since)
+        remaining = deadline - now
         if remaining <= 0:
             detail = ""
             if self.timeout_seconds > 0:
-                elapsed = now - (self.deadline - self.timeout_seconds)
+                elapsed = now - (deadline - self.timeout_seconds)
                 detail = (
                     f" (bound {self.timeout_seconds:.1f} s, "
                     f"elapsed {elapsed:.1f} s)"
@@ -118380,6 +119188,17 @@ class _ReadOnlyCommandBudget:
                 refusal_class="moment",
             )
         self.observations_remaining -= 1
+
+
+@contextlib.contextmanager
+def _census_paused(budget: _ReadOnlyCommandBudget | None) -> Iterator[None]:
+    """``budget.paused()``, or nothing where no census budget applies."""
+
+    if budget is None:
+        yield
+        return
+    with budget.paused():
+        yield
 
 
 def _run_bounded_read_only_command(
@@ -122870,11 +123689,12 @@ class _FinishContext:
     # salvage, and recovery re-derives these from the archives.
     eden_salvage: tuple[_EdenSalvageProof, ...] = ()
     # The pre-lock readings behind them (#3187), bound to the record
-    # the finish receives.  Nothing under the locks reads it yet --
-    # reclaim and the finish still re-prove by enumeration, which is
-    # what makes carrying it safe to do on its own -- and recovery,
-    # a direct finish and the grouped validate second pass (which
-    # rebuilds this context) all arrive without one.
+    # the finish receives.  A complete plan lets the locked phase
+    # run no Sapling or Eden call -- it still runs the caller's use
+    # check, other repositories' Git calls and liveness -- while
+    # the unlocked finish re-proves by enumeration; recovery and a
+    # direct finish arrive without one, and a grouped validate second pass gets it back
+    # from its prepared finish.
     eden_plan: _EdenRemovalPlan | None = None
     validate_complete: bool = False
     allow_live_validate_owner: bool = False
@@ -122932,6 +123752,11 @@ class _PreparedPrivateFinish:
     deletion_hold: _FinishDeletionHold | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    # A deferred Eden finish's plan, rebound to ``record`` (#3187).
+    # It rides here rather than only in the finish context because
+    # a grouped validate second pass rebuilds that context, and
+    # the deletion must still know which judgement it owes.
+    eden_plan: _EdenRemovalPlan | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122952,6 +123777,7 @@ class _PreparedDeferredFinish:
     deletion_hold: _FinishDeletionHold | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    eden_plan: _EdenRemovalPlan | None = None
 
 
 def _release_prepared_deletion_hold(
