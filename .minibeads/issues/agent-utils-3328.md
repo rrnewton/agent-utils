@@ -38,3 +38,11 @@ replay the launch. The support matrix needs its cells updated in the same change
 Acceptance: a headless Muse lane started with `--slot` writes its slot and the
 project outputs, fails to write elsewhere in `$HOME`, keeps those limits after a
 unit restart, and a `write_sandbox` profile refuses a start in a project root.
+
+First slice, assessed 2026-12-18: the start branch can derive a slot and refuse
+a random cwd today, but that's only the refusal half. The boxed half needs the
+headless wrapper to launch its harness child through `wrkslots run` while the
+wrapper itself stays outside for the registry and control socket, plus the
+systemd unit carrying that shape through restart, revive, and restore. Landing
+refusal without boxing would block headless lanes without giving them a home,
+so the slice waits until wrapper launch and unit replay change together.
