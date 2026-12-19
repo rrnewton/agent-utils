@@ -2888,6 +2888,13 @@ mod producer_tests {
             "75b3f945247e797de058e2cbe403b6b515910118dea00813d33edd98efe362c5"
         );
         assert_eq!(ci.manifest.as_ref().unwrap().image_digest, "b".repeat(64));
+        assert_eq!(
+            ad.profiles
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ci", "h", "r"]
+        );
         assert!(ad
             .profiles
             .iter()
