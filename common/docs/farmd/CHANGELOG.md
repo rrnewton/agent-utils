@@ -11,7 +11,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 - The reference worker advertises a manifest claim (#3146): mode,
   leased false, fingerprint, and observed image digest together, or
-  nothing. Nothing matches on it, and HTCondor carries no claim yet.
+  nothing. Nothing matches on it, and HTCondor carries no claim yet. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first, since persisted worker records carry the claim.
 
 ## [0.35.0] - 2026-12-18
 

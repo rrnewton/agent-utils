@@ -1001,7 +1001,7 @@ and drains instead of taking small work forever, while a worker it cannot
 statically fit may take disjoint work. Worker records older than the
 staleness bound govern neither submit refusal nor explanations, and an
 advertisement must be internally consistent and is bounded by the server's
-own running attempts. A reference worker may also advertise a manifest claim for a container profile — hermetic mode, leased false, fingerprint, and observed image digest together — but it is a claim nothing matches on yet, and HTCondor and hand-wired pools carry no claim. Otherwise jobs order by
+own running attempts. A reference worker may also advertise a manifest claim for a container profile — hermetic mode, leased false, fingerprint, and observed image digest together — but it is a claim nothing matches on yet, and HTCondor and hand-wired pools carry no claim. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first, since persisted worker records carry the claim. Otherwise jobs order by
 submission time minus class credit, then sequence. The quotas above are
 real but coarse: no per-submitter bytes or usage accounting, and the
 queued count is checked at submit, so requeues can pass it.

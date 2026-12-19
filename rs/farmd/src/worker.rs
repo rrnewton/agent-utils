@@ -1255,33 +1255,26 @@ pub fn run(
         identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
     };
-    {
-        // Own thread: a hung runtime mustn't delay claims, and a
-        // refused profile simply advertises no claim.
-        let (cfg2, out) = (ctx.cfg.clone(), ctx.manifests.clone());
-        let _ = std::thread::Builder::new().spawn(move || {
-            let made: BTreeMap<String, ManifestAd> = cfg2
-                .profiles
-                .keys()
-                .filter_map(|n| {
-                    let m = manifest::produce_profile_manifest(&cfg2, n).ok()?;
-                    Some((
-                        n.clone(),
-                        ManifestAd {
-                            mode: "hermetic".into(),
-                            leased: false,
-                            fingerprint: m.fingerprint().ok()?,
-                            image_digest: m.image_digest,
-                        },
-                    ))
-                })
-                .collect();
-            *out.lock().unwrap() = made;
-        });
-    }
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
+    {
+        let (cfg2, out) = (ctx.cfg.clone(), ctx.manifests.clone());
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            for n in cfg2.profiles.keys() {
+                match manifest::manifest_claim(&cfg2, n) {
+                    Ok(c) => {
+                        out.lock().unwrap().insert(n.clone(), c);
+                    }
+                    Err(e) => {
+                        eprintln!("farmd worker: profile {n} advertises no manifest claim: {e}")
+                    }
+                }
+            }
+        }) {
+            eprintln!("farmd worker: manifest thread didn't spawn: {e}");
+        }
+    }
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
     loop {
@@ -4586,6 +4579,19 @@ mod tests {
             _ => panic!("the accounted sum admitted what the host can't hold"),
         }
         assert_eq!(running.len(), 1);
+        let claims = BTreeMap::from([(
+            "p".to_string(),
+            ManifestAd {
+                mode: "hermetic".into(),
+                leased: false,
+                fingerprint: "a".repeat(64),
+                image_digest: "b".repeat(64),
+            },
+        )]);
+        assert!(advertise(&cfg, &[], None, &[], &claims)
+            .profiles
+            .iter()
+            .any(|x| x.manifest.is_some()));
         let _ = std::fs::remove_dir_all(&state);
     }
 }

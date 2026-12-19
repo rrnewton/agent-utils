@@ -2506,7 +2506,7 @@ pub fn cache_hit(
 
 /// The one fingerprint producer. No configuration expresses cached
 /// or machine modes yet, so it produces hermetic manifests only and
-/// has no production caller or lease wiring in this slice. A loaded
+/// the reference worker advertises its claim; no lease wiring exists. A loaded
 /// configuration (`worker::load_config`) is its precondition: slots,
 /// trusted submitters and the governor's pids root are load's checks,
 /// and a hand-built config gets no promise here. The observed Digest
@@ -2531,6 +2531,19 @@ pub fn produce_profile_manifest(
     let manifest = produce_inspected(profile, &snapshot.image, cfg.governor.is_some())?;
     manifest.validate_host(executor::container_host_set())?;
     Ok(manifest)
+}
+/// One profile's advertisement claim, or why it has none.
+pub fn manifest_claim(
+    cfg: &crate::shared::WorkerConfig,
+    name: &str,
+) -> Result<crate::ManifestAd, String> {
+    let m = produce_profile_manifest(cfg, name)?;
+    Ok(crate::ManifestAd {
+        mode: m.mode.kind.clone(),
+        leased: false,
+        fingerprint: m.fingerprint()?,
+        image_digest: m.image_digest,
+    })
 }
 /// Wrapper agreement, wired to nothing live yet: re-derive the
 /// fingerprint from a loaded config and compare an expectation.
@@ -2853,6 +2866,19 @@ mod producer_tests {
         assert!(fingerprint_agrees(&cfg, "ci", &"0".repeat(64))
             .unwrap_err()
             .contains("mismatch"));
+        let claim = manifest_claim(&cfg, "ci").unwrap();
+        assert_eq!((claim.mode.as_str(), claim.leased), ("hermetic", false));
+        let mut h = profile.clone();
+        h.executor.kind = "host".into();
+        h.executor.image = None;
+        cfg.profiles.insert("h".into(), h);
+        assert!(manifest_claim(&cfg, "h")
+            .unwrap_err()
+            .contains("no-producer"));
+        let mut r = profile.clone();
+        r.executor.image = Some("img:latest".into());
+        cfg.profiles.insert("r".into(), r);
+        assert!(manifest_claim(&cfg, "r").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

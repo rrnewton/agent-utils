@@ -2538,6 +2538,7 @@ mod tests {
             }
             assert!(validate_ad(&a).is_err());
         }
+        assert!(serde_json::from_str::<ManifestAd>(r#"{"mode":"hermetic"}"#).is_err());
         // Cap: 64 claims stay bounded.
         ad.profiles = (0..64)
             .map(|i| {
@@ -2546,7 +2547,11 @@ mod tests {
                 p
             })
             .collect();
-        assert!(serde_json::to_string(&ad).unwrap().len() < 32 * 1024);
+        ad.labels = (0..64)
+            .map(|i| format!("l{i}-{}", "x".repeat(120)))
+            .collect();
+        ad.allowed_submitters = (0..256).map(|i| format!("s{i}")).collect();
+        assert!((serde_json::to_string(&ad).unwrap().len() as u64) < REQUEST_BODY_CAP);
     }
     #[test]
     fn peaks_parser_keeps_what_it_can_read() {

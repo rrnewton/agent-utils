@@ -488,6 +488,15 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            if let Some(f) = o.get("config") {
+                let cfg = worker::load_config(Path::new(f))?;
+                for n in cfg.profiles.keys() {
+                    match manifest::manifest_claim(&cfg, n) {
+                        Ok(c) => println!("profile {n}: manifest claim {} leased={} fingerprint={}", c.mode, c.leased, c.fingerprint),
+                        Err(e) => println!("profile {n}: no manifest claim: {e} (a repaired image needs a worker restart)"),
+                    }
+                }
+            }
             for (label, ex, network, cpuset, governed) in reports {
                 let (lines, ok) = ex.doctor(&label, &network, cpuset, governed);
                 healthy &= ok;
