@@ -46,11 +46,14 @@ because they consumed nearly the whole spool bound.
 [galaxy mu-pool] The HTCondor launcher fact is built on top of the
 hermetic producer and the reference advertisement, as advertisement
 only. A slow launcher thread publishes `capacity/manifests.json`
-through `manifest::manifest_claim` alone, the capacity cron always
-emits `FarmManifests` with its time and config digest (empty where
-the fact doesn't judge whole, and never a veto on ordinary work),
-and the parser fills `ProfileAd.manifest` from the foreground
-partitionable ad alone. What remains is everything that would act on
+through `manifest::manifest_claim` alone, meeting HTCondor's
+scheduler refusals on every reload and rotating its starting
+profile. Every successful capacity-cron run emits `FarmManifests`
+with its time, config digest, and current static identity (empty
+where the fact doesn't judge whole, and never a veto on ordinary
+work), and the parser fills `ProfileAd.manifest` from the
+foreground partitionable ad alone, only where that identity still
+equals the installed static ad. What remains is everything that would act on
 a claim: the disposable proof with a real cron beside both startds
 and wrapper re-derivation, a submit requirement, the lease itself,
 and the cached and machine modes no configuration expresses yet.

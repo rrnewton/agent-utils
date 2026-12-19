@@ -74,10 +74,15 @@ const MAX_EVICTIONS: u64 = 16;
 /// hold an ad long after the cron that emptied it stopped running.
 pub(crate) const MANIFEST_MAX_AGE_SECS: u64 = 15 * 60;
 pub(crate) const MANIFEST_FUTURE_SECS: u64 = 30;
+/// Parser work bounds, not refusal shapes a fixture can isolate:
+/// 64 legal tokens never reach either number, so what they bound
+/// is the scanning a hostile or broken ad can make this do.
+const MANIFEST_TOKENS_WORK_CAP: usize = 32_768;
+const MANIFEST_CLAIMS_WORK_CAP: usize = 64;
 /// What `condor_status` is asked for. One list, so a field the
 /// parser reads can't quietly fall out of the fetch and read as
 /// absent on every node.
-const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
 
 pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
     observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
@@ -1976,17 +1981,44 @@ pub(crate) fn manifest_token(profile: &str, m: &ManifestAd) -> String {
 /// capacity doesn't veto on any of this: the record stands, and
 /// leased eligibility -- false everywhere today anyway -- is the
 /// only thing that disappears.
+///
+/// The config digest alone can't bind a hot claim to the cold ad
+/// it joins, since this parser has no config bytes to hash. The
+/// cron therefore repeats the current static identity beside the
+/// claims, and a claim joins only where every term still equals
+/// the installed `FarmProfiles`, `FarmLabels`, `FarmDataTier`,
+/// and `FarmGoverned`. A same-named profile whose network or
+/// classes changed, an added profile, and a governor or label an
+/// operator added after installing templates all read as drift:
+/// the claims empty and ordinary capacity stands until the
+/// templates are reinstalled, rather than a fresh fingerprint
+/// describing a profile the static ad no longer does. Spelling
+/// matters here, so a hand-wired static ad has to carry exactly
+/// what `attrs` renders. The manifest stamp bounds the claim
+/// itself even on a hand-wired backend with no
+/// `capacity_staleness_secs`, where the record may stay claimable
+/// on stale capacity.
 fn apply_manifest_claims(profiles: &mut [ProfileAd], ad: &Value, now: u64) {
     let Some(tokens) = ad["FarmManifests"].as_str().filter(|t| !t.is_empty()) else {
         return;
     };
-    // Sixty-four tokens of a bounded shape fit well inside this;
-    // past it, something other than the cron wrote the attribute.
-    if tokens.len() > 32_768
+    if tokens.len() > MANIFEST_TOKENS_WORK_CAP
         || !ad_num(ad, "FarmManifestsObserved").is_some_and(|t| manifest_fresh(t, now))
         || !ad["FarmManifestsConfigDigest"]
             .as_str()
             .is_some_and(sha256_id)
+        || ad["FarmManifestsProfiles"]
+            .as_str()
+            .is_none_or(|t| t.is_empty())
+        || ad["FarmManifestsProfiles"] != ad["FarmProfiles"]
+        || ad["FarmManifestsLabels"] != ad["FarmLabels"]
+        || !ad["FarmLabels"].is_string()
+        || ad["FarmManifestsDataTier"] != ad["FarmDataTier"]
+        || !ad["FarmDataTier"]
+            .as_str()
+            .is_some_and(|t| DATA_TIERS.contains(&t))
+        || ad["FarmManifestsGoverned"] != ad["FarmGoverned"]
+        || !ad["FarmGoverned"].is_boolean()
     {
         return;
     }
@@ -2006,7 +2038,7 @@ fn apply_manifest_claims(profiles: &mut [ProfileAd], ad: &Value, now: u64) {
             fingerprint: fingerprint.into(),
             image_digest: image_digest.into(),
         };
-        if claims.len() >= 64
+        if claims.len() >= MANIFEST_CLAIMS_WORK_CAP
             || claims.iter().any(|(n, _)| n == name)
             || !claim.valid()
             || !profiles.iter().any(|p| {
@@ -2054,98 +2086,141 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
     startd_attrs_from(&worker::load_config(worker_config)?, node)
 }
 
+/// Whether this process is the disposable governed proof. The
+/// launcher sees this environment; the capacity cron inside the
+/// startd container doesn't, which is why the publisher owns the
+/// governor refusal and the cron never re-judges it.
+pub(crate) fn disposable_governed_proof() -> bool {
+    std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() == Ok("disposable")
+}
+
+fn scheduler_tier_refusal(cfg: &worker::WorkerConfig) -> Option<String> {
+    (!cfg
+        .data_tier
+        .as_deref()
+        .is_some_and(|t| DATA_TIERS.contains(&t)))
+    .then(|| {
+        "data-tier-undeclared: an HTCondor execute box must declare data_tier \
+         (internal|approved-only); a tierless box would advertise, match \
+         nothing classified, and say so nowhere"
+            .into()
+    })
+}
+
+/// One profile's earliest unproven scheduler grant, with the
+/// category order `attrs` reports across profiles. Delegation sits
+/// before seccomp and system paths, because a valid delegated
+/// profile always names those grants too and either speaking first
+/// would make its own name unreachable.
+fn scheduler_grant_refusal(name: &str, p: &worker::Profile) -> Option<(u8, String)> {
+    let e = &p.executor;
+    if !e.devices.is_empty() {
+        // The untrusted tier refuses devices whole, by name:
+        // silent omission would hide a device profile from the
+        // operator. A mixed box keeps a separate config.
+        Some((0, format!("device-scheduler-unproven: profile {name} grants a device; cooperation is assumed, but no device grant is proven there")))
+    } else if e.identity.is_some() || e.build_mount {
+        Some((1, format!("identity-scheduler-unproven: profile {name} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper")))
+    } else if !e.empty_mounts.is_empty() {
+        Some((2, format!("empty-mount-scheduler-unproven: profile {name} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in its wrapper")))
+    } else if e.delegated_cgroup {
+        Some((3, format!("delegated-cgroup-scheduler-unproven: profile {name} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven there")))
+    } else if e.seccomp == "unconfined" {
+        Some((4, format!("seccomp-scheduler-unproven: profile {name} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven there")))
+    } else if e.unmask_proc {
+        Some((5, format!("unmask-scheduler-unproven: profile {name} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven there")))
+    } else if e.systempaths_unconfined {
+        Some((6, format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; cooperation is assumed, but that isn't proven there")))
+    } else if e.wall_timeout_only() {
+        Some((7, format!("limits-scheduler-unproven: profile {name} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, startd tokens carry no limits policy, and an uncapped wrapper isn't proven there")))
+    } else {
+        None
+    }
+}
+
+fn scheduler_governor_refusal(
+    cfg: &worker::WorkerConfig,
+    governor_allowed: bool,
+) -> Option<String> {
+    (cfg.governor.is_some() && !governor_allowed).then(|| {
+        "governor-scheduler-unproven: the landed governor admits for the reference worker; a governed box runs no HTCondor job, so it advertises none either".into()
+    })
+}
+
+fn scheduler_cpuset_refusal(name: &str, p: &worker::Profile) -> Option<String> {
+    p.cpuset.then(|| format!("cpuset-scheduler-unproven: profile {name} pins CPUs and no allocated set reaches the wrapper; advertising it would match jobs only to burn their attempts"))
+}
+
+fn scheduler_label_refusal(cfg: &worker::WorkerConfig) -> Option<String> {
+    (cfg.labels.iter().any(|l| !lowercase_id(l)) || cfg.profiles.keys().any(|n| !lowercase_id(n)))
+        .then(|| {
+            format!(
+                "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
+                cfg.labels
+            )
+        })
+}
+
+/// Why HTCondor won't advertise this profile, in `attrs` order for
+/// that profile: tier, its own grants, the governor, cpuset, then
+/// the static spellings. The manifest publisher asks this on every
+/// reload, since startup's `attrs` check says nothing about a
+/// config an operator edited a minute later and the reference
+/// producer happily fingerprints shapes this wrapper refuses. A
+/// governor outside disposable proof reaches every profile, so it
+/// empties the claim set while leaving each profile its own
+/// earlier grant name where it has one. The cron passes
+/// `governor_allowed`, because it can't see the proof environment
+/// and re-judging the governor there would break the disposable
+/// governed pool the publisher just allowed.
+pub(crate) fn scheduler_manifest_refusal(
+    cfg: &worker::WorkerConfig,
+    name: &str,
+    p: &worker::Profile,
+    governor_allowed: bool,
+) -> Option<String> {
+    scheduler_tier_refusal(cfg)
+        .or_else(|| scheduler_grant_refusal(name, p).map(|(_, why)| why))
+        .or_else(|| scheduler_governor_refusal(cfg, governor_allowed))
+        .or_else(|| scheduler_cpuset_refusal(name, p))
+        .or_else(|| scheduler_label_refusal(cfg))
+}
+
 /// [`startd_attrs`] from a config already loaded, so the pool
 /// templates judge a box by exactly the refusals its ads would meet.
 pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Result<String, String> {
-    let tier = cfg.data_tier.as_deref().ok_or(
-        "data-tier-undeclared: an HTCondor execute box must declare data_tier \
-         (internal|approved-only); a tierless box would advertise, match \
-         nothing classified, and say so nowhere",
-    )?;
-    // The untrusted tier refuses devices whole, by name, on the
-    // print-only surface too: silent omission would hide a device
-    // profile from the operator. A mixed box keeps a separate config.
-    if let Some((name, _)) = cfg
+    if let Some(why) = scheduler_tier_refusal(cfg) {
+        return Err(why);
+    }
+    let tier = cfg.data_tier.as_deref().unwrap();
+    // Category first across profiles, then profile order, as the
+    // separate scans this replaces reported it.
+    let grant = cfg
         .profiles
         .iter()
-        .find(|(_, p)| !p.executor.devices.is_empty())
-    {
-        return Err(format!(
-            "device-scheduler-unproven: profile {name} grants a device; cooperation is assumed, but no device grant is proven there"
-        ));
-    }
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| p.executor.identity.is_some() || p.executor.build_mount)
-    {
-        return Err(format!(
-            "identity-scheduler-unproven: profile {name} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper"
-        ));
-    }
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| !p.executor.empty_mounts.is_empty())
-    {
-        return Err(format!(
-            "empty-mount-scheduler-unproven: profile {name} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in its wrapper"
-        ));
-    }
-    // Delegation first, because a valid delegated profile always
-    // names the seccomp and systempaths grants below too; checking
-    // either of those first would make this name unreachable for the
-    // shape the operator actually configured.
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| p.executor.delegated_cgroup)
-    {
-        return Err(format!("delegated-cgroup-scheduler-unproven: profile {name} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven there"));
-    }
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| p.executor.seccomp == "unconfined")
-    {
-        return Err(format!("seccomp-scheduler-unproven: profile {name} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven there"));
-    }
-    if let Some((name, _)) = cfg.profiles.iter().find(|(_, p)| p.executor.unmask_proc) {
-        return Err(format!("unmask-scheduler-unproven: profile {name} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven there"));
-    }
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| p.executor.systempaths_unconfined)
-    {
-        return Err(format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; cooperation is assumed, but that isn't proven there"));
-    }
-    if let Some((name, _)) = cfg
-        .profiles
-        .iter()
-        .find(|(_, p)| p.executor.wall_timeout_only())
-    {
-        return Err(format!("limits-scheduler-unproven: profile {name} names wall-timeout-only; the scheduler's own cgroup is the bound this backend leans on, startd tokens carry no limits policy, and an uncapped wrapper isn't proven there"));
+        .enumerate()
+        .filter_map(|(i, (name, p))| {
+            scheduler_grant_refusal(name, p).map(|(rank, why)| (rank, i, why))
+        })
+        .min_by_key(|(rank, i, _)| (*rank, *i));
+    if let Some((_, _, why)) = grant {
+        return Err(why);
     }
     // After the profile refusals, as in the wrapper: an identity
     // requires a governor, so the governor speaking first would
     // report the wrong name for the shape actually configured.
-    if cfg.governor.is_some()
-        && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() != Ok("disposable")
-    {
-        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; a governed box runs no HTCondor job, so it advertises none either".into());
+    if let Some(why) = scheduler_governor_refusal(cfg, disposable_governed_proof()) {
+        return Err(why);
     }
-    if let Some((name, _)) = cfg.profiles.iter().find(|(_, p)| p.cpuset) {
-        return Err(format!(
-            "cpuset-scheduler-unproven: profile {name} pins CPUs and no allocated set reaches the wrapper; advertising it would match jobs only to burn their attempts"
-        ));
-    }
-    if cfg.labels.iter().any(|l| !lowercase_id(l)) || cfg.profiles.keys().any(|n| !lowercase_id(n))
+    if let Some(why) = cfg
+        .profiles
+        .iter()
+        .find_map(|(name, p)| scheduler_cpuset_refusal(name, p))
     {
-        return Err(format!(
-            "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
-            cfg.labels
-        ));
+        return Err(why);
+    }
+    if let Some(why) = scheduler_label_refusal(cfg) {
+        return Err(why);
     }
     // The pool's own START, capacity terms included, or a hand-wired
     // box is bilateral only about class and classification while a
@@ -2160,12 +2235,12 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
     ))
 }
 
-/// Static node attributes without START. The pool check owns refusals;
-/// rendering stays separate so governed template text can be tested
-/// while governed execution remains refused.
-pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
-    let tokens: Vec<String> = cfg
-        .profiles
+/// The static profile tokens exactly as [`node_attrs`] renders
+/// them, legacy foreground spellings included. One renderer,
+/// because the capacity cron repeats these beside its manifest
+/// claims and the parser compares spellings, not meanings.
+fn profile_tokens(cfg: &worker::WorkerConfig) -> String {
+    cfg.profiles
         .iter()
         .flat_map(|(name, p)| {
             p.classes.iter().flat_map(move |c| {
@@ -2180,12 +2255,51 @@ pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> 
                 v
             })
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The installed-ad identity a manifest claim has to join: what
+/// `attrs` renders, derived from the config the cron just read.
+/// `None` where a term couldn't ride unquoted in a cron ad at all
+/// -- an undeclared or unknown tier, a label or profile spelling
+/// the scheduler refuses, or a token outside the ClassAd-safe
+/// vocabulary a loaded config normally guarantees. Emitting such
+/// a term raw would let a config edit write cron attributes, so
+/// the claims simply don't travel.
+pub(crate) struct ManifestStatic {
+    pub(crate) profiles: String,
+    pub(crate) labels: String,
+    pub(crate) tier: String,
+    pub(crate) governed: bool,
+}
+
+pub(crate) fn manifest_static(cfg: &worker::WorkerConfig) -> Option<ManifestStatic> {
+    if scheduler_tier_refusal(cfg).is_some() || scheduler_label_refusal(cfg).is_some() {
+        return None;
+    }
+    let out = ManifestStatic {
+        profiles: profile_tokens(cfg),
+        labels: cfg.labels.join(","),
+        tier: cfg.data_tier.clone().unwrap(),
+        governed: cfg.governor.is_some(),
+    };
+    let safe = |t: &str| {
+        t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ",:._-".contains(c))
+    };
+    (!out.profiles.is_empty() && safe(&out.profiles) && safe(&out.labels)).then_some(out)
+}
+
+/// Static node attributes without START. The pool check owns refusals;
+/// rendering stays separate so governed template text can be tested
+/// while governed execution remains refused.
+pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest\n",
-        tokens.join(","), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+        profile_tokens(cfg), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
 pub(crate) fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
@@ -5464,6 +5578,10 @@ mod tests {
             "FarmFreeGpuMemoryBytes",
             "FarmEnvelopeCpus",
             "FarmEnvelopeMemoryMiB",
+            "FarmManifestsProfiles",
+            "FarmManifestsLabels",
+            "FarmManifestsDataTier",
+            "FarmManifestsGoverned",
         ] {
             assert!(STATUS_ATTRS.split(',').any(|a| a == attr), "{attr}");
         }
@@ -5480,16 +5598,10 @@ mod tests {
             .contains("manifest"));
 
         let now = 1_700_000_000u64;
-        let base = || {
-            parse_profile_tokens(
-                "check:ci:foreground:none,hosty:ci:foreground:none,\
-                 mixed:ci:foreground:none,mixed:batch:background:none,\
-                 soaky:soak:foreground:none",
-                None,
-            )
-            .unwrap()
-            .0
-        };
+        let static_profiles = "check:ci:foreground:none,hosty:ci:foreground:none,\
+             mixed:ci:foreground:none,mixed:batch:background:none,\
+             soaky:soak:foreground:none";
+        let base = || parse_profile_tokens(static_profiles, None).unwrap().0;
         let claim = ManifestAd {
             mode: "hermetic".into(),
             leased: false,
@@ -5499,7 +5611,13 @@ mod tests {
         let token = manifest_token("check", &claim);
         let ad = |manifests: Value, observed: u64, digest: Value| {
             json!({"FarmManifests": manifests, "FarmManifestsObserved": observed,
-                   "FarmManifestsConfigDigest": digest})
+                   "FarmManifestsConfigDigest": digest,
+                   "FarmProfiles": static_profiles,
+                   "FarmManifestsProfiles": static_profiles,
+                   "FarmLabels": "linux", "FarmManifestsLabels": "linux",
+                   "FarmDataTier": "internal",
+                   "FarmManifestsDataTier": "internal",
+                   "FarmGoverned": false, "FarmManifestsGoverned": false})
         };
         let good = |manifests: &str| ad(json!(manifests), now, json!("c".repeat(64)));
         // Inside the window at both edges, the claim joins its
@@ -5531,25 +5649,90 @@ mod tests {
         // lose its claim beside a duplicate or an unknown neighbour,
         // not keep it while the parser picks the members it likes.
         let other = |name: &str| manifest_token(name, &claim);
+        // One term changed on an otherwise honest ad, so each
+        // case can only fail for the term it names. The parser's
+        // token and claim caps get no case here: they're work
+        // bounds, and no set of 64 legal tokens can make either
+        // one the sole reason a set fails.
+        let changed = |f: &dyn Fn(&mut Value)| {
+            let mut v = good(&token);
+            f(&mut v);
+            v
+        };
         for (name, bad) in [
             ("stale", ad(json!(token), now - 901, json!("c".repeat(64)))),
             ("future", ad(json!(token), now + 31, json!("c".repeat(64)))),
             (
                 "no-time",
-                json!({"FarmManifests": token,
-                "FarmManifestsConfigDigest": "c".repeat(64)}),
+                changed(&|v| {
+                    v.as_object_mut().unwrap().remove("FarmManifestsObserved");
+                }),
             ),
             (
                 "fractional-time",
-                json!({"FarmManifests": token,
-                "FarmManifestsObserved": 1.5,
-                "FarmManifestsConfigDigest": "c".repeat(64)}),
+                changed(&|v| v["FarmManifestsObserved"] = json!(1.5)),
             ),
             ("bad-digest", ad(json!(token), now, json!("nope"))),
             (
                 "no-digest",
-                json!({"FarmManifests": token,
-                "FarmManifestsObserved": now}),
+                changed(&|v| {
+                    v.as_object_mut()
+                        .unwrap()
+                        .remove("FarmManifestsConfigDigest");
+                }),
+            ),
+            // Drift between the hot cron and the cold static ad.
+            // The token stays honest in every case, so only the
+            // binding can empty it: a same-named profile whose
+            // network or classes moved, a profile added or
+            // removed since templates were installed, and each
+            // other static term an operator can edit.
+            (
+                "same-name-network",
+                changed(&|v| {
+                    v["FarmManifestsProfiles"] = json!(static_profiles
+                        .replace("check:ci:foreground:none", "check:ci:foreground:host"))
+                }),
+            ),
+            (
+                "same-name-classes",
+                changed(&|v| {
+                    v["FarmManifestsProfiles"] =
+                        json!(format!("{static_profiles},check:batch:foreground:none"))
+                }),
+            ),
+            (
+                "added-profile",
+                changed(&|v| {
+                    v["FarmManifestsProfiles"] =
+                        json!(format!("{static_profiles},newp:ci:foreground:none"))
+                }),
+            ),
+            (
+                "removed-profile",
+                changed(&|v| v["FarmManifestsProfiles"] = json!("check:ci:foreground:none")),
+            ),
+            (
+                "labels-drift",
+                changed(&|v| v["FarmManifestsLabels"] = json!("linux,other")),
+            ),
+            (
+                "tier-drift",
+                changed(&|v| v["FarmManifestsDataTier"] = json!("approved-only")),
+            ),
+            (
+                "governor-added",
+                changed(&|v| v["FarmManifestsGoverned"] = json!(true)),
+            ),
+            (
+                "no-binding",
+                changed(&|v| {
+                    v.as_object_mut().unwrap().remove("FarmManifestsProfiles");
+                }),
+            ),
+            (
+                "binding-wrong-type",
+                changed(&|v| v["FarmManifestsGoverned"] = json!("false")),
             ),
             ("duplicate", good(&format!("{token},{token}"))),
             ("unknown", good(&format!("{token},{}", other("nope")))),
@@ -5592,7 +5775,6 @@ mod tests {
                 )),
             ),
             ("leased-word", good(&token.replace(":false:", ":no:"))),
-            ("oversize", good(&"x".repeat(32_769))),
         ] {
             let mut profiles = base();
             apply_manifest_claims(&mut profiles, &bad, now);
@@ -5630,7 +5812,11 @@ mod tests {
             "MyAddress": "CCBID=x PrivNet=y", "FarmCapacityObserved": now,
             "FarmVetoed": false, "LastHeardFrom": now,
             "FarmManifestsObserved": now,
-            "FarmManifestsConfigDigest": "c".repeat(64)});
+            "FarmManifestsConfigDigest": "c".repeat(64),
+            "FarmManifestsProfiles": "check:ci:foreground:none,hosty:ci:foreground:none",
+            "FarmManifestsLabels": "linux",
+            "FarmManifestsDataTier": "internal",
+            "FarmManifestsGoverned": false});
         let with = |extra: Value| {
             let mut ad = common.clone();
             ad.as_object_mut()
@@ -5668,21 +5854,37 @@ mod tests {
         assert_eq!(profiles[0].manifest.as_ref(), Some(&claim("a")));
         assert!(profiles[1].manifest.is_none(), "{profiles:?}");
         assert_eq!(v.workers[0].ad.running, 1);
-        // Empty, absent, and stale on the foreground all leave the
-        // node standing and bare, whatever its neighbours claim.
+        // Empty, absent, stale, and drifted on the foreground all
+        // leave the node standing and bare, whatever its
+        // neighbours claim. Drift is the operator's edit landing
+        // before a template reinstall: ordinary capacity doesn't
+        // pay for it, and the fresh fingerprint doesn't join a
+        // static profile it no longer describes.
         for foreground in [
             json!({"FarmManifests": "", "FarmManifestsObserved": 0,
                    "FarmManifestsConfigDigest": ""}),
             json!({}),
             json!({"FarmManifests": manifest_token("check", &claim("a")),
                    "FarmManifestsObserved": now - 901}),
+            json!({"FarmManifests": manifest_token("check", &claim("a")),
+                   "FarmManifestsProfiles":
+                       "check:ci:foreground:host,hosty:ci:foreground:none"}),
+            json!({"FarmManifests": manifest_token("check", &claim("a")),
+                   "FarmManifestsProfiles":
+                       "check:ci:foreground:none,hosty:ci:foreground:none,newp:ci:foreground:none"}),
+            json!({"FarmManifests": manifest_token("check", &claim("a")),
+                   "FarmManifestsGoverned": true}),
         ] {
             let mut foreground = foreground;
             if foreground.as_object().unwrap().is_empty() {
-                // An old cron published none of the three terms.
+                // An old cron published none of the terms.
                 foreground = json!({"FarmManifests": null,
                     "FarmManifestsObserved": null,
-                    "FarmManifestsConfigDigest": null});
+                    "FarmManifestsConfigDigest": null,
+                    "FarmManifestsProfiles": null,
+                    "FarmManifestsLabels": null,
+                    "FarmManifestsDataTier": null,
+                    "FarmManifestsGoverned": null});
             }
             let v = view(foreground);
             assert_eq!(v.workers.len(), 1, "{:?}", v.not_ready);
