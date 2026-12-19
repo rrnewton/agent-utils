@@ -2847,7 +2847,10 @@ fn malformed_transfers_do_not_wedge_the_launcher() {
     let mut cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
     cfg["profiles"]["check"]["executor"] = json!({"kind": "podman",
-        "image": format!("localhost/x@sha256:{}", "a".repeat(64))});
+        "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+        // The manifest thread probes the runtime at startup, and
+        // no fixture owes it a real one.
+        "binary": "/nonexistent/farmd-fixture-podman"});
     cfg["slots"] = json!(2);
     std::fs::write(&f.worker, cfg.to_string()).unwrap();
     let root = f.dir.join("execute");
@@ -2930,8 +2933,18 @@ import json,os,pathlib,signal,sys,time
 D=pathlib.Path("%%D%%"); MODE="%%MODE%%"
 a=sys.argv[1:]
 while a[:1] in (["--root"],["--runroot"]): a=a[2:]
+# The launcher's manifest thread probes this runtime too, from
+# startup. Only the wrapper's probe is the slow one a case steers
+# by, so a call with no wrapper above it answers at once and
+# leaves no marker behind.
+q=os.getppid(); WRAP=False
+for _ in range(8):
+ try:
+  if b"wrapper" in open(f"/proc/{q}/cmdline","rb").read(): WRAP=True; break
+  q=int([l for l in open(f"/proc/{q}/status") if l.startswith("PPid:")][0].split()[1])
+ except Exception: break
 if a[:1]==["info"]:
- if "slowinfo" in MODE and not (D/"info-seen").exists():
+ if "slowinfo" in MODE and WRAP and not (D/"info-seen").exists():
   (D/"info-seen").write_text(""); time.sleep(2)
  print(json.dumps({"version":{"Version":"0-fake"},"host":{"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpuset","cpu","memory","pids"],"security":{"rootless":True}},"store":{"graphRoot":"/fake","graphDriverName":"overlay"}}))
 elif a[:2]==["image","inspect"]:
