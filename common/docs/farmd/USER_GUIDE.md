@@ -1858,3 +1858,5 @@ repeat transfer, not the per-attempt clone, and no wall-clock A/B for
 it was measured; origin fetch or warm clones are a prerequisite for
 validation at a useful speed. See RELATED_WORK.md for why this exists
 beside HTCondor and other schedulers.
+
+The disposable-machine kind is dark: bus masking and probe nodes come first, then boot and teardown custody with leased checkout and snapshots, the collector against a real lifecycle, and finally the drill. Job manifests moved to v2 with a closed executor term, so stored v1 records don't read.

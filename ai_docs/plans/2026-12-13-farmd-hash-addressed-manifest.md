@@ -65,7 +65,7 @@ all — no image, ambient environment and toolchain — so they never cache
 and never run a verification replica. `{job_id}` in argv refuses a
 manifest: a per-job value declares a per-job result.
 
-**Job manifest** (`farmd/job-manifest/v1`), coordinator-side, whose hash
+**Job manifest** (`farmd/job-manifest/v2, with a closed hashed executor term`), coordinator-side, whose hash
 is the action key: profile fingerprint, network mode and run-mode kind
 repeated (so a hit or credit can be refused without seeing the profile;
 the worker checks agreement before running), requirement labels, inputs,

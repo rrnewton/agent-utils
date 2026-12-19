@@ -2575,16 +2575,39 @@ pub fn machine_fingerprint(m: &executor::MachineShape, argv: &[String]) -> Strin
     }
     sha256_hex(&e.0)
 }
-/// Canonical drill invocation and width clamp.
-pub fn machine_invocation(m: &executor::MachineShape) -> Result<(u64, u64), String> {
-    if m.cpus < 8 {
-        return Err("machine-cpus-floor".into());
-    }
-    Ok((24.min(m.cpus), 32.min(m.cpus)))
+/// Canonical drill invocation.
+pub struct MachineInvocation {
+    /// Steps.
+    pub steps: u64,
+    /// CPUs.
+    pub cpus: u64,
+    /// Extra flags, empty.
+    pub extra_flags: Vec<String>,
 }
-/// Clamp job millicores to shape.
-pub fn machine_clamp_width(m: &executor::MachineShape, millicores: u64) -> Result<u64, String> {
-    Ok(millicores.min(machine_invocation(m)?.1 * 1000))
+/// Validate shape then invocation.
+pub fn machine_invocation(m: &executor::MachineShape) -> Result<MachineInvocation, String> {
+    let e = executor::Executor {
+        kind: "machine".into(),
+        machine: Some(m.clone()),
+        ..Default::default()
+    };
+    e.validate("machine", &["/bin/true".into()])?;
+    Ok(MachineInvocation {
+        steps: 24.min(m.cpus),
+        cpus: 32.min(m.cpus),
+        extra_flags: vec![],
+    })
+}
+/// Job declaration fits shape.
+pub fn machine_job_fits(m: &executor::MachineShape, r: &ManifestResources) -> Result<(), String> {
+    let i = machine_invocation(m)?;
+    if r.cpu_millicores > i.cpus * 1000
+        || r.memory_bytes > m.memory_bytes
+        || r.disk_bytes > m.disk_bytes
+    {
+        return Err("machine-job-over-shape".into());
+    }
+    Ok(())
 }
 /// Wrapper agreement, wired to nothing live yet: re-derive the
 /// fingerprint from a loaded config and compare an expectation.

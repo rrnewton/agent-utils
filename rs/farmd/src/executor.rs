@@ -5252,7 +5252,10 @@ mod tests {
             mutate(&mut e);
             assert!(e.validate("m", &["/bin/true".into()]).is_err());
         }
-        let host = Executor { machine: good.machine.clone(), ..Default::default() };
+        let host = Executor {
+            machine: good.machine.clone(),
+            ..Default::default()
+        };
         assert!(host.validate("h", &["/bin/true".into()]).is_err());
         assert!(good.validate("m", &["true".into()]).is_err());
         assert!(!serde_json::to_string(&Executor::default())

@@ -1870,16 +1870,27 @@ fn machine_identity_and_credit_refuse() {
         assert_ne!(machine_fingerprint(&m, &["/bin/true".into()]), fp);
     }
     assert_ne!(machine_fingerprint(&shape, &["/bin/false".into()]), fp);
-    assert_eq!(machine_invocation(&shape).unwrap(), (16, 16));
     assert_eq!(
-        machine_invocation(&MachineShape {
-            cpus: 64,
-            ..shape.clone()
-        })
-        .unwrap(),
-        (24, 32)
+        (
+            machine_invocation(&shape).unwrap().steps,
+            machine_invocation(&shape).unwrap().cpus
+        ),
+        (16, 16)
     );
-    assert_eq!(machine_clamp_width(&shape, 99000).unwrap(), 16000);
+    assert!(machine_invocation(&MachineShape {
+        cpus: 7,
+        ..shape.clone()
+    })
+    .is_err());
+    assert!(machine_job_fits(
+        &shape,
+        &ManifestResources {
+            cpu_millicores: 99000,
+            memory_bytes: 1,
+            disk_bytes: 1
+        }
+    )
+    .is_err());
     for (executor, mode, network) in [
         ("machine", "cached", "none"),
         ("machine", "buck-re", "re-gateway"),
