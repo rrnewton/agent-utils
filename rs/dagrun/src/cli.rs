@@ -3935,6 +3935,10 @@ fn target_sweep_step_resource_error(
 
 /// Per-step parallel-speedup sweep (Feature B).
 fn cmd_sweep(a: &SweepArgs, c: &Palette) -> i32 {
+    if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1") {
+        eprintln!("bus-masking-sweep-refused");
+        return 3;
+    }
     if a.target_time.is_some() {
         return cmd_target_time_sweep(a, c);
     }
@@ -5040,6 +5044,18 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
     // because without a step cgroup an adoptee cannot be told from a helper.
     let custody =
         matches!(&cgroups, Some(cg) if cg.enabled()) && crate::orphan_custody::start_custody();
+    if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1")
+        && (!a.pid_namespaces
+            || cfg
+                .steps
+                .iter()
+                .any(|x| x.pid_namespace_opt_out_reason.is_some())
+            || a.unsafe_no_cgroups
+            || std::env::var_os("DAGRUN_DELEGATED_UNBOXED").is_some())
+    {
+        eprintln!("bus-masking-placement-refused");
+        return 3;
+    }
     if let Some(e) =
         crate::bus_masking::preflight(a.allow_cgroup_failure, crate::bus_masking::VERSION)
     {

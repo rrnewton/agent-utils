@@ -3170,6 +3170,7 @@ def _run_target_sweep(
 
 
 def _cmd_sweep(ns: argparse.Namespace, c: Palette) -> int:
+    if os.environ.get("DAGRUN_BUS_MASKING")=="1": print("bus-masking-sweep-refused",file=sys.stderr); return 3
     """Parallel-speedup sweep: legacy one-step mode or target-time graph mode."""
     dag_arg = ns.dag if isinstance(ns.dag, str) else None
     if dag_arg is None:
@@ -4741,7 +4742,7 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # because without a step cgroup an adoptee cannot be told from a helper.
     custody = cgroups is not None and cgroups.enabled and start_custody()
     from dagrun.bus_masking import preflight as _bp
-    if os.environ.get("DAGRUN_BUS_MASKING")=="1" and (not getattr(ns,"pid_namespaces",False) or any(x.pid_namespace_opt_out_reason for x in cfg.steps) or getattr(ns,"unsafe_no_cgroups",False)):
+    if os.environ.get("DAGRUN_BUS_MASKING")=="1" and (not getattr(ns,"pid_namespaces",False) or any(x.pid_namespace_opt_out_reason for x in cfg.steps) or getattr(ns,"unsafe_no_cgroups",False) or os.environ.get("DAGRUN_DELEGATED_UNBOXED")):
         print("bus-masking-placement-refused",file=sys.stderr); return 3
     if _bp(os.environ, bool(ns.allow_cgroup_failure)):
         print(_bp(os.environ, bool(ns.allow_cgroup_failure)), file=sys.stderr); return 3
