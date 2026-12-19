@@ -187,6 +187,9 @@ def run_init(argv: list[str]) -> int:
             signal.signal(signum, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         try:
+            if runtime:
+                uid=step_env.get(b"DAGRUN_BUS_JOB_UID",b"1000").decode(); gid=step_env.get(b"DAGRUN_BUS_JOB_GID",b"1000").decode()
+                os.execve("/usr/bin/unshare",["unshare","--user",f"--map-user={uid}",f"--map-group={gid}","--",*command],step_env)
             os.execve(command[0], command, step_env)
         except OSError as error:
             print(

@@ -4240,6 +4240,8 @@ fn run_step(ctx: StepCtx) {
     {
         if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
             cmd.env("DAGRUN_BUS_MASK_RUNTIME", r);
+            cmd.env("DAGRUN_BUS_JOB_UID", unsafe { libc::getuid() }.to_string());
+            cmd.env("DAGRUN_BUS_JOB_GID", unsafe { libc::getgid() }.to_string());
         }
     }
     if let Some((name, value)) = &cmdtype_env {

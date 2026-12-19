@@ -664,11 +664,35 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let child = match Command::new(&command[0])
-        .args(&command[1..])
-        .env_clear()
-        .envs(step_env)
-        .spawn()
+    let masked = step_env.iter().any(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME");
+    let get = |n: &str| {
+        step_env
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "1000".into())
+    };
+    let inner: Vec<String> = if masked {
+        let mut v = vec![
+            "--user".into(),
+            format!("--map-user={}", get("DAGRUN_BUS_JOB_UID")),
+            format!("--map-group={}", get("DAGRUN_BUS_JOB_GID")),
+            "--".into(),
+        ];
+        v.extend(command.iter().cloned());
+        v
+    } else {
+        command[1..].to_vec()
+    };
+    let child = match Command::new(if masked {
+        "/usr/bin/unshare"
+    } else {
+        &command[0]
+    })
+    .args(&inner)
+    .env_clear()
+    .envs(step_env)
+    .spawn()
     {
         Ok(child) => child,
         Err(error) => {
