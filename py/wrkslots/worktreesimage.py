@@ -1790,20 +1790,25 @@ def _run(
             timeout=bound,
             result="delete-timeout" if operation == "delete" else "unmount-timeout",
         )
-    else:
+    elif bound is not None:
+        # A bounded command runs in its own session and its whole
+        # group is reaped under a bound (#3187).  The supervised
+        # branch above already worked that way through its child;
+        # this one used ``subprocess.run(timeout=...)``, which kills
+        # the ``sudo`` or ``systemd-run`` wrapper and then waits
+        # without a bound for pipes its helper may still hold.
         try:
-            result = subprocess.run(
-                executed,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=bound,
-                input=stdin,
-            )
+            result = slotimage.run_bounded_text(executed, timeout=bound, input=stdin)
         except subprocess.TimeoutExpired:
             raise WorktreesImageError(
                 f"{' '.join(command)} timed out after {bound:g}s"
             ) from None
+    else:
+        # Only an unprivileged command nobody bounded reaches here,
+        # and it keeps the runner it always had.
+        result = subprocess.run(
+            executed, capture_output=True, text=True, check=False, input=stdin
+        )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreesImageError(f"{' '.join(command)} failed: {detail}")

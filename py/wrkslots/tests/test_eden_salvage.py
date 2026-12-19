@@ -1537,7 +1537,11 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "Recovery stays inline",
         "pre-destructive calls",
         "destructive reserve",
-        "of locked calls",
+        "of locked proof calls",
+        "bounds calls rather than the lock hold",
+        "hang a plain read under the mutation locks",
+        "reserve isn't clipped by that proof pool",
+        "whole process group under a bound",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",
@@ -1551,7 +1555,7 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         # strictness doesn't reach the inline routes.
         "peer copies already unmounted",
         "deferred routes only",
-        "journal rule rather than the refusal wording",
+        "names the removed sibling",
         # Slice 1 narrowed what counts as an older archive, and
         # the retirement section is where an operator whose gone
         # checkout refuses on one will look for the reason.

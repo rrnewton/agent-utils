@@ -29935,9 +29935,14 @@ def test_retire_pending_stops_at_a_storage_drift_found_after_a_change(
         record: wrkslots.ActiveRecord,
         vcs: wrkslots._GitVcs,
         finish_context: wrkslots._FinishContext,
-        **options: bool,
+        *,
+        check_use: bool = True,
+        eden_deferred: wrkslots._EdenRemovalPlan | None = None,
     ) -> tuple[Path, tuple[wrkslots.Checkout, ...]]:
-        found = original(config, record, vcs, finish_context, **options)
+        found = original(
+            config, record, vcs, finish_context,
+            check_use=check_use, eden_deferred=eden_deferred,
+        )
         if record.slot == "slot01" and not nested.exists():
             git(repository, "worktree", "add", "-b", "nested", str(nested))
         return found
@@ -33989,7 +33994,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.21.3\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.21.4\ncommit ")
 
     repaired = _repair(project)
 
