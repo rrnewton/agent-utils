@@ -1548,6 +1548,11 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "privileged helper may outlive the refusal",
         "nothing further runs against the mount namespace",
         "no attempt at the next one",
+        # The unbind's other caller: a create rollback that
+        # deleted past a problem lost the only record its
+        # retry reads.
+        "any unbind problem ends the rollback before it deletes anything",
+        "only record the unbind reads",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",

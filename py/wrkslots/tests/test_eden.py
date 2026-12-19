@@ -8010,6 +8010,112 @@ def test_redirection_unbind_still_collects_ordinary_failures(
     ]
 
 
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timed_out: bool
+) -> None:
+    """#3187: the rollback caller, which the loop cases can't see.
+
+    A rollback carries no removal budget, so its unbind takes
+    the privileged command's own bound, and the prompt return
+    the reap bought used to let this caller delete every slot
+    entry behind a helper that may still be running.  Losing
+    ``.eden-state`` is the part that doesn't recover, because
+    ``wrkslots-redirections.json`` there is the only record a
+    ``cleanup-failed`` retry reads, so a bind that never went
+    away could outlive a rollback that later reported itself
+    clean.  An ordinary unbind failure lost the record the
+    same way, and both shapes have to stop before any
+    deletion.  The retry at the end is what proves the record
+    still works rather than merely existing: the unbind runs
+    again from it, and only then does the storage go.
+    """
+
+    slot = tmp_path / "eden-a"
+    config_dir = slot / ".eden-state"
+    config_dir.mkdir(parents=True)
+    (slot / "checkout").mkdir()
+    target = slot / "buck-out-target"
+    target.mkdir()
+    (target / "data").write_text("x\n", encoding="utf-8")
+    derived = tmp_path / "derived-buck-out"
+    derived.mkdir()
+    # A derived symlink the caller would unlink first, so
+    # carrying on shows up there as well as in the slot.
+    link = tmp_path / "derived-link"
+    link.symlink_to(target)
+    forms = {"buck-out": {"form": "bind", "derived": str(derived),
+                          "target": str(target)}}
+    wrkslots_cli._record_eden_redirections(config_dir, forms)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr(
+        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    )
+    tables: list[float | None] = []
+
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append(timeout)
+        return []
+
+    monkeypatch.setattr(slotimage, "verification_table", table)
+    directory = tmp_path / "bin"
+    pids: Path | None = None
+    if timed_out:
+        monkeypatch.setattr(slotimage, "TERM_GRACE_SECONDS", 0.2)
+        monkeypatch.setattr(worktreesimage, "_SUDO_TIMEOUT_SECONDS", 8.0)
+        pids = _dying_wrapper_stub(directory, "sudo", hang_on=str(derived))
+    else:
+        directory.mkdir()
+        (directory / "sudo").write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
+            "echo 'umount: not mounted' >&2\n"
+            "exit 1\n"
+        )
+        (directory / "sudo").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+    config = _direct_config(tmp_path)
+
+    def rollback() -> tuple[str, ...]:
+        return wrkslots_cli._eden_remove_slot_storage(
+            config, slot, ["buck-out-target"], [str(derived), str(link)],
+            mount=slot / "checkout",
+        )
+
+    problems = rollback()
+
+    assert len(problems) == 1 and "cannot unbind redirection buck-out" in problems[0]
+    assert ("may still be running" in problems[0]) is timed_out
+    if pids is not None:
+        _assert_process_group_gone(pids)
+    assert tables == []
+    assert sorted(entry.name for entry in slot.iterdir()) == [
+        ".eden-state", "buck-out-target", "checkout",
+    ]
+    assert wrkslots_cli._load_eden_redirection_forms(config_dir) == forms
+    assert (target / "data").read_text(encoding="utf-8") == "x\n"
+    assert derived.is_dir() and link.is_symlink()
+
+    # The retry a cleanup-failed journal drives: the helper has
+    # finished, the record names the bind again, and the storage
+    # goes only after that unbind verifies.
+    (directory / "sudo").write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
+    )
+    (directory / "sudo").chmod(0o755)
+
+    assert rollback() == ()
+
+    calls = (directory / "sudo.calls").read_text(encoding="utf-8")
+    assert calls.splitlines() == [f"-n umount {derived}"] * 2
+    assert tables == [None]
+    assert not slot.exists() and not link.is_symlink()
+
+
 @pytest.mark.parametrize("leader_ignores", [False, True])
 def test_stopping_a_group_kills_a_descendant_that_ignores_sigterm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leader_ignores: bool
