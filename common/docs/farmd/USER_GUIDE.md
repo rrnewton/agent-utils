@@ -1082,7 +1082,7 @@ and drains instead of taking small work forever, while a worker it cannot
 statically fit may take disjoint work. Worker records older than the
 staleness bound govern neither submit refusal nor explanations, and an
 advertisement must be internally consistent and is bounded by the server's
-own running attempts. A reference worker may also advertise a manifest claim for a container profile — hermetic mode, leased false, fingerprint, and observed image digest together — but it is a claim nothing matches on yet, and HTCondor and hand-wired pools carry no claim. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first and every persisted worker record still carrying a claim rewritten or removed, since an older server won't read a record carrying the claim. Otherwise jobs order by
+own running attempts. A reference worker may also advertise a manifest claim for a container profile — hermetic mode, leased false, fingerprint, and observed image digest together — but it is a claim nothing matches on yet. An HTCondor launcher publishes the same claim through its capacity cron, where the parser believes only the foreground partitionable ad, and a missing or stale fact advertises the empty set without vetoing ordinary work. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first and every persisted worker record still carrying a claim rewritten or removed, since an older server won't read a record carrying the claim. Otherwise jobs order by
 submission time minus class credit, then sequence. The quotas above are
 real but coarse: no per-submitter bytes or usage accounting, and the
 queued count is checked at submit, so requeues can pass it.
@@ -2094,7 +2094,10 @@ ephemeral range, classic CCB, one scoped token per node with
 whose freshness `START` bounds, units, tool shims, and the backend
 config. The host launcher bounds one attempt per scratch, the slots
 in flight, and aggregate declared CPU, memory, and disk, and it runs
-Podman work only. `farmd htcondor pool-check --backend-config FILE`
+Podman work only, and a slow thread in it publishes each profile's
+hermetic manifest claim, or the reason it has none, for the capacity
+cron to advertise; nothing matches on a claim yet.
+`farmd htcondor pool-check --backend-config FILE`
 then says what the ads actually show — ready, not-ready with reasons,
 ambiguous, or missing — because a node whose shared port never bound
 still advertises, without an address; `queue` names those nodes in

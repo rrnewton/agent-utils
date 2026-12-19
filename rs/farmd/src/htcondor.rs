@@ -64,6 +64,25 @@ const HEALTH_RECORD_BYTES: u64 = 1 << 20;
 /// `max_attempts + MAX_EVICTIONS` starts can run work. The sixteenth
 /// reclaim ends the job by name instead of asking for another epoch.
 const MAX_EVICTIONS: u64 = 16;
+/// How old a launcher manifest publication may be, and how far
+/// ahead of the reader's clock it may sit (#3146). The launcher
+/// republishes every five minutes with a two-minute bound on the
+/// pass, so fifteen minutes is several missed publications rather
+/// than a busy host; thirty seconds is the clock skew the capacity
+/// terms already allow. The cron judges the file by these numbers
+/// and the ad parser judges the ad again, since a collector can
+/// hold an ad long after the cron that emptied it stopped running.
+pub(crate) const MANIFEST_MAX_AGE_SECS: u64 = 15 * 60;
+pub(crate) const MANIFEST_FUTURE_SECS: u64 = 30;
+/// What `condor_status` is asked for. One list, so a field the
+/// parser reads can't quietly fall out of the fetch and read as
+/// absent on every node.
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+
+pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
+    observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
+        && now.saturating_sub(observed) <= MANIFEST_MAX_AGE_SECS
+}
 
 fn log_cap_default() -> u64 {
     8 << 20
@@ -1060,17 +1079,26 @@ impl HtCondorScheduler {
         };
         let ads = self.tool_json_within(
             "condor_status",
-            &[
-                "-json".into(),
-                "-attributes".into(),
-                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
-            ],
+            &["-json".into(), "-attributes".into(), STATUS_ATTRS.into()],
             bound,
             deadline,
         )?;
+        self.workers_from_ads(&ads, deadline, crate::now_ms() / 1000)
+    }
+    /// The view over ads already fetched, with the reader's clock
+    /// named once. Split from the fetch so fixtures can judge what a
+    /// foreground, background, and dynamic ad each contribute
+    /// without a daemon, and one `now` means two nodes can't be
+    /// judged against different clocks inside one view.
+    fn workers_from_ads(
+        &self,
+        ads: &[Value],
+        deadline: Option<Instant>,
+        now: u64,
+    ) -> Result<WorkerView, String> {
         let inventory: HashSet<&str> = self.cfg.inventory.iter().map(|s| s.as_str()).collect();
         let mut by_node: HashMap<String, Vec<&Value>> = HashMap::new();
-        for ad in &ads {
+        for ad in ads {
             health::check_deadline(deadline, "parsing ads")?;
             if let Some(n) = ad["FarmNode"].as_str() {
                 if safe_id(n) && inventory.contains(n) {
@@ -1184,7 +1212,6 @@ impl HtCondorScheduler {
                     continue;
                 }
             }
-            let now = crate::now_ms() / 1000;
             // A cap on the foreground ad promises a background
             // startd, so one that never advertised is a named reason
             // rather than a ready node with no background at all.
@@ -1281,6 +1308,15 @@ impl HtCondorScheduler {
                     profile.image_ready = ready.contains(&profile.name);
                 }
             }
+            // Manifest claims come from this ad alone -- the one
+            // foreground partitionable slot. Both startds run the
+            // same capacity cron, so a background ad carries the
+            // same string, and a dynamic slot may carry terms of
+            // its own; neither is read here, because background work
+            // takes no leased job and a claimed slot can't lend the
+            // partitionable one a claim it didn't make. A bad set
+            // empties the claims and leaves the node standing.
+            apply_manifest_claims(&mut profiles, fg, now);
             let mut labels = Vec::new();
             for l in fg["FarmLabels"].as_str().unwrap_or("").split(',') {
                 health::check_deadline(deadline, "parsing ads")?;
@@ -1864,6 +1900,86 @@ fn profile_token(profile: &str, class: &str, placement: &str, network: &str) -> 
     format!("{profile}:{class}:{placement}:{network}")
 }
 
+/// One manifest claim as the capacity cron spells it in
+/// `FarmManifests`: `profile:hermetic:false:<fingerprint>:<image
+/// digest>`, comma-joined with its neighbours and empty where no
+/// profile resolves. Profile names are safe ids and the rest is a
+/// fixed vocabulary or hex, so neither separator can appear inside
+/// a token. The cron writes this and [`apply_manifest_claims`] is
+/// its only reader, which is what keeps the encoding in one place.
+pub(crate) fn manifest_token(profile: &str, m: &ManifestAd) -> String {
+    format!(
+        "{profile}:{}:{}:{}:{}",
+        m.mode, m.leased, m.fingerprint, m.image_digest
+    )
+}
+
+/// Fill `ProfileAd.manifest` from one foreground partitionable ad,
+/// or fill nothing at all.
+///
+/// The set is judged whole, the way a governed band is. An absent
+/// attribute is an old cron and an empty one is this cron saying no
+/// profile resolves; both leave every profile bare. Anything else
+/// has to be exactly what a current cron emits beside it -- a fresh
+/// observation, a config digest spelled as one, at most one token
+/// per advertised profile, and each token a whole hermetic claim
+/// for a foreground-only profile that doesn't soak. A duplicate,
+/// an unknown name, a partial token, or a leased or cached claim
+/// isn't a set with one bad member, it's a set nobody produced, so
+/// the honest profiles in it lose their claims too. Ordinary
+/// capacity doesn't veto on any of this: the record stands, and
+/// leased eligibility -- false everywhere today anyway -- is the
+/// only thing that disappears.
+fn apply_manifest_claims(profiles: &mut [ProfileAd], ad: &Value, now: u64) {
+    let Some(tokens) = ad["FarmManifests"].as_str().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    // Sixty-four tokens of a bounded shape fit well inside this;
+    // past it, something other than the cron wrote the attribute.
+    if tokens.len() > 32_768
+        || !ad_num(ad, "FarmManifestsObserved").is_some_and(|t| manifest_fresh(t, now))
+        || !ad["FarmManifestsConfigDigest"]
+            .as_str()
+            .is_some_and(sha256_id)
+    {
+        return;
+    }
+    let mut claims: Vec<(String, ManifestAd)> = Vec::new();
+    for tok in tokens.split(',') {
+        let parts: Vec<&str> = tok.split(':').collect();
+        let [name, mode, leased, fingerprint, image_digest] = parts[..] else {
+            return;
+        };
+        let claim = ManifestAd {
+            mode: mode.into(),
+            leased: match leased {
+                "true" => true,
+                "false" => false,
+                _ => return,
+            },
+            fingerprint: fingerprint.into(),
+            image_digest: image_digest.into(),
+        };
+        if claims.len() >= 64
+            || claims.iter().any(|(n, _)| n == name)
+            || !claim.valid()
+            || !profiles.iter().any(|p| {
+                p.name == name
+                    && p.placements == ["foreground"]
+                    && !p.classes.iter().any(|c| c == "soak")
+            })
+        {
+            return;
+        }
+        claims.push((name.into(), claim));
+    }
+    for (name, claim) in claims {
+        if let Some(p) = profiles.iter_mut().find(|p| p.name == name) {
+            p.manifest = Some(claim);
+        }
+    }
+}
+
 /// The class and classification a slot type admits, shared by `attrs`
 /// and the generated pool so a hand-wired box is bilateral too. The
 /// pool adds its fresh-capacity terms on top; these alone are the
@@ -2022,7 +2138,7 @@ pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> 
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement\n",
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest\n",
         tokens.join(","), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
@@ -4834,7 +4950,18 @@ mod tests {
         }
     }
     #[test]
-    fn htcondor_profiles_carry_no_manifest_claim() {
+    fn a_manifest_set_joins_whole_or_not_at_all() {
+        // The fetch has to ask for what the parser reads.
+        for attr in [
+            "FarmManifests",
+            "FarmManifestsObserved",
+            "FarmManifestsConfigDigest",
+            "FarmReadyProfiles",
+            "FarmUnreadyProfiles",
+            "FarmReadyObserved",
+        ] {
+            assert!(STATUS_ATTRS.split(',').any(|a| a == attr), "{attr}");
+        }
         let (profiles, ambiguous) = parse_profile_tokens(
             "ci:ci:foreground:none,ci:batch:foreground:none,host:ci:none,bad",
             None,
@@ -4846,5 +4973,223 @@ mod tests {
         assert!(!serde_json::to_string(&profiles)
             .unwrap()
             .contains("manifest"));
+
+        let now = 1_700_000_000u64;
+        let base = || {
+            parse_profile_tokens(
+                "check:ci:foreground:none,hosty:ci:foreground:none,\
+                 mixed:ci:foreground:none,mixed:batch:background:none,\
+                 soaky:soak:foreground:none",
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        let claim = ManifestAd {
+            mode: "hermetic".into(),
+            leased: false,
+            fingerprint: "a".repeat(64),
+            image_digest: "b".repeat(64),
+        };
+        let token = manifest_token("check", &claim);
+        let ad = |manifests: Value, observed: u64, digest: Value| {
+            json!({"FarmManifests": manifests, "FarmManifestsObserved": observed,
+                   "FarmManifestsConfigDigest": digest})
+        };
+        let good = |manifests: &str| ad(json!(manifests), now, json!("c".repeat(64)));
+        // Inside the window at both edges, the claim joins its
+        // profile and no other.
+        for observed in [now, now - 900, now + 30] {
+            let mut profiles = base();
+            apply_manifest_claims(
+                &mut profiles,
+                &ad(json!(token), observed, json!("c".repeat(64))),
+                now,
+            );
+            assert_eq!(profiles[0].manifest.as_ref(), Some(&claim), "t={observed}");
+            assert!(profiles[1..].iter().all(|p| p.manifest.is_none()));
+        }
+        // An old cron says nothing and a current one says empty;
+        // neither is a claim, and neither disturbs the profiles.
+        for bare in [
+            json!({}),
+            good(""),
+            ad(json!(""), 0, json!("")),
+            ad(json!(7), now, json!("c".repeat(64))),
+        ] {
+            let mut profiles = base();
+            apply_manifest_claims(&mut profiles, &bare, now);
+            assert!(profiles.iter().all(|p| p.manifest.is_none()), "{bare}");
+        }
+        // Each bad set carries the honest token too, where it can,
+        // because the claim being judged is the set: `check` has to
+        // lose its claim beside a duplicate or an unknown neighbour,
+        // not keep it while the parser picks the members it likes.
+        let other = |name: &str| manifest_token(name, &claim);
+        for (name, bad) in [
+            ("stale", ad(json!(token), now - 901, json!("c".repeat(64)))),
+            ("future", ad(json!(token), now + 31, json!("c".repeat(64)))),
+            (
+                "no-time",
+                json!({"FarmManifests": token,
+                "FarmManifestsConfigDigest": "c".repeat(64)}),
+            ),
+            (
+                "fractional-time",
+                json!({"FarmManifests": token,
+                "FarmManifestsObserved": 1.5,
+                "FarmManifestsConfigDigest": "c".repeat(64)}),
+            ),
+            ("bad-digest", ad(json!(token), now, json!("nope"))),
+            (
+                "no-digest",
+                json!({"FarmManifests": token,
+                "FarmManifestsObserved": now}),
+            ),
+            ("duplicate", good(&format!("{token},{token}"))),
+            ("unknown", good(&format!("{token},{}", other("nope")))),
+            ("background", good(&format!("{token},{}", other("mixed")))),
+            ("soak", good(&format!("{token},{}", other("soaky")))),
+            (
+                "partial",
+                good(&format!("{token},hosty:hermetic:false:{}", "a".repeat(64))),
+            ),
+            ("extra-part", good(&format!("{token}:x"))),
+            ("trailing-comma", good(&format!("{token},"))),
+            (
+                "leased",
+                good(&manifest_token(
+                    "check",
+                    &ManifestAd {
+                        leased: true,
+                        ..claim.clone()
+                    },
+                )),
+            ),
+            (
+                "cached",
+                good(&manifest_token(
+                    "check",
+                    &ManifestAd {
+                        mode: "cached".into(),
+                        ..claim.clone()
+                    },
+                )),
+            ),
+            (
+                "uppercase-hex",
+                good(&manifest_token(
+                    "check",
+                    &ManifestAd {
+                        fingerprint: "A".repeat(64),
+                        ..claim.clone()
+                    },
+                )),
+            ),
+            ("leased-word", good(&token.replace(":false:", ":no:"))),
+            ("oversize", good(&"x".repeat(32_769))),
+        ] {
+            let mut profiles = base();
+            apply_manifest_claims(&mut profiles, &bad, now);
+            assert!(
+                profiles.iter().all(|p| p.manifest.is_none()),
+                "{name}: {profiles:?}"
+            );
+        }
+    }
+    #[test]
+    fn only_the_foreground_partitionable_ad_lends_a_manifest() {
+        // Both startds run the same cron, so the background ad
+        // carries the same string, and a dynamic slot may carry
+        // terms of its own. Neither is believed: the record takes
+        // the foreground partitionable ad's claim, and where that
+        // ad makes none, the others can't supply one.
+        let now = 1_700_000_000u64;
+        let scheduler = HtCondorScheduler::new(
+            serde_json::from_value(json!({
+                "backend": "htcondor", "state_dir": "/nonexistent", "submitter": "me",
+                "condor_config": "/nonexistent", "inventory": ["ep1"],
+                "upload_quota_bytes": 1, "upload_quota_files": 1,
+                "capacity_staleness_secs": 120}))
+            .unwrap(),
+        );
+        let claim = |hex: &str| ManifestAd {
+            mode: "hermetic".into(),
+            leased: false,
+            fingerprint: hex.repeat(64),
+            image_digest: "b".repeat(64),
+        };
+        let common = json!({"FarmNode": "ep1", "FarmDataTier": "internal",
+            "FarmProfiles": "check:ci:foreground:none,hosty:ci:foreground:none",
+            "FarmLabels": "linux", "FarmGoverned": false,
+            "MyAddress": "CCBID=x PrivNet=y", "FarmCapacityObserved": now,
+            "FarmVetoed": false, "LastHeardFrom": now,
+            "FarmManifestsObserved": now,
+            "FarmManifestsConfigDigest": "c".repeat(64)});
+        let with = |extra: Value| {
+            let mut ad = common.clone();
+            ad.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ad
+        };
+        let view = |foreground: Value| {
+            let mut fg = with(json!({"Name": "slot1@ep1.pool.invalid",
+                "PartitionableSlot": true, "SlotTypeId": 1, "State": "Unclaimed",
+                "Cpus": 4, "TotalCpus": 4, "Memory": 8192, "TotalMemory": 8192,
+                "Disk": 20000000, "TotalDisk": 20000000}));
+            fg.as_object_mut()
+                .unwrap()
+                .extend(foreground.as_object().unwrap().clone());
+            // A null in a fixture means the term never arrived.
+            fg.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            let ads = vec![
+                fg,
+                with(json!({"Name": "slot1@ep1-bg.pool.invalid",
+                    "FarmPlacement": "background", "PartitionableSlot": true,
+                    "SlotTypeId": 1, "State": "Unclaimed",
+                    "FarmManifests": format!("{},{}",
+                        manifest_token("check", &claim("d")),
+                        manifest_token("hosty", &claim("d")))})),
+                with(json!({"Name": "slot1_1@ep1.pool.invalid",
+                    "PartitionableSlot": false, "State": "Claimed",
+                    "FarmManifests": manifest_token("hosty", &claim("e"))})),
+            ];
+            scheduler.workers_from_ads(&ads, None, now).unwrap()
+        };
+        let v = view(json!({"FarmManifests": manifest_token("check", &claim("a"))}));
+        assert_eq!(v.workers.len(), 1, "{:?}", v.ambiguous_nodes);
+        let profiles = &v.workers[0].ad.profiles;
+        assert_eq!(profiles[0].manifest.as_ref(), Some(&claim("a")));
+        assert!(profiles[1].manifest.is_none(), "{profiles:?}");
+        assert_eq!(v.workers[0].ad.running, 1);
+        // Empty, absent, and stale on the foreground all leave the
+        // node standing and bare, whatever its neighbours claim.
+        for foreground in [
+            json!({"FarmManifests": "", "FarmManifestsObserved": 0,
+                   "FarmManifestsConfigDigest": ""}),
+            json!({}),
+            json!({"FarmManifests": manifest_token("check", &claim("a")),
+                   "FarmManifestsObserved": now - 901}),
+        ] {
+            let mut foreground = foreground;
+            if foreground.as_object().unwrap().is_empty() {
+                // An old cron published none of the three terms.
+                foreground = json!({"FarmManifests": null,
+                    "FarmManifestsObserved": null,
+                    "FarmManifestsConfigDigest": null});
+            }
+            let v = view(foreground);
+            assert_eq!(v.workers.len(), 1, "{:?}", v.not_ready);
+            assert!(
+                v.workers[0]
+                    .ad
+                    .profiles
+                    .iter()
+                    .all(|p| p.manifest.is_none()),
+                "{:?}",
+                v.workers[0].ad.profiles
+            );
+        }
     }
 }

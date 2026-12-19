@@ -5,6 +5,33 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.0] - 2026-12-20
+
+### Added
+
+- The HTCondor launcher advertises manifest claims (#3146
+  validate-spool-typed-request-design). A dedicated slow thread
+  publishes `capacity/manifests.json` through the hermetic producer
+  alone — one claim or its reason per profile, bound to the exact
+  config bytes it judged, twenty seconds per profile and two minutes
+  a pass — and it clears the old fact only after the launcher proves
+  ownership, so a restart can't resurrect stale eligibility and a
+  second launcher can't erase a live node's. The capacity cron always
+  emits `FarmManifests` with its observation time and config digest,
+  empty where the fact is missing, torn, stale, future-dated,
+  mismatched, or misshapen, and ordinary capacity never vetoes on it.
+  The ad parser fills `ProfileAd.manifest` from the foreground
+  partitionable ad alone, judging the set whole; background and
+  dynamic ads carrying the same cron string contribute nothing.
+  Nothing matches on a claim: there's no `START` term, no submit
+  requirement, and no lease, and a real cron beside both startds
+  still owes the disposable proof. A mixed pool degrades to no
+  claims in either direction, since an old cron publishes none of
+  the terms and an old parser never asks for them; `queue` JSON gains
+  the claim on a profile that has one, so a strict reader of that
+  output should upgrade with the coordinator. A veto file may no
+  longer be named `manifests.json`.
+
 ## [0.43.0] - 2026-12-20
 
 ### Changed
