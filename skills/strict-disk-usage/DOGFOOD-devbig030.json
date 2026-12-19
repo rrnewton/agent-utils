@@ -369,7 +369,7 @@
    "gaps": [
     "no worktrees_image section",
     "build_cache_root unset, so lanes fall back to agent_scratch",
-    "6 lane profiles without write_sandbox"
+    "5 lane profiles without write_sandbox"
    ],
    "checks": {
     "worktrees_image": null,
@@ -377,7 +377,7 @@
     "image_mounted_at": [],
     "lane_profiles": {
      "boxed": 0,
-     "unboxed": 6,
+     "unboxed": 5,
      "headless": 0
     },
     "slots_not_image_mounts": []
@@ -392,7 +392,9 @@
   },
   "farmd": {
    "state": "/home/newton/.local/state/farmd",
-   "images_in_home": true,
+   "images_in_home": [
+    "w030-images"
+   ],
    "worker": {
     "LoadState": "loaded",
     "ActiveState": "inactive",
@@ -501,13 +503,6 @@
    "UnitFileState": "enabled",
    "persistent": true
   },
-  "systemd-storage-fs.socket": {
-   "LoadState": "loaded",
-   "ActiveState": "active",
-   "FragmentPath": "/usr/lib/systemd/user/systemd-storage-fs.socket",
-   "UnitFileState": "disabled",
-   "persistent": true
-  },
   "wrkslots-image-agent-utils.service": {
    "LoadState": "loaded",
    "ActiveState": "inactive",
@@ -524,31 +519,54 @@
     "pid": 101482,
     "cwd": "/data/users/newton/lane-tmp/hermit-subsume-reprotest",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/lane-tmp",
+     "/data/users/newton/lane-tmp/hermit-subsume-reprotest"
+    ]
    },
    {
     "pid": 279950,
     "cwd": "/home/newton/work/dev-agent-utils",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/home/newton/work/dev-agent-utils"
+    ]
    },
    {
     "pid": 279976,
     "cwd": "/home/newton/work/dev-agent-utils",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/home",
+     "/home/newton",
+     "/home/newton/work",
+     "/home/newton/work/dev-agent-utils"
+    ]
    },
    {
     "pid": 408083,
     "cwd": "/home/newton/work/dev-agent-utils",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/home/newton/work/dev-agent-utils"
+    ]
    },
    {
     "pid": 409871,
     "cwd": "/home/newton/work/dev-agent-utils",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/home",
+     "/home/newton",
+     "/home/newton/work",
+     "/home/newton/work/dev-agent-utils"
+    ]
    },
    {
     "pid": 652234,
@@ -572,13 +590,24 @@
     "pid": 782055,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030"
+    ]
    },
    {
     "pid": 782704,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030"
+    ]
    },
    {
     "pid": 846405,
@@ -590,240 +619,905 @@
     "pid": 878624,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030"
+    ]
    },
    {
     "pid": 879446,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030"
+    ]
    },
    {
     "pid": 909723,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030"
+    ]
    },
    {
     "pid": 910289,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030"
+    ]
    },
    {
     "pid": 934806,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo"
+    ]
    },
    {
     "pid": 935218,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo"
+    ]
    },
    {
     "pid": 979681,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030"
+    ]
    },
    {
     "pid": 981040,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030"
+    ]
    },
    {
     "pid": 1016108,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli"
+    ]
    },
    {
     "pid": 1016962,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli"
+    ]
    },
    {
     "pid": 1036364,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm"
+    ]
    },
    {
     "pid": 1036559,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm"
+    ]
    },
    {
     "pid": 1057073,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi"
+    ]
    },
    {
     "pid": 1059222,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi"
+    ]
    },
    {
     "pid": 1082373,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim"
+    ]
    },
    {
     "pid": 1083707,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim"
+    ]
    },
    {
     "pid": 1110459,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel"
+    ]
    },
    {
     "pid": 1112063,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel"
+    ]
    },
    {
     "pid": 1150394,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0"
+    ]
    },
    {
     "pid": 1152009,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0"
+    ]
    },
    {
     "pid": 1182793,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030"
+    ]
    },
    {
     "pid": 1184085,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030"
+    ]
    },
    {
     "pid": 1204335,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt"
+    ]
    },
    {
     "pid": 1205142,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt"
+    ]
    },
    {
     "pid": 1226537,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork"
+    ]
    },
    {
     "pid": 1228046,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork"
+    ]
    },
    {
     "pid": 1245836,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun"
+    ]
    },
    {
     "pid": 1246067,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun"
+    ]
    },
    {
     "pid": 1262279,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs"
+    ]
    },
    {
     "pid": 1262997,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs"
+    ]
    },
    {
     "pid": 1281999,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold"
+    ]
    },
    {
     "pid": 1282430,
     "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold"
+    ]
    },
    {
     "pid": 1692109,
     "cwd": "/home/newton",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/home/newton/.codex/meta/hook-spool/codex_invocation_7d70662e-3c13-4f5f-b22d-af23c8c2c259.ndjson",
+     "/home/newton/.codex/meta/logs/launcher/codex_invocation_7d70662e-3c13-4f5f-b22d-af23c8c2c259.log",
+     "/home/newton/.codex/packages/meta-dotslash/leases/cff82a0776d7ab5867b3877185d4bb84b233eed49daaa9199105fa5826b017db"
+    ]
    },
    {
     "pid": 1692413,
     "cwd": "/home/newton",
     "cwd_in_slot": false,
-    "open_outside_designated": []
+    "open_outside_designated": [
+     "/home/newton/.codex/.sqlite-maintenance.lock",
+     "/home/newton/.codex/logs_2.sqlite",
+     "/home/newton/.codex/logs_2.sqlite-shm",
+     "/home/newton/.codex/logs_2.sqlite-wal",
+     "/home/newton/.codex/queue_1.sqlite",
+     "/home/newton/.codex/queue_1.sqlite-shm",
+     "/home/newton/.codex/queue_1.sqlite-wal",
+     "/home/newton/.codex/tmp/arg0-linux/codex-arg0Xwf0eB/.lock"
+    ]
    }
   ],
-  "with_open_files_outside": []
+  "with_open_files_outside": [
+   {
+    "pid": 101482,
+    "cwd": "/data/users/newton/lane-tmp/hermit-subsume-reprotest",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/lane-tmp",
+     "/data/users/newton/lane-tmp/hermit-subsume-reprotest"
+    ]
+   },
+   {
+    "pid": 279950,
+    "cwd": "/home/newton/work/dev-agent-utils",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/home/newton/work/dev-agent-utils"
+    ]
+   },
+   {
+    "pid": 279976,
+    "cwd": "/home/newton/work/dev-agent-utils",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/home",
+     "/home/newton",
+     "/home/newton/work",
+     "/home/newton/work/dev-agent-utils"
+    ]
+   },
+   {
+    "pid": 408083,
+    "cwd": "/home/newton/work/dev-agent-utils",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/home/newton/work/dev-agent-utils"
+    ]
+   },
+   {
+    "pid": 409871,
+    "cwd": "/home/newton/work/dev-agent-utils",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/home",
+     "/home/newton",
+     "/home/newton/work",
+     "/home/newton/work/dev-agent-utils"
+    ]
+   },
+   {
+    "pid": 503730,
+    "cwd": "/home/newton/work/dev-agent-utils/worktrees/slots/storage030",
+    "cwd_in_slot": true,
+    "open_outside_designated": [
+     "/",
+     "/home",
+     "/home/newton",
+     "/home/newton/work",
+     "/home/newton/work/dev-agent-utils",
+     "/home/newton/work/dev-agent-utils/worktrees",
+     "/home/newton/work/dev-agent-utils/worktrees/slots"
+    ]
+   },
+   {
+    "pid": 782055,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030"
+    ]
+   },
+   {
+    "pid": 782704,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbhash030"
+    ]
+   },
+   {
+    "pid": 878624,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030"
+    ]
+   },
+   {
+    "pid": 879446,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbreport030"
+    ]
+   },
+   {
+    "pid": 909723,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030"
+    ]
+   },
+   {
+    "pid": 910289,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030"
+    ]
+   },
+   {
+    "pid": 934806,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo"
+    ]
+   },
+   {
+    "pid": 935218,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jcargo"
+    ]
+   },
+   {
+    "pid": 979681,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030"
+    ]
+   },
+   {
+    "pid": 981040,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbdebs030"
+    ]
+   },
+   {
+    "pid": 1016108,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli"
+    ]
+   },
+   {
+    "pid": 1016962,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildcli"
+    ]
+   },
+   {
+    "pid": 1036364,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm"
+    ]
+   },
+   {
+    "pid": 1036559,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-buildigvm"
+    ]
+   },
+   {
+    "pid": 1057073,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi"
+    ]
+   },
+   {
+    "pid": 1059222,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hbi"
+    ]
+   },
+   {
+    "pid": 1082373,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim"
+    ]
+   },
+   {
+    "pid": 1083707,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-hostprim"
+    ]
+   },
+   {
+    "pid": 1110459,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel"
+    ]
+   },
+   {
+    "pid": 1112063,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-kernel"
+    ]
+   },
+   {
+    "pid": 1150394,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0"
+    ]
+   },
+   {
+    "pid": 1152009,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrepos030/rbrepo030-stage0"
+    ]
+   },
+   {
+    "pid": 1182793,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030"
+    ]
+   },
+   {
+    "pid": 1184085,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbrust030"
+    ]
+   },
+   {
+    "pid": 1204335,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt"
+    ]
+   },
+   {
+    "pid": 1205142,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-bunrt"
+    ]
+   },
+   {
+    "pid": 1226537,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork"
+    ]
+   },
+   {
+    "pid": 1228046,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-chrfork"
+    ]
+   },
+   {
+    "pid": 1245836,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun"
+    ]
+   },
+   {
+    "pid": 1246067,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jbun"
+    ]
+   },
+   {
+    "pid": 1262279,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs"
+    ]
+   },
+   {
+    "pid": 1262997,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-jinputs"
+    ]
+   },
+   {
+    "pid": 1281999,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold"
+    ]
+   },
+   {
+    "pid": 1282430,
+    "cwd": "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/",
+     "/data",
+     "/data/users",
+     "/data/users/newton",
+     "/data/users/newton/rblead030",
+     "/data/users/newton/rblead030/handoff-1215",
+     "/data/users/newton/rblead030/handoff-1215/lanes",
+     "/data/users/newton/rblead030/handoff-1215/lanes/rbw-mold"
+    ]
+   },
+   {
+    "pid": 1692109,
+    "cwd": "/home/newton",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/home/newton/.codex/meta/hook-spool/codex_invocation_7d70662e-3c13-4f5f-b22d-af23c8c2c259.ndjson",
+     "/home/newton/.codex/meta/logs/launcher/codex_invocation_7d70662e-3c13-4f5f-b22d-af23c8c2c259.log",
+     "/home/newton/.codex/packages/meta-dotslash/leases/cff82a0776d7ab5867b3877185d4bb84b233eed49daaa9199105fa5826b017db"
+    ]
+   },
+   {
+    "pid": 1692413,
+    "cwd": "/home/newton",
+    "cwd_in_slot": false,
+    "open_outside_designated": [
+     "/home/newton/.codex/.sqlite-maintenance.lock",
+     "/home/newton/.codex/logs_2.sqlite",
+     "/home/newton/.codex/logs_2.sqlite-shm",
+     "/home/newton/.codex/logs_2.sqlite-wal",
+     "/home/newton/.codex/queue_1.sqlite",
+     "/home/newton/.codex/queue_1.sqlite-shm",
+     "/home/newton/.codex/queue_1.sqlite-wal",
+     "/home/newton/.codex/tmp/arg0-linux/codex-arg0Xwf0eB/.lock"
+    ]
+   }
+  ]
  },
  "io": {
-  "devices": {
-   "nvme1n1": {
-    "read_gb": 0.0,
-    "write_gb": 0.005
+  "cgroups": {
+   "/sys/fs/cgroup/user.slice/user-212630.slice/session-10.scope": {
+    "loop_write_gb": 0.0,
+    "md0_write_gb": 0.0
    },
-   "nvme1n1p4": {
-    "read_gb": 0.0,
-    "write_gb": 0.005
-   },
-   "nvme0n1": {
-    "read_gb": 0.0,
-    "write_gb": 0.011
-   },
-   "nvme0n1p1": {
-    "read_gb": 0.0,
-    "write_gb": 0.011
-   },
-   "nvme2n1": {
-    "read_gb": 0.0,
-    "write_gb": 0.011
-   },
-   "nvme2n1p1": {
-    "read_gb": 0.0,
-    "write_gb": 0.011
-   },
-   "md0": {
-    "read_gb": 0.0,
-    "write_gb": 0.021
+   "/sys/fs/cgroup/user.slice/user-212630.slice/user@212630.service": {
+    "loop_write_gb": 0.238,
+    "md0_write_gb": 0.01
    }
   },
-  "warning": "home-device writes exceed loop-image writes; something is building outside an image"
+  "warning": null
  }
 }
