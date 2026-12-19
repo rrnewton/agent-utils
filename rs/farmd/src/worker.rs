@@ -578,11 +578,25 @@ fn storage_tier_error(cfg: &WorkerConfig) -> Result<(), String> {
 
 /// Load and validate strict JSON worker configuration.
 pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
-    let cfg: WorkerConfig = serde_json::from_str(
-        &std::fs::read_to_string(path)
-            .map_err(|e| format!("worker config {}: {e}", path.display()))?,
-    )
-    .map_err(|e| format!("worker config {}: {e}", path.display()))?;
+    Ok(load_config_hashed(path)?.0)
+}
+
+/// [`load_config`] beside the SHA-256 of the exact bytes it judged.
+/// One read feeds both, because hashing a second read could bind a
+/// caller -- the launcher's manifest fact, the capacity cron -- to
+/// bytes nobody parsed, with an edit landing between the two.
+pub(crate) fn load_config_hashed(path: &Path) -> Result<(WorkerConfig, String), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("worker config {}: {e}", path.display()))?;
+    let digest = sha256_hex(&bytes);
+    Ok((load_config_bytes(&bytes, path)?, digest))
+}
+
+fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| format!("worker config {}: {e}", path.display()))?;
+    let cfg: WorkerConfig =
+        serde_json::from_str(text).map_err(|e| format!("worker config {}: {e}", path.display()))?;
     if !(1..=256).contains(&cfg.slots)
         || cfg.profiles.is_empty()
         || cfg.profiles.len() > 64
