@@ -4247,23 +4247,38 @@ verification for that redirection and no attempt at the next
 one. Supervision already tainted its scope for exactly this
 case. An ordinary `umount` failure is a command that
 finished, so the remaining redirections still get their
-attempt, and a fresh mount table judges the failure itself.
-A mount point doesn't go away when its bind does, and nothing
-removes it behind a problem, so a retry after a partial
-unbind repeats a finished `umount` and hears `not mounted`.
-A mount point the fresh table proves absent is already
-unbound, while a bind the table still shows, or a table that
-can't be read, keeps the original problem. A timeout earns
+attempt, and a fresh host mount table judges the failure
+itself. That table matters because the privileged `umount`
+runs in the host namespace wherever wrkslots itself sits --
+outside it the command becomes a user-manager service there
+-- while an ordinary process's own table in a peer namespace
+needn't hold the mount point at all. A mount point doesn't go
+away when its bind does, and nothing removes it behind a
+problem, so a retry after a partial unbind repeats a finished
+`umount` and hears `not mounted`. A mount point the fresh
+table proves absent is already unbound, while a bind the
+host table still shows, or a host table that can't be read,
+keeps the original problem. A successful `umount` gets the
+same host table, since this process's own view couldn't show
+a stacked copy the host still holds either. A timeout earns
 no table read in its own attempt, since the helper may still
 hold the namespace; the retry is where a helper that
-eventually succeeded gets recognized. On the budgeted route
-the read draws on the removal pools like any other external
-call, and a spent pool there refuses by name rather than
-joining the problems. The same unbind runs in a create
-rollback, under
-the privileged command's own bound rather than a removal
-budget, and there any unbind problem ends the rollback
-before it deletes anything. The redirection record lives
+eventually succeeded gets recognized. The read runs in a
+killable child on every route -- through the user manager in
+a coordinator box, and everywhere else supervised inside a
+scope or in a bounded process group outside one -- rather
+than reading `/proc/1` direct with no bound at all. On the
+budgeted route it draws on the removal pools like any other external call. A pool
+with nothing left before the read refuses by name and the
+read never runs, but a read that spends what was left doesn't
+refuse that way: outside supervision its timeout is just an
+unreadable table, so the original problem stands and only
+the next external call, if there is one, meets the spent
+pool. The same unbind runs in a create rollback, where the
+umount keeps the privileged command's own bound rather than
+a removal budget and the table read takes its per-call cap,
+and there any unbind problem ends the rollback before it
+deletes anything. The redirection record lives
 in the slot's `.eden-state` and it's the only record the
 unbind reads, so keeping the storage is what lets a
 `cleanup-failed` retry unbind the bind instead of later

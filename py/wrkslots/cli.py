@@ -61451,26 +61451,67 @@ def _eden_peer_managed_roots(
     )
 
 
-def _eden_host_mount_entries() -> list[slotimage.MountEntry]:
-    """The host mount table, fresh and charged to the budget (#3187).
+def _eden_peer_mount_entries() -> list[slotimage.MountEntry]:
+    """The mount table the peer unmount acts in, fresh and charged (#3187).
 
-    In a coordinator box the read is an external call through the
-    user manager, and under supervision it's a killable child, so
-    it takes a clipped timeout like any other call here.  A plain
-    ``/proc`` read still gets charged for the time it took.  Fresh
-    is what makes the read evidence about now, since the ordinary
-    coordinator-box read caches while nothing in ``slotimage``
-    changes it, and the redirection ``umount`` runs through
-    ``worktreesimage`` rather than forgetting that cache.  A
-    cached table from before the unbind can't prove a mount point
-    absent, and it can just as easily report one the unbind just
-    removed as still mounted.
+    The peer ``umount`` goes through ``slotimage``'s host routing,
+    so its table has to come from that same routing: the host's
+    through the user manager in a coordinator box, this process's
+    own elsewhere.  A table from a namespace the unmount doesn't
+    run in would name copies it can't reach.  The timed read runs
+    in a killable child either way, and fresh is what makes it
+    evidence about now, since the ordinary coordinator-box read
+    caches while nothing in ``slotimage`` changes it and an Eden
+    daemon mounts outside those operations.
     """
 
     return _eden_budgeted_external(
         "host mount table",
         slotimage.RUN_TIMEOUT_SECONDS,
         lambda timeout: slotimage.verification_table(fresh=True, timeout=timeout),
+    )
+
+
+def _eden_host_mount_entries() -> list[slotimage.MountEntry]:
+    """The host mount table, fresh, bounded and charged (#3187).
+
+    This is the table that may judge a redirection unbind, and
+    ``slotimage.verification_table`` isn't it.  The privileged
+    ``umount`` runs through ``worktreesimage``, which wraps a
+    caller outside the host namespace in a user-manager service
+    there, while the verification table is this process's own
+    everywhere but a coordinator box.  A peer namespace needn't
+    hold the mount point at all, so a busy host bind read as
+    already unbound and a rollback could delete the storage, and
+    the only redirection record with it, behind a bind that was
+    still live.  A successful ``umount`` was verified against
+    that same table, which couldn't show a stacked copy the host
+    still held either.
+
+    The plain ``worktreesimage.host_mount_table`` wasn't the fix
+    on its own: it read ``/proc/1`` direct, with no timeout and
+    no supervision, and it raises that module's own error where
+    every other table here raises ``slotimage.ImageError``.  Its
+    timed form gives the read the clipped, killable shape the
+    coordinator route already had -- that route through the user
+    manager unchanged, and everywhere else a supervised child
+    inside a scope or a bounded process group outside one -- and
+    the budget charges it here, per-call cap included where no removal budget is in
+    force.  An unreadable host arrives as ``ImageError``, so the
+    unbind keeps the original problem instead of letting another
+    module's error escape past the handling it already had.  A
+    budget refusal before the read, and a supervised failure in
+    it, still propagate as themselves.
+    """
+
+    def read(timeout: float) -> list[slotimage.MountEntry]:
+        try:
+            return worktreesimage.host_mount_table(timeout=timeout)
+        except worktreesimage.WorktreesImageError as exc:
+            raise slotimage.ImageError(str(exc)) from exc
+
+    return _eden_budgeted_external(
+        "host mount table", slotimage.RUN_TIMEOUT_SECONDS, read
     )
 
 
@@ -61488,7 +61529,7 @@ def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
     """
 
     try:
-        entries = _eden_host_mount_entries()
+        entries = _eden_peer_mount_entries()
     except slotimage.ImageError as exc:
         raise Refusal(
             f"cannot read the host mount table to unmount Eden peers of "
@@ -61679,8 +61720,10 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
     This runs inside ``eden.remove_sequence``'s cleanup and in a
     create rollback.  Only the first carries a removal budget
     (#3187), so only the first clips the umount and the table read
-    that verifies it; a rollback keeps its old bounds.  A
-    timed-out umount stops the loop either way, because the bound
+    that verifies it to the pools and charges them there; a
+    rollback's umount keeps its old bound and its table read takes
+    the per-call cap, because an unbounded host read isn't a
+    rollback's to keep either.  A timed-out umount stops the loop either way, because the bound
     only brings the caller back: outside the host namespace the
     command is a transient service under the user manager rather
     than a member of the client's process group, and a root
@@ -61700,22 +61743,27 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
     and hears ``not mounted``.  An ordinary partial success
     reaches that without any timeout, and so does a timed-out
     helper that eventually succeeds, which is the outcome the
-    operator waits for before rerunning.  The table therefore
-    decides an ordinary failure: a mount point it proves absent
-    is already unbound, while one it still shows, or a table
-    that can't be read, keeps the original problem.  Only the
-    ordinary failure earns that read, since a timeout keeps its
-    rule of no table read in the attempt that timed out and the
-    retry is where the finished helper's work gets recognized.
-    The read is fresh either way, and the budgeted route charges
-    it through ``_eden_host_mount_entries``, so a budget refusal
-    propagates rather than arriving folded into a problem.
+    operator waits for before rerunning.  The host table
+    therefore decides an ordinary failure, and the same table
+    verifies a successful umount: the privileged command runs in
+    the host namespace wherever this process sits, so only that
+    table can prove a mount point absent, and this process's own
+    table in a peer namespace would call a busy host bind clean
+    and miss a stacked copy behind a successful umount alike.  A
+    mount point the host table proves absent is already unbound,
+    while one it still shows, or a table that can't be read,
+    keeps the original problem.  Only the ordinary failure earns
+    that read, since a timeout keeps its rule of no table read in
+    the attempt that timed out and the retry is where the
+    finished helper's work gets recognized.  The read is fresh
+    either way, and it goes through ``_eden_host_mount_entries``
+    on both routes.  A pool with nothing left before the read
+    refuses by name and the read never runs, while a read that
+    spends what was left arrives as an unreadable table outside
+    supervision, so the original problem stands there rather
+    than a budget refusal taking its place; a supervised timeout
+    still propagates as itself.
     """
-
-    def mount_table() -> list[slotimage.MountEntry]:
-        if _EDEN_REMOVAL_BUDGET.get() is None:
-            return slotimage.verification_table(fresh=True)
-        return _eden_host_mount_entries()
 
     problems: list[str] = []
     forms = _load_eden_redirection_forms(config_dir)
@@ -61756,14 +61804,17 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
             )
             break
         except worktreesimage.WorktreesImageError as exc:
-            # The command finished, so the table may judge it
-            # (#3187).  An unreadable table proves nothing, and
-            # neither does one still showing the bind, so both
-            # keep this problem.  A budget refusal isn't an
-            # ``ImageError`` and doesn't land here at all.
+            # The command finished in the host namespace, so the
+            # host table may judge it (#3187).  An unreadable host
+            # proves nothing, and neither does one still showing
+            # the bind, so both keep this problem.  A budget
+            # refusal before the read isn't an ``ImageError`` and
+            # doesn't land here at all, and neither does a
+            # supervised failure in the read.
             try:
                 absent = not any(
-                    item.mount_point == Path(derived) for item in mount_table()
+                    item.mount_point == Path(derived)
+                    for item in _eden_host_mount_entries()
                 )
             except slotimage.ImageError:
                 absent = False
@@ -61773,7 +61824,10 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
                 )
             continue
         try:
-            table = mount_table()
+            # Success gets the host table too (#3187): this
+            # process's own table in a peer namespace lacks the
+            # point whether the bind went or a stacked copy stayed.
+            table = _eden_host_mount_entries()
         except slotimage.ImageError as exc:
             problems.append(f"cannot verify redirection unbind: {exc}")
             continue
