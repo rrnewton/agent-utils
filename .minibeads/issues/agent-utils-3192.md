@@ -22,3 +22,7 @@ with allowed tests beside the existing chat cases. `chat health` needs
 no code change: it's already allowed, and a refusal there means the
 shell shape, a foreign `--registry`, or an older hook binary rather
 than the allowlist.
+
+This omission wasn't the liaison refusal that prompted the trace.
+Their team found and fixed that guard in its own folder; this issue
+keeps only the genuine lean-hook gap.
