@@ -4119,7 +4119,12 @@ fn run_step(ctx: StepCtx) {
     ) {
         let channel = crate::pid_namespace::StepEnvChannel::new()
             .expect("pid namespace step environment pipe");
-        base_cmd = wrapper.wrap(&base_cmd, channel.read_fd());
+        base_cmd = wrapper.wrap(
+            &base_cmd,
+            channel.read_fd(),
+            std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1")
+                && std::env::var("DAGRUN_BUS_MASK_EXEMPT").ok().as_deref() != Some(&tag),
+        );
         namespace = Some((wrapper.bash.clone(), channel));
     }
     // cpu.max core cap. `inner_jobs` (declared width) still keys the command's `-j` flag above;

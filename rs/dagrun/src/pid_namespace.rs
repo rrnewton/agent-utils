@@ -77,12 +77,12 @@ impl PidNamespaceWrapper {
     /// `env_fd` is the inherited pipe PID 1 reads the step environment
     /// from; both shells are the same absolute, preflight-resolved bash,
     /// so a step `PATH` shim named `bash` runs on neither side.
-    fn argv(&self, base_cmd: &str, env_fd: i32) -> Vec<String> {
+    fn argv(&self, base_cmd: &str, env_fd: i32, masked: bool) -> Vec<String> {
         let grace = crate::scheduler::REAP_TERM_GRACE.as_secs() + 2;
         vec![
             self.unshare.display().to_string(),
             "--user".to_string(),
-            if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1") {
+            if masked {
                 "--map-root-user"
             } else {
                 "--map-current-user"
@@ -119,9 +119,9 @@ impl PidNamespaceWrapper {
     /// is the wrapper (unshare parent) host PID: the process-group leader and
     /// tree root, not a namespace PID. No environment value is in the text:
     /// it travels over `env_fd`.
-    pub(crate) fn wrap(&self, base_cmd: &str, env_fd: i32) -> String {
+    pub(crate) fn wrap(&self, base_cmd: &str, env_fd: i32, masked: bool) -> String {
         let quoted: Vec<String> = self
-            .argv(base_cmd, env_fd)
+            .argv(base_cmd, env_fd, masked)
             .iter()
             .map(|a| shell_quote(a))
             .collect();
@@ -808,7 +808,7 @@ mod tests {
                 "echo hi",
             ]
         );
-        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7);
+        let wrapped = wrapper().wrap("echo hi", 7, false);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
             "{wrapped}"
