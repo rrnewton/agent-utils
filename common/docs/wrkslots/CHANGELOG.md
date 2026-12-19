@@ -5,6 +5,44 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.4] - 2026-12-19
+
+### Fixed
+
+- A cold review of the finished Eden stack found three places
+  where the bound didn't do what the guide said, and this
+  closes them (#3187 wrkslots-eden-remove-aggregate-timeout;
+  Python edition, since the Rust edition refuses Eden
+  removal). The peer unmounts and the redirection unbind ran
+  through `subprocess.run(timeout=...)`, which kills the
+  `sudo` or `systemd-run` wrapper and then waits without a
+  bound for pipes its helper may still hold, so every bounded
+  image command now takes the process-group reap the Eden
+  runners already used, from the one implementation both
+  sides share. Scratch executables whose helper ignores
+  SIGTERM prove it, since the patched-runner stubs were what
+  hid the reap. The destructive reserve also follows the
+  sequence into the mutation locks. It used to be clipped by
+  the locked pool, so an inline or recovery proof with 0.1
+  seconds left started `eden remove` with 0.1 seconds; the
+  240 seconds are a locked proof pool now, a sequence refuses
+  before its journal write when the reserve can't give its
+  first call its whole cap, and external locked calls can
+  reach the proof and destructive pools together. Finally, a
+  budget refusal names what already happened -- the peer
+  copies it unmounted and the checkouts the journal names
+  removing or removed -- instead of claiming nothing
+  destructive followed after a peer unmount or beside a
+  removed sibling, and its remedy follows those facts. What
+  the pools still don't bound is stated rather than smoothed
+  over: an inline or recovery proof hashes working-copy files
+  through the FUSE mount and re-hashes its archive in this
+  process, so a hung daemon can hang a plain read under the
+  locks there. Ordinary removals defer that proof, and
+  bounding the remainder needs those reads in a killable
+  child, which is its own follow-up. The stack still hasn't
+  gated, landed or touched a real daemon.
+
 ## [0.21.3] - 2026-12-19
 
 ### Changed

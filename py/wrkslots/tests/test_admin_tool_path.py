@@ -94,6 +94,7 @@ def test_the_image_status_quota_probe_finds_btrfs_outside_path(
     assert config.worktrees_image is not None
     config.worktrees.mkdir(parents=True)
     monkeypatch.setattr(slotimage, "mount_table", lambda: [_entry(config.worktrees, "btrfs")])
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: True)
     # The privileged half (``sudo -n btrfs qgroup show``) is not under test and must not run.
     monkeypatch.setattr(worktreesimage, "_quotas_enabled", lambda _mount_point: True)
     report = worktreesimage.status_report(config.root, config.worktrees, config.worktrees_image)
@@ -106,18 +107,18 @@ def test_the_image_status_quota_probe_finds_btrfs_outside_path(
 def test_unprivileged_commands_run_the_resolved_tool_and_privileged_ones_keep_the_bare_name(
     monkeypatch: pytest.MonkeyPatch, bare_path: tuple[Path, Path, Path]
 ) -> None:
-    _on_path, usr_sbin, _sbin = bare_path
-    btrfs = _tool(usr_sbin, "btrfs")
-    commands: list[list[str]] = []
-
-    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        commands.append(list(command))
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
+    on_path, usr_sbin, _sbin = bare_path
+    # Real executables, not a patched runner (#3187): the bounded
+    # privileged form runs its own session now, and a stubbed
+    # ``subprocess.run`` would neither see it nor prove it spawned.
+    log = usr_sbin / "calls.log"
+    btrfs = _tool(usr_sbin, "btrfs", f'echo "$0 $@" >> {log}')
+    _tool(on_path, "sudo", f'echo "sudo $@" >> {log}')
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr("wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None)
     worktreesimage._run(["btrfs", "inspect-internal", "rootid", "/x"])
     worktreesimage._run(["btrfs", "qgroup", "show", "/x"], sudo=True)
-    assert commands == [
+    assert [line.split() for line in log.read_text().splitlines()] == [
         [str(btrfs), "inspect-internal", "rootid", "/x"],
         ["sudo", "-n", "btrfs", "qgroup", "show", "/x"],
     ]
@@ -186,6 +187,7 @@ def test_qgroup_telemetry_is_none_when_btrfs_is_found_nowhere(
         return subprocess.CompletedProcess(command, 0, "5\n", "")
 
     monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
+    monkeypatch.setattr("wrkslots.slotimage.subprocess.Popen", fake_run)
     for bound in (None, 10.0):  # the plain form and the teardown's bounded form
         assert worktreesimage.qgroup_referenced_bytes(
             Path("/m"), Path("/m/s"), timeout_seconds=bound

@@ -25485,42 +25485,21 @@ def _stop_process_group(
 ) -> None:
     """Terminate, then kill, the process group of ``process``, and reap it.
 
-    The leader stays unreaped through the SIGKILL, because only an
-    unreaped leader keeps its process-group ID from being reused,
-    and asking whether the group still needs killing is exactly
-    what reaps it: ``poll()`` and ``wait()`` return the moment a
-    polite leader dies on SIGTERM, whatever descendant is still
-    ignoring it in the group (#3187).  So the grace is waited out
-    in full and the group is killed either way.  That costs the
-    grace on an error path that had already budgeted for it, and
-    it's the only shape that covers a descendant which closed the
-    pipes as well as one still holding them.  ``drain=False`` is for
-    the bytes runner, whose pipes must never be buffered; the
-    caller closes them itself.
+    The one implementation lives in ``slotimage`` (#3187), because
+    the peer unmounts and the redirection unbind run through the
+    image modules and can't import this one back; a second copy
+    here is how those calls kept their unbounded
+    ``subprocess.run(timeout=...)`` reap while the Eden runners
+    got the group treatment.  This wrapper only supplies the
+    grace and reap numbers this module's budgets and tests pin.
     """
 
-    if process.returncode is not None:
-        # Already reaped, so the group ID may name somebody else now.
-        return
-    with contextlib.suppress(OSError):
-        os.killpg(process.pid, signal.SIGTERM)
-    time.sleep(_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS)
-    with contextlib.suppress(OSError):
-        os.killpg(process.pid, signal.SIGKILL)
-    if not drain:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=_AGENT_REMOVE_BATCH_REAP_SECONDS)
-        return
-    try:
-        process.communicate(timeout=_AGENT_REMOVE_BATCH_REAP_SECONDS)
-    except subprocess.TimeoutExpired:
-        # A descendant that left the process group still holds the pipes.
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=0)
+    slotimage.stop_process_group(
+        process,
+        drain=drain,
+        term_grace_seconds=_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS,
+        reap_seconds=_AGENT_REMOVE_BATCH_REAP_SECONDS,
+    )
 
 
 def _run_within_item_budget(
@@ -54627,7 +54606,7 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
     # aggregate bound too (#3187); a spent budget lists as the
     # blocker it would be.
     with _remote_containment_scope(mirror_root), _eden_removal_budget_scope(
-        _EdenRemovalBudget(slot=record.slot)
+        _EdenRemovalBudget(slot=record.slot, journal_removed=None, journal_removing=None)
     ):
         blockers = _slot_blockers(config, record, _GitVcs())
     document: dict[str, object] = {
@@ -60002,12 +59981,28 @@ def _eden_salvage_before_locks(
 #: checkouts included.  The destructive reserve is untouched until
 #: the ``removing`` journal write, because a single pool would let
 #: enumeration spend nearly everything and then start ``eden
-#: remove`` with seconds left.  External calls made while the
-#: mutation locks are held also draw on the much tighter locked
-#: pool, counted separately.  File copying and hashing stay
-#: outside: those are this process's own work, and the item budget
-#: already speaks for them.  Nothing here reuses the item deadline,
-#: whose CPU budget a hanging daemon never spends.
+#: remove`` with seconds left.  Pre-destructive calls made while
+#: the mutation locks are held also draw on the much tighter locked
+#: proof pool.  The destructive reserve doesn't: it follows the
+#: sequence into the locks unchanged, because clipping it there
+#: left an inline or recovery proof with 0.1 s of locked time
+#: starting ``eden remove`` with 0.1 s, and keeping 240 s as a
+#: total would leave that proof only 60 s once the remove keeps
+#: its own 180 s cap.  External locked calls can therefore reach
+#: the proof and destructive pools together, which the guide
+#: states rather than calling 240 s a lock hold.
+#:
+#: Those pools bound calls, not the lock hold itself.  This
+#: process still hashes working-copy files through the FUSE mount,
+#: walks provisioned and expanded directories, re-hashes the
+#: salvage archive and builds its scratch proofs on the inline
+#: and recovery routes, and none of that reaches a pool or a
+#: process a timeout could kill.  A hung daemon can therefore
+#: hang a plain read under the mutation locks there.  Ordinary
+#: removals defer that proof, which is the part the deferral
+#: fixes; calling the remainder bounded wouldn't make it so.
+#: Nothing here reuses the item deadline, whose CPU budget a
+#: hanging daemon never spends.
 #: A caller wrapping ``wrkslots remove`` in its own timeout needs
 #: one above the pre-destructive and destructive pools together,
 #: cleanup grace included, or the caller stays the thing that
@@ -60050,6 +60045,21 @@ class _EdenRemovalBudget:
     destructive_seconds: float = 0.0
     locked_seconds: float = 0.0
     calls: list[tuple[str, float]] = dataclasses.field(default_factory=list)
+    # What this removal has already done, for the refusal wording
+    # (#3187).  The phase alone can't say it: peer unmounts charge
+    # the pre-destructive pool, and a second checkout's probes are
+    # pre-destructive again after the first one was removed.
+    # ``None`` is a journal nobody has read into this budget yet,
+    # which isn't an empty journal.
+    peer_unmounts: list[str] = dataclasses.field(default_factory=list)
+    journal_removed: tuple[str, ...] | None = ()
+    journal_removing: tuple[str, ...] | None = ()
+
+    def _note_journal(
+        self, removed: Sequence[str], removing: Sequence[str]
+    ) -> None:
+        self.journal_removed = tuple(sorted(removed))
+        self.journal_removing = tuple(sorted(removing))
 
     def _pool(self, phase: str) -> tuple[float, float]:
         if phase == "destructive":
@@ -60077,17 +60087,56 @@ class _EdenRemovalBudget:
         )
 
     def _refusal(self, what: str, phase: str, pool: str) -> _EdenRemovalBudgetRefusal:
-        if phase == "destructive":
-            state = (
-                "the finish journal keeps its ``removing`` intent, so "
-                "'wrkslots recover' resumes the removal"
+        # Name what already happened, not what the phase implies
+        # (#3187).  "Nothing destructive followed" was false after
+        # a peer unmount, which runs before the journal check, and
+        # false again for a second checkout whose sibling the
+        # journal already names removed.  The remedy follows the
+        # same facts, since a journal naming either set belongs to
+        # recovery rather than to a rerun that would refuse on it.
+        facts = []
+        if self.journal_removed:
+            facts.append(
+                "the finish journal already names removed checkout(s) "
+                + ", ".join(self.journal_removed)
             )
+        if self.journal_removing:
+            facts.append(
+                "the finish journal keeps its ``removing`` intent for "
+                + ", ".join(self.journal_removing)
+            )
+        if self.peer_unmounts:
+            shown = ", ".join(self.peer_unmounts[:3])
+            more = len(self.peer_unmounts) - 3
+            facts.append(
+                f"FUSE peer copies were already unmounted at {shown}"
+                + (f" and {more} more" if more > 0 else "")
+            )
+        if facts:
+            state = "; ".join(facts)
+        elif self.journal_removed is None:
+            state = (
+                "this budget hasn't read the finish journal, so the "
+                "journal decides what already happened"
+            )
+        elif phase == "destructive":
+            state = "this refusal ran inside the removal sequence"
         else:
-            state = "nothing destructive followed and the slot is kept"
+            state = (
+                "no checkout is journaled removing or removed, no peer "
+                "copy was unmounted, and the slot is kept"
+            )
+        if phase == "destructive" or self.journal_removed or self.journal_removing:
+            next_step = "run 'wrkslots recover'"
+        else:
+            next_step = (
+                "rerun remove if no finish journal stands, or run "
+                "'wrkslots recover' if one does"
+            )
         return _EdenRemovalBudgetRefusal(
             f"{what}; phase={phase}, pool={pool}, {self._spent()}; "
             f"{state}. remedy: check Sapling and the slot's Eden daemon "
-            "on this host, then rerun; the bound has no flag to raise it"
+            f"on this host, then {next_step}; the bound has no flag to raise it"
         )
 
 
@@ -60121,10 +60170,30 @@ def _eden_removal_budget_scope(
 
 
 def _eden_recovery_budget(path: Path, slot: str) -> _EdenRemovalBudget:
+    # A recovery budget doesn't know its journal until a route
+    # reads that journal into it, so it starts unknown rather
+    # than empty (#3187).
     budgets = _EDEN_RECOVERY_BUDGETS.get()
     if budgets is None:
-        return _EdenRemovalBudget(slot=slot)
-    return budgets.setdefault(path, _EdenRemovalBudget(slot=slot))
+        return _EdenRemovalBudget(slot=slot, journal_removed=None, journal_removing=None)
+    return budgets.setdefault(
+        path, _EdenRemovalBudget(slot=slot, journal_removed=None, journal_removing=None)
+    )
+
+
+def _eden_budget_note_journal(
+    budget: _EdenRemovalBudget, journal: Mapping[str, object]
+) -> None:
+    """Read one finish journal's removed and removing sets into ``budget``."""
+
+    def names(key: str) -> tuple[str, ...]:
+        values = journal.get(key)
+        if not isinstance(values, list):
+            return ()
+        return tuple(item for item in values if isinstance(item, str))
+
+    budget._note_journal(names("removed"), names("removing"))
+
 
 @contextlib.contextmanager
 def _eden_destructive_calls() -> Iterator[None]:
@@ -60147,27 +60216,36 @@ def _eden_destructive_calls() -> Iterator[None]:
         budget.phase = previous
 
 
-def _assert_eden_budget_before_removing() -> None:
+def _assert_eden_budget_before_removing(*, eden_remove: bool = True) -> None:
     """Refuse before the ``removing`` journal write (#3187).
 
-    A proof that overran its pool, a spent destructive reserve, or
-    no locked time left for ``eden remove`` all refuse here, while
-    the journal still says nothing destructive began.  A proof that
-    spent exactly its pool passes: the reserve exists for exactly
-    that removal.
+    A proof that overran its pool refuses here, and so does a
+    reserve that can't give the sequence's first call its whole
+    cap -- ``eden remove`` ordinarily, ``eden stop`` where Eden
+    already took the checkout.  That second check is what makes
+    the reserve a reserve across checkouts: a first sequence may
+    spend nearly all of it and succeed, and without the check the
+    second would still write its journal and start ``eden
+    remove`` with 0.1 s.  Refusing instead leaves a journal
+    recovery resumes with a fresh budget.
+
+    The locked proof pool isn't checked here.  It bounded the
+    proof calls, and a proof that finished with 0.1 s of it left
+    gets the same destructive reserve a deferred removal does;
+    refusing, or clipping the sequence to that 0.1 s, would make
+    recovery repeat a proof it just completed for no safety gain.
+    A proof that spent exactly its pool passes too, since the
+    reserve exists for exactly that removal.
     """
 
     budget = _EDEN_REMOVAL_BUDGET.get()
     if budget is None:
         return
+    first_call = _EDEN_REMOVE_SECONDS if eden_remove else _EDEN_STOP_SECONDS
     if budget.pre_destructive_seconds > _EDEN_PRE_DESTRUCTIVE_SECONDS:
         pool = "pre-destructive"
-    elif budget.destructive_seconds >= _EDEN_DESTRUCTIVE_SECONDS:
+    elif _EDEN_DESTRUCTIVE_SECONDS - budget.destructive_seconds < first_call:
         pool = "destructive"
-    elif _MUTATION_LOCKS_HELD.get() and (
-        budget.locked_seconds >= _EDEN_LOCKED_SECONDS
-    ):
-        pool = "locked"
     else:
         return
     raise budget._refusal(
@@ -60186,20 +60264,24 @@ def _eden_budgeted_external(
     """Run one external call under the budget in force (#3187).
 
     The call gets the smallest of its own cap and whatever its
-    pools have left.  ``_MUTATION_LOCKS_HELD`` says whether it also
-    draws on the locked pool; a second flag could only disagree
-    with the first.  The charge is the whole ``_wall_now`` reading
-    across the call, group-termination grace included, because the
-    locks are still held while this process waits for a group to
-    die and a budget that excluded its own cleanup wouldn't bound
-    the lock hold.  With no budget installed the call still takes
-    its per-call cap, so a direct internal route never runs a
-    daemon unbounded.
+    pools have left.  ``_MUTATION_LOCKS_HELD`` says whether a
+    pre-destructive call also draws on the locked proof pool; a
+    second flag could only disagree with the first.  A destructive
+    call never does, even under the locks, because the reserve
+    has to protect ``eden remove`` on the inline and recovery
+    routes as well as the deferred one.  The charge is the whole
+    ``_wall_now`` reading across the call, group-termination grace
+    included, since a budget that excluded its own cleanup
+    wouldn't bound even the calls.  With no budget installed the
+    call still takes its per-call cap, so a direct internal route
+    never runs a daemon unbounded.
     """
 
-    budget = _EDEN_REMOVAL_BUDGET.get() or _EdenRemovalBudget(slot="")
+    budget = _EDEN_REMOVAL_BUDGET.get() or _EdenRemovalBudget(
+        slot="", journal_removed=None, journal_removing=None
+    )
     phase = budget.phase
-    locked = _MUTATION_LOCKS_HELD.get()
+    locked = _MUTATION_LOCKS_HELD.get() and phase != "destructive"
     total, spent = budget._pool(phase)
     pool_left = total - spent
     locked_left = _EDEN_LOCKED_SECONDS - budget.locked_seconds
@@ -61429,6 +61511,9 @@ def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
             _eden_budgeted_external(
                 f"umount {point}", slotimage.RUN_TIMEOUT_SECONDS, unmount
             )
+            budget = _EDEN_REMOVAL_BUDGET.get()
+            if budget is not None and point not in budget.peer_unmounts:
+                budget.peer_unmounts.append(point)
         except slotimage.ImageError as exc:
             raise Refusal(
                 f"cannot unmount Eden peer {point} of {mount}: {exc}"
@@ -86590,11 +86675,18 @@ def _upgrade_legacy_private_cleanup_identity(
         recovery_kind is _ValidateBatchSealRecoveryKind.PAIRED_FINISH
         and any(checkout.vcs == "eden" for checkout in record.checkouts)
     ):
-        with _eden_removal_budget_scope(
-            _eden_recovery_budget(
-                _journal_path_for_slot(config, record.slot), record.slot
+        journal_path = _journal_path_for_slot(config, record.slot)
+        budget = _eden_recovery_budget(journal_path, record.slot)
+        try:
+            _eden_budget_note_journal(
+                budget, _load_journal(config, selected_path=journal_path)[1]
             )
-        ):
+        except (OSError, Refusal, StateError):
+            # The resume below refuses an unreadable journal by
+            # name; a budget refusal here says it didn't read one
+            # rather than claiming the sets were empty.
+            pass
+        with _eden_removal_budget_scope(budget):
             return _upgrade_legacy_private_cleanup_identity_in_budget(
                 config, record, path, original_mode, expected,
                 recovery_kind=recovery_kind,
@@ -90154,6 +90246,9 @@ def _finish_remove_paths_in_policy(
         # Eden removal sequence (#1204): salvage, eden remove, verified
         # orphan checks, then slot storage teardown. The git path fence
         # must never rename a live FUSE mount, so this runs first.
+        budget = _EDEN_REMOVAL_BUDGET.get()
+        if budget is not None:
+            budget._note_journal(sorted(removed), sorted(removing))
         slot_path = _record_slot_directory(config, record)
         # An entry teardown cannot take refuses while the checkout
         # still stands, never after Eden has taken it (#3076).
@@ -90171,7 +90266,8 @@ def _finish_remove_paths_in_policy(
             # or this is a journaled resume whose checkout
             # changed after its journal. Either way the
             # refusal keeps the slot; the caller settles a
-            # prepared journal nothing destructive followed.
+            # prepared journal whose removed and removing sets
+            # are both empty.
             proof = next(
                 (
                     item for item in finish.eden_salvage
@@ -90455,13 +90551,17 @@ def _finish_remove_paths_in_policy(
             # Git removal does (#995): no fence stands for Eden, so
             # ``removing`` is the only durable proof that a refusal or
             # a death from here on is a half-retired slot (#3076).
-            # The pools are judged while refusing still leaves a
-            # journal that says nothing destructive began (#3187);
-            # from the write on, the sequence draws the reserve.
-            _assert_eden_budget_before_removing()
+            # The pools are judged before this checkout joins the
+            # journal (#3187), which isn't the same as nothing
+            # destructive having happened: the peer unmounts above
+            # already ran, and a sibling may stand removed.  From
+            # the write on, the sequence draws the reserve.
+            _assert_eden_budget_before_removing(eden_remove=not gone)
             removing.add(checkout.name)
             journal["removing"] = sorted(removing)
             _write_journal(config, journal, journal_path=journal_path)
+            if budget is not None:
+                budget._note_journal(sorted(removed), sorted(removing))
             with _eden_destructive_calls():
                 problems = eden.remove_sequence(
                     _eden_remove_runner,
@@ -90481,6 +90581,8 @@ def _finish_remove_paths_in_policy(
             journal["removed"] = sorted(removed)
             journal["removing"] = sorted(removing)
             _write_journal(config, journal, journal_path=journal_path)
+            if budget is not None:
+                budget._note_journal(sorted(removed), sorted(removing))
         journal["removed"] = sorted(removed)
         journal["removing"] = sorted(removing)
         _write_journal(config, journal, journal_path=journal_path)
@@ -91838,8 +91940,9 @@ def _eden_deferred_plan(
     objects the plan carries.  Anything short of that -- an
     uncovered or mismatched record, a fallback proof, Git salvage
     beside Eden, a validation proof manifest, unit-proof -- keeps
-    the inline locked path under the locked pool, with today's
-    judgements in today's sites.
+    the inline locked path, whose proof calls draw on the locked
+    proof pool while its plain file reads draw on nothing, with
+    today's judgements in today's sites.
     """
 
     if not _record_is_eden(record) or finish.salvage:
@@ -91955,7 +92058,7 @@ def _clear_prepared_eden_journal_locked(
     config: Config,
     prepared: _PreparedPrivateFinish | _PreparedDeferredFinish,
 ) -> bool:
-    """Clear a prepared Eden journal nothing destructive followed (#3187).
+    """Clear a prepared Eden journal with both removal sets empty (#3187).
 
     The caller holds the mutation locks again and this removal's
     deletion flock throughout.  The journal on disk must still be
@@ -103461,14 +103564,17 @@ def _recover_finish(
         # validate journal never went through that pass, so it
         # starts here, still per journal rather than per command.
         slot = raw.get("slot")
-        with _eden_removal_budget_scope(
-            _eden_recovery_budget(path, slot if isinstance(slot, str) else "")
-        ):
+        budget = _eden_recovery_budget(path, slot if isinstance(slot, str) else "")
+        _eden_budget_note_journal(budget, raw)
+        with _eden_removal_budget_scope(budget):
             return _recover_finish(
                 config, path, raw, state, coordinator,
                 processes=processes, live_use_recheck=live_use_recheck,
                 discard_stale_image_copy=discard_stale_image_copy,
             )
+    current = _EDEN_REMOVAL_BUDGET.get()
+    if current is not None:
+        _eden_budget_note_journal(current, raw)
     recorded = _finish_journal_owner(raw)
     if recorded is not None and recorded != _read_process_identity(os.getpid()):
         hold = _finish_deletion_hold(path, nonblocking=True)
@@ -103616,9 +103722,9 @@ def _recover_eden_salvage_before_locks(
             continue
         # One budget per journal (#3187), shared with this
         # journal's locked resume below.
-        with _eden_removal_budget_scope(
-            _eden_recovery_budget(journal_path, record.slot)
-        ):
+        budget = _eden_recovery_budget(journal_path, record.slot)
+        _eden_budget_note_journal(budget, raw)
+        with _eden_removal_budget_scope(budget):
             for checkout in eden_checkouts:
                 if (
                     checkout.name in removed_names
@@ -131944,7 +132050,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "plan stay inline. The Sapling, Eden and "
             "daemon calls of one slot's proof and removal sequence share aggregate "
             "pre-destructive, destructive and locked "
-            "pools under per-call caps, with no flag to raise them: the journal state "
+            "pools under per-call caps, with no flag to raise them; those pools bound "
+            "calls rather than the lock hold, since an inline proof still hashes "
+            "working-copy files through the mount and re-hashes its archive in this "
+            "process, where a hung daemon can hang a plain read. The destructive "
+            "reserve isn't clipped by the locked proof pool, so a slow inline or "
+            "recovery proof can't starve eden remove. The journal state "
             "decides what follows a refusal, since peer unmounts charge the pre-destructive "
             "pool and can precede one: an empty prepared journal normally clears itself, so "
             "no journal standing keeps the slot for a rerun, while any journal still "
