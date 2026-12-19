@@ -41775,76 +41775,133 @@ def _stream_eden_parent(
         )
 
 
-def _enumerate_eden_parent(
+def _enumerate_eden_parents(
     runner: eden.Runner,
     bytes_runner: eden.BytesRunner,
     mount: Path,
     checkout_name: str,
     revision: str,
-    entry: _EdenFileEntry,
-) -> _EdenParentEntry:
-    """One changed tracked path's parent record (#3187).
+    entries: Sequence[_EdenFileEntry],
+) -> tuple[_EdenParentEntry, ...]:
+    """Changed tracked paths' parent records, in entry order (#3187).
 
-    ``sl files -v -0`` scoped to the path gives its size and its
-    symlink/executable flag, and exactly one record naming that
-    path proves it isn't a directory; ``sl cat`` then returns the
-    content, which is hashed here and dropped. A modified path
-    refuses on an unreadable parent exactly as a removed or
-    missing one does, rather than recording a hole.
+    ``sl files -v -0`` scoped to 200 paths at a time gives each
+    one's size and its symlink/executable flag, and ``sl cat``
+    then returns each path's content, which is hashed here and
+    dropped. A modified path refuses on an unreadable parent
+    exactly as a removed or missing one does, rather than
+    recording a hole.
+
+    What real Sapling does with a batched argv decides the
+    validation, and its exit code lies by omission. A missing path
+    among good ones returns 0 with the complaint on stderr, while
+    the same path alone returns 1. Output comes back sorted by
+    path rather than in argv order, and a repeated path collapses
+    to one record. ``path:d`` expands to the directory's files, so
+    a directory shows up as a missing ``d`` beside extra children.
+    The rule is therefore that the returned path set equals the
+    requested one exactly, judged after parsing and before the
+    exit code; a refusal names the first requested path that's
+    missing, with stderr attached. Records map by path and parents
+    come out in entry order, or receipt row order would change.
+
+    Content stays a call a path on purpose. Concatenated ``cat``
+    emits files in sorted order with no framing, so splitting by
+    reported sizes would rest on undocumented ordering, and a
+    changed order would assign hashes to the wrong paths with
+    nothing downstream able to notice. ``cat -o`` genuinely works,
+    but enumeration would need a scratch directory and a lifecycle
+    for it, parent bytes would land on disk during enumeration,
+    and the streaming size bound would become a check after the
+    fact. That's a bigger change than this one, and the refusal a
+    very large slot earns meanwhile is the aggregate bound working
+    rather than a hang.
     """
 
-    rc, stdout, stderr = runner([
-        "sl", "--cwd", str(mount), "-R", str(mount), "files",
-        "-v", "-0", "-r", revision, "--", f"path:{entry.path}",
-    ])
-    if rc != 0:
-        raise Refusal(
-            f"checkout {checkout_name} parent version of {entry.path} "
-            f"cannot be read: {stderr.strip()}; refusing Eden salvage"
-        )
-    try:
-        records = eden.parse_files_verbose_print0(stdout)
-    except eden.EdenError as exc:
-        raise Refusal(str(exc)) from exc
-    if len(records) != 1 or records[0].path != entry.path:
-        raise Refusal(
-            f"checkout {checkout_name} parent version of {entry.path} "
-            "is not one versioned file at the working-copy revision; "
-            "refusing Eden salvage"
-        )
-    record = records[0]
-    symlink = record.flag == "l"
-    if symlink and record.size > 4096:
-        # Judged from the reported size, before the cat spawns: a
-        # symlink target is the one parent version enumeration has
-        # to hold, and no real one is longer than PATH_MAX.
-        raise Refusal(
-            f"checkout {checkout_name} parent version of {entry.path} "
-            f"is a {record.size}-byte symlink target; refusing Eden salvage"
-        )
-    digest = hashlib.sha256()
-    target = bytearray()
+    paths = tuple(dict.fromkeys(entry.path for entry in entries))
+    records: dict[str, eden.VersionedFile] = {}
+    for start in range(0, len(paths), 200):
+        chunk = paths[start:start + 200]
+        rc, stdout, stderr = runner([
+            "sl", "--cwd", str(mount), "-R", str(mount), "files",
+            "-v", "-0", "-r", revision, "--",
+            *(f"path:{path}" for path in chunk),
+        ])
+        try:
+            found = eden.parse_files_verbose_print0(stdout)
+        except eden.EdenError as exc:
+            raise Refusal(str(exc)) from exc
+        returned = [record.path for record in found]
+        if len(returned) != len(set(returned)):
+            raise Refusal(
+                f"checkout {checkout_name} parent versions cannot be "
+                "read: Sapling named a path twice at the working-copy "
+                "revision; refusing Eden salvage"
+            )
+        missing = [path for path in chunk if path not in returned]
+        if missing:
+            detail = f": {stderr.strip()}" if stderr.strip() else ""
+            raise Refusal(
+                f"checkout {checkout_name} parent version of "
+                f"{missing[0]} cannot be read{detail}; Sapling didn't "
+                "return it as one versioned file at the working-copy "
+                "revision, refusing Eden salvage"
+            )
+        extra = [path for path in returned if path not in chunk]
+        if extra:
+            raise Refusal(
+                f"checkout {checkout_name} parent versions cannot be "
+                f"read: Sapling returned {extra[0]}, which nobody "
+                "requested, at the working-copy revision; refusing "
+                "Eden salvage"
+            )
+        if rc != 0:
+            raise Refusal(
+                f"checkout {checkout_name} parent versions cannot be "
+                f"read: {stderr.strip()}; refusing Eden salvage"
+            )
+        records.update({record.path: record for record in found})
+    for path in paths:
+        record = records[path]
+        if record.flag == "l" and record.size > 4096:
+            # Judged from the reported sizes, all of which are known
+            # before any cat spawns now: a symlink target is the one
+            # parent version enumeration has to hold, and no real one
+            # is longer than PATH_MAX. A huge symlink therefore
+            # refuses without reading the files before it.
+            raise Refusal(
+                f"checkout {checkout_name} parent version of {path} "
+                f"is a {record.size}-byte symlink target; refusing "
+                "Eden salvage"
+            )
+    parents: dict[str, _EdenParentEntry] = {}
+    for path in paths:
+        record = records[path]
+        symlink = record.flag == "l"
+        digest = hashlib.sha256()
+        target = bytearray()
 
-    def consume(chunk: bytes) -> None:
-        digest.update(chunk)
-        if symlink:
-            target.extend(chunk)
+        def consume(chunk: bytes) -> None:
+            digest.update(chunk)
+            if symlink:
+                target.extend(chunk)
 
-    _stream_eden_parent(
-        bytes_runner, mount, checkout_name, revision, entry.path,
-        record.size, consume,
-    )
-    return _EdenParentEntry(
-        path=entry.path,
-        kind="symlink" if symlink else "file",
-        sha256=digest.hexdigest(),
-        size=record.size,
-        executable=record.flag == "x",
-        target=(
-            bytes(target).decode("utf-8", "surrogateescape")
-            if symlink else None
-        ),
-    )
+        _stream_eden_parent(
+            bytes_runner, mount, checkout_name, revision, path,
+            record.size, consume,
+        )
+        parents[path] = _EdenParentEntry(
+            path=path,
+            kind="symlink" if symlink else "file",
+            sha256=digest.hexdigest(),
+            size=record.size,
+            executable=record.flag == "x",
+            target=(
+                bytes(target).decode("utf-8", "surrogateescape")
+                if symlink else None
+            ),
+        )
+    return tuple(parents[entry.path] for entry in entries)
 
 
 def _enumerate_eden_manifest(
@@ -42019,13 +42076,9 @@ def _enumerate_eden_manifest(
                 f"checkout {checkout.name} path {path} is not a file, "
                 "symlink or directory; refusing Eden salvage"
             )
-    parents = tuple(
-        _enumerate_eden_parent(
-            runner, bytes_runner, mount, checkout.name,
-            source_revision, entry,
-        )
-        for entry in entries
-        if entry.status in "MR!"
+    parents = _enumerate_eden_parents(
+        runner, bytes_runner, mount, checkout.name, source_revision,
+        tuple(entry for entry in entries if entry.status in "MR!"),
     )
     own_author = (
         None if config.identity is None
