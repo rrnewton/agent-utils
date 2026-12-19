@@ -4680,6 +4680,34 @@ mod tests {
         );
         let lines = crate::doctor_storage::storage_lines(&cfg);
         assert!(lines.join(" ").contains("(machine)"), "{}", lines.join(" "));
+        let dirs = executor::AttemptDirs {
+            attempt: &dir,
+            work: &dir,
+            checkout: &dir,
+        };
+        assert!(executor::plan(
+            &cfg.profiles["m"].executor,
+            &["/bin/true".into()],
+            &job,
+            &dirs,
+            "none",
+            None,
+            None
+        )
+        .unwrap_err()
+        .contains("machine-executor-unproven"));
+        let attempt = dir.join("attempts/a");
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(
+            attempt.join("container.json"),
+            serde_json::json!({"executor":cfg.profiles["m"].executor,"name":null}).to_string(),
+        )
+        .unwrap();
+        let e = executor::reap_recorded(&dir).unwrap_err();
+        assert!(
+            e.contains("container-custody-unproven") && attempt.join("container.json").exists(),
+            "{e}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
