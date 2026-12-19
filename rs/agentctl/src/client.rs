@@ -1095,6 +1095,16 @@ struct HooksTrustBlock {
 /// frame anywhere vetoes the match, so a working lane whose
 /// transcript quotes the dialog (which always has its composer
 /// below) never matches.
+/// Muse's read-only settings warning, in its one known shape. A boxed
+/// lane's private home can make the trust save fail, and Muse then draws
+/// this line in the dialog gap; any other nonblank line stays a near-miss.
+fn hooks_trust_save_failed(text: &str) -> bool {
+    (text.starts_with("runtime capability trust save failed: failed to write settings file at ")
+        && text.contains(".settings.json.lock")
+        && text.contains("read-only file system (os error 30)"))
+        || text == "restart to refresh the hooks, or continue without trusting."
+}
+
 fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
     if muse_verified_process_composer(screen) || muse_screen_has_composer(screen) {
         return None;
@@ -1157,7 +1167,7 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
                 return None;
             }
             count = Some(shown);
-        } else if !text.is_empty() && !HOOKS_TRUST_BODY.contains(&text.as_str()) {
+        } else if !text.is_empty() && !HOOKS_TRUST_BODY.contains(&text.as_str()) && !hooks_trust_save_failed(&text) {
             return None;
         }
     }
@@ -5974,6 +5984,11 @@ mod tests {
                 (39, 0),
             ),
             (
+                "save-failed-read-only",
+                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"),
+                (23, 0),
+            ),
+            (
                 "cursor-on-second",
                 HOOKS_TRUST_DIALOG
                     .replace("❯ Review hooks", "  Review hooks")
@@ -6039,6 +6054,10 @@ mod tests {
                     count_line,
                     "39 new or changed hooks need your trust today\n",
                 ),
+            ),
+            (
+                "save-failed-other-error",
+                HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Permission denied (os error 13).\n⟩ 1. Review hooks"),
             ),
             (
                 "internal-tab",

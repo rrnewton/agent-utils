@@ -1450,6 +1450,7 @@ def test_hooks_trust_dialog_recognition_is_strict() -> None:
         ("leading-zeros", HOOKS_TRUST_DIALOG.replace(count_line, "007 new or changed hooks need your trust\n"), (7, 0)),
         ("u32-max", HOOKS_TRUST_DIALOG.replace(count_line, "4294967295 new or changed hooks need your trust\n"), (4294967295, 0)),
         ("uppercase-count", HOOKS_TRUST_DIALOG.replace(count_line, "39 NEW OR CHANGED HOOKS NEED YOUR TRUST\n"), (39, 0)),
+        ("save-failed-read-only", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Read-only file system (os error 30). Restart to refresh the hooks, or continue without trusting.\n⟩ 1. Review hooks"), (23, 0)),
         ("cursor-on-second", HOOKS_TRUST_DIALOG.replace("❯ Review hooks", "  Review hooks").replace("  Trust all", "❯ Trust all"), (39, 1)),
     ]
     rejected = [
@@ -1465,6 +1466,7 @@ def test_hooks_trust_dialog_recognition_is_strict() -> None:
         ("singular-hook", HOOKS_TRUST_DIALOG.replace(count_line, "1 new or changed hook needs your trust.\n")),
         ("double-period", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or changed hooks need your trust..\n")),
         ("trailing-words", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or changed hooks need your trust today\n")),
+        ("save-failed-other-error", HOOKS_TRUST_DIALOG_REAL.replace("⟩ 1. Review hooks", "runtime capability trust save failed: failed to write settings file at ~/.config/muse/.settings.json.lock: Permission denied (os error 13).\n⟩ 1. Review hooks")),
         ("internal-tab", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or\tchanged hooks need your trust\n")),
     ]
     for name, screen, expected in accepted:

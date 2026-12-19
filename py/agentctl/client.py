@@ -388,6 +388,20 @@ def _hooks_trust_count_line(text: str) -> int | None:
     return int(normalized)
 
 
+def _hooks_trust_save_failed(text: str) -> bool:
+    """Muse's read-only settings warning, in its one known shape.
+
+    A boxed lane's private home can make the trust save fail, and Muse
+    then draws this line in the dialog gap. Only this shape passes, so
+    any other nonblank line still makes the dialog a near-miss.
+    """
+    return (
+        text.startswith("runtime capability trust save failed: failed to write settings file at ")
+        and ".settings.json.lock" in text
+        and "read-only file system (os error 30)" in text
+    ) or text == "restart to refresh the hooks, or continue without trusting."
+
+
 def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
     """Parse Muse's plugin-hooks trust dialog anchored at the screen bottom.
 
@@ -452,7 +466,7 @@ def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
             if count is not None:
                 return None
             count = shown
-        elif text and text not in _HOOKS_TRUST_BODY:
+        elif text and text not in _HOOKS_TRUST_BODY and not _hooks_trust_save_failed(text):
             return None
     if title is None or count is None:
         return None

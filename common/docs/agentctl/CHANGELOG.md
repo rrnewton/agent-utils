@@ -7,6 +7,14 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-18
+
+### Fixed
+
+- The hooks-trust matcher accepts Muse's read-only settings warning in the dialog
+  gap, in its one known shape, while quoted dialogs and count-line guards still
+  refuse. Boxed lanes were parking on a dialog agentctl wouldn't answer.
+
 ## [0.42.0] - 2026-12-18
 
 ### Added
