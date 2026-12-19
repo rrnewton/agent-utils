@@ -7577,6 +7577,35 @@ def test_budget_refusal_is_not_an_accounting_failure() -> None:
     assert wrkslots_cli._accounting_runner(slow)(["sl", "log"])[0] == 124
 
 
+def test_an_ordinary_budget_starts_with_an_unread_journal() -> None:
+    """#3187: an unread journal isn't an empty one, on any route.
+
+    Recovery already started unknown, but an ordinary removal's
+    budget claimed empty sets before anything had read a journal
+    into it.  The pre-lock pass skipping a readable finish journal
+    made that nearly true, and an unreadable or late-appearing one
+    is where the refusal asserted that no checkout was journaled
+    beside a remedy that hedged about whether a journal stood.
+    The finish still notes the empty sets it actually reads, which
+    is what earns the stronger sentence.
+    """
+
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
+    unread = str(
+        budget._refusal("Eden removal budget spent", "pre-destructive", "locked")
+    )
+    assert "hasn't read the finish journal" in unread, unread
+    assert "no checkout is journaled" not in unread, unread
+
+    wrkslots_cli._eden_budget_note_journal(
+        budget, {"removed": [], "removing": []}
+    )
+    read = str(
+        budget._refusal("Eden removal budget spent", "pre-destructive", "locked")
+    )
+    assert "no checkout is journaled removing or removed" in read, read
+
+
 def test_classify_drafts_uses_the_injected_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7792,7 +7821,9 @@ def _assert_process_group_gone(pids_file: Path) -> None:
                 pass
 
 
-def _dying_wrapper_stub(directory: Path, name: str) -> Path:
+def _dying_wrapper_stub(
+    directory: Path, name: str, hang_on: str | None = None
+) -> Path:
     """A real executable whose helper ignores SIGTERM and holds the pipes.
 
     The wrapper exits as soon as the helper exists, which is the
@@ -7800,6 +7831,9 @@ def _dying_wrapper_stub(directory: Path, name: str) -> Path:
     a leader that's already dead, then waits without a bound for
     stdout.  Nothing here patches a runner, because a stubbed
     ``_run`` or ``subprocess.run`` is exactly what hid this.
+    ``hang_on`` leaves every other invocation succeeding at once,
+    so a caller that carries on after the timeout is visible in
+    the call log instead of paying a second timeout.
     """
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -7808,7 +7842,13 @@ def _dying_wrapper_stub(directory: Path, name: str) -> Path:
     path = directory / name
     path.write_text(
         "#!/bin/sh\n"
-        f"( trap '' TERM; echo ready > {ready}; "
+        f"printf '%s\\n' \"$*\" >> {directory / f'{name}.calls'}\n"
+        + (
+            f"case \"$*\" in *{hang_on}*) ;; *) exit 0 ;; esac\n"
+            if hang_on is not None
+            else ""
+        )
+        + f"( trap '' TERM; echo ready > {ready}; "
         "while :; do sleep 600; done ) &\n"
         "child=$!\n"
         f"while [ ! -e {ready} ]; do sleep 0.01; done\n"
@@ -7864,33 +7904,110 @@ def test_redirection_unbind_reaps_the_group_of_a_dying_wrapper(
     wrapper, which is the process whose death used to leave the
     helper holding the pipes and the caller waiting on them.  The
     unbind runs in the destructive phase, as it does inside the
-    removal sequence, with eight seconds of reserve left.
+    removal sequence, with its per-call cap cut to eight seconds
+    and reserve to spare.  That spare reserve is the point of the
+    second redirection: only the first umount hangs, so a loop
+    that carried on would unbind the second and read the mount
+    table to verify it, which is mount work behind a helper that
+    may still hold the namespace on either real privileged route.
+    A scratch ``sudo`` runs as the caller, so this can't show the
+    transient-service or root helper itself; it shows the caller
+    coming back bounded, the reachable group gone, and nothing
+    further attempted.
     """
 
     config_dir = tmp_path / ".eden-state"
     derived = tmp_path / "buck-out"
+    second = tmp_path / "other-out"
     derived.mkdir(parents=True)
+    second.mkdir()
     config_dir.mkdir()
     wrkslots_cli._record_eden_redirections(
         config_dir,
         {"buck-out": {"form": "bind", "derived": str(derived),
-                      "target": str(tmp_path / "target")}},
+                      "target": str(tmp_path / "target")},
+         "other-out": {"form": "bind", "derived": str(second),
+                       "target": str(tmp_path / "other-target")}},
     )
     monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
     monkeypatch.setattr(
         "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
     )
     monkeypatch.setattr(slotimage, "TERM_GRACE_SECONDS", 0.2)
-    pids = _dying_wrapper_stub(tmp_path / "bin", "sudo")
+    monkeypatch.setattr(worktreesimage, "_SUDO_TIMEOUT_SECONDS", 8.0)
+    tables: list[float | None] = []
+
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append(timeout)
+        return []
+
+    monkeypatch.setattr(slotimage, "verification_table", table)
+    pids = _dying_wrapper_stub(tmp_path / "bin", "sudo", hang_on=str(derived))
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
-    budget.destructive_seconds = wrkslots_cli._EDEN_DESTRUCTIVE_SECONDS - 8.0
 
     with wrkslots_cli._eden_removal_budget_scope(budget):
         problems = wrkslots_cli._unbind_eden_redirections(config_dir)
 
     assert len(problems) == 1 and "timed out after" in problems[0], problems
+    assert "may still be running" in problems[0], problems
+    calls = (tmp_path / "bin" / "sudo.calls").read_text(encoding="utf-8")
+    assert calls.splitlines() == [f"-n umount {derived}"]
+    assert tables == []
     _assert_process_group_gone(pids)
+
+
+def test_redirection_unbind_still_collects_ordinary_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: stopping is a timeout rule, not a failure rule.
+
+    A umount that exits nonzero finished, so nothing may still
+    hold the namespace and the caller still deserves every
+    problem.  Both redirections take their attempt here, through
+    a real scratch ``sudo``, and neither earns a table read.
+    """
+
+    config_dir = tmp_path / ".eden-state"
+    first = tmp_path / "buck-out"
+    second = tmp_path / "other-out"
+    first.mkdir(parents=True)
+    second.mkdir()
+    config_dir.mkdir()
+    wrkslots_cli._record_eden_redirections(
+        config_dir,
+        {"buck-out": {"form": "bind", "derived": str(first),
+                      "target": str(tmp_path / "target")},
+         "other-out": {"form": "bind", "derived": str(second),
+                       "target": str(tmp_path / "other-target")}},
+    )
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr(
+        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    )
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    (directory / "sudo").write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {directory / 'sudo.calls'}\n"
+        "echo 'umount: not mounted' >&2\n"
+        "exit 1\n"
+    )
+    (directory / "sudo").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
+
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        problems = wrkslots_cli._unbind_eden_redirections(config_dir)
+
+    assert len(problems) == 2, problems
+    assert all("not mounted" in problem for problem in problems), problems
+    calls = (directory / "sudo.calls").read_text(encoding="utf-8")
+    assert calls.splitlines() == [
+        f"-n umount {first}", f"-n umount {second}",
+    ]
 
 
 @pytest.mark.parametrize("leader_ignores", [False, True])
