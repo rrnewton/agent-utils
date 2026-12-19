@@ -792,7 +792,9 @@ impl AttemptTimings {
     pub(crate) fn valid_for(&self, outcome: Option<&str>) -> bool {
         self.valid()
             && match outcome {
-                Some("could_not_run") => self.run_ms.is_none() && self.collect_ms.is_none(),
+                Some("could_not_run" | "given_back") => {
+                    self.run_ms.is_none() && self.collect_ms.is_none()
+                }
                 Some("succeeded" | "failed" | "aborted" | "evicted") => true,
                 _ => false,
             }
@@ -880,6 +882,11 @@ pub struct Job {
     /// though only the newest reclaim attempt is retained.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub evictions: u64,
+    /// Attempt-free givebacks, counted job-wide for the same reason
+    /// evictions are: only the newest given-back attempt is retained,
+    /// and the ceiling that ends a livelock needs the whole number.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub givebacks: u64,
 }
 
 impl Job {
@@ -888,14 +895,21 @@ impl Job {
         !matches!(self.state.as_str(), "queued" | "running")
     }
     /// Attempts that count against `max_attempts`: every grant except
-    /// a local admission refusal, which ran nothing (a foreground
-    /// return or memory dip between advertise and admission must not
-    /// terminally fail a `max_attempts: 1` job). The server keeps at
-    /// most the newest refusal, so history stays bounded.
+    /// one that ran nothing through no fault of the job -- a local
+    /// admission refusal, a background reclaim, or a typed giveback
+    /// (a foreground return, a memory dip, or a stale manifest claim
+    /// between advertise and the wrapper check must not terminally
+    /// fail a `max_attempts: 1` job). Each keeps at most its newest
+    /// attempt, so history stays bounded.
     pub(crate) fn consumed_attempts(&self) -> u64 {
         self.attempts
             .iter()
-            .filter(|a| !matches!(a.outcome.as_deref(), Some("refused" | "evicted")))
+            .filter(|a| {
+                !matches!(
+                    a.outcome.as_deref(),
+                    Some("refused" | "evicted" | "given_back")
+                )
+            })
             .count() as u64
     }
 }
@@ -1489,6 +1503,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         "lease_expired",
         "refused",
         "evicted",
+        "given_back",
     ];
     if j.schema != JOB_SCHEMA
         || !safe_id(&j.id)
@@ -1506,6 +1521,11 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         || j.attempts
             .iter()
             .filter(|a| a.outcome.as_deref() == Some("evicted"))
+            .count()
+            > 1
+        || j.attempts
+            .iter()
+            .filter(|a| a.outcome.as_deref() == Some("given_back"))
             .count()
             > 1
         || j.log_bytes > BLOB_CAP
@@ -1561,7 +1581,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     let retried = |a: &Attempt| {
         matches!(
             a.outcome.as_deref(),
-            Some("could_not_run" | "lease_expired" | "refused" | "evicted")
+            Some("could_not_run" | "lease_expired" | "refused" | "evicted" | "given_back")
         )
     };
     let last = j.attempts.last();
