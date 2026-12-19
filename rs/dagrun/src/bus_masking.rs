@@ -27,7 +27,7 @@ fn apply_paths(paths: &[String]) -> Result<(), String> {
             if std::fs::symlink_metadata(a)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
-                && a.as_os_str().len() > 4
+                && a.as_os_str()!="/"
             {
                 return Err(format!("bus-masking-alias: {path}"));
             }
@@ -92,7 +92,7 @@ mod tests {
             )
             .unwrap();
             for x in SOCKETS {
-                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).is_err());
+                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).unwrap_err().contains("bus-masking-alias"));
             }
             return;
         }
@@ -146,7 +146,7 @@ mod link_tests {
                 .map(|x| format!("{}/run/{x}", root.display()))
                 .collect::<Vec<_>>()
         )
-        .is_err());
+        .unwrap_err().contains("bus-masking-alias"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
