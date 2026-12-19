@@ -42,3 +42,15 @@ with its own systemd and delegated root, proved by a no-skip drill
 before sampling. The translator keeps refusing until then. Receipts
 need compressed, hash-named retention under their own 512 MiB bound,
 because they consumed nearly the whole spool bound.
+
+[galaxy mu-pool] The HTCondor launcher fact is built on top of the
+hermetic producer and the reference advertisement, as advertisement
+only. A slow launcher thread publishes `capacity/manifests.json`
+through `manifest::manifest_claim` alone, the capacity cron always
+emits `FarmManifests` with its time and config digest (empty where
+the fact doesn't judge whole, and never a veto on ordinary work),
+and the parser fills `ProfileAd.manifest` from the foreground
+partitionable ad alone. What remains is everything that would act on
+a claim: the disposable proof with a real cron beside both startds
+and wrapper re-derivation, a submit requirement, the lease itself,
+and the cached and machine modes no configuration expresses yet.

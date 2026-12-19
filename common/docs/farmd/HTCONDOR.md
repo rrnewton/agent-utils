@@ -214,6 +214,24 @@ of their five-second cycles:
   governor a pool can use today — admission before matching, so a veto
   doesn't burn attempts in the wrapper. The ramp and the governed cgroup
   stay refused by name, because neither has been proven in a wrapper.
+- The launcher advertises a hermetic manifest claim per container
+  profile, and nothing matches on it yet (#3146
+  validate-spool-typed-request-design). A slow thread of its own
+  publishes `capacity/manifests.json` at startup, every five minutes,
+  and when the config bytes change: one claim — hermetic mode, leased
+  false, fingerprint, observed image digest — or the reason there
+  isn't one, bound to a digest of the exact config it judged, with
+  twenty seconds per profile and two minutes for the pass. The
+  capacity cron only reads that file, since resolving images inside a
+  thirty-second cron would make a slow runtime look like a dead node,
+  and it always emits `FarmManifests` with its time and config digest.
+  A missing, torn, stale, future-dated, or mismatched fact emits the
+  empty set rather than omitting the attribute, and ordinary capacity
+  never vetoes on it. Both startds run the cron, but the parser
+  believes only the foreground partitionable ad, so a background or
+  dynamic slot can't lend a node a claim. There's no `START` term, no
+  submit requirement, and no lease behind any of this; a real cron
+  beside both startds still owes the disposable proof.
 
 A startd sees its own tree, the shared config and scripts, the
 capacity directory, and the launcher socket directory, with those
