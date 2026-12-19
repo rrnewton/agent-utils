@@ -2545,8 +2545,10 @@ pub fn manifest_claim(
         image_digest: m.image_digest,
     })
 }
-/// Wrapper agreement, wired to nothing live yet: re-derive the
-/// fingerprint from a loaded config and compare an expectation.
+/// Fingerprint agreement alone, for a reader that only holds a
+/// fingerprint. The HTCondor wrapper doesn't use it: a pinned
+/// envelope carries the whole claim, and comparing the fingerprint
+/// would let a different image digest ride through.
 pub fn fingerprint_agrees(
     cfg: &crate::shared::WorkerConfig,
     name: &str,
