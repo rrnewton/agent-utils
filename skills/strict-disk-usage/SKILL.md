@@ -97,3 +97,10 @@ The watcher or tick-hub runs the checker on a schedule and sends named gaps to
 the team coordinator, the same way other health issues arrive. A violation names
 the team, the path or process, and the check that found it. Silent logs don't
 count, because drift is exactly what nobody reads logs for.
+
+Two I/O limits matter before anyone acts on a warning. Deleted cgroup scopes
+still vanish from a two-sample check, because a missing second counter falls
+back to the first and gives zero delta; sampling more often and keeping the
+last-seen counter per scope fixes it. Direct md0 writes also include loop
+writeback, so the warning is a prompt to look at the top leaves, never proof
+that a build ran outside an image.
