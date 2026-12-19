@@ -1403,6 +1403,10 @@ one invocation with `--census-seconds SECONDS`, for example
 a value below the computed default refuses, and no value above 3600 seconds is accepted.
 Without the flag nothing changes. A census that still exceeds the raised bound refuses with a
 message naming the rerun, such as "rerun with --census-seconds 240 to allow a slower census".
+A grouped item whose fresh census or deadline check refuses rolls its prepared finish back
+first, fence included, so the rerun that message invites doesn't meet its own journal or the
+batch seal. A rollback that can't prove its conditions keeps the journal instead, and the
+refusal names `wrkslots recover` as the next step.
 
 ### Raising the nested-worktree scan bound: `--scan-seconds`
 

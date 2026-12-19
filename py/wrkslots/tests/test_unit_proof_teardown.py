@@ -689,15 +689,35 @@ def test_f4_qgroup_telemetry_commands_are_bounded(
     (tmp_path / "empty").mkdir()
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     monkeypatch.setattr(slotimage, "_ADMIN_TOOL_FALLBACK_DIRS", (sbin,))
-    seen: list[object] = []
+    seen: list[tuple[list[str], float]] = []
 
-    def fake_run(command: list[str], **kwargs: object) -> types.SimpleNamespace:
-        seen.append(kwargs.get("timeout"))
-        return types.SimpleNamespace(returncode=0, stdout="5\n", stderr="")
+    def fake_bounded(
+        command: list[str], *, timeout: float, input: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        del input
+        seen.append((list(command), timeout))
+        return subprocess.CompletedProcess(command, 0, "5\n", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def unbounded(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a bounded qgroup command took subprocess.run")
+
+    # A bounded command runs in its own session through
+    # ``run_bounded_text`` (#3187), because ``subprocess.run`` kills
+    # only the wrapper and then waits without a bound for its pipes.
+    # Stubbing the old runner would let the real ``sudo`` spawn, so
+    # record the bounded one and trap the fallback outright.  The
+    # privileged read is pinned to the host namespace too, since a
+    # peer namespace wraps it in ``systemd-run`` instead.
+    monkeypatch.setattr(slotimage, "run_bounded_text", fake_bounded)
+    monkeypatch.setattr(subprocess, "run", unbounded)
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    # Nothing spawns, so the test-run sudo guard has nothing to stop.
+    monkeypatch.setattr("wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None)
     worktreesimage.qgroup_referenced_bytes(Path("/m"), Path("/m/s"), timeout_seconds=10.0)
-    assert seen == [10.0, 10.0]  # the rootid read included, which had no bound
+    assert seen == [
+        ([str(sbin / "btrfs"), "inspect-internal", "rootid", "/m/s"], 10.0),
+        (["sudo", "-n", "btrfs", "qgroup", "show", "-re", "--raw", "/m"], 10.0),
+    ]  # the rootid read included, which had no bound
 
 
 def test_f6_sweep_counts_failures_that_never_reach_the_teardown(

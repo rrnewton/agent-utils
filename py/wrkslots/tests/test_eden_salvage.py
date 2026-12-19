@@ -1596,6 +1596,17 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "gone or not-mounted checkout refuses on it",
     ):
         assert phrase in flat, phrase
+    # The census section carries the other half of the grouped
+    # refusal: the rollback is what makes its rerun advice true,
+    # and a rollback that can't prove its conditions names
+    # recovery instead (#3187 gate reds).
+    census = " ".join(guide.split())
+    for phrase in (
+        "fresh census or deadline check refuses rolls its prepared finish back",
+        "doesn't meet its own journal or the batch seal",
+        "refusal names `wrkslots recover` as the next step",
+    ):
+        assert phrase in census, phrase
     parser = wrkslots_cli._build_parser()
     subparsers = next(
         action for action in parser._actions

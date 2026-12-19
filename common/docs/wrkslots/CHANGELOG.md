@@ -5,6 +5,38 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.10] - 2026-12-19
+
+### Fixed
+
+- The guide says what a grouped census refusal leaves behind
+  (#3187 wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal, and no production
+  code changed here). The stack's first gate came back with six
+  red shards out of 131 steps, and every one of the thirteen
+  cases was the stack's own, which the solo controls on the base,
+  the tip and this tree settled case by case. Eleven of them are
+  every case that drives the fake image kernel, whose
+  `mount_table` hadn't learned the timeout the verification read
+  now always carries, so each command died at config load before
+  it could judge anything. One case stubbed `subprocess.run` for
+  qgroup telemetry that runs through the bounded session runner
+  now, which let a real `sudo` spawn into an empty `PATH`; it
+  records both bounded commands with their argv and bound, and
+  traps the unbounded fallback. The last case still expected a
+  grouped census refusal to keep its journal and fence, and
+  that's the behaviour this stack deliberately replaced, because
+  the kept journal and the batch seal made the refusal's rerun
+  advice false. The Git case now proves what the Eden case
+  already did for the deadline shape: no journal, seal or fence
+  stands, the slot stays active at its canonical path, and the
+  clean rerun removes it. The review's non-blocking residual
+  rode along too, so the supervised host-table case pins the
+  tighter side of its minimum with a recorded 2.5-second call
+  answered from canned mountinfo, rather than only the
+  supervisor clipping a generous caller. Nothing has regated or
+  landed yet, and no real daemon has been touched.
+
 ## [0.21.9] - 2026-12-19
 
 ### Fixed
