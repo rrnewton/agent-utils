@@ -113,6 +113,20 @@ class _RealSlEdenRunner:
         )
         return (result.returncode, result.stdout, result.stderr)
 
+    def run_bytes(self, argv: Sequence[str]) -> tuple[int, bytes, str]:
+        self.calls.append(tuple(argv))
+        assert argv[0] == "sl", argv
+        sl = shutil.which("sl")
+        assert sl is not None
+        result = subprocess.run(
+            [sl, *[str(item) for item in argv[1:]]],
+            capture_output=True, env=self.env, timeout=120,
+        )
+        return (
+            result.returncode, result.stdout,
+            result.stderr.decode("utf-8", "replace"),
+        )
+
     def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
         self.calls.append(tuple(argv))
         if argv[0] == "sl":
@@ -153,8 +167,18 @@ class _RealSlEdenRunner:
         return (0, "", "")
 
 
+def _install_runner(
+    monkeypatch: pytest.MonkeyPatch, runner: _RealSlEdenRunner
+) -> None:
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", runner.run_bytes)
+
+
 class _Fixture:
-    def __init__(self, tmp_path: Path, *, extra_yml: str = "", handoff: bool = True) -> None:
+    def __init__(
+        self, tmp_path: Path, *, extra_yml: str = "", handoff: bool = True,
+        rich_base: bool = False,
+    ) -> None:
         self.tmp_path = tmp_path
         self.env = _sl_env(tmp_path)
         self.root = _eden_project(tmp_path)
@@ -169,6 +193,26 @@ class _Fixture:
         (self.backing / "c.txt").write_text("cee\n")
         (self.backing / ".gitignore").write_text("*.log\n")
         _run_sl(self.env, "-R", str(self.backing), "add", "a.txt", "b.txt", "c.txt", ".gitignore", cwd=self.backing)
+        if rich_base:
+            # Binary, executable, symlink and awkward-but-legal
+            # paths in the base itself (#3187 slice 0): a later
+            # commit would be a draft, not a parent version.
+            rich = {
+                "bin.dat": b"\x00\xffparent\x00\n",
+                "exec.sh": b"#!/bin/sh\necho parent\n",
+                "gone.bin": b"\xff\x00gone\n",
+                "glob[1]*?.txt": b"glob parent\n",
+                "with space.txt": b"space parent\n",
+                "-dash.txt": b"dash parent\n",
+                "colon:name.txt": b"colon parent\n",
+            }
+            for name, data in rich.items():
+                (self.backing / name).write_bytes(data)
+            (self.backing / "exec.sh").chmod(0o755)
+            (self.backing / "link-parent").symlink_to("a.txt")
+            for name in [*rich, "link-parent"]:
+                _run_sl(self.env, "-R", str(self.backing), "add", "--",
+                        f"path:{name}", cwd=self.backing)
         _run_sl(self.env, "-R", str(self.backing), "commit", "-m", "base")
         self.base = _run_sl(self.env, "-R", str(self.backing), "log", "-r", ".", "-T", "{node}")
         self.slot_path = wrkslots_cli._slot_directory(self.config, "eden-a", "agent")
@@ -284,7 +328,7 @@ def test_untracked_file_salvaged_and_slot_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_bytes(b"untracked \x00\xff work\n")
     fixture.make_base_public()
     expected = hashlib.sha256(b"untracked \x00\xff work\n").hexdigest()
@@ -312,13 +356,9 @@ def test_dirty_tracked_file_preserved_with_parent_hash_and_patch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "a.txt").write_text("two\n")
     fixture.make_base_public()
-    manifest = fixture.sl("manifest", "--debug", "-r", fixture.base)
-    parent_filenode = next(
-        line.split()[0] for line in manifest.splitlines() if line.endswith(" a.txt")
-    )
 
     args = fixture.remove_args("--coordinator-authorized")
     assert args.handler(args) == 0  # type: ignore[attr-defined]
@@ -328,7 +368,13 @@ def test_dirty_tracked_file_preserved_with_parent_hash_and_patch(
     entry = next(
         item for item in _rows(receipt, "files") if item["path"] == "a.txt"
     )
-    assert entry["parent_filenode"] == parent_filenode
+    assert entry["parent_filenode"] is None
+    parent = next(
+        item for item in _rows(receipt, "parent_files")
+        if item["path"] == "a.txt"
+    )
+    assert parent["sha256"] == hashlib.sha256(b"one\n").hexdigest()
+    assert (receipt_path.parent / "parent" / "a.txt").read_bytes() == b"one\n"
     patch = _obj(receipt, "working_copy_patch")
     patch_text = (receipt_path.parent / _text(patch, "path")).read_text()
     assert "+two" in patch_text
@@ -338,7 +384,7 @@ def test_unaccounted_draft_bundle_unbundles_exact_nodes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "a.txt").write_text("draft\n")
     draft = fixture.commit("own draft")
     fixture.make_base_public()
@@ -373,7 +419,7 @@ def test_abandoned_stack_between_captures_salvaged(
     # tree, is in neither the ledger nor the current stack. The
     # salvage census must still archive it (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "a.txt").write_text("abandoned\n")
     abandoned = fixture.commit("abandoned stack")
@@ -400,7 +446,7 @@ def test_foreign_parent_ancestry_bundled_and_patch_verified(
     # as an intermediate ancestor and the child's patch must still
     # import exactly at that parent (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "p.txt").write_text("parent\n")
     fixture.sl("add", "p.txt")
@@ -451,7 +497,7 @@ def test_root_draft_without_public_ancestor_salvaged(
     # with --base null and its patch imports at the null parent
     # (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     fixture.sl("goto", "null")
     (fixture.mount / "root.txt").write_text("root\n")
@@ -483,7 +529,7 @@ def test_hidden_and_merge_drafts_salvaged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "x.txt").write_text("x\n")
     fixture.sl("add", "x.txt")
     side = fixture.commit("side")
@@ -542,7 +588,7 @@ def test_corrupted_bundle_refuses_and_keeps_everything(
 ) -> None:
     fixture = _Fixture(tmp_path)
     fixture.runner.corrupt_bundle = True
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "a.txt").write_text("draft\n")
     fixture.commit("own draft")
     fixture.make_base_public()
@@ -563,7 +609,7 @@ def test_change_between_salvage_and_removal_refuses_then_rerun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("first\n")
     fixture.make_base_public()
     real_begin = wrkslots_cli._begin_finish
@@ -622,7 +668,7 @@ def test_verification_scratch_is_store_isolated_from_siblings(
     # a shared-store clone import would unhide it (#2824 cold
     # review, #2948 class).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "h.txt").write_text("h\n")
     fixture.sl("add", "h.txt")
@@ -670,7 +716,7 @@ def test_parent_unavailable_and_wc_patch_downgrade_proof_levels(
     # proof, the overall result is verified-downgraded, and no
     # check fails (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "a.txt").write_text("draft\n")
     draft = fixture.commit("own draft")
@@ -712,7 +758,7 @@ def test_wrong_patch_at_creation_fails_import_proof(
     # sha256 is updated to match, so the re-hash passes (#2824
     # cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "a.txt").write_text("draft\n")
     draft = fixture.commit("own draft")
@@ -739,7 +785,7 @@ def test_failed_bundle_unbundle_fails_patch_proof(
     # A failed bundle unbundle fails the proof; it never silently
     # downgrades to a weaker reading (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     (fixture.mount / "a.txt").write_text("draft\n")
     fixture.commit("own draft")
@@ -766,7 +812,7 @@ def test_working_copy_patch_compare_includes_executable_bit(
     # only content: stripping the bit after import fails the
     # working-copy patch check (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     target = fixture.mount / "a.txt"
     target.write_text("two\n")
@@ -798,7 +844,7 @@ def test_verify_stage_refusal_finalizes_archive_without_staging(
     # .staging remains and the final receipt names the failed
     # check (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
 
@@ -829,7 +875,7 @@ def test_failed_numbered_asides_are_not_proof_candidates(
     # A .failed-2 aside is never a proof candidate, even when it
     # is the newest archive-shaped directory (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
     proof = _salvage_direct(fixture)
@@ -858,7 +904,7 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
         "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
         "sys.exit(2)\n"
     )
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     salvage_lock_states: list[bool] = []
     real_salvage = wrkslots_cli._salvage_eden_checkout
@@ -918,7 +964,7 @@ def test_gate_denied_dirty_checkout_persists_no_clean_claim(
     # for the attempt claims the checkout was clean (#2824 cold
     # review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
     with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
@@ -941,7 +987,7 @@ def test_clean_gate_denied_removal_persists_enumerated_clean_evidence(
     # persisted reclaim evidence states the enumeration that
     # established there was nothing to salvage (#2824 cold review).
     fixture = _Fixture(tmp_path, handoff=False)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
     args = fixture.remove_args()
     assert args.handler(args) == 0  # type: ignore[attr-defined]
@@ -962,7 +1008,7 @@ def test_recovery_resalvages_moved_checkout_before_locks(
     # is re-salvaged by recovery's pre-lock pass, never under the
     # locks, and then completes (#2824 cold review).
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("first\n")
     fixture.make_base_public()
     real_remove_paths = wrkslots_cli._finish_remove_paths
@@ -1015,7 +1061,7 @@ def test_salvage_runs_before_eden_remove_and_is_load_bearing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "a.txt").write_text("draft\n")
     fixture.commit("own draft")
     fixture.make_base_public()
@@ -1031,7 +1077,7 @@ def test_salvage_runs_before_eden_remove_and_is_load_bearing(
     # Mutation: with the salvage core disabled, the same removal refuses
     # and eden remove is never reached.
     fixture2 = _Fixture(tmp_path / "second")
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture2.runner)
+    _install_runner(monkeypatch, fixture2.runner)
     (fixture2.mount / "a.txt").write_text("draft\n")
     fixture2.commit("own draft")
     fixture2.make_base_public()
@@ -1049,7 +1095,7 @@ def test_gate_cases_refuse_without_archiving(
 ) -> None:
     # Dirty Eden without --coordinator-authorized.
     fixture = _Fixture(tmp_path / "unauthorized")
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
     with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
@@ -1059,7 +1105,7 @@ def test_gate_cases_refuse_without_archiving(
 
     # Live owner, coordinator-authorized.
     fixture = _Fixture(tmp_path / "live")
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     live_record = dataclasses.replace(
         fixture.record,
         owner=wrkslots_cli._read_process_identity(os.getpid()),
@@ -1126,7 +1172,7 @@ def test_validate_eden_dirty_refuses_without_archiving(
     )
     (mount / "notes.txt").write_text("work\n")
     runner = _RealSlEdenRunner(env, mount, backing)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    _install_runner(monkeypatch, runner)
     args = _cli_args(
         root, "remove", "edenstuck", "--coordinator-pid", str(os.getpid()),
         "--expected-generation", "1", "--coordinator-authorized",
@@ -1146,7 +1192,7 @@ def test_attested_stop_salvages_and_receipt_carries_note(
         "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
         "sys.exit(2)\n"
     )
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
     args = fixture.remove_args(
@@ -1163,7 +1209,7 @@ def test_preservation_kinds_and_exclusions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path, extra_yml="cache_globs:\n  - cache\n")
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "a.txt").write_text("two\n")
     fixture.sl("rm", "b.txt")
     (fixture.mount / "c.txt").unlink()
@@ -1204,9 +1250,16 @@ def test_preservation_kinds_and_exclusions(
         _text(item, "path"): item for item in _rows(receipt, "files")
     }
     assert by_path["b.txt"]["status"] == "R"
-    assert by_path["b.txt"]["parent_filenode"]
+    assert by_path["b.txt"]["parent_filenode"] is None
     assert by_path["c.txt"]["status"] == "!"
-    assert by_path["c.txt"]["parent_filenode"]
+    assert by_path["c.txt"]["parent_filenode"] is None
+    parents = {
+        _text(item, "path"): item for item in _rows(receipt, "parent_files")
+    }
+    assert set(parents) == {"a.txt", "b.txt", "c.txt"}
+    assert (receipt_path.parent / "parent" / "b.txt").read_bytes() == b"bee\n"
+    assert (receipt_path.parent / "parent" / "c.txt").read_bytes() == b"cee\n"
+    assert parents["c.txt"]["sha256"] == hashlib.sha256(b"cee\n").hexdigest()
     assert by_path["ignored.log"]["status"] == "I"
     assert by_path["link.txt"]["kind"] == "symlink"
     assert by_path["link.txt"]["target"] == "a.txt"
@@ -1224,7 +1277,7 @@ def test_handoff_entry_refuses_before_copying(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "HANDOFF-notes.txt").write_text("private\n")
     fixture.make_base_public()
     args = fixture.remove_args("--coordinator-authorized")
@@ -1238,7 +1291,7 @@ def test_reader_skew_no_new_state_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     journals: list[dict[str, object]] = []
     real_write = wrkslots_cli._write_journal
 
@@ -1296,7 +1349,7 @@ def test_recovery_rederives_proof_and_verifies_receipt_standalone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     fixture = _Fixture(tmp_path)
-    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    _install_runner(monkeypatch, fixture.runner)
     (fixture.mount / "notes.txt").write_text("work\n")
     fixture.make_base_public()
     real_update = wrkslots_cli._finish_state_update
@@ -1447,3 +1500,408 @@ def test_detached_helper_wait_outlives_no_helper_and_kills_no_holder(
     finally:
         holder.terminate()
         holder.wait(timeout=30)
+
+
+def test_parent_versions_archived_and_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3187: modified, removed and missing paths each keep their
+    # parent bytes, binary and awkward paths included, and a
+    # missing file is preserved rather than named by a hash nobody
+    # can fetch after removal.
+    fixture = _Fixture(tmp_path, rich_base=True)
+    _install_runner(monkeypatch, fixture.runner)
+    # Binary parents ride the removed and missing paths: Sapling's
+    # working-copy patch only names a changed binary, so a modified
+    # one already refused its import proof before #3187.
+    fixture.sl("rm", "bin.dat")
+    awkward = ("glob[1]*?.txt", "with space.txt", "-dash.txt", "colon:name.txt")
+    for name in awkward:
+        (fixture.mount / name).write_bytes(b"working\n")
+    fixture.sl("rm", "exec.sh")
+    (fixture.mount / "gone.bin").unlink()
+    (fixture.mount / "link-parent").unlink()
+    (fixture.mount / "link-parent").symlink_to("b.txt")
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    archive = receipt_path.parent
+    statuses = {
+        _text(item, "path"): item["status"] for item in _rows(receipt, "files")
+    }
+    assert statuses["bin.dat"] == "R"
+    assert statuses["with space.txt"] == "M"
+    assert statuses["exec.sh"] == "R"
+    assert statuses["gone.bin"] == "!"
+    parents = {
+        _text(item, "path"): item for item in _rows(receipt, "parent_files")
+    }
+    expected = {
+        "bin.dat": b"\x00\xffparent\x00\n",
+        "exec.sh": b"#!/bin/sh\necho parent\n",
+        "gone.bin": b"\xff\x00gone\n",
+        "glob[1]*?.txt": b"glob parent\n",
+        "with space.txt": b"space parent\n",
+        "-dash.txt": b"dash parent\n",
+        "colon:name.txt": b"colon parent\n",
+    }
+    for name, data in expected.items():
+        assert (archive / "parent" / name).read_bytes() == data, name
+        assert parents[name]["sha256"] == hashlib.sha256(data).hexdigest()
+        assert parents[name]["bytes"] == len(data)
+        assert parents[name]["kind"] == "file"
+    assert parents["exec.sh"]["executable"] is True
+    assert os.access(archive / "parent" / "exec.sh", os.X_OK)
+    assert parents["bin.dat"]["executable"] is False
+    assert parents["link-parent"]["kind"] == "symlink"
+    assert parents["link-parent"]["target"] == "a.txt"
+    assert (archive / "parent" / "link-parent").is_symlink()
+    assert os.readlink(archive / "parent" / "link-parent") == "a.txt"
+    assert all(
+        item["parent_filenode"] is None for item in _rows(receipt, "files")
+    )
+    assert receipt["result"] == "verified"
+    assert wrkslots_cli._verify_eden_archive_files(archive, receipt) is None
+    assert not any("manifest" in call for call in fixture.runner.calls)
+
+
+def test_corrupted_parent_file_fails_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    fixture.make_base_public()
+    real_begin = wrkslots_cli._begin_finish
+    corrupted = False
+
+    def corrupt_then_begin(*a: object, **k: object) -> object:
+        nonlocal corrupted
+        if not corrupted:
+            corrupted = True
+            receipt_path, _receipt_obj = _receipt(fixture)
+            (receipt_path.parent / "parent" / "a.txt").write_text("corrupted\n")
+        return real_begin(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", corrupt_then_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match=r"parent:a\.txt"):
+        args.handler(args)  # type: ignore[attr-defined]
+
+    assert fixture.mount.is_dir()
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+    assert not any(
+        call[0] == "eden" and "remove" in call for call in fixture.runner.calls
+    )
+    _receipt_path, receipt = _receipt(fixture)
+    assert receipt["result"] == "failed"
+    assert _obj(receipt, "verification")["failed_check"] == "parent:a.txt"
+
+
+def test_older_reader_still_reads_a_new_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3187 skew: the previous reader rebuilds the manifest from
+    # the fields it knows and refuses on a digest mismatch, so the
+    # parent records live outside that payload.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    (fixture.mount / "c.txt").unlink()
+    fixture.make_base_public()
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+
+    assert receipt["schema"] == 1
+    assert _rows(receipt, "parent_files")
+    manifest = _obj(receipt, "manifest")
+    assert "parent_files" not in manifest
+    file_fields = (
+        "path", "status", "kind", "sha256", "bytes", "executable",
+        "copy_source", "parent_filenode", "target",
+    )
+    draft_fields = ("node", "parents", "phase", "rev", "subject")
+    known: dict[str, object] = {
+        key: manifest[key]
+        for key in (
+            "checkout", "source_revision", "bases", "bundle_nodes",
+            "excluded_cache", "excluded_provisioned",
+            "working_copy_patch_sha256",
+        )
+    }
+    known["files"] = [
+        {key: row[key] for key in file_fields}
+        for row in cast("list[dict[str, object]]", manifest["files"])
+    ]
+    known["drafts"] = [
+        {key: row[key] for key in draft_fields}
+        for row in cast("list[dict[str, object]]", manifest["drafts"])
+    ]
+    assert wrkslots_cli._eden_manifest_digest(known) == receipt["digest"]
+
+
+def test_filenode_archive_still_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The mirror skew case (#3187): an interrupted removal may
+    # have left an archive with parent filenodes and no parent/
+    # directory long ago, and recovery still finishes from it.
+    # Modified, removed and missing paths all ride along, so a
+    # discrimination rule stricter than the old code -- which
+    # guaranteed a filenode for removed and missing paths -- can't
+    # pass here unnoticed.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    fixture.sl("rm", "b.txt")
+    (fixture.mount / "c.txt").unlink()
+    fixture.make_base_public()
+    manifest = fixture.sl("manifest", "--debug", "-r", fixture.base)
+    filenodes = {
+        name: next(
+            line.split()[0]
+            for line in manifest.splitlines() if line.endswith(f" {name}")
+        )
+        for name in ("a.txt", "b.txt", "c.txt")
+    }
+    real_update = wrkslots_cli._finish_state_update
+    interrupted = False
+
+    def interrupt_once(*a: object, **k: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise wrkslots_cli.Refusal("simulated interruption after eden remove")
+        return real_update(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_state_update", interrupt_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert not fixture.mount.exists()
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+
+    receipt_path, receipt = _receipt(fixture)
+    archive = receipt_path.parent
+    shutil.rmtree(archive / "parent")
+    del receipt["parent_files"]
+    assert {
+        _text(row, "path"): row["status"] for row in _rows(receipt, "files")
+    } == {"a.txt": "M", "b.txt": "R", "c.txt": "!"}
+    for row in [
+        *_rows(receipt, "files"),
+        *cast("list[dict[str, object]]", _obj(receipt, "manifest")["files"]),
+    ]:
+        row["parent_filenode"] = filenodes[_text(row, "path")]
+    receipt["digest"] = wrkslots_cli._eden_manifest_digest(_obj(receipt, "manifest"))
+    receipt_path.write_text(json.dumps(receipt))
+    archive.rename(
+        archive.with_name(
+            archive.name.rsplit("-eden-", 1)[0] + "-eden-" + _text(receipt, "digest")
+        )
+    )
+
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+
+
+def _rewrite_parent_and_hash(
+    receipt_path: Path, receipt: dict[str, object], path: str, data: bytes
+) -> None:
+    # The file and its recorded hash move together, and the digest
+    # doesn't carry parent content, so the receipt stays perfectly
+    # self-consistent (#3187).
+    (receipt_path.parent / "parent" / path).write_bytes(data)
+    row = next(
+        item for item in _rows(receipt, "parent_files") if item["path"] == path
+    )
+    row["sha256"] = hashlib.sha256(data).hexdigest()
+    receipt_path.write_text(json.dumps(receipt))
+
+
+def test_deleted_parent_key_does_not_pass_as_an_older_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3187 review: a new archive always writes a null filenode, so
+    # deleting parent_files and parent/ can't be what makes it an
+    # older archive. The missing case matters most -- parent/ is the
+    # only preservation a missing file has -- and the modified case
+    # pins the strict reading, since the old code could occasionally
+    # record a modified path with no filenode and this slice refuses
+    # that shape rather than guessing.
+    for label, path in (("missing", "c.txt"), ("modified", "a.txt")):
+        fixture = _Fixture(tmp_path / label)
+        _install_runner(monkeypatch, fixture.runner)
+        if label == "missing":
+            (fixture.mount / "c.txt").unlink()
+        else:
+            (fixture.mount / "a.txt").write_text("two\n")
+        fixture.make_base_public()
+        proof = _salvage_direct(fixture)
+        receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+        assert wrkslots_cli._verify_eden_archive_files(
+            proof.archive_dir, receipt
+        ) is None
+
+        shutil.rmtree(proof.archive_dir / "parent")
+        del receipt["parent_files"]
+        proof.receipt_path.write_text(json.dumps(receipt))
+
+        assert wrkslots_cli._verify_eden_archive_files(
+            proof.archive_dir, receipt
+        ) == f"parent:{path}", label
+        with pytest.raises(wrkslots_cli.Refusal, match=rf"parent:{path}"):
+            wrkslots_cli._manifest_from_receipt(receipt, proof.archive_dir)
+        # A lookup that knows the parents gets no proof, not a
+        # refusal, so recovery's pre-lock pass can salvage the
+        # current state again instead of raising on the archive
+        # that blocks the repair.
+        assert wrkslots_cli._find_eden_salvage_proof(
+            fixture.config, fixture.record, fixture.record.checkouts[0],
+            (fixture.config.control,), digest=proof.digest,
+            expected_parents=proof.manifest.parents,
+        ) is None, label
+        # The standalone lookup knows no fresh parents, as on the
+        # gone route, and it refuses rather than verifying hollow.
+        with pytest.raises(wrkslots_cli.Refusal, match=rf"parent:{path}"):
+            wrkslots_cli._find_eden_salvage_proof(
+                fixture.config, fixture.record, fixture.record.checkouts[0],
+                (fixture.config.control,),
+            )
+
+
+def test_parent_rewritten_with_its_hash_fails_the_current_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3187 review: the current-state check compares the reloaded
+    # receipt against the in-memory proof, not against itself, so a
+    # parent file and its hash rewritten together between salvage
+    # and finish can't pass as the salvaged state.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    fixture.make_base_public()
+    real_begin = wrkslots_cli._begin_finish
+    rewritten = False
+
+    def rewrite_then_begin(*a: object, **k: object) -> object:
+        nonlocal rewritten
+        if not rewritten:
+            rewritten = True
+            receipt_path, receipt = _receipt(fixture)
+            digest = receipt["digest"]
+            _rewrite_parent_and_hash(receipt_path, receipt, "a.txt", b"XXX\n")
+            assert receipt["digest"] == digest
+        return real_begin(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", rewrite_then_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match=r"parent:a\.txt"):
+        args.handler(args)  # type: ignore[attr-defined]
+
+    assert fixture.mount.is_dir()
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+    assert not any(
+        call[0] == "eden" and "remove" in call for call in fixture.runner.calls
+    )
+    _receipt_path, receipt = _receipt(fixture)
+    assert receipt["result"] == "failed"
+    assert _obj(receipt, "verification")["failed_check"] == "parent:a.txt"
+
+
+def test_recovery_repairs_a_same_digest_archive_with_wrong_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3187 review: the digest no longer carries parent content,
+    # so a digest-only lookup found a same-digest archive with
+    # wrong parent records, skipped the re-salvage that would have
+    # repaired it, and then refused under the locks on every rerun.
+    # Recovery now treats it as no proof and salvages the current
+    # state again, before the locks.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    (fixture.mount / "c.txt").unlink()
+    fixture.make_base_public()
+    real_remove_paths = wrkslots_cli._finish_remove_paths
+    killed = False
+
+    def kill_once(*a: object, **k: object) -> object:
+        nonlocal killed
+        if not killed:
+            killed = True
+            raise RuntimeError("simulated interruption after finish journal")
+        return real_remove_paths(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", kill_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    assert fixture.mount.is_dir()
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", real_remove_paths)
+
+    receipt_path, receipt = _receipt(fixture)
+    digest = receipt["digest"]
+    _rewrite_parent_and_hash(receipt_path, receipt, "a.txt", b"XXX\n")
+    # Nothing about the archive announces the damage on its own:
+    # the digest is untouched and the receipt verifies itself.
+    assert receipt["digest"] == digest
+    assert wrkslots_cli._verify_eden_archive_files(
+        receipt_path.parent, receipt
+    ) is None
+
+    salvage_lock_states: list[bool] = []
+    real_salvage = wrkslots_cli._salvage_eden_checkout
+
+    def recording_salvage(*a: object, **k: object) -> object:
+        salvage_lock_states.append(wrkslots_cli._MUTATION_LOCKS_HELD.get())
+        return real_salvage(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_salvage_eden_checkout", recording_salvage)
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    assert salvage_lock_states and not any(salvage_lock_states)
+    receipts = fixture.receipts()
+    finals = [path for path in receipts if ".failed" not in path.parent.name]
+    asides = [path for path in receipts if ".failed" in path.parent.name]
+    assert len(finals) == 1, receipts
+    assert len(asides) == 1, receipts
+    assert (finals[0].parent / "parent" / "a.txt").read_bytes() == b"one\n"
+    assert (finals[0].parent / "parent" / "c.txt").read_bytes() == b"cee\n"
+    assert (asides[0].parent / "parent" / "a.txt").read_bytes() == b"XXX\n"
+    final_receipt = cast(
+        "dict[str, object]", json.loads(finals[0].read_text())
+    )
+    assert final_receipt["digest"] == digest
+    assert final_receipt["result"] == "verified"
+
+
+def test_files_verbose_print0_parsing() -> None:
+    raw = "         6   a.txt\x00        18 x exec.sh\x00         9 l link\x00"
+    assert [
+        (item.size, item.flag, item.path)
+        for item in eden.parse_files_verbose_print0(raw)
+    ] == [(6, " ", "a.txt"), (18, "x", "exec.sh"), (9, "l", "link")]
+    # A directory answers with every file under it, which is what
+    # lets enumeration refuse it instead of concatenating it.
+    assert len(eden.parse_files_verbose_print0(
+        "         7   dir/one\x00         7   dir/two\x00"
+    )) == 2
+    with pytest.raises(eden.EdenError):
+        eden.parse_files_verbose_print0("        18 t tree\x00")
