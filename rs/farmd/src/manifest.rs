@@ -2561,6 +2561,19 @@ pub fn fingerprint_agrees(
         ))
     }
 }
+/// The producer's config-only shapes, for a reader judging a
+/// claim somebody else wrote. The container-host terms stay out:
+/// the launcher's environment is the authority on those, and the
+/// capacity cron inside a startd container can't see it, so
+/// judging them there could only drop an honest claim. Everything
+/// the config itself settles is here, `{job_id}` argv and an
+/// unpinned image included.
+pub(crate) fn config_static_refusal(
+    profile: &crate::shared::Profile,
+    governed: bool,
+) -> Result<(), String> {
+    static_refusal(profile, governed, false)
+}
 fn static_refusal(
     profile: &crate::shared::Profile,
     governed: bool,

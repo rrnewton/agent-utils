@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.58.1] - 2026-12-20
+
+### Fixed
+
+- Manifest claims describe the advertised profile. The pass rotates its starting profile and meets HTCondor's scheduler refusals on every reload, every successful capacity-cron run carries the current static identity beside the claims, and a claim joins only where the profile tokens, labels, tier, and governed identity still equal the installed static ad. A config that won't load prints nothing, so the old terms stale out, and the veto can't be the fact's own path.
+
 ## [0.58.0] - 2026-12-20
 
 ### Added
