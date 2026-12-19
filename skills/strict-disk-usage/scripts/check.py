@@ -27,7 +27,7 @@ def config_text(root):
     return text
 
 def find(text, key):
-    m = (re.search(rf'"{key}":\s*"([^"]+)"', text) or re.search(rf"^{key}:\s*(\S+)", text, re.M)
+    m = (re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M) or re.search(rf'"{key}":\s*"([^"]+)"', text) or re.search(rf"^{key}:\s*(\S+)", text, re.M)
          or re.search(rf"\b{key}: ([^,}}]+)", text))
     return m.group(1) if m else None
 
