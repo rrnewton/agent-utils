@@ -71,3 +71,13 @@ Nothing emits a giveback yet, because the envelope carries no
 expected claim; the claim itself, the matching requirement, and
 the disposable proof (reuse and leftovers included) are still the
 work that remains.
+
+[galaxy mu-pool] Two gates on the matching slice, from the giveback
+review, so they don't get lost between slices. Nothing may emit a
+giveback in the standing pool until the manifest requirement rides
+along with it, since a pinned job with no token or freshness term
+would give back every mismatch it meets and the hold's early
+release doesn't bound `FarmManifestsObserved` against `time()` on
+its own. The disposable proof likewise still owes claim reuse and
+partitionable leftovers, timed against both staleness bounds,
+before anyone says the hold works there.
