@@ -917,9 +917,10 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
     # global locks (#2824 cold review). Since #3187 slice 3a the
     # plan means salvage itself doesn't enumerate again and so
     # can't see the dirt, which makes this test the proof that the
-    # locked reclaim re-proof still can. The refusal therefore
-    # comes from reclaim, inside the same lock hold and before any
-    # journal, and it names the rerun that salvages the new state.
+    # unlocked finish's re-proof still can (#3187 slice 3b). The
+    # refusal is pre-destructive, so it clears the prepared journal
+    # under re-taken locks and names the rerun that salvages the
+    # new state.
     # A checkout the plan doesn't cover still refuses in salvage
     # with the older wording, which test_eden.py pins. Finish
     # recorded no handoff here (#3187 review), so the refused
@@ -961,10 +962,10 @@ def test_locked_window_change_refuses_without_salvaging_under_locks(
     )
     with pytest.raises(
         wrkslots_cli.Refusal,
-        match="Eden salvage needed for checkout main; the slot is unchanged",
+        match=r"Eden salvage needed for .*notes\.txt; slot unchanged",
     ) as caught:
         args.handler(args)  # type: ignore[attr-defined]
-    assert "remedy: rerun remove" in str(caught.value)
+    assert "rerun remove with --coordinator-authorized" in str(caught.value)
     assert dirtied
     assert wrkslots_cli._outstanding_journals(fixture.config) == []
     assert fixture.receipts() == []
@@ -1009,8 +1010,8 @@ def test_prepared_window_change_refreshes_the_archived_evidence(
     # The unlocked half of the locked-window case (#3187 review):
     # the prepared route computes its evidence lock-free and writes
     # it under the locks, so a checkout dirtied between the two
-    # leaves the same durable clean claim behind when reclaim
-    # refuses. Dirtying on the evidence write itself pins that
+    # leaves the same durable clean claim behind when the
+    # unlocked finish refuses. Dirtying on the evidence write itself pins that
     # window, and the ordinary remove really has to take the
     # prepared route for the test to mean anything.
     if wrkslots_cli._lsof_executable() is None:
@@ -1046,7 +1047,7 @@ def test_prepared_window_change_refreshes_the_archived_evidence(
     args = fixture.remove_args("--coordinator-authorized")
     with pytest.raises(
         wrkslots_cli.Refusal,
-        match="Eden salvage needed for checkout main; the slot is unchanged",
+        match=r"Eden salvage needed for .*notes\.txt; slot unchanged",
     ):
         args.handler(args)  # type: ignore[attr-defined]
     assert prepared == [True] and dirtied
@@ -1077,8 +1078,8 @@ def test_a_salvaged_then_changed_checkout_archives_the_new_digest(
 ) -> None:
     # The same refresh, one archive later (#3187 review): the first
     # attempt salvages for real and records that archive, the
-    # checkout changes inside the locked window, and reclaim
-    # refuses on the digest. The rerun salvages the new state, so
+    # checkout changes inside the locked window, and the
+    # unlocked finish refuses on the digest. The rerun salvages the new state, so
     # the archive has to name the new archive and digest rather
     # than keep pointing at work that isn't what was preserved.
     fixture = _Fixture(tmp_path, handoff=False)

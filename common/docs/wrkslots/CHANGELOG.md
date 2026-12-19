@@ -5,6 +5,58 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.0] - 2026-12-19
+
+### Changed
+
+- An Eden removal's slow proof runs outside the mutation locks
+  (#3187 wrkslots-eden-remove-aggregate-timeout, slice 3b; Python
+  edition, since the Rust edition refuses Eden removal). Where the
+  pre-lock plan covers every checkout and its salvage proofs
+  reconcile exactly with the finish's, the locked phase runs no
+  Sapling or Eden call, writes the journal, and takes the deletion
+  flock before it releases anything. It isn't registry work alone,
+  though: the caller's use check still runs unbounded `lsof +D`
+  on the non-batch routes, and other repositories' Git worktree
+  calls and a 15-second liveness call stay beside it. The
+  unlocked finish then re-probes the mount, enumerates in full
+  immediately before `eden remove`
+  with a salvaged archive read back in full, runs the handoff
+  tail a clean agent still owes -- the plain clean check, scoped
+  draft accounting with its `last_error` and unjudged refusals,
+  discarded unaccounted, head pinning, then a use check that reads
+  `/proc` under a bound and never walks the mount -- and makes
+  validate's clean check at last, pinned to the journaled head. Redirect and
+  `du` probes, the peer unmount, the `removing` journal and
+  storage teardown follow in that order, and completion re-takes
+  the locks to compare only this slot's record. A clean or
+  salvaged agent removal now enumerates twice, neither time under
+  the locks. Plain, batch-of-one, retire-pending, agent batch,
+  plain validate, validate-complete and grouped validate items
+  all defer on that shape. An agent group member runs its tail
+  immediately instead of joining a scan that would walk its mount,
+  keeping `x.group` in its journal, and private cleanup censuses
+  the canonical slot, which also fixes a grouped validate batch
+  that deleted an Eden slot and reported it retained. The census
+  deadline pauses across Eden's own work, so a slow deletion
+  doesn't refuse the next item's census, and a census that really
+  does spend the allowance rolls its item back rather than
+  stranding it behind its journal and the seal. A refusal
+  nothing destructive followed clears the prepared journal under
+  re-taken locks, as the inline finish always did, so a rerun works
+  and a batch driver doesn't stop; anything after `eden remove`
+  keeps the journal and names `wrkslots recover`. A fresh
+  not-mounted agent refuses by name before any journal, so a
+  checkout remounted and dirtied after the plan can't be deleted
+  on a reading that never enumerated it; a multi-checkout agent
+  with one salvaged sibling, which the parent accepted on the
+  probe alone, now refuses there too. Recovery stays inline and
+  bounded by the locked pool, as do a validation proof manifest, a
+  fallback salvage proof the plan doesn't hold, a dirty validate
+  checkout, and every route without a complete plan. Unit-proof is
+  untouched. `_lock_scope_fingerprint` also stops running Git on an
+  Eden mount, where it ran lock-free and again under the locks.
+
 ## [0.20.1] - 2026-12-19
 
 ### Changed
