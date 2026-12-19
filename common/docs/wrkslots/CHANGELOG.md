@@ -5,6 +5,41 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.5] - 2026-12-19
+
+### Fixed
+
+- A timed-out privileged redirection `umount` now ends the
+  Eden unbind where it stands (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal). A delta
+  review proved the limit with a real transient unit: the
+  reap brings the caller back inside its timeout plus grace,
+  while the unit keeps running, because a `systemd-run --user`
+  service's parent is the user manager rather than a member
+  of the client's process group. A root command can likewise
+  outlive `sudo`. The loop used to turn that timeout into a
+  problem string and carry on to the next redirection, mount
+  table reads included, which was mount work behind a helper
+  that may still hold the namespace. It stops now, with no
+  verification for that redirection and no attempt at the
+  next one, and the problem says the helper may still be
+  running; supervision already tainted its scope for exactly
+  this case, and an ordinary `umount` failure still collects
+  every remaining problem. The guide, issue and the 0.21.4
+  entry below now claim the caller bound the code gives
+  rather than a helper that's always gone, and they name the
+  image backend's `sudo` probe and FUSE mount as bounded
+  commands outside this reap and outside the Eden removal
+  path. Every removal budget also starts with an unread
+  journal instead of empty sets, so only a journal the finish
+  actually read earns a refusal saying no checkout is
+  journaled. The issue's design and acceptance lines follow
+  its own notes at last: locked proof calls have the tighter
+  pool, while plain inline and recovery reads leave the lock
+  hold itself unbounded. The stack still hasn't gated, landed
+  or touched a real daemon.
+
 ## [0.21.4] - 2026-12-19
 
 ### Fixed
@@ -16,13 +51,19 @@ the change that earns it, with every version copy (manifests, runtime constants,
   removal). The peer unmounts and the redirection unbind ran
   through `subprocess.run(timeout=...)`, which kills the
   `sudo` or `systemd-run` wrapper and then waits without a
-  bound for pipes its helper may still hold, so every bounded
-  image command now takes the process-group reap the Eden
-  runners already used, from the one implementation both
-  sides share. Scratch executables whose helper ignores
-  SIGTERM prove it, since the patched-runner stubs were what
-  hid the reap. The destructive reserve also follows the
-  sequence into the mutation locks. It used to be clipped by
+  bound for pipes its helper may still hold, so bounded
+  commands through either image module's `_run` now take the
+  process-group reap the Eden runners already used, from the
+  one implementation both sides share. That bounds the caller
+  on every route and reaps the group where the helper is in
+  it and the caller can signal it; a transient service under
+  the user manager and a root command that outlives `sudo`
+  aren't that shape, and the image backend's `sudo` probe and
+  FUSE mount keep their own bounded runner outside the Eden
+  removal path. Scratch executables whose helper ignores
+  SIGTERM prove the reachable group, since the patched-runner
+  stubs were what hid the reap. The destructive reserve also
+  follows the sequence into the mutation locks. It used to be clipped by
   the locked pool, so an inline or recovery proof with 0.1
   seconds left started `eden remove` with 0.1 seconds; the
   240 seconds are a locked proof pool now, a sequence refuses

@@ -569,11 +569,19 @@ def run_bounded_text(
     stdout hangs the caller, and a helper which closed the pipes
     outlives the error entirely.  A peer unmount routed through
     ``systemd-run`` and a redirection unbind under ``sudo`` are
-    exactly those wrappers, which is why the image commands now
-    take the process-group reap the Eden runners already used
-    (#3187) rather than a second copy of it.  The timeout still
-    arrives as ``subprocess.TimeoutExpired``, after the bounded
-    grace and reap, so a caller's budget pays for its own cleanup.
+    exactly those wrappers, which is why the bounded commands that
+    go through either image module's ``_run`` now take the
+    process-group reap the Eden runners already used (#3187)
+    rather than a second copy of it.  What that gives every route
+    is a bounded caller, not a helper that is always gone.  A
+    transient service's parent is the user manager, so it isn't
+    in the client's process group at all, and a root command can
+    outlive the ``sudo`` that started it; the group is reaped
+    where the helper is in it and the caller can signal it.  The
+    timeout still arrives as ``subprocess.TimeoutExpired``, after
+    the bounded grace and reap, so a caller's budget pays for its
+    own cleanup, and the Eden removal callers stop there rather
+    than running anything further against the namespace.
     """
 
     process = subprocess.Popen(
