@@ -1093,6 +1093,7 @@ mod tests {
                     network: "none".into(),
                     limits: executor::LIMITS_CGROUP.into(),
                     tokens: vec![],
+                    manifest: None,
                 }],
                 allowed_submitters: vec![],
                 slots: 1,

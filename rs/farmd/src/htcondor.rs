@@ -1139,6 +1139,7 @@ impl HtCondorScheduler {
                         network: parts[3].into(),
                         limits: executor::LIMITS_CGROUP.into(),
                         tokens: vec![format!("{}:{}", parts[1], parts[2])],
+                        manifest: None,
                     }),
                 }
             }

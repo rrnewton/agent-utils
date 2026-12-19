@@ -2532,6 +2532,22 @@ pub fn produce_profile_manifest(
     manifest.validate_host(executor::container_host_set())?;
     Ok(manifest)
 }
+/// Wrapper agreement, wired to nothing live yet: re-derive the
+/// fingerprint from a loaded config and compare an expectation.
+pub fn fingerprint_agrees(
+    cfg: &crate::shared::WorkerConfig,
+    name: &str,
+    expected: &str,
+) -> Result<(), String> {
+    let got = produce_profile_manifest(cfg, name)?.fingerprint()?;
+    if got == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "manifest-fingerprint-mismatch: profile {name} re-derived {got}, expected {expected}"
+        ))
+    }
+}
 fn static_refusal(
     profile: &crate::shared::Profile,
     governed: bool,
@@ -2825,6 +2841,18 @@ mod producer_tests {
                 None
             );
         }
+        assert!(fingerprint_agrees(
+            &cfg,
+            "ci",
+            &produce_profile_manifest(&cfg, "ci")
+                .unwrap()
+                .fingerprint()
+                .unwrap()
+        )
+        .is_ok());
+        assert!(fingerprint_agrees(&cfg, "ci", &"0".repeat(64))
+            .unwrap_err()
+            .contains("mismatch"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
