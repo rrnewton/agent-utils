@@ -18,7 +18,10 @@ pub fn masked_paths(runtime: &str) -> Vec<String> {
 }
 /// Apply mask in namespace.
 pub fn apply_mask(runtime: &str) -> Result<(), String> {
-    for path in masked_paths(runtime) {
+    apply_paths(&masked_paths(runtime))
+}
+fn apply_paths(paths: &[String]) -> Result<(), String> {
+    for path in paths.iter().cloned() {
         if !std::path::Path::new(&path).exists() {
             return Err(format!("bus-masking-absent: {path}"));
         }
@@ -66,7 +69,13 @@ mod tests {
     #[test]
     fn real_sockets_masked() {
         if let Ok(root) = std::env::var("BUS_TEST_ROOT") {
-            apply_mask(&root).unwrap();
+            apply_paths(
+                &SOCKETS
+                    .iter()
+                    .map(|x| format!("{root}/{x}"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
             for x in SOCKETS {
                 assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).is_err());
             }
