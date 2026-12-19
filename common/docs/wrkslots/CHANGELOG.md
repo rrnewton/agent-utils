@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.19.0] - 2026-12-18
+
+### Changed
+
+- Eden salvage no longer enumerates the whole revision (#3187
+  wrkslots-eden-remove-aggregate-timeout, first slice; Python
+  edition, since the Rust edition refuses Eden removal). A changed
+  tracked file used to cost an unscoped `sl manifest --debug` over
+  every file at the working-copy revision, which a site hook could
+  refuse outright; removal now reads each surviving modified,
+  removed or missing path on its own, after cache and provisioned
+  exclusions, and archives the parent bytes under `parent/` beside
+  the working-copy files. That finally preserves a missing file,
+  which `sl diff` doesn't encode and which used to survive only as
+  a filenode. Removed and missing binaries round-trip, as do the
+  executable bit, symlinks and awkward paths; a modified binary
+  still refuses its working-copy patch proof, since Sapling's patch
+  only names it. An unreadable parent refuses for a modified path as
+  it does for a removed one, and read-back re-hashes every parent
+  against records the caller holds outside the receipt wherever it
+  has them. The receipt stays schema 1 with the parent records
+  outside the manifest digest, so an older reader still reads a new
+  archive and recovery still finishes an older filenode archive,
+  which now has to carry a filenode for every changed tracked path
+  to count as one. A same-digest archive whose parent records are
+  wrong reads as no proof, so recovery salvages the mounted
+  checkout again rather than refusing on it forever. The aggregate
+  bound and the daemon timeouts aren't in this slice: the interim rule against removing real
+  Eden slots where Sapling or the daemon can be slow still stands.
+
 ## [0.18.0] - 2026-12-18
 
 ### Changed
