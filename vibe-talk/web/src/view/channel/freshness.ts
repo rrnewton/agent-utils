@@ -69,6 +69,17 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
   let freshArmedFor = "";
   // `#3235`: the exact notice the reader dismissed. A changed notice draws again.
   let dismissed = "";
+  // One provider ceiling, one dated page notice. Columns reference this
+  // instead of painting their own refresh failure for the same cause.
+  let rateNotice: { provider: string; at: number; text: string } | null = null;
+  function noteRateLimit(reason: string | null | undefined, at: number): string {
+    if (reason !== "provider_rate_limited" || !at) return "";
+    const provider = deps.chatServiceOf(deps.selectedChannelId());
+    if (!rateNotice || rateNotice.provider !== provider || at < rateNotice.at) {
+      rateNotice = { provider, at, text: `${provider} rate-limited refreshes since ${deps.stamp(at)} · showing the last copy that landed` };
+    }
+    return rateNotice.text;
+  }
 
   function cancelFreshHide(): void {
     if (freshTimer !== null) deps.clock.clearTimeout(freshTimer);
@@ -105,7 +116,8 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
       ? `${deps.liveAttached() && deps.liveDelivery() !== "off" ? "Live · updated" : "Updated"} ${at}` +
         (refreshing ? " · refreshing…" : "")
       : "";
-    const text = deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason) || current;
+    const text = noteRateLimit(deps.loadState().staleReason, deps.loadState().freshAt)
+      || deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason) || current;
     if (text !== dismissed) dismissed = "";
     pill.textContent = text;
     pill.setAttribute("data-state", deps.loadState().freshness);
@@ -154,13 +166,18 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
     let text = "";
     if (deps.columnsShown() && deps.sideColumn().mode === "thread") {
       [state, text] = deps.inColumn(deps.sideColumn(), () =>
-        [deps.loadState().freshness, deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason)]);
+        [deps.loadState().freshness, noteRateLimit(deps.loadState().staleReason, deps.loadState().freshAt)
+          || deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason)]);
     } else if (deps.sideColumnUp()) {
       const channel = String(deps.selectedChannelId());
       state = deps.threadListFailure(channel) || "fresh";
       const at = deps.threadListLandedAt(channel) || deps.inColumn(deps.mainColumn(), () => deps.loadState().freshAt);
       // With no time to give, the state alone, rather than a time nothing was read at.
-      text = state === "fresh" ? "" : at ? deps.staleWords(state, at, false, "threads", () => deps.chatServiceOf(deps.selectedChannelId()))
+      // The thread list carries no reason of its own. When the page already
+      // knows the provider ceiling, it references that notice rather than
+      // inventing a second failure.
+      text = state === "fresh" ? "" : rateNotice ? rateNotice.text
+        : at ? deps.staleWords(state, at, false, "threads", () => deps.chatServiceOf(deps.selectedChannelId()))
         : state === "offline" ? "Offline" : "Refresh failed";
     }
     deps.setTextIfChanged(line, text);

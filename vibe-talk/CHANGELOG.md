@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.17 — 2026-12-18
+
+One provider rate limit now paints one dated cause across columns and the thread list, instead of a plain refresh failure per view (#3331).
+
 ## 0.11.16 — 2026-12-18
 
 The half-sheet Latest answer keeps two whole lines after Send ends composing and the Summarize bar returns (#3319).

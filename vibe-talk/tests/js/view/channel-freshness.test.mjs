@@ -92,3 +92,25 @@ test("`#2582 freshness-pill-blames-provider`: the pill keeps a decision's stale 
   assert.equal(state.staleReason, null);
   assert.deepEqual(seen[seen.length - 1], ["slow", null]);
 });
+
+test("one rate limit paints one dated cause across columns and the thread list", () => {
+  const state = { freshness: "fresh", freshAt: 42, refreshing: false, staleReason: null };
+  const mk = () => ({ textContent: "", hidden: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, removeAttribute(k) { delete this.attrs[k]; } });
+  const pill = mk(), side = mk(), gesture = { hidden: true, getAttribute: () => null };
+  let sideUp = false;
+  const owner = createFreshness({
+    clock: { setTimeout: () => 1, clearTimeout: () => {} }, loadState: () => state,
+    side: () => false, el: (id) => (id === "channel-freshness" ? pill : gesture),
+    leftEl: () => side, stamp: (at) => `at ${at}`, liveAttached: () => false,
+    liveDelivery: () => "off", staleWords: () => "Refresh failed",
+    chatServiceOf: () => "Slack", selectedChannelId: () => "c1", view: () => "discord",
+    searchOpen: () => false, columnsShown: () => false, sideColumn: () => ({ mode: "closed" }),
+    mainColumn: () => null, inColumn: (_c, act) => act(), sideColumnUp: () => sideUp,
+    threadListFailure: () => "failed", threadListLandedAt: () => 99,
+    setTextIfChanged: (n, t) => { n.textContent = t; }, holdingReader: (a) => a(), keepingCardPlace: (a) => a(),
+  });
+  owner.setChannelFreshness("failed", "provider_rate_limited");
+  assert.match(pill.textContent, /Slack rate-limited refreshes since at 42/);
+  sideUp = true; owner.renderSideFreshness();
+  assert.equal(side.textContent, pill.textContent);
+});
