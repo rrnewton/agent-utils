@@ -49,3 +49,7 @@ def test_spawn_routes_refuse(tmp_path,monkeypatch):
         out=tmp_path/"ran"
         r=run_dag_limited(DagConfig(steps=(Step("g","m","",f"touch {out}"),)),max_steps=1,max_cpus=1,verbosity=0,pid_namespaces=True)
         assert not r.ok and not out.exists()
+def test_bind_dummy_refuses(tmp_path):
+    code=f"import ctypes,os,sys;sys.path.insert(0,{str(Path(__file__).parents[1])!r});libc=ctypes.CDLL(None);os.makedirs({str(tmp_path/'d/systemd')!r},exist_ok=True);os.makedirs({str(tmp_path/'r/systemd')!r},exist_ok=True);libc.mount(os.fsencode({str(tmp_path/'d')!r}),os.fsencode({str(tmp_path/'r/systemd')!r}),None,4096,None)\nfrom dagrun.bus_masking import apply_mask\ntry:apply_mask({str(tmp_path/'r')!r});print('OPEN')\nexcept OSError as e:print(e)"
+    r=subprocess.run(["unshare","--user","--map-root-user","--mount","--propagation","slave",sys.executable,"-c",code],capture_output=True,text=True)
+    assert "bus-masking-bind" in r.stdout
