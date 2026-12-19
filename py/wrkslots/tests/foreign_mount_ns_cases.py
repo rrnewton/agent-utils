@@ -1162,7 +1162,9 @@ def attached(image_file):
     return sorted(found | {device for device, image in stale.items() if image == image_file})
 
 
-def mount_table(mountinfo=None):
+def mount_table(mountinfo=None, *, timeout=None):
+    # The fake kernel answers in process, so a caller's timeout (#3187)
+    # has nothing to bound here; the command still carries it.
     return [
         slotimage.MountEntry(
             mount_point=Path(point), fstype="ext4", source=f"/dev/loop{device}",
