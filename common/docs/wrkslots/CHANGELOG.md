@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.8] - 2026-12-19
+
+### Fixed
+
+- The Eden unbind judges its `umount` by the host mount table
+  now, on both the failure and the success path (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition,
+  since the Rust edition refuses Eden removal). The privileged
+  command runs in the host namespace wherever wrkslots sits,
+  because a caller outside it gets wrapped in a user-manager
+  service there, but the table behind the result was this
+  process's own everywhere but a coordinator box. A delta
+  review caught what that costs in a peer namespace, which
+  needn't hold the mount point at all: a busy host bind read
+  as already unbound, so a rollback could delete the storage
+  and the only redirection record behind a live bind, and a
+  successful umount couldn't show a stacked copy the host
+  still held. The ordinary tests forced the host namespace
+  and stubbed one table for both views, which is why they
+  couldn't see it. Both reads take the host table in the
+  clipped, killable shape the coordinator route already had
+  -- that route through the user manager unchanged, and
+  everywhere else a supervised child inside a scope or a
+  bounded process group outside one -- rather than the
+  plain host reader, which read `/proc/1` direct with no
+  timeout or supervision and raised another module's error. An unreadable host therefore keeps
+  the original problem, and a supervised failure or a pool
+  spent before the read still propagates as itself. The guide
+  also separates that refusal from a read that spends what
+  the pool had left, which is an unreadable table outside
+  supervision. The stack still hasn't gated, landed or
+  touched a real daemon.
+
 ## [0.21.7] - 2026-12-19
 
 ### Fixed
@@ -29,9 +62,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   read keeps the original problem. A timeout keeps its rule
   of no table read in its own attempt, since the helper may
   still hold the namespace, and the removal route charges
-  the read to its pools with a budget refusal still stopping
-  the removal by name. The table reads on this path are fresh
-  now, because the coordinator-box cache isn't forgotten by
+  the read to its pools, with a pool that has nothing left
+  before it refusing by name. The table reads on this path
+  are fresh now, because the coordinator-box cache isn't forgotten by
   an unmount that runs through the other image module and a
   cached table can't prove anything about now. The stack
   still hasn't gated, landed or touched a real daemon.

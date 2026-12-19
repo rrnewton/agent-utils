@@ -1733,7 +1733,9 @@ def _in_host_mount_namespace() -> bool:
     return _mount_namespace_state() is True
 
 
-def host_mount_table() -> list[slotimage.MountEntry]:
+def host_mount_table(
+    *, timeout: float | None = None
+) -> list[slotimage.MountEntry]:
     """The host namespace's mount table (pid 1's view).
 
     Bind truth lives in the host namespace: a bind made private in a
@@ -1742,15 +1744,34 @@ def host_mount_table() -> list[slotimage.MountEntry]:
     the host table (#1733 namespace form). An unreadable host table
     refuses: judging binds from a peer namespace's table is how a
     shared bind once read as private.
+
+    A ``timeout`` asks for the bounded shape a budget needs
+    (#3187), and that shape doesn't first ask which namespace this
+    process sits in.  The question itself reads both tables direct
+    whenever the namespace links are refused, which would put an
+    unbounded read in front of the bounded one, and its answer
+    changes nothing here anyway: a coordinator box reads the host
+    fresh through the user manager, the way ``slotimage`` already
+    did there, and everywhere else pid 1's table is the host's
+    whether this process shares it or not.  ``slotimage`` puts
+    that second read in a killable child -- supervised inside a
+    scope, a bounded process group outside one -- so the
+    timeout clips it rather than merely pricing it afterwards.  The plain call
+    keeps its old route, own table where the namespace is provably
+    the host's, because its many callers didn't ask for a child.
     """
 
-    if _mount_namespace_state() is True:
-        return slotimage.mount_table()
     try:
-        return slotimage.mount_table(Path("/proc/1/mountinfo"))
+        if timeout is not None and slotimage.box_kind() == "coordinator":
+            return slotimage.verification_table(fresh=True, timeout=timeout)
+        if timeout is None:
+            if _mount_namespace_state() is True:
+                return slotimage.mount_table()
+            return slotimage.mount_table(Path("/proc/1/mountinfo"))
+        return slotimage.mount_table(Path("/proc/1/mountinfo"), timeout=timeout)
     except slotimage.ImageError as exc:
         raise WorktreesImageError(
-            "cannot read the host mount table (/proc/1/mountinfo); "
+            f"cannot read the host mount table (/proc/1/mountinfo): {exc}; "
             "refusing to judge binds from this namespace's table"
         ) from exc
 
@@ -3453,12 +3474,17 @@ def mount_id_at(mount_point: Path, mountinfo: Path | None = None) -> int | None:
             text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
         elif mountinfo is None:
             # The bind was made in the host namespace; its mount ID
-            # lives in that namespace's table.
-            text = Path("/proc/1/mountinfo").read_text(
-                encoding="utf-8", errors="surrogateescape"
+            # lives in that namespace's table.  The read goes
+            # through supervision like this process's own (#3187),
+            # since a scope that bounded one table and not the
+            # other bounded neither where it matters.
+            text = supervise.read_mountinfo(
+                "/proc/1/mountinfo", slotimage.MOUNTINFO_BYTES_LIMIT
             )
-        elif mountinfo == Path("/proc/self/mountinfo"):
-            text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
+        elif str(mountinfo) in supervise.MOUNTINFO_PATHS:
+            text = supervise.read_mountinfo(
+                str(mountinfo), slotimage.MOUNTINFO_BYTES_LIMIT
+            )
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
     except supervise.SupervisedFailure:

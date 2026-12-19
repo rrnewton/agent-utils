@@ -1559,6 +1559,15 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "A mount point the fresh table proves absent is already unbound",
         "keeps the original problem",
         "A timeout earns no table read in its own attempt",
+        # The table has to be the host's, because the privileged
+        # umount runs there and a peer namespace needn't hold
+        # the point at all; and a pool the read itself spends
+        # isn't a budget refusal.
+        "fresh host mount table judges the failure itself",
+        "A successful `umount` gets the same host table",
+        "killable child on every route",
+        "A pool with nothing left before the read refuses by name",
+        "a read that spends what was left doesn't refuse that way",
         "well above twenty minutes per slot",
         "each slot in a batch",
         "no flag to raise",

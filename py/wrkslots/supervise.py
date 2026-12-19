@@ -106,6 +106,10 @@ MUTATING_OPERATIONS = frozenset({"unmount", "mount", "delete", "helper", "kill"}
 READ_ONLY_OPERATIONS = frozenset(
     {"qgroup", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
 )
+#: The mount tables a supervised child may read: this process's own, and
+#: pid 1's, which is the host namespace's (#3187).  Nothing else, so the
+#: op can't become a general file read in a child.
+MOUNTINFO_PATHS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
 #: How a bootstrap's argv carries its launch token (one element).
 LAUNCH_PREFIX = "--launch="
 #: The byte a mutating exec bootstrap waits for before it execs.
@@ -757,6 +761,11 @@ def call(op: str, payload: Mapping[str, object], *, timeout: float, result: str)
 
 
 def _decode_result(op: str, raw: bytes) -> object:
+    if op == "mountinfo" and raw[:1] == b"\0":
+        # The child's own OSError, not a crash (#3187): an unreadable
+        # host table is evidence the caller refuses on, exactly like
+        # a direct read failing, and a mount table never holds a NUL.
+        raise OSError(raw[1:].decode("utf-8", "surrogateescape"))
     if op in ("mountinfo", "bytes"):
         return raw.decode("utf-8", "surrogateescape")
     value = json.loads(raw)
@@ -766,28 +775,48 @@ def _decode_result(op: str, raw: bytes) -> object:
     return value["ok"]
 
 
-def read_self_mountinfo(limit: int, *, timeout: float | None = None) -> str:
-    """This process's mount table; through a supervised child while a scope is active."""
+def read_mountinfo(
+    path: str, limit: int, *, timeout: float | None = None
+) -> str:
+    """One mount table; through a supervised child while a scope is active.
 
+    ``path`` is this process's own table or pid 1's (#3187), because
+    bind truth lives in the host namespace and a caller in a peer
+    namespace can't judge a host ``umount`` from its own table.  An
+    unreadable table raises ``OSError`` either way round, while a
+    timeout, an abandoned child or a tainted scope still arrives as
+    the supervised failure it is.
+    """
+
+    if path not in MOUNTINFO_PATHS:
+        raise ValueError(f"not a mount table a supervised child may read: {path}")
     if not active():
-        with open("/proc/self/mountinfo", "rb") as handle:
+        with open(path, "rb") as handle:
             data = handle.read(limit + 1)
         if len(data) > limit:
-            raise OSError(errno.EFBIG, f"/proc/self/mountinfo exceeds {limit} bytes")
+            raise OSError(errno.EFBIG, f"{path} exceeds {limit} bytes")
         return data.decode("utf-8", "surrogateescape")
     current = _STEP.get()
     result = current.result if current is not None else "unmount-timeout"
     # A caller's tighter budget (#3187) clips the supervised read too.
     bound = MOUNTINFO_SECONDS if timeout is None else min(MOUNTINFO_SECONDS, timeout)
-    text = call("mountinfo", {"limit": limit}, timeout=bound, result=result)
+    text = call(
+        "mountinfo", {"limit": limit, "path": path}, timeout=bound, result=result
+    )
     assert isinstance(text, str)
     if len(text.encode("utf-8", "surrogateescape")) > limit:
         raise SupervisedIncomplete(
             "mountinfo", result,
-            f"/proc/self/mountinfo exceeds its {limit}-byte bound; the mount table is "
+            f"{path} exceeds its {limit}-byte bound; the mount table is "
             "incomplete evidence and was not used",
         )
     return text
+
+
+def read_self_mountinfo(limit: int, *, timeout: float | None = None) -> str:
+    """This process's mount table; through a supervised child while a scope is active."""
+
+    return read_mountinfo("/proc/self/mountinfo", limit, timeout=timeout)
 
 
 def helpers_alive(helpers: Sequence[Mapping[str, object]]) -> list[str]:
@@ -1204,10 +1233,20 @@ def _run_op(op: str, payload: dict[str, object]) -> bytes:
         return b"x" * max(0, count - 1) + b"\n" if count > 0 else b""
     if op == "mountinfo":
         # Up to limit + 1 bytes: the parent refuses anything over the limit as
-        # incomplete evidence (never a shorter table).
+        # incomplete evidence (never a shorter table).  A table it can't
+        # read comes back behind a NUL the table itself never holds, so
+        # the parent raises the OSError a direct read would (#3187).
         limit = int(payload["limit"])  # type: ignore[call-overload]
-        with open("/proc/self/mountinfo", "rb") as handle:
-            return handle.read(limit + 1)
+        path = str(payload.get("path", "/proc/self/mountinfo"))
+        if path not in MOUNTINFO_PATHS:
+            return b"\0" + (
+                f"not a mount table a supervised child may read: {path}".encode()
+            )
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(limit + 1)
+        except OSError as exc:
+            return b"\0" + str(exc).encode("utf-8", "surrogateescape")
     try:
         value = _OPS[op](payload)
     except Exception as exc:  # noqa: BLE001 -- the parent re-raises it by kind

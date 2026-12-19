@@ -7935,15 +7935,23 @@ def test_redirection_unbind_reaps_the_group_of_a_dying_wrapper(
     )
     monkeypatch.setattr(slotimage, "TERM_GRACE_SECONDS", 0.2)
     monkeypatch.setattr(worktreesimage, "_SUDO_TIMEOUT_SECONDS", 8.0)
-    tables: list[float | None] = []
+    tables: list[str] = []
 
     def table(
-        fresh: bool = False, timeout: float | None = None
+        mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
     ) -> list[slotimage.MountEntry]:
-        tables.append(timeout)
+        tables.append(str(mountinfo))
         return []
 
-    monkeypatch.setattr(slotimage, "verification_table", table)
+    def own(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append("own")
+        return []
+
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
+    monkeypatch.setattr(slotimage, "mount_table", table)
+    monkeypatch.setattr(slotimage, "verification_table", own)
     pids = _dying_wrapper_stub(tmp_path / "bin", "sudo", hang_on=str(derived))
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
@@ -7974,7 +7982,7 @@ def _write_stateful_unbind_sudo(directory: Path, state: Path) -> None:
         "target = sys.argv[-1]\n"
         "flag = next(\n"
         "    (p for p in state.iterdir()\n"
-        "     if p.suffix != '.fail' and p.read_text() == target), None)\n"
+        "     if p.suffix not in ('.fail', '.stacked') and p.read_text() == target), None)\n"
         "if flag is None:\n"
         "    print(f'umount: {target}: not mounted.', file=sys.stderr)\n"
         "    raise SystemExit(1)\n"
@@ -7983,6 +7991,10 @@ def _write_stateful_unbind_sudo(directory: Path, state: Path) -> None:
         "    fail.unlink()\n"
         "    print('umount: target is busy', file=sys.stderr)\n"
         "    raise SystemExit(1)\n"
+        "stacked = state / (flag.name + '.stacked')\n"
+        "if stacked.exists():\n"
+        "    stacked.unlink()  # the top copy went; one still stands\n"
+        "    raise SystemExit(0)\n"
         "flag.unlink()\n",
         encoding="utf-8",
     )
@@ -7995,25 +8007,38 @@ def _stateful_unbind_stub(
     binds: Mapping[str, Path],
     *,
     unreadable_reads: int = 0,
-) -> tuple[Path, Path, list[tuple[bool, float | None]]]:
+    peer_namespace: bool = False,
+) -> tuple[Path, Path, list[tuple[str, float | None]]]:
     """A modeled kernel for the redirection unbind (#3187).
 
-    A flag file means the bind is mounted, ``umount`` of a present
-    bind clears it, and ``umount`` of an absent one exits 1 with
-    ``not mounted.``, which is what the real command says about a
-    mount point its bind already left.  A ``<name>.fail`` flag
-    makes that bind busy once.  The mount table comes from the
-    same flags, so it never disagrees with the stub kernel, and
-    ``unreadable_reads`` makes its first reads fail instead.
-    That's the state a stub that always succeeds can't model: a
-    retry repeating a finished unmount has to hear the refusal a
-    real retry hears.  A scratch ``sudo`` running as the caller
-    still can't show a real bind, a transient service or a root
-    helper, so this proves the callers' logic against a modeled
-    kernel rather than any of those.
+    A flag file means the bind is mounted on the host, ``umount``
+    of a present bind clears it, and ``umount`` of an absent one
+    exits 1 with ``not mounted.``, which is what the real command
+    says about a mount point its bind already left.  A
+    ``<name>.fail`` flag makes that bind busy once, and a
+    ``<name>.stacked`` one lets a successful umount take only the
+    top copy, so the host still shows the point.  Pid 1's table
+    comes from the same flags, so it never disagrees with the stub
+    kernel, and ``unreadable_reads`` makes its first reads fail
+    instead.  This process's own table holds none of the points,
+    which is the peer namespace a review caught the unbind
+    judging by: the ordinary cases forced the host namespace and
+    stubbed one table for both views, so they couldn't see a busy
+    host bind reading clean.  ``peer_namespace`` therefore also
+    routes the privileged command the way production does there,
+    through a scratch ``systemd-run`` that records its argv and
+    runs what follows the ``--``.  That's still the caller running
+    as itself, so it proves the routing and the callers' logic
+    against a modeled kernel rather than a real bind, transient
+    service or root helper.  Every table read records which table
+    it asked for, so a read of the wrong one fails the case
+    instead of passing it.
     """
 
-    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr(
+        worktreesimage, "_in_host_mount_namespace", lambda: not peer_namespace
+    )
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
     monkeypatch.setattr(
         "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
     )
@@ -8024,14 +8049,31 @@ def _stateful_unbind_stub(
     directory = tmp_path / "bin"
     directory.mkdir()
     _write_stateful_unbind_sudo(directory, state)
-    tables: list[tuple[bool, float | None]] = []
+    manager = directory / "systemd-run"
+    manager.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"calls = Path({str(directory / 'systemd.calls')!r})\n"
+        "with calls.open('a', encoding='utf-8') as handle:\n"
+        "    handle.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "inner = sys.argv[sys.argv.index('--') + 1:]\n"
+        "os.execvp(inner[0], inner)\n",
+        encoding="utf-8",
+    )
+    manager.chmod(0o755)
+    tables: list[tuple[str, float | None]] = []
+    host_reads = [0]
 
     def table(
-        fresh: bool = False, timeout: float | None = None
+        mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
     ) -> list[slotimage.MountEntry]:
-        tables.append((fresh, timeout))
-        if len(tables) <= unreadable_reads:
-            raise slotimage.ImageError("cat failed to run: timed out")
+        tables.append((str(mountinfo), timeout))
+        if mountinfo != Path("/proc/1/mountinfo"):
+            return []  # this namespace holds none of the host's binds
+        host_reads[0] += 1
+        if host_reads[0] <= unreadable_reads:
+            raise slotimage.ImageError("cannot read /proc/1/mountinfo: timed out")
         return [
             slotimage.MountEntry(
                 mount_point=Path(flag.read_text(encoding="utf-8")),
@@ -8039,16 +8081,31 @@ def _stateful_unbind_stub(
                 source="/dev/loop1",
             )
             for flag in sorted(state.iterdir())
-            if flag.suffix != ".fail"
+            if flag.suffix not in (".fail", ".stacked")
         ]
 
-    monkeypatch.setattr(slotimage, "verification_table", table)
+    def own(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append(("own", timeout))
+        return []
+
+    monkeypatch.setattr(slotimage, "mount_table", table)
+    monkeypatch.setattr(slotimage, "verification_table", own)
     monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
     return state, directory, tables
 
 
+#: One unbind table read, as the stub records it (#3187): pid 1's
+#: table, at the per-call cap every route clips from.
+_HOST_TABLE_READ = ("/proc/1/mountinfo", 120.0)
+
+
 def _mounted_binds(state: Path) -> list[str]:
-    return sorted(flag.name for flag in state.iterdir() if flag.suffix != ".fail")
+    return sorted(
+        flag.name for flag in state.iterdir()
+        if flag.suffix not in (".fail", ".stacked")
+    )
 
 
 def test_redirection_unbind_still_collects_ordinary_failures(
@@ -8100,7 +8157,7 @@ def test_redirection_unbind_still_collects_ordinary_failures(
     assert calls.splitlines() == [
         f"-n umount {first}", f"-n umount {second}",
     ]
-    assert tables == [(True, 120.0), (True, 120.0)]
+    assert tables == [_HOST_TABLE_READ] * 2
     assert [label for label, _seconds in budget.calls] == [
         f"umount {first}", "host mount table",
         f"umount {second}", "host mount table",
@@ -8110,15 +8167,17 @@ def test_redirection_unbind_still_collects_ordinary_failures(
 def test_budget_refusal_for_the_unbind_table_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#3187: a spent pool refuses, rather than joining the problems.
+    """#3187: a pool spent before the read refuses by name.
 
     The umount fails ordinarily and its charge carries the
     destructive pool past its end, so the read that would judge
     the failure has no allowance at all.  Folding that refusal
     into a problem would hand the removal a journal-shaped
-    answer where every other spent pool stops it by name, and
+    answer where a pool with nothing left stops it by name, and
     the removal's caller would never learn the pool ran out.
     The table is never read, since a refused call doesn't run.
+    A read that spends what was left is the other shape, and it
+    has its own case below.
     """
 
     config_dir = tmp_path / ".eden-state"
@@ -8155,6 +8214,68 @@ def test_budget_refusal_for_the_unbind_table_propagates(
 
     assert "budget spent before host mount table" in str(caught.value)
     assert tables == []
+
+
+def test_pool_the_unbind_table_spends_does_not_refuse_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the guide's other half, since the two shapes differ.
+
+    A pool with nothing left before the read refuses by name and
+    the read never runs.  Here ten seconds stand when the read
+    starts, so it runs with that allowance, times out inside it,
+    and its charge carries the pool past its end.  Outside
+    supervision that timeout is an ``ImageError`` -- an unreadable
+    host table -- rather than a budget refusal, so the original
+    busy problem is what stands and only a later external call
+    would meet the spent pool.  The guide claimed a spent pool
+    there refuses by name, which is true of the first shape
+    alone.
+    """
+
+    config_dir = tmp_path / ".eden-state"
+    derived = tmp_path / "buck-out"
+    derived.mkdir(parents=True)
+    config_dir.mkdir()
+    wrkslots_cli._record_eden_redirections(
+        config_dir,
+        {"buck-out": {"form": "bind", "derived": str(derived),
+                      "target": str(tmp_path / "target")}},
+    )
+    _state, _directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, {"buck-out": derived}
+    )
+    clock = _fake_clock(monkeypatch)
+
+    def busy(
+        argv: list[str], *, sudo: bool = False, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        assert argv == ["umount", str(derived)] and sudo and timeout == 10.0
+        raise worktreesimage.WorktreesImageError(
+            f"sudo -n umount {derived} failed: umount: target is busy"
+        )
+
+    def slow_table(
+        mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        tables.append((str(mountinfo), timeout))
+        clock[0] += 15.0  # its allowance, and the reap behind it
+        raise slotimage.ImageError("cannot read /proc/1/mountinfo: timed out")
+
+    monkeypatch.setattr(worktreesimage, "_run", busy)
+    monkeypatch.setattr(slotimage, "mount_table", slow_table)
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a", phase="destructive")
+    budget.destructive_seconds = wrkslots_cli._EDEN_DESTRUCTIVE_SECONDS - 10.0
+
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        problems = wrkslots_cli._unbind_eden_redirections(config_dir)
+
+    assert len(problems) == 1 and "target is busy" in problems[0], problems
+    assert tables == [("/proc/1/mountinfo", 10.0)]
+    assert budget.destructive_seconds > wrkslots_cli._EDEN_DESTRUCTIVE_SECONDS
+    assert [label for label, _seconds in budget.calls] == [
+        f"umount {derived}", "host mount table",
+    ]
 
 
 @pytest.mark.parametrize("timed_out", [True, False])
@@ -8232,7 +8353,7 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
     # A timeout earns no table read in its own attempt, while
     # the ordinary busy failure earns the fresh read that still
     # shows its bind and so keeps the problem.
-    assert tables == ([] if timed_out else [(True, None)])
+    assert tables == ([] if timed_out else [_HOST_TABLE_READ])
     assert _mounted_binds(state) == ["buck-out"]
     assert sorted(entry.name for entry in slot.iterdir()) == [
         ".eden-state", "buck-out-target", "checkout",
@@ -8258,7 +8379,7 @@ def test_create_rollback_keeps_the_record_an_unbind_problem_needs(
     assert _mounted_binds(state) == []
     calls = (directory / "sudo.calls").read_text(encoding="utf-8")
     assert calls.splitlines() == [f"-n umount {derived}"] * 2
-    assert tables == [(True, None)] * (1 if timed_out else 2)
+    assert tables == [_HOST_TABLE_READ] * (1 if timed_out else 2)
     assert not slot.exists() and not link.is_symlink()
 
 
@@ -8345,7 +8466,7 @@ def test_rollback_retry_finishes_a_partial_unbind(
         f"-n umount {derived['a-out']}", f"-n umount {derived['b-out']}",
         f"-n umount {derived['a-out']}", f"-n umount {derived['b-out']}",
     ]
-    assert tables == [(True, None)] * 4
+    assert tables == [_HOST_TABLE_READ] * 4
 
 
 def test_rollback_retry_finishes_when_the_table_read_fails(
@@ -8380,6 +8501,7 @@ def test_rollback_retry_finishes_when_the_table_read_fails(
     problems = rollback()
 
     assert len(problems) == 1 and "cannot verify redirection unbind" in problems[0]
+    assert "host mount table" in problems[0]
     assert _mounted_binds(state) == []
     assert slot.is_dir() and link.is_symlink()
 
@@ -8388,7 +8510,75 @@ def test_rollback_retry_finishes_when_the_table_read_fails(
     assert not slot.exists() and not link.is_symlink()
     calls = (directory / "sudo.calls").read_text(encoding="utf-8")
     assert calls.splitlines() == [f"-n umount {derived['buck-out']}"] * 3
-    assert tables == [(True, None)] * 3
+    assert tables == [_HOST_TABLE_READ] * 3
+
+
+@pytest.mark.parametrize("shape", ["busy", "stacked"])
+def test_peer_namespace_rollback_judges_the_unbind_by_the_host_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """#3187: a peer namespace can't call a live host bind clean.
+
+    The privileged ``umount`` runs in the host namespace wherever
+    this process sits, because ``worktreesimage`` wraps a caller
+    outside it in a user-manager service there.  The table that
+    judged the result didn't follow it: outside a coordinator box
+    the verification table is this process's own, and a peer
+    namespace needn't hold the mount point at all.  A busy host
+    bind therefore read as already unbound, and the rollback
+    deleted the storage and the only redirection record behind a
+    bind that was still live; a successful umount was verified
+    against the same empty view, so a stacked copy the host still
+    held looked gone too.  The ordinary cases couldn't see either
+    one, since they forced the host namespace and stubbed one
+    table for both views.
+
+    Here this namespace's table lacks the point on every read and
+    pid 1's still shows it, which is the whole regression.  The
+    busy shape keeps its original problem and the stacked shape
+    reports the bind still mounted, both keep every slot entry,
+    and the recorded reads pin pid 1's table alone.  The retry
+    then finishes in the same peer namespace, so the host table
+    isn't a refusal a rollback can never get past.
+    """
+
+    slot, derived, link, rollback = _eden_rollback_slot(
+        tmp_path, monkeypatch, ["buck-out"]
+    )
+    state, directory, tables = _stateful_unbind_stub(
+        tmp_path, monkeypatch, derived, peer_namespace=True
+    )
+    flag = "buck-out.fail" if shape == "busy" else "buck-out.stacked"
+    (state / flag).write_text(shape, encoding="utf-8")
+    point = derived["buck-out"]
+
+    problems = rollback()
+
+    assert len(problems) == 1, problems
+    if shape == "busy":
+        assert "cannot unbind redirection buck-out" in problems[0]
+        assert "target is busy" in problems[0]
+        assert "still mounted" not in problems[0]
+    else:
+        assert problems[0] == f"redirection buck-out still mounted at {point}"
+    assert _mounted_binds(state) == ["buck-out"]
+    assert sorted(entry.name for entry in slot.iterdir()) == [
+        ".eden-state", "buck-out-target", "checkout",
+    ]
+    assert wrkslots_cli._load_eden_redirection_forms(slot / ".eden-state")
+    assert point.is_dir() and link.is_symlink()
+    assert tables == [_HOST_TABLE_READ]
+
+    assert rollback() == ()
+
+    assert _mounted_binds(state) == []
+    assert not slot.exists() and not link.is_symlink()
+    assert tables == [_HOST_TABLE_READ] * 2
+    routed = (directory / "systemd.calls").read_text(encoding="utf-8")
+    assert routed.splitlines() == [
+        "--user --wait --pipe --collect -p PrivateMounts=no -- "
+        f"sudo -n umount {point}"
+    ] * 2
 
 
 def test_removal_retry_removes_the_mount_points_a_partial_unbind_kept(
@@ -8436,7 +8626,7 @@ def test_removal_retry_removes_the_mount_points_a_partial_unbind_kept(
 
     assert _mounted_binds(state) == []
     assert not any(path.exists() for path in derived.values())
-    assert tables == [(True, 120.0)] * 4
+    assert tables == [_HOST_TABLE_READ] * 4
     assert [label for label, _seconds in budget.calls] == [
         f"umount {derived['a-out']}", "host mount table",
         f"umount {derived['b-out']}", "host mount table",
@@ -8654,9 +8844,7 @@ def _stub_image_storage(
                 point.mkdir()
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    def table(
-        fresh: bool = False, timeout: float | None = None
-    ) -> list[slotimage.MountEntry]:
+    def entries() -> list[slotimage.MountEntry]:
         return [
             slotimage.MountEntry(
                 mount_point=target, fstype="btrfs", source="/dev/loop1"
@@ -8664,8 +8852,23 @@ def _stub_image_storage(
             for target in binds
         ]
 
+    def table(
+        fresh: bool = False, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        return entries()
+
+    def host(
+        mountinfo: Path = Path("/proc/self/mountinfo"), *, timeout: float | None = None
+    ) -> list[slotimage.MountEntry]:
+        # The binds live on the host (#3187), so only pid 1's table
+        # shows them; a rollback judging by this namespace's view
+        # would find nothing and delete behind them.
+        return entries() if mountinfo == Path("/proc/1/mountinfo") else []
+
     monkeypatch.setattr(worktreesimage, "_bind_private", bind_private)
     monkeypatch.setattr(worktreesimage, "_run", run)
+    monkeypatch.setattr(slotimage, "box_kind", lambda: None)
+    monkeypatch.setattr(slotimage, "mount_table", host)
     monkeypatch.setattr(slotimage, "verification_table", table)
     return binds
 
