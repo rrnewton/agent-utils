@@ -5,7 +5,7 @@ Usage: check.py --team NAME=PROJECT_ROOT [--team ...] [--io SECONDS]
 Image paths come from each team's config and the containers storage.conf,
 never from constants here. --io stays opt-in because it sleeps.
 """
-import argparse, json, os, pathlib, re, subprocess, time
+import argparse, json, os, pathlib, re, socket, subprocess, time
 
 HOME = pathlib.Path.home()
 
@@ -18,6 +18,14 @@ def mounts():
 
 def under(path, roots):
     return any(path == r or path.startswith(r.rstrip("/")+"/") for r in roots if r)
+
+def longest_mount(path, mnt):
+    hits = [k for k in mnt if path == k or path.startswith(k.rstrip("/")+"/")]
+    return max(hits, key=len) if hits else None
+
+def on_image(path, mnt):
+    k = longest_mount(path, mnt)
+    return bool(k and mnt[k]["source"].startswith("/dev/loop"))
 
 def config_text(root):
     text = ""
@@ -43,7 +51,13 @@ def team(name, root, mnt):
     if not (root/".wrkslots.yml").exists():
         return {"team":name,"status":"not started","gaps":["no .wrkslots.yml"],"checks":checks}
     text = config_text(root)
-    image = find(text,"path") if "worktrees_image" in text else None
+    section = text.split("worktrees_image",1)[1] if "worktrees_image" in text else ""
+    image = find(section,"path") if section else None
+    machines = re.search(r"machines[^\]]*\[([^\]]*)\]", section)
+    host = socket.gethostname().split(".")[0]
+    if image and machines and machines.group(1).strip() and host not in machines.group(1):
+        gaps.append(f"worktrees_image scoped away from {host}: {machines.group(1).strip()}")
+        image = None
     cache = find(text,"build_cache_root")
     checks["worktrees_image"] = image
     checks["build_cache_root"] = cache
@@ -52,13 +66,13 @@ def team(name, root, mnt):
     checks["image_mounted_at"] = mounted
     if image and not mounted: gaps.append("worktrees image configured but not mounted")
     if not cache: gaps.append("build_cache_root unset, so lanes fall back to agent_scratch")
-    elif not under(cache, list(mnt)): gaps.append(f"build cache {cache} is not on a mounted image")
+    elif not on_image(cache, mnt): gaps.append(f"build cache {cache} is not on a mounted image")
     prof = root/".agentctl/profiles.json"; boxed = unboxed = headless = 0
     if prof.exists():
         try:
             d = json.load(open(prof))
             for n,v in d.get("profiles",{}).items():
-                if v.get("role") == "coordinator": continue
+                if v.get("role") == "coordinator" or "coordinator" in n or n.endswith("-coord"): continue
                 if v.get("mode") == "headless": headless += 1
                 if v.get("write_sandbox"): boxed += 1
                 else: unboxed += 1
@@ -74,8 +88,8 @@ def team(name, root, mnt):
 
 def agents(roots, mnt):
     """Agent processes, their cwd, and open files outside designated areas."""
-    designated = list(mnt) + ["/proc","/sys","/dev","/run","/usr","/lib","/etc",str(HOME/".local/share/muse"),
-                              str(HOME/".cache/dotslash"),"/tmp"]
+    designated = ["/proc","/sys","/dev","/run","/usr","/lib","/etc","/tmp",
+                  str(HOME/".local/share/muse"),str(HOME/".cache/dotslash")]
     rows = []
     for p in pathlib.Path("/proc").iterdir():
         if not p.name.isdigit(): continue
@@ -87,7 +101,7 @@ def agents(roots, mnt):
             for fd in (p/"fd").iterdir():
                 try: t = os.readlink(fd)
                 except OSError: continue
-                if t.startswith("/") and not under(t, designated): outside.append(t)
+                if t.startswith("/") and not under(t, designated) and not on_image(t, mnt): outside.append(t)
         except OSError: continue
         rows.append({"pid":int(p.name),"cwd":cwd,"cwd_in_slot":"/worktrees/slots/" in cwd,
                      "open_outside_designated":sorted(set(outside))[:12]})
@@ -101,34 +115,49 @@ def stores(mnt):
                      "default_store_still_present":(HOME/".local/share/containers/storage").exists()}
     state = HOME/".local/state/farmd"
     out["farmd"] = {"state":str(state) if state.exists() else None,
-                    "images_in_home":(state/"w030-images").exists(),
+                    "images_in_home":[q.name for q in state.iterdir() if "images" in q.name] if state.exists() else [],
                     "worker":unit("farmd-worker.service"),"tunnel":unit("farmd-tunnel.service")}
     return out
 
 def services():
     x = subprocess.run(["systemctl","--user","list-units","--all","--no-legend"],capture_output=True,text=True).stdout
-    names = [l.split("● ")[-1].split()[0] for l in x.splitlines() if re.search(r"(storage-|wrkslots-image|agent-watch|agentctl-watch|agentctl-slack|farmd-)",l)]
+    names = [w for l in x.splitlines() for w in l.split() if w.endswith(".service") and re.search(r"(storage-|wrkslots-image|agent-watch|agentctl-watch|agentctl-slack|farmd-)",w)]
     return {n:unit(n) for n in sorted(set(names))}
 
 def io_sample(seconds, mnt):
+    """Cgroup writes by slice. Loop writes also land on the underlying
+    device, so devices can't separate them; cgroups can, and parents
+    matter because children often lack the io controller."""
+    base = pathlib.Path("/sys/fs/cgroup/user.slice")
     def read():
-        d={}
-        for l in pathlib.Path("/proc/diskstats").read_text().splitlines():
-            p=l.split(); d[p[2]]=(int(p[5]),int(p[9]))
-        return d
-    a=read(); time.sleep(seconds); b=read()
-    rows={k:{"read_gb":round((b[k][0]-a[k][0])*512/1e9,3),"write_gb":round((b[k][1]-a[k][1])*512/1e9,3)}
-          for k in b if k in a and b[k]!=a[k]}
-    home = sum(v["write_gb"] for k,v in rows.items() if k.startswith(("md","nvme")))
-    loops = sum(v["write_gb"] for k,v in rows.items() if k.startswith("loop"))
-    return {"devices":rows,"warning": "home-device writes exceed loop-image writes; something is building outside an image"
-            if home > max(loops*2, .05) else None}
+        out = {}
+        for f in base.glob("*/*/io.stat"):
+            vals = {}
+            for l in f.read_text(errors="ignore").splitlines():
+                p = l.split(); vals[p[0]] = dict(x.split("=") for x in p[1:])
+            out[str(f.parent)] = vals
+        return out
+    a = read(); time.sleep(seconds); b = read()
+    rows = {}
+    for k in b:
+        loop = home = 0
+        for dev, v in b[k].items():
+            delta = int(v.get("wbytes",0)) - int(a.get(k,{}).get(dev,{}).get("wbytes",0))
+            if dev.startswith("7:"): loop += delta
+            elif dev == "9:0": home += delta
+        if loop or home: rows[k] = {"loop_write_gb":round(loop/1e9,3),"md0_write_gb":round(home/1e9,3)}
+    total_loop = sum(v["loop_write_gb"] for v in rows.values())
+    return {"cgroups":rows,"warning":"direct md0 writes with no loop writes; something may build outside an image"
+            if rows and total_loop == 0 else None}
 
 ap=argparse.ArgumentParser(); ap.add_argument("--team",action="append",default=[]); ap.add_argument("--io",type=int,default=0)
 a=ap.parse_args(); mnt=mounts()
 report={"teams":[],"stores":stores(mnt),"services":services()}
-try: report["eden_checkouts"]=len(subprocess.run(["eden","list"],capture_output=True,text=True,timeout=30).stdout.splitlines())
-except Exception: report["eden_checkouts"]="unknown"
+# Eden list can start a daemon, so only ask when one already runs.
+if subprocess.run(["pgrep","-x","edenfs"],capture_output=True).returncode == 0:
+    try: report["eden_checkouts"]=len(subprocess.run(["eden","list"],capture_output=True,text=True,timeout=30).stdout.splitlines())
+    except Exception: report["eden_checkouts"]="unknown"
+else: report["eden_checkouts"]="daemon not running; not asked"
 for t in a.team:
     n,r=t.split("=",1); report["teams"].append(team(n,r,mnt))
 fleet=agents(a.team,mnt)
