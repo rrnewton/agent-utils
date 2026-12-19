@@ -5040,6 +5040,12 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
     // because without a step cgroup an adoptee cannot be told from a helper.
     let custody =
         matches!(&cgroups, Some(cg) if cg.enabled()) && crate::orphan_custody::start_custody();
+    if let Some(e) =
+        crate::bus_masking::preflight(a.allow_cgroup_failure, crate::bus_masking::VERSION)
+    {
+        eprintln!("{PROG}: {e}");
+        return 3;
+    }
     let result = run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
         cfg,
         max_steps,

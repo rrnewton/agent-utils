@@ -4741,6 +4741,9 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # because without a step cgroup an adoptee cannot be told from a helper.
     custody = cgroups is not None and cgroups.enabled and start_custody()
     try:
+    from dagrun.bus_masking import preflight as _bp
+    if _bp(os.environ, bool(ns.allow_cgroup_failure)):
+        print(_bp(os.environ, bool(ns.allow_cgroup_failure)), file=sys.stderr); return 3
         result = run_dag_limited(
             cfg,
             max_steps=max_steps,

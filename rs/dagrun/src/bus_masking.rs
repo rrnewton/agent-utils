@@ -57,3 +57,46 @@ pub fn preflight(allow: bool, expected: u64) -> Option<&'static str> {
     }
     None
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn real_sockets_masked() {
+        if let Ok(root) = std::env::var("BUS_TEST_ROOT") {
+            apply_mask(&root).unwrap();
+            for x in SOCKETS {
+                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).is_err());
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("b{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("systemd")).unwrap();
+        let _socks: Vec<_> = SOCKETS
+            .iter()
+            .map(|x| std::os::unix::net::UnixListener::bind(root.join(x)).unwrap())
+            .collect();
+        for x in SOCKETS {
+            std::os::unix::net::UnixStream::connect(root.join(x)).unwrap();
+        }
+        let status = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "slave",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bus_masking::tests::real_sockets_masked",
+                "--nocapture",
+            ])
+            .env("BUS_TEST_ROOT", &root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
