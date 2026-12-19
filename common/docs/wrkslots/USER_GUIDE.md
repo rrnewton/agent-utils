@@ -4164,8 +4164,15 @@ and grouped validate items defer where the pre-lock plan
 reconciles with the record exactly. Recovery, a proof
 manifest, a mixed Git-and-Eden row, a dirty or
 down-daemon validate checkout, a direct finish and any
-removal without a complete reconciled plan stay inline,
-bounded by the locked pool below rather than freed from the locks.
+removal without a complete reconciled plan stay inline.
+Their external proof calls draw on the locked proof pool
+below, but that pool bounds calls rather than the lock hold:
+wrkslots itself still hashes working-copy files through the
+FUSE mount, walks provisioned and expanded directories,
+re-hashes the salvage archive and builds its scratch proofs
+there, and a hung daemon can hang a plain read under the
+mutation locks on those routes. Deferral is what takes that
+work out of the locks, and it doesn't reach them.
 Recovery stays inline because one lock scope covers far
 more than its finish, and an interrupted removal still
 re-derives its proof from the archive and the recorded
@@ -4185,16 +4192,28 @@ that write, not by whether a call changed anything. A destructive reserve
 of **300 seconds** for the removal sequence, untouched
 until the `removing` journal write so a slow proof can't
 starve `eden remove`; and **240 seconds** of locked
-calls, which calls made under the mutation locks charge
-beside their phase pool rather than instead of it. A
+proof calls, which pre-destructive calls made under the
+mutation locks charge beside their phase pool rather than
+instead of it. The reserve isn't clipped by that proof pool,
+because an inline or recovery proof with 0.1 seconds of it
+left would otherwise start `eden remove` with 0.1 seconds,
+while keeping 240 seconds as a total would leave the proof
+only 60 once the remove keeps its own cap. External calls
+under the locks can therefore reach the proof and destructive
+pools together. A sequence whose reserve can't give its
+first call -- `eden remove`, or `eden stop` where Eden already
+took the checkout -- that call's whole cap refuses before the
+checkout joins the journal, so a second checkout never starts
+on the seconds a first sequence happened to leave. A
 caller that wraps `wrkslots remove` in its own timeout
 therefore needs well above twenty minutes per slot for
 the Eden calls alone, since termination grace and
 reaping can push the final call a little past its pool,
 and it needs that allowance for each slot in a batch,
 because every slot gets its own budget. File copying and
-hashing, waiting for locks, process censuses and storage
-teardown sit outside the pools as well, so twenty
+hashing -- the FUSE working-copy reads and the archive
+re-hash above all -- waiting for locks, process censuses
+and storage teardown sit outside the pools as well, so twenty
 minutes doesn't make a caller safe; it's the floor the
 Eden calls set. There's no flag to raise any of this,
 because raising the bound back into a hang isn't a
@@ -4205,8 +4224,13 @@ and the shape of the sequence, not from timing a real
 removal.
 
 Each call also gets the smallest of its own cap and what
-its pools have left, so a hang refuses by name instead of
-holding anything:
+its pools have left, so a hung call refuses by name. A plain
+file read isn't a call, which is the inline limit above.
+Every bounded call runs in its own session, the peer
+unmounts and the redirection unbind included, and a timeout
+terminates and reaps the whole process group under a bound,
+so a `sudo` or `systemd-run` wrapper that dies can't leave
+its helper holding the pipes:
 
 - Sapling calls get 120 seconds each.
 - Eden probes (`info`, `list`, `redirect list` and `du`) get 15 seconds each.
@@ -4236,17 +4260,16 @@ an empty prepared journal whose cleanup couldn't prove
 its conditions -- a busy lock, a changed journal or a
 missing slot directory, for example. A
 deferred removal settles that itself and its refusal names
-recovery, but an inline record with more than one Eden
-checkout has no such wrapper: the destructive phase is
-scoped per checkout, so a second checkout's probes are
-pre-destructive again after the first one is `removed`,
-and a budget refusal there can still say nothing
-destructive followed and tell you to rerun while the kept
-journal already names a removed checkout. Read the
-journal in that shape and recover. Real records hold one
-Eden checkout today, so the misleading text needs a
-record wrkslots doesn't create, but the promise here is
-the journal rule rather than the refusal wording. A
+recovery. The budget refusal itself names what already
+happened either way: the peer copies it unmounted, and the
+checkouts the journal names removing or removed. That second
+part matters for a record with more than one Eden checkout,
+where the destructive phase is scoped per checkout and a
+second checkout's probes are pre-destructive again after the
+first one is `removed`; the refusal there names the removed
+sibling and sends you to recovery, not to a rerun of remove
+on its own journal. Real records hold one Eden checkout
+today, but the code has always looped. A
 refusal during recovery likewise leaves the journal where
 it was, and the next recovery gets a fresh budget. Kills
 and unexpected errors always keep the journal. One
@@ -4268,7 +4291,7 @@ every parent into the archive. A slot with a thousand
 changed tracked files may therefore refuse on a hot or
 lazy host even when nothing is hung. Recovery of such a
 slot is worse, because it enumerates twice under the
-locks and those calls won't fit the locked pool at
+locks and those calls won't fit the locked proof pool at
 Sapling startup cost alone. That refusal is the bound
 working as designed rather than a hang, and nothing has
 made it a guarantee yet.

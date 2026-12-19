@@ -36,6 +36,7 @@ host (``discard`` for kernel mounts, ``fstrim`` on unmount for FUSE mounts).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import datetime as _dt
@@ -44,6 +45,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import stat as _stat
 import struct
 import subprocess
@@ -493,6 +495,104 @@ def admin_program(name: str) -> str:
     return resolve_admin_tool(name) if name in SBIN_ADMIN_TOOLS else name
 
 
+#: The grace a process group gets after SIGTERM, and the bound on
+#: reaping it once SIGKILL has gone out.  The Eden runners in
+#: ``cli.py`` pass their own copies of these numbers, which their
+#: tests pin; the image commands below take the defaults.
+TERM_GRACE_SECONDS = 5.0
+REAP_SECONDS = 5.0
+
+
+def stop_process_group(
+    process: subprocess.Popen[str] | subprocess.Popen[bytes],
+    *,
+    drain: bool = True,
+    term_grace_seconds: float | None = None,
+    reap_seconds: float | None = None,
+) -> None:
+    """Terminate, then kill, the process group of ``process``, and reap it.
+
+    The leader stays unreaped through the SIGKILL, because only an
+    unreaped leader keeps its process-group ID from being reused,
+    and asking whether the group still needs killing is exactly
+    what reaps it: ``poll()`` and ``wait()`` return the moment a
+    polite leader dies on SIGTERM, whatever descendant is still
+    ignoring it in the group (#3187).  So the grace is waited out
+    in full and the group is killed either way.  That costs the
+    grace on an error path that had already budgeted for it, and
+    it's the only shape that covers a descendant which closed the
+    pipes as well as one still holding them.  ``drain=False`` is for
+    the bytes runner, whose pipes must never be buffered; the
+    caller closes them itself.  Every wait here is bounded, so a
+    descendant that left the group and still holds a pipe can't
+    turn the cleanup into the hang the timeout was meant to end.
+    """
+
+    if process.returncode is not None:
+        # Already reaped, so the group ID may name somebody else now.
+        return
+    grace = TERM_GRACE_SECONDS if term_grace_seconds is None else term_grace_seconds
+    reap = REAP_SECONDS if reap_seconds is None else reap_seconds
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGTERM)
+    time.sleep(grace)
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+    if not drain:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=reap)
+        return
+    try:
+        process.communicate(timeout=reap)
+    except subprocess.TimeoutExpired:
+        # A descendant that left the process group still holds the pipes.
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=0)
+
+
+def run_bounded_text(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cwd: Path | None = None,
+    input: str | None = None,  # noqa: A002 - subprocess.run's own name
+) -> subprocess.CompletedProcess[str]:
+    """Run ``argv`` in its own session, for at most ``timeout`` seconds.
+
+    ``subprocess.run(timeout=...)`` isn't that bound on POSIX: it
+    kills only the leader it started, then waits without a bound
+    for the pipes, so a wrapper that dies while its helper holds
+    stdout hangs the caller, and a helper which closed the pipes
+    outlives the error entirely.  A peer unmount routed through
+    ``systemd-run`` and a redirection unbind under ``sudo`` are
+    exactly those wrappers, which is why the image commands now
+    take the process-group reap the Eden runners already used
+    (#3187) rather than a second copy of it.  The timeout still
+    arrives as ``subprocess.TimeoutExpired``, after the bounded
+    grace and reap, so a caller's budget pays for its own cleanup.
+    """
+
+    process = subprocess.Popen(
+        list(argv),
+        cwd=cwd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(input, timeout=timeout)
+    except BaseException:
+        stop_process_group(process)
+        raise
+    return subprocess.CompletedProcess(list(argv), process.returncode, stdout, stderr)
+
+
 def _run(
     argv: Sequence[str], *, cwd: Path | None = None,
     timeout: float = RUN_TIMEOUT_SECONDS,
@@ -501,13 +601,8 @@ def _run(
     if refused is not None:
         raise ImageError(refused)
     try:
-        result = subprocess.run(
-            [admin_program(argv[0]), *argv[1:]],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+        result = run_bounded_text(
+            [admin_program(argv[0]), *argv[1:]], cwd=cwd, timeout=timeout
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ImageError(f"{argv[0]} failed to run: {exc}") from exc
