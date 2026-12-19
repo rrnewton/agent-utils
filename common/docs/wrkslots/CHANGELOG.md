@@ -5,6 +5,49 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.1] - 2026-12-19
+
+### Changed
+
+- A clean Eden agent removal stops enumerating the same checkout
+  once, though not yet twice (#3187
+  wrkslots-eden-remove-aggregate-timeout, slice 3a; Python
+  edition, since the Rust edition refuses Eden removal). The
+  pre-lock pass threw its clean manifest away, because a clean
+  checkout makes no salvage proof, so salvage, reclaim and the
+  finish each started again and a clean removal paid four
+  enumerations. That pass returns one in-memory plan now, bound
+  by digest to the exact record it read and carrying each
+  checkout's mount reading, manifest, salvage proof where one
+  exists, and head. Salvage reads the plan where the digest
+  matches, which takes a clean removal to three enumerations,
+  while reclaim and the finish still re-prove by enumeration
+  under the locks. Deferring those two is the next slice, so the
+  slow proof still runs under the locks and this branch still
+  shouldn't land on its own. A plan for another record, a
+  checkout it doesn't name, and a needed manifest without a proof
+  keep the old path exactly, including the refusal under the
+  locks when salvage is needed there; proofs ride in the plan, so
+  a changed record can't keep one by checkout name either.
+  Durable evidence the plan feeds says the enumeration ran before
+  the locks, and a checkout dirtied after that pass now refuses
+  at the locked reclaim re-proof, before any journal, rather than
+  in salvage itself. That refused attempt no longer owns the
+  archive's story, either: where finish never recorded a handoff,
+  a rerun that finds something different refreshes the handoff
+  reclaim synthesized earlier, proven by the
+  `reclaim-evidence-recorded` event rather than by its shape, so
+  the archive names the salvage archive and digest this attempt
+  made and makes no clean claim it didn't earn. An owner-recorded
+  handoff is never touched, and an unchanged rerun writes nothing.
+  The helper is shared, so a Git attempt in the Python edition
+  refreshes the same way. Nothing about the plan reaches the
+  journal,
+  recovery re-derives what it needs as before, and validate
+  deliberately gets no plan yet, because nothing would consume
+  one in this slice and probing early would only move its dirty
+  and down-daemon refusals.
+
 ## [0.20.0] - 2026-12-18
 
 ### Changed
