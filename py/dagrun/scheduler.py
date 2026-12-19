@@ -1629,7 +1629,7 @@ class Runner:
         a failure does not trip fail-fast, so termination rests on the first clause: independent
         work keeps launching and only true dependents enter the dependency-skip closure.
         """
-        if "DAGRUN_BUS_MASKING" in os.environ and os.environ["DAGRUN_BUS_MASKING"]!="0" and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not self.pid_namespaces or not self.cgroups.enabled or any(x.pid_namespace_opt_out_reason for x in self.cfg.steps) or not os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("DAGRUN_DELEGATED_UNBOXED") or os.environ.get("DAGRUN_DIRECT_CGROUP")):
+        if "DAGRUN_BUS_MASKING" in os.environ and os.environ["DAGRUN_BUS_MASKING"]!="0" and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not self.pid_namespaces or not self.cgroups.enabled or any(x.pid_namespace_opt_out_reason for x in self.cfg.steps) or os.environ.get("XDG_RUNTIME_DIR")!=f"/run/user/{os.getuid()}" or os.environ.get("DAGRUN_DELEGATED_UNBOXED") or os.environ.get("DAGRUN_DIRECT_CGROUP")):
             print("bus-masking-placement-refused",file=sys.stderr); return False
         threads: list[tuple[threading.Thread, Step]] = []
         wall_start = time.time()
@@ -2086,7 +2086,7 @@ class Runner:
             # redirects anything on the host.
             env_channel = StepEnvChannel()
             assert env_channel.read_fd is not None
-            base_cmd = namespace_wrapper.wrap(base_cmd, env_channel.read_fd)
+            base_cmd = namespace_wrapper.wrap(base_cmd, env_channel.read_fd, os.environ.get("DAGRUN_BUS_MASKING")=="1" and os.environ.get("DAGRUN_BUS_MASK_EXEMPT")!=step.tag)
 
         # When per-step cgroups are enabled, prepare_command wraps the command so the bash
         # leader self-moves into the step's child cgroup BEFORE forking any grandchild (the

@@ -133,7 +133,7 @@ class PidNamespaceWrapper:
     python: str
     init_path: str
 
-    def argv(self, base_cmd: str, env_fd: int) -> list[str]:
+    def argv(self, base_cmd: str, env_fd: int, masked: bool=False) -> list[str]:
         """The exact wrapper argv running ``base_cmd`` under the resolved bash.
 
         ``env_fd`` is the inherited pipe PID 1 reads the step environment
@@ -144,7 +144,7 @@ class PidNamespaceWrapper:
         return [
             self.unshare,
             "--user",
-            "--map-root-user" if os.environ.get("DAGRUN_BUS_MASKING")=="1" else "--map-current-user",
+            "--map-root-user" if masked else "--map-current-user",
             "--pid",
             "--fork",
             "--mount-proc",
@@ -173,7 +173,7 @@ class PidNamespaceWrapper:
             base_cmd,
         ]
 
-    def wrap(self, base_cmd: str, env_fd: int) -> str:
+    def wrap(self, base_cmd: str, env_fd: int, masked: bool=False) -> str:
         """``base_cmd`` as a shell command that ``exec``\\ s the wrapper.
 
         ``exec`` keeps the spawned pid the wrapper (unshare parent) host
@@ -182,7 +182,7 @@ class PidNamespaceWrapper:
         in the text at all: it travels over ``env_fd``.
         """
         return "exec " + " ".join(
-            shlex.quote(part) for part in self.argv(base_cmd, env_fd)
+            shlex.quote(part) for part in self.argv(base_cmd, env_fd, masked)
         )
 
 
