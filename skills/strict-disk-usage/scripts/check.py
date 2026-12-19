@@ -139,16 +139,25 @@ def io_sample(seconds, mnt):
         return out
     a = read(); time.sleep(seconds); b = read()
     rows = {}
-    for k in b:
+    for k in sorted(set(a) | set(b)):
         loop = home = 0
-        for dev, v in b[k].items():
-            delta = int(v.get("wbytes",0)) - int(a.get(k,{}).get(dev,{}).get("wbytes",0))
+        for dev in set(a.get(k,{})) | set(b.get(k,{})):
+            # Deleted cgroups keep their last counters rather than vanishing;
+            # a cgroup that appeared mid-sample counts from zero.
+            delta = int(b.get(k,{}).get(dev,{}).get("wbytes", a.get(k,{}).get(dev,{}).get("wbytes",0))) - int(a.get(k,{}).get(dev,{}).get("wbytes",0))
             if dev.startswith("7:"): loop += delta
             elif dev == "9:0": home += delta
-        if loop or home: rows[k] = {"loop_write_gb":round(loop/1e9,3),"md0_write_gb":round(home/1e9,3)}
-    total_loop = sum(v["loop_write_gb"] for v in rows.values())
-    return {"cgroups":rows,"warning":"direct md0 writes with no loop writes; something may build outside an image"
-            if rows and total_loop == 0 else None}
+        if loop or home: rows[k] = {"loop_write_gb":round(loop/1e9,3),"md0_write_gb":round(home/1e9,3),
+                                    "deleted": k not in b}
+    # Leaves only for totals: parents repeat their children's bytes.
+    leaves = {k:v for k,v in rows.items() if not any(o != k and o.startswith(k+"/") for o in rows)}
+    md0_rate = sum(v["md0_write_gb"] for v in leaves.values()) / max(seconds,1)
+    loop_rate = sum(v["loop_write_gb"] for v in leaves.values()) / max(seconds,1)
+    # 20 MB/s direct for the whole sample: watchers and logs stay under it,
+    # a build outside an image doesn't.
+    return {"cgroups":leaves,"md0_gb_per_s":round(md0_rate,4),"loop_gb_per_s":round(loop_rate,4),
+            "warning":"sustained direct md0 writes above 20 MB/s; something may build outside an image"
+            if md0_rate > .02 and md0_rate > loop_rate else None}
 
 ap=argparse.ArgumentParser(); ap.add_argument("--team",action="append",default=[]); ap.add_argument("--io",type=int,default=0)
 a=ap.parse_args(); mnt=mounts()
@@ -163,7 +172,7 @@ for t in a.team:
 fleet=agents(a.team,mnt)
 roots={t.split("=",1)[0]:t.split("=",1)[1] for t in a.team}
 for r in fleet:
-    r["team"]=next((n for n,root in roots.items() if r["cwd"].startswith(root)),"unattributed")
+    r["team"]=next((n for n,root in roots.items() if (r["cwd"] == root or r["cwd"].startswith(root.rstrip("/")+"/"))),"unattributed")
 report["agents"]={"by_team":{n:{"total":sum(1 for r in fleet if r["team"]==n),
     "outside_slots":sum(1 for r in fleet if r["team"]==n and not r["cwd_in_slot"])} for n in list(roots)+["unattributed"]},
     "total":len(fleet),"outside_slots":[r for r in fleet if not r["cwd_in_slot"]],
