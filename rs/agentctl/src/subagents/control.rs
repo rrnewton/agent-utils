@@ -2594,7 +2594,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         && sender.identity == Some(proof.sender_identity)
                         && sender.slot == proof.slot
                 })
-                .map(&proved));
+                .map(proved));
         }
         if let Some(ancestry) = self.caller_ancestry() {
             match nearest_pinned(&records, &ancestry) {

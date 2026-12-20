@@ -7,6 +7,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.42.2] - 2026-12-20
+
+### Fixed
+
+- The workspace passes clippy with warnings denied on Rust 1.99 and 1.100 as well as on 1.97, without raising the declared 1.85 floor. The headless request cap counts with a compare-exchange loop instead of the deprecated `fetch_update`, whose replacement needs 1.95, and the remaining needless borrows, duplicate import, and test-only bool are gone. Vibe-talk needed nothing on either compiler.
+
+
 ## [0.42.1] - 2026-12-20
 
 ### Fixed
