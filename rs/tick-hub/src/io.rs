@@ -858,6 +858,77 @@ print("detail=" + " ".join(("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "comp
 raise SystemExit(0 if gaps else 1)
 "#;
 
+const CATALOG_DISK_FREE: &str = r#"
+import shutil, sys
+name, path, action_gb, pressure_gb, error_gb, min_free_pct, skill = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]),
+    int(sys.argv[5]), int(sys.argv[6]), sys.argv[7],
+)
+try:
+    usage = shutil.disk_usage(path)
+except OSError as error:
+    print(f"summary=could-not-check: {error}")
+    raise SystemExit(75)
+if usage.total <= 0:
+    print("summary=could-not-check: filesystem reports zero total bytes")
+    raise SystemExit(75)
+gib = 1024 ** 3
+free_gb = usage.free / gib
+total_gb = usage.total / gib
+free_pct = usage.free * 100.0 / usage.total
+used_pct = usage.used * 100.0 / usage.total
+below_error = free_gb < error_gb
+below_pressure = pressure_gb > 0 and free_gb < pressure_gb
+below_action = free_gb < action_gb
+below_pct = min_free_pct > 0 and free_pct < min_free_pct
+breached = below_error or below_pressure or below_action or below_pct
+status = "stale" if breached else "ok"
+floors = [f"action_gb={action_gb}"]
+if pressure_gb > 0:
+    floors.append(f"pressure_gb={pressure_gb}")
+floors.append(f"error_gb={error_gb}")
+if min_free_pct > 0:
+    floors.append(f"min_free_pct={min_free_pct}%")
+safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
+detail = (
+    f"free={free_gb:.1f}G free_bytes={usage.free} free_pct={free_pct:.1f}% "
+    f"used_pct={used_pct:.1f}% total={total_gb:.1f}G path={safe_path} "
+    + " ".join(floors)
+)
+print(f'HEALTH: {name} {status} age_secs=0 threshold_secs=0 detail="{detail}"')
+if below_error:
+    print(
+        f"ERROR: {name}: only {free_gb:.1f}G ({free_pct:.1f}%) free on {path} "
+        f"(below {error_gb}G error floor)"
+    )
+    print(
+        f"ACTION: disk-pressure level=error free_gb={free_gb:.0f} free_bytes={usage.free} "
+        f"free_pct={free_pct:.1f} used_pct={used_pct:.0f} total_gb={total_gb:.0f} "
+        f'threshold_gb={error_gb} skill={skill} title="{free_gb:.1f}G free on {safe_path} '
+        f'(below {error_gb}G error floor)"'
+    )
+elif below_pressure:
+    print(
+        f"ACTION: disk-pressure level=pressure free_gb={free_gb:.0f} free_bytes={usage.free} "
+        f"free_pct={free_pct:.1f} used_pct={used_pct:.0f} total_gb={total_gb:.0f} "
+        f'threshold_gb={pressure_gb} skill={skill} title="{free_gb:.1f}G free on {safe_path} '
+        f'(below {pressure_gb}G pressure floor)"'
+    )
+elif below_action or below_pct:
+    reason = (
+        f"below {action_gb}G action floor"
+        if below_action
+        else f"below {min_free_pct}% free floor"
+    )
+    print(
+        f"ACTION: disk-pressure level=action free_gb={free_gb:.0f} free_bytes={usage.free} "
+        f"free_pct={free_pct:.1f} used_pct={used_pct:.0f} total_gb={total_gb:.0f} "
+        f'threshold_gb={action_gb} skill={skill} title="{free_gb:.1f}G free ({free_pct:.1f}%) '
+        f'on {safe_path} ({reason})"'
+    )
+raise SystemExit(0)
+"#;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -900,6 +971,19 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
     let use_ = catalog_str(object, "use", where_, "")?;
     let specs: &[(&str, &[&str], i64, i64)] = &[
         ("btrfs-metadata", &["mount", "warn_pct"], 3600, 30),
+        (
+            "disk-free",
+            &[
+                "path",
+                "action_gb",
+                "pressure_gb",
+                "error_gb",
+                "min_free_pct",
+                "skill",
+            ],
+            1800,
+            30,
+        ),
         ("eden-checkouts", &["max"], 3600, 30),
         (
             "bridge-health",
@@ -939,7 +1023,71 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         )));
     }
     let cadence = opt_nonnegative_int(object, "cadence_secs", *default_cadence, where_)?;
+    let mut relay = false;
+    let mut emit_skill = "tick-hub".to_string();
     let (cmd, title) = match use_.as_str() {
+        "disk-free" => {
+            let path = catalog_str(object, "path", where_, "")?;
+            let action_gb = opt_int(object, "action_gb", 250, where_)?;
+            if action_gb <= 0 {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'action_gb' must be positive"
+                )));
+            }
+            let error_gb = opt_int(object, "error_gb", 100, where_)?;
+            if error_gb <= 0 || error_gb >= action_gb {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'error_gb' ({error_gb}) must be positive and less than 'action_gb' ({action_gb})"
+                )));
+            }
+            let pressure_gb = match object.get("pressure_gb") {
+                Some(value) if !value.is_null() => {
+                    let value = opt_int(object, "pressure_gb", 0, where_)?;
+                    if value <= error_gb || value >= action_gb {
+                        return Err(TickConfigError(format!(
+                            "{where_}: field 'pressure_gb' ({value}) must be between 'error_gb' ({error_gb}) and 'action_gb' ({action_gb})"
+                        )));
+                    }
+                    value
+                }
+                _ => 0,
+            };
+            let min_free_pct = match object.get("min_free_pct") {
+                Some(value) if !value.is_null() => {
+                    let value = opt_int(object, "min_free_pct", 0, where_)?;
+                    if !(1..=99).contains(&value) {
+                        return Err(TickConfigError(format!(
+                            "{where_}: field 'min_free_pct' must be between 1 and 99"
+                        )));
+                    }
+                    value
+                }
+                _ => 0,
+            };
+            let skill = catalog_str(object, "skill", where_, "low-disk-space")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_DISK_FREE,
+                    &[
+                        name.clone(),
+                        path,
+                        action_gb.to_string(),
+                        pressure_gb.to_string(),
+                        error_gb.to_string(),
+                        min_free_pct.to_string(),
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
         "btrfs-metadata" => {
             let mount = catalog_str(object, "mount", where_, "")?;
             let warn = opt_int(object, "warn_pct", 75, where_)?;
@@ -1043,7 +1191,7 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
              "strict disk report: {gaps} gaps over {teams} teams — {detail} (report only, not enforcement)".into())
         }
     };
-    let mut emit = Emit::action("tick-hub", title);
+    let mut emit = Emit::action(emit_skill, title);
     emit.fields.insert("check".into(), use_);
     Ok(Reminder {
         name,
@@ -1053,10 +1201,10 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         gate: Some(Gate {
             cmd,
             when: GateWhen::Success,
-            capture: true,
+            capture: !relay,
             parallel: false,
             timeout_secs: Some(*timeout),
-            relay: false,
+            relay,
         }),
         depends_on: Vec::new(),
         cadence_offset_secs: None,
@@ -1819,5 +1967,80 @@ mod tests {
             "{}",
             err.0
         );
+    }
+
+    #[test]
+    fn disk_free_catalog_check_validates_floors_and_evaluates_live_volume() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+
+        let dir = std::env::temp_dir();
+        let path = dir.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+
+        // Impossible-to-miss error floor -> ERROR + ACTION level=error
+        let err_res = run_case(&format!(
+            "checks:\n  - {{use: disk-free, path: \"{path}\", action_gb: 9999999, pressure_gb: 9999998, error_gb: 9999997}}\n"
+        ));
+        assert!(err_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: disk-free stale ")));
+        assert!(err_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ERROR: disk-free: only ")));
+        assert!(err_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: disk-pressure level=error ")));
+
+        // Pressure floor only
+        let pres_res = run_case(&format!(
+            "checks:\n  - {{use: disk-free, path: \"{path}\", action_gb: 9999999, pressure_gb: 9999998, error_gb: 1}}\n"
+        ));
+        assert!(pres_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: disk-pressure level=pressure ")));
+
+        // Action floor only
+        let act_res = run_case(&format!(
+            "checks:\n  - {{use: disk-free, path: \"{path}\", action_gb: 9999999, error_gb: 1}}\n"
+        ));
+        assert!(act_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: disk-pressure level=action ")));
+
+        // Missing path -> NO_RESULT (exit 75), never healthy
+        let missing_res =
+            run_case("checks:\n  - {use: disk-free, path: \"/nonexistent-tick-hub-volume-xyz\"}\n");
+        assert!(missing_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: disk-free ")));
+
+        // Invalid thresholds refuse by name
+        for bad in [
+            r#"{"checks":[{"use":"disk-free"}]}"#,
+            r#"{"checks":[{"use":"disk-free","path":"/tmp","action_gb":100,"error_gb":100}]}"#,
+            r#"{"checks":[{"use":"disk-free","path":"/tmp","action_gb":200,"pressure_gb":200,"error_gb":100}]}"#,
+            r#"{"checks":[{"use":"disk-free","path":"/tmp","min_free_pct":100}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
     }
 }

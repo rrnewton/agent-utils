@@ -79,6 +79,7 @@ must not read healthy.
 ```yaml
 checks:
   - {use: btrfs-metadata, mount: /data}
+  - {use: disk-free, path: /data, action_gb: 250, pressure_gb: 200, error_gb: 100}
   - {use: eden-checkouts, max: 5}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
@@ -90,7 +91,11 @@ checks:
 ```
 
 `btrfs-metadata` requires an explicit mount and warns at 75% by default, hourly, because a filesystem can
-die of metadata exhaustion with data space to spare. `eden-checkouts` counts
+die of metadata exhaustion with data space to spare. `disk-free` checks free
+bytes and free percent on a required `path` against `action_gb` (default 250),
+optional `pressure_gb`, `error_gb` (default 100), and optional `min_free_pct`,
+relaying a `HEALTH:` line plus `ACTION: disk-pressure` (and `ERROR:` below the
+error floor). `eden-checkouts` counts
 live `fuse.edenfs` mounts without touching the daemon, since asking Eden can
 start one. `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,

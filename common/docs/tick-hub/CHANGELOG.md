@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- Catalog check `disk-free` measures free bytes and percent on a configured path against `action_gb`, optional `pressure_gb`, `error_gb`, and optional `min_free_pct`, relaying `HEALTH:`, `ACTION: disk-pressure`, and `ERROR:` below the error floor.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

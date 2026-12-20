@@ -116,6 +116,7 @@ itself. Only disk-nested-images needs a path, because its checker lives
 with the strict-disk-usage skill.
 
   btrfs-metadata     hourly   mount (required) warn_pct=75
+  disk-free          30m      path (required) action_gb=250 [pressure_gb] error_gb=100 [min_free_pct] [skill]
   eden-checkouts     hourly   max=5, counted from the mount table
   bridge-health      5m       registry, bridge_state, agentctl=agentctl
   agent-watch        15m      registry, agentctl=agentctl
@@ -127,6 +128,7 @@ Copy, then fill the paths:
 
 checks:
   - {use: btrfs-metadata, mount: /data}
+  - {use: disk-free, path: /data, action_gb: 250, pressure_gb: 200, error_gb: 100}
   - {use: eden-checkouts, max: 5}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
@@ -835,7 +837,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.4.0\n"));
+        assert!(version.starts_with("tick-hub 0.5.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
