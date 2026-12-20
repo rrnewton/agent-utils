@@ -127,7 +127,11 @@ class Sessions(ManagedAgents):
         if deliver_while_working:
             raise AgentDeliveryError("--deliver-while-working applies to interactive sessions only")
         if slot is not None:
-            raise AgentDeliveryError("--slot is supported for interactive Herdr sessions only")
+            raise AgentDeliveryError(
+                "--slot for a headless lane needs the Rust edition (#3328 headless-slot-box): "
+                "this edition's headless mode is the turn-runner, which has no wrapper to box "
+                "a harness child for. Its interactive Herdr sessions take a slot here"
+            )
         if mode != "headless" or backend not in ("herdr", "tmux") or harness not in ("codex", "agy", "muse"):
             raise AgentDeliveryError("headless sessions support codex/agy/muse with herdr/tmux")
         if resume is not None or workspace_id is not None or environment:
@@ -430,9 +434,10 @@ class Sessions(ManagedAgents):
             )
         if keep_slot:
             raise AgentDeliveryError(
-                "--keep-slot applies only to interactive herdr records, whose "
-                "stop the slot gate covers; this runtime's stop never consults "
-                "wrkslots, so there is no slot judgement to set aside"
+                "--keep-slot applies only to interactive herdr records in this edition, "
+                "whose stop the slot gate covers; a slotted headless lane is the Rust "
+                "edition's (#3328), and this runtime's stop never consults wrkslots, so "
+                "there is no slot judgement to set aside"
             )
         if retire_dead_native:
             raise AgentDeliveryError(

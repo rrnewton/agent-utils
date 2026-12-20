@@ -11205,8 +11205,19 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         };
         let brief = format!(
             "Emergency coordinator turnover. The previous coordinator was rechecked dead: {row}.              Read agentctl list/tree, queues and transcript tails read-only first, replay missed              prompts verbatim from queues and transcripts, then coordinate. Report what was not recovered.");
+        // The replacement starts into the old coordinator's slot below,
+        // so the stop must leave it standing (#3328): a plain stop would
+        // refuse on the dead lane's blockers, or worse, remove a clean
+        // slot the replacement needs. Interactive lanes had this problem
+        // already; a slotted headless coordinator widens it.
         let stopped = if status.as_object().is_some_and(|o| !o.is_empty()) {
-            Some(manager.stop(agent)?)
+            Some(manager.stop_with_options(
+                agent,
+                crate::subagents::StopOptions {
+                    keep_slot: status["slot"].as_str().is_some_and(|slot| !slot.is_empty()),
+                    ..crate::subagents::StopOptions::default()
+                },
+            )?)
         } else {
             None
         };

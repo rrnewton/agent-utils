@@ -7,6 +7,57 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-21
+
+### Added
+
+- A headless lane takes a proper wrkslots slot in Rust (#3328
+  headless-slot-box), boxing only the wrapper's harness child through
+  `wrkslots run` while the wrapper keeps the queue, control socket, event
+  log and approvals outside the box. Start resolves `--slot` and a
+  profile's `write_sandbox` through the identical resolver a pane takes
+  and records the same five fields, and `run-headless` re-proves the slot
+  on every launch, so the unit, console, restore, revive, turnover and
+  handback all re-enter it and a boot restart can't drop the box.
+  Agentctl spawns the argv `shell-command` renders, real interpreter
+  included, with `--require-in-place` making a failed scope placement
+  a refusal at spawn rather than a monitor that changes the pid, so
+  the run execs at every step and keeps exactly-once queue delivery, the
+  identity pin and the process-group stop exactly as they were; each
+  spawned harness binds as the slot's owner, restarts included, the build
+  cache comes with the box, and the lane's turnover handoffs directory
+  stays writable; a slot manager older than wrkslots 0.26.0 refuses by
+  name instead of leaving agentctl to rebuild the command. Muse gets
+  the full userns view on both transports, Claude Code gets cgroup and
+  refuses userns by name, Pi follows Muse's policy unproven live, and
+  root refuses for every headless lane, since sudo would stay the
+  wrapper's child with the harness below a monitor.
+  `--project-box` refuses by name where it used to vanish silently. The
+  live drill ran a real Muse turn in a disposable project: the slot, the
+  output, the cache and the handoffs were writable, the sibling slot, the
+  primary checkout, the control directory and the registry refused
+  read-only, and a unit restart brought the same session back in the same
+  slot with ownership rebound before one more message landed exactly
+  once.
+- Headless revive exists, and restore gives every reboot hold an exit
+  (#3328). The wrapper is the liveness — a lane in harness-restart backoff
+  is alive, a silent socket under a held lock is blocked rather than dead
+  — and the relaunch keeps the token, session, queue and slot, archived
+  lanes included, judged whole before any rename. Restore no longer
+  strands a hold on a lane it didn't revive, which recording slot fields
+  alone would have done to every live or refused headless lane; it also
+  asks each lane about the runtime it has, sweeps no viewer tabs for
+  headless lanes, offers them no fresh start, and stops letting a down
+  Herdr block lanes that don't live in it. Headless stop runs the
+  identical slot gate a pane does, keep-slot included, takeover boxes its
+  interactive child and won't fall back to an unboxed session, and
+  coordinator turnover and handover keep the slot they're replacing or
+  leaving. Nothing reaps a harness whose wrapper was killed outright,
+  since its scope sits outside the unit's cgroup; the next wrapper still
+  refuses a second writer. Python has no wrapper to box a child for, so
+  it refuses a headless slot naming the Rust edition and refuses a
+  slotted wrapper record at load.
+
 ## [0.45.0] - 2026-12-21
 
 ### Changed

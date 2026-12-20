@@ -1062,7 +1062,7 @@ fn print_help() {
 
 fn help_text() -> String {
     format!(
-        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n  --keep-slot\n  --handover-to NEW\n  --force-coordinator\n\n--keep-slot (stop only) retires the harness and its recorded pane while keeping its\nwrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted,\nevery agentctl guard still applies, and there is no idle check (#3000) -- including, in\nthis Rust edition, the designated-coordinator guard `agentctl stop` runs: stopping the\nlive designated coordinator is refused without --handover-to NEW (the designation moves\nfirst and stays on NEW even if the stop then fails) or an explicit --force-coordinator,\nwhich warns; a coordinator whose harness is gone and the dead-record paths are not refused.\nKeep-slot teardown, per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     herdr-agent stop NAME --keep-slot\n   Only the recorded pane closes; the slot stays awaiting a coordinator decision.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nA stopping record -- a stop that died before archival -- takes cases 2 and 3 on the\nsame proof (#3050).\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running, stopping, or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
+        "usage: {}\n\nQueue, submit, inspect, and read interactive agents hosted in Herdr panes.\n\npositional arguments:\n  {{start,stop,list,wait,goal,bind-session,send,drain,status,read,userguide}}\n  text\n\noptions:\n  -h, --help\n  --version\n  --userguide\n  --file FILE\n  --pane PANE\n  --session-agent SESSION_AGENT\n  --session SESSION\n  --agent AGENT\n  --workspace WORKSPACE\n  --cwd CWD\n  --queue QUEUE\n  --ready-timeout READY_TIMEOUT\n  --working-timeout WORKING_TIMEOUT\n  --max-attempts MAX_ATTEMPTS\n  --lines LINES\n  --herdr-bin HERDR_BIN\n  --term-backend BACKEND\n  --tmux-bin TMUX_BIN\n  --tmux-socket NAME\n  --name NAME\n  --registry REGISTRY\n  --workspace-id WORKSPACE_ID\n  --harness HARNESS\n  --model MODEL\n  --resume SESSION\n  --harness-arg ARGUMENT\n  --brief TEXT\n  --startup-timeout SECONDS\n  --goal-command-json ARGV_JSON\n  --expected-token TOKEN\n  --recover-legacy-adoption\n  --retire-dead-adoption\n  --retire-dead-native\n  --expected-record-sha256 SHA256\n  --keep-slot\n  --handover-to NEW\n  --force-coordinator\n\n--keep-slot (stop only) retires the harness and its recorded pane while keeping its\nwrkslots slot untouched, awaiting a coordinator decision; wrkslots is not consulted,\nevery agentctl guard still applies, and there is no idle check (#3000) -- including, in\nthis Rust edition, the designated-coordinator guard `agentctl stop` runs: stopping the\nlive designated coordinator is refused without --handover-to NEW (the old stop is judged first, so a stop that can't run leaves the designation where it was) or an explicit --force-coordinator,\nwhich warns; a coordinator whose harness is gone and the dead-record paths are not refused.\nKeep-slot teardown, per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     herdr-agent stop NAME --keep-slot\n   Only the recorded pane closes, or for a headless lane only its wrapper is asked to stop (#3328); the slot stays awaiting a coordinator decision. A plain stop of a slotted lane judges the slot's blockers first, headless included, and the lane's own live harness counts among them, which is why this is the ordinary teardown.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nA stopping record -- a stop that died before archival -- takes cases 2 and 3 on the\nsame proof (#3050).\nRecovery applies only to stop. Select exactly one recovery flag and supply\n--expected-token TOKEN and the lowercase 64-hex SHA-256 of the raw agent.json bytes.\n--retire-dead-adoption archives a running adopted record with a dead pinned harness\nwithout querying Herdr. --retire-dead-native archives a running, stopping, or launch-failed native record whose\nHerdr agent is gone, closing nothing. Example: herdr-agent stop reviewer --retire-dead-adoption\n  --expected-token TOKEN --expected-record-sha256 SHA256",
         usage_line()
     )
 }
@@ -1172,10 +1172,12 @@ mod tests {
             .exists());
     }
 
-    // A legacy handover moves the designation first and keeps it on the
-    // new coordinator when the stop then fails.
+    // A legacy handover judges the old stop before it designates
+    // anything (#3328), as `agentctl stop --handover-to` does: a stop
+    // that can't run leaves the old coordinator running and designated,
+    // rather than stranding it with the designation gone.
     #[test]
-    fn legacy_handover_stays_on_the_new_coordinator_after_a_failed_stop() {
+    fn legacy_handover_judges_the_stop_before_it_designates() {
         use std::os::unix::fs::DirBuilderExt;
         let fixture = crate::subagents::tests::Fixture::new();
         fixture.start(None);
@@ -1199,19 +1201,17 @@ mod tests {
             .create(&directory)
             .unwrap();
         agent::atomic_json(&directory.join("agent.json"), &document).unwrap();
-        // The worker holds no slot, so the kept stop fails after the move.
+        // The worker holds no slot, so the kept stop can't run at all.
         let args = Args {
             keep_slot: true,
             handover_to: Some("coord-new".to_owned()),
             ..Args::default()
         };
-        assert!(matches!(
-            stop_managed(&manager, "worker", &args),
-            Err(CliError::Stop(_))
-        ));
+        assert!(stop_managed(&manager, "worker", &args).is_err());
         assert_eq!(
             manager.designated_coordinator().unwrap().as_deref(),
-            Some("coord-new")
+            Some("worker"),
+            "the designation moved for a stop that never ran"
         );
     }
 

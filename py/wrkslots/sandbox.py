@@ -4190,10 +4190,18 @@ def run(
     cwd: Path | None = None,
     print_only: bool = False,
     unit: str | None = None,
+    require_in_place: bool = False,
 ) -> int:
     """Replace this process with ``command`` boxed to the slot (or coordinator box).
 
-    Returns only for ``print_only``.
+    Returns only for ``print_only``. With ``require_in_place`` the
+    calling process itself must join the scope through the user
+    manager's D-Bus API: a placement that fails or times out refuses
+    by name rather than falling back to ``systemd-run --scope``, whose
+    monitor never execs the command and so changes the process ID a
+    caller such as a headless agent wrapper pinned at spawn (#3328).
+    That promise covers the scope placement; root isolation still
+    execs ``sudo`` in front of the command, as it always has.
     """
 
     isolation = settings.isolation
@@ -4206,7 +4214,9 @@ def run(
     # builds no spec, so build_spec alone would let a cgroup run ignore
     # an alias altogether.
     preflight_checkout_alias(view, settings, home)
-    if shutil.which("systemd-run") is None:
+    # An in-place run never execs systemd-run, so its absence isn't
+    # this launch's problem; the D-Bus placement below is the judge.
+    if not require_in_place and shutil.which("systemd-run") is None:
         raise SandboxError("systemd-run is not available; the sandbox needs a systemd user manager")
     kind = "box" if view.coordinator else "run"
     unit_name = unit or f"wrkslots-{kind}-{systemd_escape(view.slot)}-{os.getpid()}.scope"
@@ -4271,6 +4281,19 @@ def run(
             with contextlib.suppress(OSError):
                 os.unlink(root_spec)
         raise
+    if require_in_place:
+        # The check that matters runs here, at spawn, not when some
+        # earlier proof found D-Bus up: a restart days later is
+        # exactly when the user manager may not answer (#3328).
+        if root_spec is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(root_spec)
+        raise SandboxError(
+            f"--require-in-place: the systemd user manager's D-Bus API couldn't place "
+            f"this process in scope {unit_name} in {slot_slice} in place, so wrkslots "
+            "won't fall back to `systemd-run --scope`, whose monitor would change the "
+            "process ID; restore the user manager's D-Bus (busctl --user) and retry"
+        )
     print(
         "wrkslots run: the user manager's D-Bus API is unavailable, so the command runs under "
         "`systemd-run --scope`; its process ID differs from the caller's",
