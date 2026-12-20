@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.40.0] - 2026-12-20
+
+### Added
+
+- Double-clicking `farmd.exe` on Windows (detected via `GetConsoleProcessList == 1`, leaving terminal invocations printing usage as before) now launches the system tray if `%LOCALAPPDATA%\farmd\config\client.json` already exists, or opens the embedded browser setup walkthrough with pre-filled Windows defaults when not yet installed. `farmd install gui` also works without `--request`, supports `POST /api/plan` with a bounded 16 KiB body, and offers a "Launch tray now" button after installation. The Windows CI workflow now sets `FARMD_SOURCE_COMMIT` so `farmd.exe --version` reports the commit (#3105 farmd-tray-dashboard).
+
 ## [0.39.8] - 2026-12-20
 
 ### Fixed

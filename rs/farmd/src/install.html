@@ -7,9 +7,32 @@
 <h1>Install farmd</h1>
 <p id="scope"></p>
 <p id="summary" class="muted">Reading the plan…</p>
+<form id="setup-form" hidden>
+<section class="setup-card">
+<h2>Client Configuration</h2>
+<label for="f-server">Farm server (loopback TCP)</label>
+<input id="f-server" type="text" required placeholder="127.0.0.1:7411">
+<label for="f-server-key">Pinned server public key (64 hex chars)</label>
+<input id="f-server-key" type="text" required placeholder="64 lowercase hex characters from your farm portal">
+<label for="f-token-file">Token file path</label>
+<input id="f-token-file" type="text" required>
+<p class="muted">You can install first and drop your private token file here later; health checks wait for the token and SSH forward.</p>
+<label for="f-prefix">Install directory</label>
+<input id="f-prefix" type="text" required>
+<label for="f-config-dir">Config directory</label>
+<input id="f-config-dir" type="text" required>
+<label for="f-units-dir">Autostart directory</label>
+<input id="f-units-dir" type="text" required>
+<label class="check-row"><input id="f-autostart" type="checkbox" checked> Start tray automatically at sign-in</label>
+<button id="preview" type="submit">Preview plan</button>
+</section>
+</form>
 <ol id="steps"></ol>
 <section id="plan"></section>
+<div class="actions">
 <button id="apply" disabled>Install</button>
+<button id="start-tray" type="button" hidden>Launch tray now</button>
+</div>
 <p id="outcome" role="status"></p>
 </main>
 <script src="/app.js"></script>

@@ -499,6 +499,41 @@ def main() -> int:
               off.get("status", {}).get("tray_autostart", {}).get("state") == "disabled"
               and not launcher.exists() and not stub.exists())
 
+        # Interactive setup GUI (no --request): starts in setup phase,
+        # exchanges its handoff code, and plans from a POSTed request.
+        setup_gui = subprocess.Popen(
+            [str(farmd), "install", "gui", "--listen", "127.0.0.1:0", "--no-open"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8")
+        try:
+            assert setup_gui.stdout is not None
+            first_line = json.loads(setup_gui.stdout.readline())
+            second_line = json.loads(setup_gui.stdout.readline())
+            parsed_url = urllib.parse.urlparse(second_line["installer_url"])
+            gui_port = parsed_url.port or 0
+            gui_code = urllib.parse.parse_qs(parsed_url.fragment)["code"][0]
+            gui_host = f"Host: 127.0.0.1:{gui_port}\r\n".encode()
+            check("setup gui starts in setup phase",
+                  first_line.get("phase") == "setup" and gui_port > 0, str(first_line))
+            st, body = http(
+                gui_port, b"POST /api/handoff HTTP/1.1\r\n" + gui_host
+                + f"Authorization: Bearer {gui_code}\r\nContent-Length: 0\r\n\r\n".encode())
+            gui_token = json.loads(body).get("token", "") if st == 200 else ""
+            check("setup gui handoff exchanges code", st == 200 and bool(gui_token), str(st))
+            plan_payload = json.dumps(req).encode("utf-8")
+            st, body = http(
+                gui_port, b"POST /api/plan HTTP/1.1\r\n" + gui_host
+                + f"Authorization: Bearer {gui_token}\r\n".encode()
+                + f"Content-Length: {len(plan_payload)}\r\n\r\n".encode()
+                + plan_payload)
+            planned_doc = json.loads(body) if st == 200 else {}
+            check("setup gui plans from posted request",
+                  st == 200 and planned_doc.get("phase") == "planned",
+                  f"st={st} {body[:200]!r}")
+        finally:
+            setup_gui.kill()
+            setup_gui.wait(timeout=10)
+
     # The pump itself, bounded and reported rather than judged. A
     # runner without an interactive shell should refuse by name,
     # since the first icon is the one refusal that ends a tray. A

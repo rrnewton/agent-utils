@@ -1335,6 +1335,7 @@ pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
     headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 /// One request head, strictly. Anything this server doesn't need —
@@ -1380,6 +1381,7 @@ fn parse_head(head: &str) -> Result<Request, u16> {
         method: method.into(),
         path: path.into(),
         headers,
+        body: Vec::new(),
     })
 }
 
@@ -1424,6 +1426,15 @@ pub(crate) fn error(status: u16, code: &str) -> Response {
 }
 
 pub(crate) fn guard(req: &Request, host: &str, methods: &[&str]) -> Result<(), Response> {
+    guard_body(req, host, methods, 0)
+}
+
+pub(crate) fn guard_body(
+    req: &Request,
+    host: &str,
+    methods: &[&str],
+    max_body: usize,
+) -> Result<(), Response> {
     if !methods.contains(&req.method.as_str()) {
         return Err(error(405, "method-not-allowed"));
     }
@@ -1441,11 +1452,21 @@ pub(crate) fn guard(req: &Request, host: &str, methods: &[&str]) -> Result<(), R
     if header(req, "transfer-encoding")
         .map_err(|s| error(s, "bad-request"))?
         .is_some()
-        || header(req, "content-length")
-            .map_err(|s| error(s, "bad-request"))?
-            .is_some_and(|v| v != "0")
     {
         return Err(error(400, "unexpected-body"));
+    }
+    if max_body == 0 {
+        if header(req, "content-length")
+            .map_err(|s| error(s, "bad-request"))?
+            .is_some_and(|v| v != "0")
+        {
+            return Err(error(400, "unexpected-body"));
+        }
+    } else if let Some(raw) = header(req, "content-length").map_err(|s| error(s, "bad-request"))? {
+        let len: usize = raw.parse().map_err(|_| error(400, "bad-request"))?;
+        if len > max_body || req.body.len() > max_body {
+            return Err(error(413, "body-too-large"));
+        }
     }
     Ok(())
 }
@@ -1563,7 +1584,17 @@ fn write_response(stream: &mut impl Write, r: &Response) {
 /// and a held connection is a slot another local user can sit on.
 pub(crate) type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
+#[cfg(test)]
 fn handle_within(stream: TcpStream, handler: &Handler, head_within: Duration) {
+    handle_within_body(stream, handler, head_within, 0);
+}
+
+fn handle_within_body(
+    stream: TcpStream,
+    handler: &Handler,
+    head_within: Duration,
+    max_body: usize,
+) {
     // DeadlineStream gives each read only the time remaining, so a
     // byte trickled inside every per-read window still spends the
     // same one deadline for the whole head.
@@ -1595,14 +1626,25 @@ fn handle_within(stream: TcpStream, handler: &Handler, head_within: Duration) {
     };
     let response = match end {
         None => error(431, "head-too-large"),
-        // Bytes past the head are a body or a second request, and
-        // this server takes neither.
-        Some(end) if head.len() > end + 4 => error(400, "unexpected-body"),
+        Some(end) if max_body == 0 && head.len() > end + 4 => error(400, "unexpected-body"),
         Some(end) => match std::str::from_utf8(&head[..end]) {
             Err(_) => error(400, "bad-request"),
-            Ok(head) => match parse_head(head) {
-                Ok(req) => handler(&req),
+            Ok(head_str) => match parse_head(head_str) {
                 Err(status) => error(status, "bad-request"),
+                Ok(mut req) => {
+                    if max_body > 0 {
+                        match read_request_body(&mut stream, &req, &head[end + 4..], max_body) {
+                            Ok(Some(body)) => {
+                                req.body = body;
+                                handler(&req)
+                            }
+                            Ok(None) => return,
+                            Err(resp) => resp,
+                        }
+                    } else {
+                        handler(&req)
+                    }
+                }
             },
         },
     };
@@ -1613,6 +1655,42 @@ fn handle_within(stream: TcpStream, handler: &Handler, head_within: Duration) {
     stream.deadline = Instant::now() + RESPONSE_DEADLINE;
     write_response(&mut stream, &response);
     close_gracefully(&mut stream);
+}
+
+fn read_request_body(
+    stream: &mut DeadlineStream,
+    req: &Request,
+    extra: &[u8],
+    max_body: usize,
+) -> Result<Option<Vec<u8>>, Response> {
+    if header(req, "transfer-encoding")
+        .map_err(|s| error(s, "bad-request"))?
+        .is_some()
+    {
+        return Err(error(400, "unexpected-body"));
+    }
+    let content_len: usize =
+        match header(req, "content-length").map_err(|s| error(s, "bad-request"))? {
+            None => 0,
+            Some(raw) => raw.parse().map_err(|_| error(400, "bad-request"))?,
+        };
+    if content_len > max_body {
+        return Err(error(413, "body-too-large"));
+    }
+    if extra.len() > content_len {
+        return Err(error(400, "unexpected-body"));
+    }
+    let mut body = Vec::with_capacity(content_len);
+    body.extend_from_slice(extra);
+    let mut chunk = [0u8; 4096];
+    while body.len() < content_len {
+        let want = (content_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return Ok(None),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    Ok(Some(body))
 }
 
 /// Close without losing the response. An over-cap head or a body
@@ -1752,6 +1830,15 @@ pub(crate) fn serve_loopback(
     what: &str,
     make: impl FnOnce(SocketAddr) -> Handler,
 ) -> Result<(), String> {
+    serve_loopback_with_body(addr, what, 0, make)
+}
+
+pub(crate) fn serve_loopback_with_body(
+    addr: SocketAddr,
+    what: &str,
+    max_body: usize,
+    make: impl FnOnce(SocketAddr) -> Handler,
+) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let bound = listener
         .local_addr()
@@ -1818,7 +1905,7 @@ pub(crate) fn serve_loopback(
         // server at 503.
         let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
-            handle_within(stream, &handler, HEAD_DEADLINE);
+            handle_within_body(stream, &handler, HEAD_DEADLINE, max_body);
         });
     }
 }
@@ -2649,5 +2736,52 @@ mod tests {
         assert_eq!(accept_backoff(2), Duration::from_millis(100));
         assert_eq!(accept_backoff(99), Duration::from_millis(800));
         assert!(accept_backoff(99) <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bounded_body_accepts_json_and_rejects_oversize() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h: Handler = Arc::new(move |req| {
+            if let Err(r) = guard_body(req, &addr.to_string(), &["POST"], 64) {
+                return r;
+            }
+            Response {
+                status: 200,
+                content_type: "application/json",
+                body: req.body.clone(),
+            }
+        });
+        let payload = br#"{"ok":true}"#;
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "POST /api/plan HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        client.write_all(payload).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        handle_within_body(server, &h, HEAD_DEADLINE, 64);
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with(r#"{"ok":true}"#), "{answer}");
+
+        let mut big = TcpStream::connect(addr).unwrap();
+        big.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let big_body = "x".repeat(100);
+        let big_req = format!(
+            "POST /api/plan HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        big.write_all(big_req.as_bytes()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        handle_within_body(server, &h, HEAD_DEADLINE, 64);
+        let mut big_answer = String::new();
+        big.read_to_string(&mut big_answer).unwrap();
+        assert!(big_answer.starts_with("HTTP/1.1 413"), "{big_answer}");
     }
 }

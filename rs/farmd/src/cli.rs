@@ -432,6 +432,10 @@ fn run(args: &[String]) -> Result<i32, String> {
 
 fn run_rest(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        #[cfg(windows)]
+        if crate::win32::launched_from_shell() {
+            return windows_double_click();
+        }
         print!("{USAGE}");
         return Ok(());
     };
@@ -1232,28 +1236,35 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
 
 /// `farmd install`: the GUI's typed backend. One JSON request on
 /// stdin or in a file, one JSON report out, and no credential in
-/// either direction.
+/// either direction. `install gui` without `--request` opens the
+/// interactive browser setup with platform defaults.
 fn install_cli(rest: &[String]) -> Result<(), String> {
     let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
     if !matches!(mode, "plan" | "apply" | "status" | "gui") {
-        return Err("usage: farmd install plan|apply|status|gui --request FILE|- [--yes]".into());
+        return Err("usage: farmd install plan|apply|status|gui [--request FILE|-] [--yes]".into());
     }
     let o = parse_opts(&rest[1..], &["request", "listen"], &["yes", "no-open"])?;
-    let source = o.req("request")?;
-    let mut bytes = Vec::new();
-    if source == "-" {
-        std::io::stdin()
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("install request: {e}"))?;
+    let request = if let Some(source) = o.get("request") {
+        let mut bytes = Vec::new();
+        if source == "-" {
+            std::io::stdin()
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("install request: {e}"))?;
+        } else {
+            bytes = std::fs::read(source).map_err(|e| format!("install request {source}: {e}"))?;
+        }
+        if bytes.len() > 65536 {
+            return Err("bad-install-request: past 64 KiB".into());
+        }
+        let req: install::Request =
+            serde_json::from_slice(&bytes).map_err(|e| format!("bad-install-request: {e}"))?;
+        Some(req)
+    } else if mode == "gui" && !o.flag("yes") {
+        None
     } else {
-        bytes = std::fs::read(source).map_err(|e| format!("install request {source}: {e}"))?;
-    }
-    if bytes.len() > 65536 {
-        return Err("bad-install-request: past 64 KiB".into());
-    }
-    let request: install::Request =
-        serde_json::from_slice(&bytes).map_err(|e| format!("bad-install-request: {e}"))?;
+        return Err("missing --request".into());
+    };
     let exe = std::env::current_exe().map_err(|e| format!("install: own binary: {e}"))?;
     let self_bytes =
         std::fs::read(&exe).map_err(|e| format!("install: own binary {}: {e}", exe.display()))?;
@@ -1265,6 +1276,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             !o.flag("no-open"),
         );
     }
+    let request = request.ok_or("missing --request")?;
     let mode = if mode == "gui" { "apply" } else { mode };
     println!(
         "{}",
@@ -1360,13 +1372,103 @@ const INSTALL_SCOPE: &str = if cfg!(windows) {
      operator acts, and the request names a token file you already hold."
 };
 
+#[derive(Clone, Serialize)]
+struct InstallDefaults {
+    prefix: String,
+    config_dir: String,
+    units_dir: String,
+    tray_autostart: bool,
+    server: String,
+    server_key: String,
+    token_file: String,
+}
+
+fn default_install_defaults() -> InstallDefaults {
+    #[cfg(windows)]
+    {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
+        let roaming = std::env::var("APPDATA").unwrap_or_else(|_| local.clone());
+        InstallDefaults {
+            prefix: format!(r"{local}\farmd"),
+            config_dir: format!(r"{local}\farmd\config"),
+            units_dir: format!(r"{roaming}\Microsoft\Windows\Start Menu\Programs\Startup"),
+            tray_autostart: true,
+            server: "127.0.0.1:7411".into(),
+            server_key: String::new(),
+            token_file: format!(r"{local}\farmd\credentials\client.token"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        InstallDefaults {
+            prefix: format!("{home}/.local"),
+            config_dir: format!("{home}/.config/farmd"),
+            units_dir: format!("{home}/.config/systemd/user"),
+            tray_autostart: true,
+            server: "127.0.0.1:7411".into(),
+            server_key: String::new(),
+            token_file: format!("{home}/.local/state/farmd/credentials/client.token"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_double_click() -> Result<(), String> {
+    let defaults = default_install_defaults();
+    let client_json = PathBuf::from(&defaults.config_dir).join("client.json");
+    let res = if client_json.is_file() {
+        tray_cli(&[
+            "--client-config".into(),
+            client_json.to_string_lossy().into_owned(),
+            "--detach-console".into(),
+        ])
+    } else {
+        install_cli(&["gui".into()])
+    };
+    if let Err(ref e) = res {
+        eprintln!("farmd: {e}");
+        eprintln!("Press Enter to close...");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+    res
+}
+
+fn spawn_installed_tray(request: &install::Request) -> Result<(), String> {
+    let bin_name = if cfg!(windows) { "farmd.exe" } else { "farmd" };
+    let bin = request.prefix.join("bin").join(bin_name);
+    let client_json = request.config_dir.join("client.json");
+    let mut command = std::process::Command::new(&bin);
+    command
+        .arg("tray")
+        .arg("--client-config")
+        .arg(&client_json)
+        .arg("--detach-console")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("start-tray {}: {e}", bin.display()))?;
+    Ok(())
+}
+
 /// The visible walkthrough. It serves the same plan, apply, and
 /// status the CLI prints, over the dashboard's loopback server and
 /// guards, and it opens the system browser with a single-use code
-/// rather than the bearer token. `--yes` and the plain verbs stay
-/// the headless path, and nothing here loads a toolkit.
+/// rather than the bearer token. When no `--request` was supplied,
+/// it opens in `setup` phase with editable defaults so a user who
+/// double-clicked `farmd.exe` can preview, install, and launch the
+/// tray without hand-authoring a JSON file first.
 fn install_gui(
-    request: install::Request,
+    initial_request: Option<install::Request>,
     self_bytes: Vec<u8>,
     listen: &str,
     open: bool,
@@ -1386,16 +1488,17 @@ fn install_gui(
         // this binary serves is the one reader that matters.
         scope: String,
         phase: String,
+        defaults: Option<InstallDefaults>,
         steps: Vec<Step>,
         report: Option<install::Report>,
         health: Option<health::Health>,
+        tray_launched: bool,
         error: String,
     }
-    let plan = install::run("plan", &request, &self_bytes)?;
     // Ids, order, and states are the schema and stay identical on
     // both platforms; only the tray step's wording follows the file
     // it writes, which `install` owns.
-    let labels = [
+    const LABELS: [(&str, &str); 6] = [
         ("binary", "Copy farmd"),
         ("client-config", "Write the client config"),
         ("tray-unit", install::TRAY_STEP_LABEL),
@@ -1403,29 +1506,42 @@ fn install_gui(
         ("health", "Ask the farm how it is"),
         ("setup", "Read the finished setup"),
     ];
-    let session = Arc::new(Mutex::new(Session {
-        schema: "farmd/install-session/v1".into(),
-        scope: INSTALL_SCOPE.into(),
-        phase: "planned".into(),
-        steps: labels
+    fn make_steps(plan: Option<&install::Report>) -> Vec<Step> {
+        LABELS
             .iter()
             .map(|(id, label)| Step {
                 id: (*id).into(),
                 label: (*label).into(),
-                state: if plan
-                    .actions
-                    .iter()
-                    .any(|a| a.kind == *id && a.action == "unchanged")
-                {
+                state: if plan.is_some_and(|p| {
+                    p.actions
+                        .iter()
+                        .any(|a| a.kind == *id && a.action == "unchanged")
+                }) {
                     "unchanged".into()
                 } else {
                     "waiting".into()
                 },
                 detail: String::new(),
             })
-            .collect(),
-        report: Some(plan),
+            .collect()
+    }
+    let (initial_phase, initial_plan, defaults) = match &initial_request {
+        Some(req) => {
+            let plan = install::run("plan", req, &self_bytes)?;
+            ("planned", Some(plan), None)
+        }
+        None => ("setup", None, Some(default_install_defaults())),
+    };
+    let active_request = Arc::new(Mutex::new(initial_request));
+    let session = Arc::new(Mutex::new(Session {
+        schema: "farmd/install-session/v1".into(),
+        scope: INSTALL_SCOPE.into(),
+        phase: initial_phase.into(),
+        defaults,
+        steps: make_steps(initial_plan.as_ref()),
+        report: initial_plan,
         health: None,
+        tray_launched: false,
         error: String::new(),
     }));
     let token = dashboard::mint_token()?;
@@ -1434,12 +1550,13 @@ fn install_gui(
         Instant::now() + Duration::from_secs(60),
     ))));
     let addr = dashboard::loopback(listen)?;
-    dashboard::serve_loopback(addr, "installer", move |bound| {
+    let max_body = 16 * 1024;
+    dashboard::serve_loopback_with_body(addr, "installer", max_body, move |bound| {
         let handoff = code.lock().unwrap().as_ref().unwrap().0.clone();
         let url = format!("http://{bound}/#code={handoff}");
         println!(
             "{}",
-            json!({"installer": format!("http://{bound}/"), "phase": "planned"})
+            json!({"installer": format!("http://{bound}/"), "phase": initial_phase})
         );
         let _ = std::io::stdout().flush();
         // The code is what the opener sees, and it's worth one race
@@ -1462,10 +1579,17 @@ fn install_gui(
         if !opened {
             println!("{}", json!({"installer_url": url}));
             let _ = std::io::stdout().flush();
+        } else if initial_phase == "setup" {
+            eprintln!("farmd installer opened in your browser. Close this window when finished.");
         }
         let host = bound.to_string();
         Arc::new(move |req: &dashboard::Request| {
-            if let Err(r) = dashboard::guard(req, &host, &["GET", "POST"]) {
+            let route_max_body = if req.method == "POST" && req.path == "/api/plan" {
+                max_body
+            } else {
+                0
+            };
+            if let Err(r) = dashboard::guard_body(req, &host, &["GET", "POST"], route_max_body) {
                 return r;
             }
             let page = |ct, body: &str| dashboard::Response {
@@ -1506,22 +1630,74 @@ fn install_gui(
                     content_type: "image/x-icon",
                     body: Vec::new(),
                 },
-                ("GET", "/api/install.json") | ("POST", "/api/apply") => {
+                ("GET", "/api/install.json")
+                | ("POST", "/api/plan")
+                | ("POST", "/api/apply")
+                | ("POST", "/api/start-tray") => {
                     if !given
                         .as_deref()
                         .is_some_and(|g| dashboard::token_matches(g, &token))
                     {
                         return dashboard::error(401, "unauthorized");
                     }
+                    if req.path == "/api/plan" {
+                        let mut s = session.lock().unwrap();
+                        if !matches!(s.phase.as_str(), "setup" | "planned") {
+                            return dashboard::error(409, "already-running");
+                        }
+                        match serde_json::from_slice::<install::Request>(&req.body)
+                            .map_err(|e| format!("bad-install-request: {e}"))
+                            .and_then(|parsed| {
+                                install::run("plan", &parsed, &self_bytes)
+                                    .map(|plan| (parsed, plan))
+                            }) {
+                            Ok((parsed, plan)) => {
+                                *active_request.lock().unwrap() = Some(parsed);
+                                s.steps = make_steps(Some(&plan));
+                                s.report = Some(plan);
+                                s.phase = "planned".into();
+                                s.error.clear();
+                            }
+                            Err(msg) => {
+                                *active_request.lock().unwrap() = None;
+                                s.steps = make_steps(None);
+                                s.report = None;
+                                s.phase = "setup".into();
+                                s.error = msg;
+                            }
+                        }
+                        return page("application/json", &serde_json::to_string(&*s).unwrap());
+                    }
+                    if req.path == "/api/start-tray" {
+                        let mut s = session.lock().unwrap();
+                        if !matches!(s.phase.as_str(), "done" | "installed-health-failed") {
+                            return dashboard::error(409, "not-installed");
+                        }
+                        let Some(req_val) = active_request.lock().unwrap().clone() else {
+                            return dashboard::error(409, "not-installed");
+                        };
+                        match spawn_installed_tray(&req_val) {
+                            Ok(()) => {
+                                s.tray_launched = true;
+                                s.error.clear();
+                            }
+                            Err(msg) => {
+                                s.error = msg;
+                            }
+                        }
+                        return page("application/json", &serde_json::to_string(&*s).unwrap());
+                    }
                     if req.path == "/api/apply" {
                         let mut s = session.lock().unwrap();
                         if s.phase != "planned" {
                             return dashboard::error(409, "already-running");
                         }
+                        let Some(request) = active_request.lock().unwrap().clone() else {
+                            return dashboard::error(409, "not-planned");
+                        };
                         s.phase = "running".into();
                         drop(s);
-                        let (session, request, self_bytes) =
-                            (session.clone(), request.clone(), self_bytes.clone());
+                        let (session, self_bytes) = (session.clone(), self_bytes.clone());
                         std::thread::spawn(move || {
                             let mark = session.clone();
                             let applied = install::run_progress(

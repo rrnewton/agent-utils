@@ -78,3 +78,17 @@ dt { color: var(--muted); } dd { margin: 0; text-align: right;
 code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; }
 .gap { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
 footer { margin-top: 18px; font-size: 13px; }
+.setup-card { margin: 14px 0; display: grid; gap: 6px; }
+.setup-card label { font-weight: 600; font-size: 14px; margin-top: 6px; }
+.setup-card input[type="text"] {
+  width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--ink); font: 13px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+.check-row { display: flex; align-items: center; gap: 8px; font-weight: 500; margin: 8px 0; }
+.actions { display: flex; gap: 10px; margin: 12px 0; }
+button {
+  background: var(--accent); color: #ffffff; border: 0; border-radius: 6px;
+  padding: 8px 14px; font-weight: 600; font-size: 14px; cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+[hidden] { display: none !important; }

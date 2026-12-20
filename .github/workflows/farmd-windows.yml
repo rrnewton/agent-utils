@@ -54,6 +54,8 @@ jobs:
       - name: Clippy, all targets
         run: cargo clippy --locked --release --all-targets --manifest-path rs/Cargo.toml -p farmd -- -D warnings
       - name: Build farmd.exe
+        env:
+          FARMD_SOURCE_COMMIT: ${{ github.sha }}
         run: cargo build --locked --release --manifest-path rs/Cargo.toml -p farmd
       - name: Unit tests
         run: cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml -p farmd --lib --bins

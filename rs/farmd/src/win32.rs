@@ -51,6 +51,7 @@ unsafe extern "system" {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn FreeConsole() -> i32;
+    fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 #[cfg(windows)]
@@ -144,6 +145,16 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
 pub(crate) fn detach_console() {
     // SAFETY: no arguments, and the call only detaches this process.
     let _ = unsafe { FreeConsole() };
+}
+
+/// Whether Windows created a fresh console solely for this process —
+/// the tell for double-clicking `farmd.exe` in Explorer rather than
+/// running it from an existing terminal or subprocess.
+#[cfg(windows)]
+pub(crate) fn launched_from_shell() -> bool {
+    let mut pids = [0u32; 2];
+    // SAFETY: `pids` has room for 2 entries, matching `count`.
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
 /// The Windows answer to a mode-600 token file: fetch the file's
