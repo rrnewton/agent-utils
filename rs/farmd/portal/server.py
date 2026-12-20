@@ -198,9 +198,12 @@ def mint_pairing_token(
     state_dir: Path,
     worker_name: str,
     ttl_secs: int = 900,
+    role: str = "client",
 ) -> tuple[str, int]:
     """Mint a short-lived single-use pairing token via `farmd token mint-pairing`."""
     validate_worker_name(worker_name)
+    if role not in ("client", "worker"):
+        raise ValidationError("role must be 'client' or 'worker'.")
     cmd = [
         str(farmd_bin),
         "token",
@@ -210,7 +213,7 @@ def mint_pairing_token(
         "--id",
         worker_name,
         "--role",
-        "client",
+        role,
         "--ttl-secs",
         str(ttl_secs),
     ]
@@ -683,9 +686,16 @@ class _PortalHandler(BaseHTTPRequestHandler):
         except ValidationError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        raw_role = payload.get("role", "client")
+        role = str(raw_role).strip() if raw_role is not None else "client"
+        if role not in ("client", "worker"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "role must be 'client' or 'worker'."})
+            return
         cfg = self.server.config
         try:
-            pair_tok, pair_exp = mint_pairing_token(cfg.farmd_bin, cfg.farmd_state_dir, worker_name)
+            pair_tok, pair_exp = mint_pairing_token(
+                cfg.farmd_bin, cfg.farmd_state_dir, worker_name, role=role
+            )
         except Exception as exc:
             LOGGER.error("connection-code mint failed user=%s worker=%s error=%s", user_email, worker_name, exc)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not mint connection code."})
@@ -696,11 +706,18 @@ class _PortalHandler(BaseHTTPRequestHandler):
             pair_tok,
             pair_exp,
         )
-        LOGGER.info("minted connection code worker=%s owner=%s expires_ms=%d", worker_name, user_email, pair_exp)
+        LOGGER.info(
+            "minted connection code worker=%s role=%s owner=%s expires_ms=%d",
+            worker_name,
+            role,
+            user_email,
+            pair_exp,
+        )
         self._send_json(
             HTTPStatus.OK,
             {
                 "worker_name": worker_name,
+                "role": role,
                 "owner": user_email,
                 "connection_code": code,
                 "expires_ms": pair_exp,

@@ -1776,6 +1776,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             let cur = if let Some(path) = &poll_path {
                 let loaded = tray::ControlState::load(path, now);
                 *poll_ctrl.lock().unwrap() = loaded.clone();
+                let _ = tray::publish_presence_beside(path, &loaded, now);
                 loaded
             } else {
                 poll_ctrl.lock().unwrap().effective(now)
@@ -1825,6 +1826,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             if guard.apply_action(act, now) {
                 if let Some(path) = &control_path {
                     let _ = guard.save(path);
+                    let _ = tray::publish_presence_beside(path, &guard, now);
                 }
                 #[cfg(not(windows))]
                 if let Some(veto) = &veto_file {
@@ -2069,38 +2071,95 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             let mut systemd_started: Vec<String> = Vec::new();
             #[cfg(not(windows))]
             if o.flag("worker") {
-                // On Linux with --worker, write/refresh a user systemd worker unit
-                // if a worker config exists in config_dir (or create a default host one).
-                let worker_cfg = request.config_dir.join("worker.json");
+                // On Linux with --worker, locate an existing worker config in
+                // config_dir (preferring worker.json, then any worker-*.json),
+                // or create a minimal default worker.json if none exists.
+                let worker_cfg = {
+                    let primary = request.config_dir.join("worker.json");
+                    if primary.is_file() {
+                        primary
+                    } else {
+                        let legacy = std::fs::read_dir(&request.config_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| {
+                                p.is_file()
+                                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                        n.starts_with("worker-") && n.ends_with(".json")
+                                    })
+                            });
+                        if let Some(found) = legacy {
+                            found
+                        } else {
+                            let state_dir = request.prefix.join("worker-state");
+                            let _ = std::fs::create_dir_all(&request.config_dir);
+                            let default_cfg = json!({
+                                "state_dir": state_dir,
+                                "slots": 1,
+                                "cpus": 2,
+                                "memory_bytes": 4_294_967_296u64,
+                                "disk_bytes": 10_737_418_240u64,
+                                "profiles": {}
+                            });
+                            let _ = std::fs::write(
+                                &primary,
+                                serde_json::to_vec_pretty(&default_cfg).unwrap(),
+                            );
+                            primary
+                        }
+                    }
+                };
                 let unit_path = request.units_dir.join("farmd-worker.service");
-                if worker_cfg.is_file() {
-                    let bin = request.prefix.join("bin").join("farmd");
-                    let server = request.client.server.as_deref().unwrap_or("");
-                    let skey = request.client.server_key.as_deref().unwrap_or("");
-                    let tf = request
-                        .client
-                        .token_file
-                        .as_deref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
-                    let unit = format!(
-                        "[Unit]\nDescription=farmd pull worker\nAfter=network-online.target\n\n\
-                         [Service]\nExecStart={} worker --config {} --server {} --server-key {} --token-file {}\n\
-                         Restart=on-failure\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n",
-                        bin.display(),
-                        worker_cfg.display(),
-                        server,
-                        skey,
-                        tf,
-                    );
-                    let _ = std::fs::create_dir_all(&request.units_dir);
-                    let _ = std::fs::write(&unit_path, unit);
-                }
+                let bin = request.prefix.join("bin").join("farmd");
+                let server = request.client.server.as_deref().unwrap_or("");
+                let skey = request.client.server_key.as_deref().unwrap_or("");
+                let tf = request
+                    .client
+                    .token_file
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let unit = format!(
+                    "[Unit]\nDescription=farmd pull worker\nAfter=network-online.target\n\n\
+                     [Service]\nCPUWeight=idle\nIOWeight=1\n\
+                     ExecStart={} worker --config {} --server {} --server-key {} --token-file {}\n\
+                     Restart=always\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n",
+                    bin.display(),
+                    worker_cfg.display(),
+                    server,
+                    skey,
+                    tf,
+                );
+                let _ = std::fs::create_dir_all(&request.units_dir);
+                let _ = std::fs::write(&unit_path, unit);
             }
             #[cfg(not(windows))]
             {
                 let default_units = PathBuf::from(default_install_defaults().units_dir);
                 if request.units_dir == default_units && (o.flag("client") || o.flag("worker")) {
+                    // When switching a worker onto direct HTTPS, retire any legacy
+                    // SSH tunnel or per-host worker units so they don't collide.
+                    if o.flag("worker") {
+                        if let Ok(entries) = std::fs::read_dir(&request.units_dir) {
+                            for entry in entries.flatten() {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let is_legacy = name.starts_with("farmd-tunnel")
+                                    || (name.starts_with("farmd-worker-")
+                                        && name.ends_with(".service"));
+                                if is_legacy && name != "farmd-worker.service" {
+                                    let _ = std::process::Command::new("systemctl")
+                                        .args(["--user", "disable", "--now", &name])
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status();
+                                }
+                            }
+                        }
+                    }
                     let _ = std::process::Command::new("systemctl")
                         .args(["--user", "daemon-reload"])
                         .stdin(std::process::Stdio::null())
@@ -2116,6 +2175,12 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                             .status()
                             .is_ok_and(|s| s.success())
                     {
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["--user", "restart", "farmd-tray.service"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
                         systemd_started.push("farmd-tray.service".into());
                     }
                     if o.flag("worker")
@@ -2128,6 +2193,12 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                             .status()
                             .is_ok_and(|s| s.success())
                     {
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["--user", "restart", "farmd-worker.service"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
                         systemd_started.push("farmd-worker.service".into());
                     }
                 }
@@ -2765,6 +2836,8 @@ fn managed_install_paths(
         paths.push(config_dir.join("farmd-tray.cmd"));
         paths.push(config_dir.join("client.json"));
         paths.push(config_dir.join("control.json"));
+        paths.push(config_dir.join("presence.json"));
+        paths.push(config_dir.join("update-record.json"));
         paths.push(prefix.join("bin").join("farmd.exe.prev"));
         paths.push(prefix.join("bin").join("farmd.exe"));
     }
@@ -2778,6 +2851,8 @@ fn managed_install_paths(
         paths.push(units_dir.join("farmd-tray.service"));
         paths.push(config_dir.join("client.json"));
         paths.push(config_dir.join("control.json"));
+        paths.push(config_dir.join("presence.json"));
+        paths.push(config_dir.join("update-record.json"));
         paths.push(prefix.join("bin").join("farmd.prev"));
         paths.push(prefix.join("bin").join("farmd"));
     }

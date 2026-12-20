@@ -175,6 +175,14 @@ pub(crate) struct WorkerItem {
     pub(crate) disk_bytes: u64,
     pub(crate) free_disk_bytes: u64,
     pub(crate) governor: Option<GovernorLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gpu_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) free_gpu_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_percent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_reason: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -534,6 +542,10 @@ pub(crate) fn workers_rollup(
             disk_bytes: r.ad.disk_bytes,
             free_disk_bytes: r.ad.free_disk_bytes,
             governor: r.ad.governor.as_ref().map(level),
+            gpu_memory_bytes: r.ad.gpu_memory_bytes,
+            free_gpu_memory_bytes: r.ad.free_gpu_memory_bytes,
+            budget_percent: r.ad.budget_percent,
+            budget_reason: r.ad.budget_reason.clone(),
         })
         .collect();
     w
@@ -903,6 +915,16 @@ pub(crate) fn snapshot(
                 if let Some(g) = &mut item.governor {
                     close_level(g);
                 }
+                if item
+                    .budget_reason
+                    .as_deref()
+                    .is_some_and(|r| !crate::tray::valid_budget_reason(r))
+                {
+                    item.budget_reason = None;
+                }
+                if item.budget_percent.is_some_and(|p| p > 100) {
+                    item.budget_percent = None;
+                }
             }
             (
                 s.backend,
@@ -1154,6 +1176,10 @@ mod tests {
                 governor: None,
                 data_tier: None,
                 soak: None,
+                gpu_memory_bytes: None,
+                free_gpu_memory_bytes: None,
+                budget_percent: None,
+                budget_reason: None,
             },
         }
     }
@@ -1373,6 +1399,10 @@ mod tests {
                         band_source: Some("CANARYsource".into()),
                         band_observed_secs: Some(7),
                     }),
+                    gpu_memory_bytes: None,
+                    free_gpu_memory_bytes: None,
+                    budget_percent: None,
+                    budget_reason: None,
                 }],
                 items_omitted: 0,
             },

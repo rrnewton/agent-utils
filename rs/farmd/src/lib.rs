@@ -1199,6 +1199,18 @@ pub struct Advertisement {
     /// claim before granting anything, which is the closed direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soak: Option<SoakAd>,
+    /// Total declared GPU VRAM, bytes (absent when worker has no declared GPU).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_bytes: Option<u64>,
+    /// Free GPU VRAM available under the current presence/control budget, bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_gpu_memory_bytes: Option<u64>,
+    /// Live presence/control budget percentage (0..=100) when presence scaling is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_percent: Option<u64>,
+    /// Closed reason code for the active budget (`desktop-idle | desktop-active | light-mode | paused | presence-stale | presence-missing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_reason: Option<String>,
 }
 
 impl Advertisement {
@@ -1719,6 +1731,15 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.cpus > 100_000
         || ad.memory_bytes > 1 << 55
         || ad.disk_bytes > 1 << 55
+        || ad.gpu_memory_bytes.is_some_and(|g| g > 1 << 50)
+        || ad
+            .free_gpu_memory_bytes
+            .is_some_and(|f| f > ad.gpu_memory_bytes.unwrap_or(0))
+        || ad.budget_percent.is_some_and(|p| p > 100)
+        || ad
+            .budget_reason
+            .as_deref()
+            .is_some_and(|r| !crate::tray::valid_budget_reason(r))
         || ad.cpu_millicores > 100_000_000
         || (ad.cpu_millicores != 0 && ad.free_cpu_millicores > ad.cpu_millicores)
         || ad.governor.as_ref().is_some_and(|g| {

@@ -405,6 +405,13 @@
                pattern="[a-z0-9][a-z0-9-]{1,31}" maxlength="32"
                placeholder="my-desktop-01" autocomplete="off" spellcheck="false">
 
+        <label for="pair-role">Machine Role</label>
+        <span class="hint">Choose <strong>Desktop client</strong> for Windows or Linux tray/dashboard only, or <strong>Linux worker</strong> for machines that also run farm jobs.</span>
+        <select id="pair-role" name="role" style="width:100%;padding:0.55rem 0.7rem;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);margin-bottom:1rem;font-size:0.95rem;">
+          <option value="client" selected>Desktop client (Windows / Linux tray &amp; dashboard)</option>
+          <option value="worker">Linux worker (runs farm jobs + optional tray)</option>
+        </select>
+
         <details style="margin-bottom:1rem;">
           <summary style="cursor:pointer;font-weight:600;color:var(--muted);margin-bottom:0.5rem;">Optional: SSH public key (only needed for Linux / WSL SSH-tunnel workers)</summary>
           <label for="ssh-key">SSH Public Key (<code>ssh-ed25519</code>)</label>
@@ -516,6 +523,7 @@
         submitBtn.disabled = true;
         submitBtn.textContent = "Generating...";
         const workerName = document.getElementById("worker-name").value.trim();
+        const role = (document.getElementById("pair-role") && document.getElementById("pair-role").value) || "client";
         const sshKey = (document.getElementById("ssh-key").value || "").trim();
         const sshDetails = document.getElementById("ssh-worker-details");
         try {
@@ -523,7 +531,7 @@
             const resp = await fetch("/api/connection-code", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ worker_name: workerName }),
+              body: JSON.stringify({ worker_name: workerName, role }),
             });
             const data = await resp.json().catch(() => ({ error: "Invalid server response" }));
             if (!resp.ok) {

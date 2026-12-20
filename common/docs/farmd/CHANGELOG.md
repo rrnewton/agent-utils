@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.46.0] - 2026-12-20
+
+### Added
+
+- Presence-driven desktop CPU and GPU worker budget (#3105 farmd-tray-dashboard):
+  - Windows and Linux trays now publish `presence.json` (`farmd/presence/v1`) atomically beside `control.json` on every poll tick and mode/pause update (from both tray menu and dashboard controls).
+  - `WorkerConfig` accepts optional `presence_files`, `gpu_memory_bytes`, `active_budget_percent` (default 50), and `idle_budget_percent` (default 100); the worker picks the freshest valid presence snapshot and dynamically scales its advertised and admitted CPU, memory, and GPU capacity (100% when desktop idle + Full, 50% when desktop active or Light, 0% + vetoed when Paused).
+  - Worker advertisements, `farmd/health/v1`, and the dashboard `Workers` card carry GPU VRAM capacity (`X of Y GPU free`) and the closed-vocabulary budget reason (`Desktop idle (100%)`, `Desktop active (50%)`, `Light mode (50%)`, `Paused (0%)`).
+
 ## [0.45.1] - 2026-12-20
 
 ### Fixed

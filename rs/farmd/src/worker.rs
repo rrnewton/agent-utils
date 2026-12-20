@@ -1385,11 +1385,20 @@ fn admit(
                 }
             })
     });
-    let bounds =
-        gov.map(|g| g.bounds(cfg.slots, cfg.disk_bytes))
-            .unwrap_or(governor::AdmissionBounds {
-                band_cpu: cfg.millicores(),
-                band_memory: cfg.memory_bytes,
+    let presence_budget = resolve_presence_budget(cfg, now_ms());
+    let bounds = gov
+        .map(|g| g.bounds(cfg.slots, cfg.disk_bytes))
+        .unwrap_or_else(|| {
+            let (cap_cpu, cap_mem) = match &presence_budget {
+                Some(b) => (
+                    cfg.millicores().saturating_mul(b.percent) / 100,
+                    cfg.memory_bytes.saturating_mul(b.percent) / 100,
+                ),
+                None => (cfg.millicores(), cfg.memory_bytes),
+            };
+            governor::AdmissionBounds {
+                band_cpu: cap_cpu,
+                band_memory: cap_mem,
                 static_cpu: cfg.millicores(),
                 static_memory: cfg.memory_bytes,
                 disk: cfg.disk_bytes,
@@ -1400,7 +1409,8 @@ fn admit(
                 foreground_memory_milli: 1000,
                 background_memory_milli: 1000,
                 background_concurrency: 128,
-            });
+            }
+        });
     let mut used = governor::DeclaredWork::default();
     for j in running.iter() {
         used.add_bounded(
@@ -1543,7 +1553,9 @@ fn admit(
             job.spec.classification,
             cfg.data_tier.as_deref().unwrap_or("tierless")
         ))
-    } else if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
+    } else if cfg.veto_file.as_ref().is_some_and(|p| p.exists())
+        || presence_budget.as_ref().is_some_and(|b| b.vetoed)
+    {
         Some("vetoed here: the local veto stands".to_string())
     } else if job.spec.background() && r.exclusive {
         Some("exclusive-background-refused: background never takes a worker alone".into())
@@ -1999,6 +2011,94 @@ pub(crate) fn advertise(
     advertise_probed(cfg, running, gov, generated, manifests, &ImageProbes::new())
 }
 
+const PRESENCE_MAX_AGE_MS: u64 = 90_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedBudget {
+    percent: u64,
+    vetoed: bool,
+    reason: &'static str,
+}
+
+fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option<ResolvedBudget> {
+    if cfg.presence_files.is_empty() {
+        return None;
+    }
+    let active_pct = cfg.active_budget_percent.unwrap_or(50).min(100);
+    let idle_pct = cfg.idle_budget_percent.unwrap_or(100).clamp(1, 100);
+    let mut freshest: Option<tray::PresenceSnapshot> = None;
+    for path in &cfg.presence_files {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > 8192 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(snap) = serde_json::from_str::<tray::PresenceSnapshot>(&text) else {
+            continue;
+        };
+        if snap.schema != "farmd/presence/v1" {
+            continue;
+        }
+        if freshest
+            .as_ref()
+            .is_none_or(|cur| snap.observed_ms >= cur.observed_ms)
+        {
+            freshest = Some(snap);
+        }
+    }
+    let Some(snap) = freshest else {
+        return Some(ResolvedBudget {
+            percent: active_pct,
+            vetoed: false,
+            reason: "presence-missing",
+        });
+    };
+    if now_ms.saturating_sub(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
+        return Some(ResolvedBudget {
+            percent: active_pct,
+            vetoed: false,
+            reason: "presence-stale",
+        });
+    }
+    let pause_active =
+        snap.mode == "paused" && snap.pause_until_ms.is_none_or(|until| until > now_ms);
+    if pause_active {
+        return Some(ResolvedBudget {
+            percent: 0,
+            vetoed: true,
+            reason: "paused",
+        });
+    }
+    if snap.mode == "light" {
+        return Some(ResolvedBudget {
+            percent: active_pct,
+            vetoed: false,
+            reason: "light-mode",
+        });
+    }
+    match snap.state.as_str() {
+        "idle" => Some(ResolvedBudget {
+            percent: idle_pct,
+            vetoed: false,
+            reason: "desktop-idle",
+        }),
+        "present" => Some(ResolvedBudget {
+            percent: active_pct,
+            vetoed: false,
+            reason: "desktop-active",
+        }),
+        _ => Some(ResolvedBudget {
+            percent: active_pct,
+            vetoed: false,
+            reason: "presence-missing",
+        }),
+    }
+}
+
 fn advertise_probed(
     cfg: &WorkerConfig,
     running: &[RunningJob],
@@ -2007,7 +2107,9 @@ fn advertise_probed(
     manifests: &BTreeMap<String, ManifestAd>,
     images: &ImageProbes,
 ) -> Advertisement {
-    let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
+    let presence_budget = resolve_presence_budget(cfg, now_ms());
+    let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists())
+        || presence_budget.as_ref().is_some_and(|b| b.vetoed);
     // Raw declarations. The accounted sum inside the governed arm
     // discounts by the factors, and it used to shadow this one.
     let mut raw = governor::DeclaredWork::default();
@@ -2061,15 +2163,37 @@ fn advertise_probed(
                 soak,
             )
         }
-        None => (
-            cfg.millicores(),
-            cfg.memory_bytes,
-            cfg.millicores().saturating_sub(raw.primary_cpu),
-            cfg.memory_bytes.saturating_sub(raw.memory()),
-            None,
-            None,
-        ),
+        None => {
+            let (cap_milli, cap_mem) = match &presence_budget {
+                Some(b) => (
+                    cfg.millicores().saturating_mul(b.percent) / 100,
+                    cfg.memory_bytes.saturating_mul(b.percent) / 100,
+                ),
+                None => (cfg.millicores(), cfg.memory_bytes),
+            };
+            (
+                cfg.millicores(),
+                cfg.memory_bytes,
+                cap_milli.saturating_sub(raw.primary_cpu),
+                cap_mem.saturating_sub(raw.memory()),
+                None,
+                None,
+            )
+        }
     };
+    let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
+        Some(total_gpu) => {
+            let pct = if vetoed {
+                0
+            } else {
+                presence_budget.as_ref().map_or(100, |b| b.percent)
+            };
+            (Some(total_gpu), Some(total_gpu.saturating_mul(pct) / 100))
+        }
+        None => (None, None),
+    };
+    let budget_percent = presence_budget.as_ref().map(|b| b.percent);
+    let budget_reason = presence_budget.as_ref().map(|b| b.reason.to_string());
     let frozen = governor
         .as_ref()
         .is_some_and(|g| g.envelope_cpu_millicores == 0);
@@ -2126,6 +2250,10 @@ fn advertise_probed(
         governor,
         data_tier: cfg.data_tier.clone(),
         soak,
+        gpu_memory_bytes,
+        free_gpu_memory_bytes,
+        budget_percent,
+        budget_reason,
     }
 }
 
@@ -6150,5 +6278,84 @@ mod tests {
             .iter()
             .any(|x| x.manifest.is_some()));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn presence_budget_scales_cpu_and_gpu_by_idle_active_and_pause() {
+        let dir =
+            std::env::temp_dir().join(format!("farmd-presence-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("p1.json");
+        let p2 = dir.join("p2.json");
+        let cfg_file = dir.join("worker.json");
+        let gpu_16g: u64 = 16 * 1024 * 1024 * 1024;
+        std::fs::write(
+            &cfg_file,
+            json!({
+                "state_dir": dir.join("state"),
+                "slots": 16,
+                "cpus": 16,
+                "memory_bytes": 64u64 * 1024 * 1024 * 1024,
+                "disk_bytes": 100u64 * 1024 * 1024 * 1024,
+                "gpu_memory_bytes": gpu_16g,
+                "presence_files": [&p1, &p2],
+                "profiles": {"p": {"argv": ["/bin/true"], "classes": ["ci"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = load_config(&cfg_file).unwrap();
+        let now = now_ms();
+
+        // Missing files -> conservative 50%
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(ad.free_cpu_millicores, 8_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g / 2));
+        assert_eq!(ad.budget_percent, Some(50));
+        assert_eq!(ad.budget_reason.as_deref(), Some("presence-missing"));
+        assert!(ad.can_claim);
+
+        // Idle + Full -> 100% CPU and full 16 GiB GPU
+        let idle = tray::presence_snapshot_for(
+            Some(10 * 60 * 1000),
+            &tray::ControlState::default_full(),
+            now,
+        );
+        std::fs::write(&p1, serde_json::to_vec(&idle).unwrap()).unwrap();
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(ad.free_cpu_millicores, 16_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g));
+        assert_eq!(ad.budget_percent, Some(100));
+        assert_eq!(ad.budget_reason.as_deref(), Some("desktop-idle"));
+        assert!(ad.can_claim && !ad.vetoed);
+
+        // Fresher file p2 reports active -> 50% CPU and 8 GiB GPU
+        let active = tray::presence_snapshot_for(
+            Some(2_000),
+            &tray::ControlState::default_full(),
+            now + 100,
+        );
+        std::fs::write(&p2, serde_json::to_vec(&active).unwrap()).unwrap();
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(ad.free_cpu_millicores, 8_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g / 2));
+        assert_eq!(ad.budget_percent, Some(50));
+        assert_eq!(ad.budget_reason.as_deref(), Some("desktop-active"));
+        assert!(ad.can_claim && !ad.vetoed);
+
+        // Paused -> 0% CPU, 0 GPU, vetoed=true, can_claim=false
+        let mut paused_ctrl = tray::ControlState::default_full();
+        paused_ctrl.apply_action("pause-1h", now + 200);
+        let paused = tray::presence_snapshot_for(Some(0), &paused_ctrl, now + 200);
+        std::fs::write(&p2, serde_json::to_vec(&paused).unwrap()).unwrap();
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(ad.free_cpu_millicores, 0);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(0));
+        assert_eq!(ad.budget_percent, Some(0));
+        assert_eq!(ad.budget_reason.as_deref(), Some("paused"));
+        assert!(ad.vetoed && !ad.can_claim);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1111,16 +1111,49 @@ fn workers_card(h: &Health) -> String {
                     if g.frozen { " (paused)" } else { "" }
                 )
             });
+            let gpu_note = match (i.free_gpu_memory_bytes, i.gpu_memory_bytes) {
+                (Some(free_g), Some(total_g)) if total_g > 0 => {
+                    format!(" · {} of {} GPU free", bytes(free_g), bytes(total_g))
+                }
+                _ => String::new(),
+            };
+            let budget_note = i.budget_reason.as_deref().map_or_else(String::new, |code| {
+                let pct = i
+                    .budget_percent
+                    .map_or_else(String::new, |p| format!(" ({p}%)"));
+                let text = match code {
+                    "desktop-idle" => format!("Desktop idle{pct}"),
+                    "desktop-active" => format!("Desktop active{pct}"),
+                    "light-mode" => format!("Light mode{pct}"),
+                    "paused" => format!("Paused{pct}"),
+                    "presence-stale" => format!("Presence stale{pct}"),
+                    "presence-missing" => format!("Presence unavailable{pct}"),
+                    _ => String::new(),
+                };
+                if text.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " · <span title=\"Desktop presence and tray mode budget\">{text}</span>"
+                    )
+                }
+            });
             if !i.stale {
                 let cap_note = if i.governor.is_some() {
                     format!(
-                        "{} of {} free{gov}",
+                        "{} of {} free{gov}{gpu_note}{budget_note}",
+                        cores(i.free_cpu_millicores),
+                        cores(i.cpu_millicores)
+                    )
+                } else if i.budget_reason.is_some() {
+                    format!(
+                        "{} of {} free{gpu_note}{budget_note}",
                         cores(i.free_cpu_millicores),
                         cores(i.cpu_millicores)
                     )
                 } else {
                     format!(
-                        "{} of {} configured free",
+                        "{} of {} configured free{gpu_note}",
                         cores(i.free_cpu_millicores),
                         cores(i.cpu_millicores)
                     )
@@ -2001,6 +2034,7 @@ pub(crate) fn serve_with_controls(
                 };
                 if let Some(path) = &controls.control_path {
                     let _ = next.save(path);
+                    let _ = crate::tray::publish_presence_beside(path, &next, now);
                 }
                 #[cfg(not(windows))]
                 if let Some(veto) = &controls.veto_file {

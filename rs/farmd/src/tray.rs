@@ -457,6 +457,109 @@ pub(crate) fn probe_user_presence(control: &ControlState, now_ms: u64) -> UserPr
     user_presence_for(host().idle_ms(), control, now_ms)
 }
 
+/// Closed vocabulary of presence/control budget reason codes advertised by a
+/// worker and displayed in the dashboard worker row.
+pub(crate) fn valid_budget_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "desktop-idle"
+            | "desktop-active"
+            | "light-mode"
+            | "paused"
+            | "presence-stale"
+            | "presence-missing"
+    )
+}
+
+/// Live desktop presence + tray control snapshot written beside `control.json`
+/// (`presence.json`) so a local or WSL2 worker can follow the exact same
+/// presence signal and Full/Light/Pause state the tray shows.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PresenceSnapshot {
+    pub(crate) schema: String,
+    /// `present | idle | paused | unknown` (compatible with governor `file` probe).
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) idle_secs: Option<u64>,
+    #[serde(default)]
+    pub(crate) idle_ms: Option<u64>,
+    /// Effective tray mode: `full | light | paused`.
+    pub(crate) mode: String,
+    #[serde(default)]
+    pub(crate) pause_until_ms: Option<u64>,
+    /// Effective budget percentage: 100 when idle+Full, 50 when active or Light, 0 when Paused.
+    pub(crate) budget_percent: u64,
+    /// Closed reason code (`desktop-idle | desktop-active | light-mode | paused | presence-missing`).
+    pub(crate) budget_reason: String,
+    pub(crate) observed_ms: u64,
+    pub(crate) source: String,
+}
+
+/// Derive a `PresenceSnapshot` from raw OS idle milliseconds and the user's
+/// tray control state.
+pub(crate) fn presence_snapshot_for(
+    idle_ms: Option<u64>,
+    control: &ControlState,
+    now_ms: u64,
+) -> PresenceSnapshot {
+    let eff = control.effective(now_ms);
+    let (state, budget_percent, budget_reason) = if eff.mode == "paused" {
+        ("paused", 0, "paused")
+    } else if eff.mode == "light" {
+        let st = match idle_ms {
+            Some(ms) if ms >= DESKTOP_IDLE_THRESHOLD_MS => "idle",
+            Some(_) => "present",
+            None => "unknown",
+        };
+        (st, 50, "light-mode")
+    } else {
+        match idle_ms {
+            Some(ms) if ms >= DESKTOP_IDLE_THRESHOLD_MS => ("idle", 100, "desktop-idle"),
+            Some(_) => ("present", 50, "desktop-active"),
+            None => ("unknown", 50, "presence-missing"),
+        }
+    };
+    PresenceSnapshot {
+        schema: "farmd/presence/v1".into(),
+        state: state.into(),
+        idle_secs: idle_ms.map(|ms| ms / 1000),
+        idle_ms,
+        mode: eff.mode,
+        pause_until_ms: eff.paused_until_ms,
+        budget_percent,
+        budget_reason: budget_reason.into(),
+        observed_ms: now_ms,
+        source: "tray".into(),
+    }
+}
+
+/// Atomically publish `presence.json` in the same config directory as
+/// `control.json` so a worker (on Linux or WSL2) follows the live tray
+/// presence and Full/Light/Pause state.
+pub(crate) fn publish_presence_beside(
+    control_path: &Path,
+    control: &ControlState,
+    now_ms: u64,
+) -> Option<PresenceSnapshot> {
+    let dir = control_path.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let snap = presence_snapshot_for(host().idle_ms(), control, now_ms);
+    let target = dir.join("presence.json");
+    let tmp = dir.join(format!("presence.json.tmp.{}", std::process::id()));
+    if std::fs::create_dir_all(dir).is_err() {
+        return Some(snap);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+    Some(snap)
+}
+
 /// Sync a local worker's veto file with the control state when a worker
 /// config specifies one: pausing writes the veto file, resuming removes it.
 #[cfg(not(windows))]

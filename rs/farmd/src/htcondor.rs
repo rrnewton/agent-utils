@@ -1469,6 +1469,10 @@ impl HtCondorScheduler {
                     governor,
                     data_tier: tier.map(String::from),
                     soak,
+                    gpu_memory_bytes: None,
+                    free_gpu_memory_bytes: None,
+                    budget_percent: None,
+                    budget_reason: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.

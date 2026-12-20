@@ -130,6 +130,24 @@ pub struct WorkerConfig {
     /// signed Linux binary and this worker is idle (default `true`).
     #[serde(default = "auto_update_default")]
     pub auto_update: bool,
+    /// Optional ordered list of `presence.json` files published by a desktop
+    /// tray (`farmd/presence/v1`); the worker picks the freshest readable one
+    /// and scales its advertised CPU/memory/GPU budget dynamically (100% idle,
+    /// 50% active or Light, 0% Paused).
+    #[serde(default)]
+    pub presence_files: Vec<PathBuf>,
+    /// Optional declared GPU VRAM in bytes (e.g. 16 GiB) advertised alongside
+    /// CPU and memory and scaled by the live presence/control budget.
+    #[serde(default)]
+    pub gpu_memory_bytes: Option<u64>,
+    /// Budget percentage while the desktop user is active or in Light mode
+    /// (default 50, range 0..=100).
+    #[serde(default)]
+    pub active_budget_percent: Option<u64>,
+    /// Budget percentage while the desktop is idle in Full mode
+    /// (default 100, range 1..=100).
+    #[serde(default)]
+    pub idle_budget_percent: Option<u64>,
 }
 
 fn auto_update_default() -> bool {
