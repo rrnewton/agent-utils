@@ -242,7 +242,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             well_formed = (
                 before == {t for x in parsed
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
-                and all(set(x["failed"]) <= set(x.get("planned") or [])  # type: ignore[arg-type]
+                and all(set(x["failed"]) <= set(x.get("planned") or [])
                         and x.get("complete") is True
                         and x.get("failed_steps_recorded") is True for x in parsed))
         if not measured:
