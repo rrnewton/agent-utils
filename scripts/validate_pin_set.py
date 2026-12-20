@@ -8,10 +8,9 @@ bundle's tree and none of them should trust a lane's working copy.
 Chromium revisions arrive as arguments, and each one is exactly the
 base ``revision`` string of the ``chromium`` entry in that Playwright's
 ``browsers.json``: the npm package the timeline pin selects, and the
-Python package inside the image. Platform overrides and the
-headless-shell entry don't belong here, because platform lives in the
-channel index. That also means a sampler needs an image identity
-before it can compute a routing hint at all.
+Python package the tree pins in validation/python-tools.txt. Platform
+overrides and the headless-shell entry don't belong here, because
+platform lives in the channel index.
 """
 from __future__ import annotations
 
