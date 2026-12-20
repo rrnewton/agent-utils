@@ -110,6 +110,40 @@ section {
   font-size: 18px;
   font-weight: 650;
 }
+.presence-readout {
+  margin-top: 4px;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.color-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend-item .dot {
+  width: 9px;
+  height: 9px;
+}
+.portal-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+.portal-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
 .pill {
   display: inline-block;
   font-size: 11px;
@@ -218,6 +252,12 @@ td.job-name { font-weight: 500; max-width: 280px; overflow: hidden; text-overflo
   cursor: pointer;
 }
 .link-btn:hover { border-color: var(--accent); }
+.ctrl-label {
+  font-size: 12px;
+  color: var(--muted);
+  align-self: center;
+  margin-right: 2px;
+}
 .kpi-strip {
   display: flex;
   flex-wrap: wrap;

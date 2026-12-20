@@ -39,6 +39,27 @@ async function handoff() {
     headers: {Authorization: "Bearer " + code}});
   if (r.ok) token = (await r.json()).token;
 }
+async function restoreSession() {
+  try {
+    const r = await fetch("/api/session", {method: "GET", cache: "no-store"});
+    if (r.ok) {
+      const data = await r.json();
+      if (data && data.token) token = data.token;
+    }
+  } catch (_) {
+    // Handled cleanly below when token stays empty.
+  }
+}
+async function persistSessionCookie() {
+  if (!token) return;
+  try {
+    await fetch("/api/session", {
+      method: "POST",
+      headers: {Authorization: "Bearer " + token},
+      cache: "no-store",
+    });
+  } catch (_) {}
+}
 if (location.hash) {
   history.replaceState(null, "", location.pathname + location.search);
 }
@@ -122,8 +143,8 @@ function paintBanner() {
 
 async function refresh() {
   if (!token) {
-    say("This page needs the full URL farmd printed, token and all. " +
-        "The dashboard doesn't hand its snapshot to whoever asks.");
+    say("Your dashboard session expired or wasn't opened from farmd. " +
+        "Open it again from the farmd tray icon.");
     return;
   }
   fetchingSince = Date.now();
@@ -139,9 +160,8 @@ async function refresh() {
       // A fixed port and a restarted dashboard. On the default
       // port 0 the new process listens elsewhere, so that case
       // arrives as a network error below rather than here.
-      const text = "farmd didn't accept this token. The dashboard may " +
-        "have restarted on this port, which mints a new one; use the " +
-        "URL it printed then.";
+      const text = "Your dashboard session expired because farmd restarted. " +
+        "Open the dashboard again from the farmd tray icon.";
       if (shown) problem = { text, retrying: false };
       else say(text);
       fetchingSince = null;
@@ -261,7 +281,14 @@ if (logClose && typeof logClose.addEventListener === "function") {
 }
 
 setInterval(paintBanner, TICK_MS);
-// Only a code URL waits for the exchange. A token URL starts
-// its first fetch at once, so the waiting message measures
-// farmd, not an async step this page never needed.
-if (code) handoff().then(refresh); else refresh();
+// Handoff URL exchanges the one-time code for a token + HttpOnly SameSite=Strict
+// session cookie; a direct #token URL registers the cookie for future reloads;
+// a plain reload (no hash) restores the token from the HttpOnly cookie.
+if (code) {
+  handoff().then(refresh);
+} else if (token) {
+  refresh();
+  persistSessionCookie();
+} else {
+  restoreSession().then(refresh);
+}

@@ -299,12 +299,12 @@ pub(crate) fn user_presence_for(
     let span = format_idle_span(ms);
     let farm_uses = match eff.mode.as_str() {
         "paused" => "farm is Paused",
-        "light" => "farm uses Light",
+        "light" => "farm gets Light (50%)",
         _ => {
             if is_active {
-                "farm uses Light"
+                "farm gets Light (50%)"
             } else {
-                "farm uses Full"
+                "farm gets Full (100%)"
             }
         }
     };
@@ -312,13 +312,13 @@ pub(crate) fn user_presence_for(
         UserPresence {
             state: "active".into(),
             idle_ms: Some(ms),
-            label: format!("You are active (last input {span} ago) — {farm_uses}"),
+            label: format!("You: present (input {span} ago) — {farm_uses}"),
         }
     } else {
         UserPresence {
             state: "idle".into(),
             idle_ms: Some(ms),
-            label: format!("Desktop idle {span} — {farm_uses}"),
+            label: format!("You: away {span} — {farm_uses}"),
         }
     }
 }
@@ -419,36 +419,32 @@ pub(crate) fn host() -> &'static dyn PlatformHost {
 }
 
 /// Shared menu-open presence refresh: opening the tray menu is itself live
-/// mouse/keyboard input, so both Windows and Linux refresh the `presence`
-/// menu row immediately through this single helper.
-pub(crate) fn refresh_presence_on_menu_open(items: &mut Vec<MenuItem>, idle_ms: Option<u64>) {
+/// mouse/keyboard input, so both Windows and Linux refresh the top effective
+/// `status` row immediately through this single helper.
+pub(crate) fn refresh_presence_on_menu_open(items: &mut [MenuItem], idle_ms: Option<u64>) {
     let live_idle_ms = idle_ms.unwrap_or(0).min(1_000);
+    let secs = live_idle_ms / 1000;
     let is_paused = items.iter().any(|m| m.id == "resume");
-    let live_label = format!(
-        "You are active (last input {} s ago) — {}",
-        live_idle_ms / 1000,
-        if is_paused {
-            "farm is Paused"
-        } else {
-            "farm uses Light"
+    if let Some(status) = items.iter_mut().find(|m| m.id == "status") {
+        if status.label.contains("Offline") {
+            return;
         }
-    );
-    if let Some(pres) = items.iter_mut().find(|m| m.id == "presence") {
-        pres.label = live_label;
-    } else {
-        let pos = items
-            .iter()
-            .position(|m| m.id == "status")
-            .map_or(0, |i| i + 1);
-        items.insert(
-            pos,
-            MenuItem {
-                id: "presence".into(),
-                label: live_label,
-                default: false,
-                enabled: false,
-            },
-        );
+        let jobs_suffix = status
+            .label
+            .find(" · ")
+            .map(|idx| status.label[idx..].to_string())
+            .unwrap_or_default();
+        if is_paused {
+            let base = status
+                .label
+                .split(" (")
+                .next()
+                .unwrap_or("Farm now: Paused");
+            status.label = format!("{base} (you're active, input {secs} s ago)");
+        } else {
+            status.label =
+                format!("Farm now: Light (you're active, input {secs} s ago){jobs_suffix}");
+        }
     }
 }
 
@@ -575,25 +571,102 @@ pub(crate) fn sync_veto_file(veto_file: &Path, control: &ControlState, now_ms: u
     }
 }
 
-fn status_summary(health: Option<&Health>, control: &ControlState, now_ms: u64) -> String {
+fn format_gib(bytes: u64) -> String {
+    let scale = 1024u64 * 1024 * 1024;
+    let whole = bytes / scale;
+    let tenths = (bytes % scale) * 10 / scale;
+    if tenths == 0 {
+        format!("{whole} GiB")
+    } else {
+        format!("{whole}.{tenths} GiB")
+    }
+}
+
+/// Explain what `Light` caps in concrete local numbers when known from the
+/// worker snapshot (e.g. `max 8 CPUs / 8 GiB GPU while you're here`).
+pub(crate) fn light_limit_summary(health: Option<&Health>) -> String {
+    if let Some(workers) = health.and_then(|h| h.workers.as_ref()) {
+        if let Some(w) = workers
+            .items
+            .iter()
+            .find(|w| !w.stale && (w.budget_reason.is_some() || w.gpu_memory_bytes.is_some()))
+        {
+            let half_cpus = (w.cpu_millicores / 2).max(1000);
+            let cpu_str = if half_cpus % 1000 == 0 {
+                format!("{} CPUs", half_cpus / 1000)
+            } else {
+                format!("{:.1} CPUs", half_cpus as f64 / 1000.0)
+            };
+            if let Some(gpu) = w.gpu_memory_bytes.filter(|&g| g > 0) {
+                return format!("max {cpu_str} / {} GPU", format_gib(gpu / 2));
+            }
+            if w.memory_bytes > 0 {
+                return format!("max {cpu_str} / {} RAM", format_gib(w.memory_bytes / 2));
+            }
+            return format!("max {cpu_str}");
+        }
+    }
+    "max 50% CPU & GPU while you're here".into()
+}
+
+fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
+    let p = presence?;
+    match p.state.as_str() {
+        "active" => {
+            let ms = p.idle_ms.unwrap_or(0);
+            let secs = ms / 1000;
+            if secs < 60 {
+                Some(format!("you're active, input {secs} s ago"))
+            } else {
+                Some(format!("you're active, input {} min ago", secs / 60))
+            }
+        }
+        "idle" => {
+            let ms = p.idle_ms.unwrap_or(DESKTOP_IDLE_THRESHOLD_MS);
+            Some(format!("you're away {}", format_idle_span(ms)))
+        }
+        _ => None,
+    }
+}
+
+fn status_summary(
+    health: Option<&Health>,
+    control: &ControlState,
+    presence: Option<&UserPresence>,
+    now_ms: u64,
+) -> String {
     let eff = control.effective(now_ms);
     let Some(health) = health else {
-        return "Can't reach farm".into();
+        return "Farm now: Offline (can't reach farm)".into();
     };
     if !health.backend.reachable || health.tray.icon == "down" {
-        return "Can't reach farm".into();
+        return "Farm now: Offline (can't reach farm)".into();
+    }
+    let clause = presence_clause(presence);
+    if eff.mode == "paused" {
+        let base = format!("Farm now: {}", eff.mode_label(now_ms));
+        return match clause {
+            Some(c) => format!("{base} ({c})"),
+            None => base,
+        };
     }
     let running = health.jobs.as_ref().map_or(0, |j| j.by_state.running);
-    let mode = eff.mode_label(now_ms);
-    if eff.mode == "paused" {
-        return mode;
-    }
-    if running == 1 {
-        format!("Running 1 job, {mode}")
+    let jobs_suffix = if running == 1 {
+        " · 1 job".into()
     } else if running > 1 {
-        format!("Running {running} jobs, {mode}")
+        format!(" · {running} jobs")
     } else {
-        format!("Idle, {mode}")
+        String::new()
+    };
+    let user_present = presence.is_some_and(|p| p.state == "active");
+    let effective_mode = if eff.mode == "light" || user_present {
+        "Light"
+    } else {
+        "Full"
+    };
+    match clause {
+        Some(c) => format!("Farm now: {effective_mode} ({c}){jobs_suffix}"),
+        None => format!("Farm now: {effective_mode}{jobs_suffix}"),
     }
 }
 
@@ -612,27 +685,26 @@ fn build_menu(
             label.to_string()
         }
     };
+    let light_detail = light_limit_summary(health);
     let mut menu = vec![
         disabled_item(
             "header",
             format!("farmd {} — job farm client", env!("CARGO_PKG_VERSION")),
         ),
-        disabled_item("status", status_summary(health, &eff, now_ms)),
+        disabled_item("status", status_summary(health, &eff, presence, now_ms)),
     ];
-    if let Some(p) = presence {
-        if p.state != "unavailable" {
-            menu.push(disabled_item("presence", p.label.clone()));
-        }
-    }
     menu.push(item("open-dashboard", "Open farmd dashboard", true));
     menu.push(item(
         "mode-full",
-        &check(eff.mode == "full", "Mode: Full"),
+        &check(eff.mode == "full", "When you're away: Full (100%)"),
         false,
     ));
     menu.push(item(
         "mode-light",
-        &check(eff.mode == "light", "Mode: Light"),
+        &check(
+            eff.mode == "light",
+            &format!("When you're away: Light ({light_detail})"),
+        ),
         false,
     ));
     if eff.mode == "paused" {
@@ -653,17 +725,17 @@ fn build_menu(
     let pause_forever_active = eff.mode == "paused" && eff.paused_until_ms.is_none();
     menu.push(item(
         "pause-1h",
-        &check(pause_1h_active, "Pause for 1 hour"),
+        &check(pause_1h_active, "Pause farm for 1 hour"),
         false,
     ));
     menu.push(item(
         "pause-4h",
-        &check(pause_4h_active, "Pause for 4 hours"),
+        &check(pause_4h_active, "Pause farm for 4 hours"),
         false,
     ));
     menu.push(item(
         "pause-forever",
-        &check(pause_forever_active, "Pause until resumed"),
+        &check(pause_forever_active, "Pause farm until resumed"),
         false,
     ));
     if let Some(enabled) = autostart {
@@ -673,41 +745,57 @@ fn build_menu(
             false,
         ));
     }
-    menu.push(item("refresh", "Refresh farm status", false));
+    menu.push(disabled_item(
+        "legend",
+        "Icon: Green=running Full · Yellow=Light · Grey=idle/paused · Red=offline".into(),
+    ));
     menu.push(item("uninstall", "Uninstall farmd...", false));
     menu.push(item("quit-tray", "Quit farmd", false));
     menu
 }
 
-fn format_tooltip(health: &Health, control: &ControlState, now_ms: u64) -> String {
+fn format_tooltip(
+    health: &Health,
+    control: &ControlState,
+    presence: Option<&UserPresence>,
+    now_ms: u64,
+) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     if !health.backend.reachable || health.tray.icon == "down" {
-        return truncate_str(&format!("farmd {ver} — Can't reach farm"), 126);
+        return truncate_str(
+            &format!("farmd {ver} — Farm now: Offline (can't reach farm)"),
+            126,
+        );
     }
     let eff = control.effective(now_ms);
+    if eff.mode == "paused" {
+        return truncate_str(
+            &format!("farmd {ver} — Farm now: {}", eff.mode_label(now_ms)),
+            126,
+        );
+    }
     let running = health.jobs.as_ref().map_or(0, |j| j.by_state.running);
-    let activity = if eff.mode == "paused" {
-        eff.mode_label(now_ms)
-    } else if running == 1 {
-        "Running 1 job".into()
-    } else if running > 1 {
-        format!("Running {running} jobs")
+    let jobs_str = if running == 1 {
+        "1 job".into()
     } else {
-        "Idle".into()
+        format!("{running} jobs")
     };
-    let mode_detail = if eff.mode == "paused" {
-        String::new()
-    } else if let Some(pct) = health.local.governor.as_ref().and_then(|g| g.cpu_percent) {
-        let shown = if eff.mode == "light" {
-            pct.min(40)
+    let user_present = presence.is_some_and(|p| p.state == "active");
+    let effective = if eff.mode == "light" || user_present {
+        if user_present {
+            "Light (you're active)"
         } else {
-            pct
-        };
-        format!(" — {} ({shown}% CPU)", eff.mode_label(now_ms))
+            "Light"
+        }
+    } else if presence.is_some_and(|p| p.state == "idle") {
+        "Full (you're away)"
     } else {
-        format!(" — {}", eff.mode_label(now_ms))
+        "Full"
     };
-    truncate_str(&format!("farmd {ver} — {activity}{mode_detail}"), 126)
+    truncate_str(
+        &format!("farmd {ver} — Farm now: {effective} · {jobs_str}"),
+        126,
+    )
 }
 
 /// The state for one snapshot.
@@ -738,11 +826,12 @@ pub(crate) fn state_with_control_and_presence(
     now_ms: u64,
 ) -> TrayState {
     let eff = control.effective(now_ms);
+    let user_present = presence.as_ref().is_some_and(|p| p.state == "active");
     let icon_color = if !health.backend.reachable || health.tray.icon == "down" {
         "red"
     } else if eff.mode == "paused" {
         "grey"
-    } else if eff.mode == "light" || health.tray.icon == "degraded" {
+    } else if eff.mode == "light" || user_present || health.tray.icon == "degraded" {
         "amber"
     } else {
         color(&health.tray.icon)
@@ -755,7 +844,7 @@ pub(crate) fn state_with_control_and_presence(
             health.tray.icon.clone()
         },
         color: icon_color.into(),
-        tooltip: format_tooltip(health, &eff, now_ms),
+        tooltip: format_tooltip(health, &eff, presence.as_ref(), now_ms),
         menu: build_menu(Some(health), &eff, autostart, presence.as_ref(), now_ms),
         generated_ms: health.generated_ms,
         presence,
@@ -1014,7 +1103,7 @@ mod tests {
                 "pause-1h",
                 "pause-4h",
                 "pause-forever",
-                "refresh",
+                "legend",
                 "uninstall",
                 "quit-tray",
             ]
@@ -1024,26 +1113,53 @@ mod tests {
                 && s.menu[0].label.contains(env!("CARGO_PKG_VERSION"))
                 && s.menu[0].label.contains("job farm client")
         );
-        assert!(!s.menu[1].enabled && s.menu[1].label == "Can't reach farm");
+        assert!(!s.menu[1].enabled && s.menu[1].label == "Farm now: Offline (can't reach farm)");
         let open_item = s.menu.iter().find(|m| m.id == "open-dashboard").unwrap();
         assert!(open_item.default && open_item.label == "Open farmd dashboard");
         let busy =
             crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
                 .unwrap();
-        let live_full = state_with_control(
+        let live_full = state_with_control_and_presence(
             &busy.health,
             &ControlState::default_full(),
             Some(true),
+            None,
             busy.health.generated_ms,
         );
-        assert_eq!(live_full.menu[1].label, "Running 3 jobs, Full");
+        assert_eq!(live_full.menu[1].label, "Farm now: Full · 3 jobs");
+        let active_pres = user_presence_for(
+            Some(2_000),
+            &ControlState::default_full(),
+            busy.health.generated_ms,
+        );
+        let live_active = state_with_control_and_presence(
+            &busy.health,
+            &ControlState::default_full(),
+            Some(true),
+            Some(active_pres),
+            busy.health.generated_ms,
+        );
+        assert_eq!(live_active.color, "amber");
+        assert_eq!(
+            live_active.menu[1].label,
+            "Farm now: Light (you're active, input 2 s ago) · 3 jobs"
+        );
+        assert!(live_active
+            .menu
+            .iter()
+            .any(|m| m.id == "mode-full" && m.label == "✓ When you're away: Full (100%)"));
         let light = ControlState::from_mode("light", None, busy.health.generated_ms).unwrap();
-        let live_light =
-            state_with_control(&busy.health, &light, Some(true), busy.health.generated_ms);
+        let live_light = state_with_control_and_presence(
+            &busy.health,
+            &light,
+            Some(true),
+            None,
+            busy.health.generated_ms,
+        );
         assert_eq!(live_light.color, "amber");
-        assert_eq!(live_light.menu[1].label, "Running 3 jobs, Light");
+        assert_eq!(live_light.menu[1].label, "Farm now: Light · 3 jobs");
         assert!(
-            live_light.tooltip.contains("Light (40% CPU)"),
+            live_light.tooltip.contains("3 jobs") && live_light.tooltip.contains("Farm now: Light"),
             "{}",
             live_light.tooltip
         );
@@ -1142,33 +1258,42 @@ mod tests {
         let full = ControlState::default_full();
         let active = user_presence_for(Some(2_000), &full, now);
         assert_eq!(active.state, "active");
-        assert!(active.label.contains("You are active (last input 2 s ago)"));
-        assert!(active.label.contains("farm uses Light"));
+        assert!(active.label.contains("You: present (input 2 s ago)"));
+        assert!(active.label.contains("farm gets Light (50%)"));
 
         let idle = user_presence_for(Some(14 * 60_000), &full, now);
         assert_eq!(idle.state, "idle");
-        assert!(idle.label.contains("Desktop idle 14 min"));
-        assert!(idle.label.contains("farm uses Full"));
+        assert!(idle.label.contains("You: away 14 min"));
+        assert!(idle.label.contains("farm gets Full (100%)"));
 
         let mut paused = ControlState::default_full();
         assert!(paused.apply_action("pause-1h", now));
         let p_pres = user_presence_for(Some(1_000), &paused, now);
         assert!(p_pres.label.contains("farm is Paused"));
-        let menu = build_menu(None, &paused, Some(true), Some(&p_pres), now);
-        assert!(menu.iter().any(|m| m.id == "presence" && !m.enabled));
+        let busy =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap();
+        let menu = build_menu(Some(&busy.health), &paused, Some(true), Some(&p_pres), now);
         assert!(menu
             .iter()
-            .any(|m| m.id == "pause-1h" && m.label.starts_with("✓ ")));
+            .any(|m| m.id == "status" && !m.enabled && m.label.contains("Farm now: Paused")));
+        assert!(menu.iter().any(|m| m.id == "legend" && !m.enabled));
+        assert!(!menu.iter().any(|m| m.id == "refresh"));
         assert!(menu
             .iter()
-            .any(|m| m.id == "pause-4h" && !m.label.starts_with("✓ ")));
+            .any(|m| m.id == "pause-1h" && m.label == "✓ Pause farm for 1 hour"));
+        assert!(menu
+            .iter()
+            .any(|m| m.id == "pause-4h" && m.label == "Pause farm for 4 hours"));
         assert!(paused.mode_label(now).starts_with("Paused"));
 
-        // Opening the menu on any OS refreshes the presence row immediately to active.
-        let mut idle_menu = build_menu(None, &full, Some(true), Some(&idle), now);
+        // Opening the menu on any OS refreshes the effective status row immediately to active/Light.
+        let mut idle_menu = build_menu(Some(&busy.health), &full, Some(true), Some(&idle), now);
         refresh_presence_on_menu_open(&mut idle_menu, Some(900));
-        let pres_row = idle_menu.iter().find(|m| m.id == "presence").unwrap();
-        assert!(pres_row.label.contains("You are active"));
-        assert!(pres_row.label.contains("farm uses Light"));
+        let status_row = idle_menu.iter().find(|m| m.id == "status").unwrap();
+        assert_eq!(
+            status_row.label,
+            "Farm now: Light (you're active, input 0 s ago) · 3 jobs"
+        );
     }
 }

@@ -103,8 +103,9 @@ function load(handler, hash = "#token=sekret") {
 }
 
 test("a dead dashboard doesn't leave a green page saying nothing", async () => {
-  const env = load((e, n) => {
-    if (n === 1) return page(e.now);
+  const env = load((e, _n, opts) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (e.calls.filter((c) => c.url === "/api/dashboard.html").length === 1) return page(e.now);
     throw new TypeError("Failed to fetch");
   });
   await env.advance(0);
@@ -125,8 +126,9 @@ test("a dead dashboard doesn't leave a green page saying nothing", async () => {
 });
 
 test("a hung fetch goes stale on the timer, then gives up and recovers", async () => {
-  const env = load((e, n, opts) => {
-    if (n === 2) return hung(opts);
+  const env = load((e, _n, opts) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (e.calls.filter((c) => c.url === "/api/dashboard.html").length === 2) return hung(opts);
     return page(e.now);
   });
   await env.advance(0);
@@ -144,56 +146,88 @@ test("a hung fetch goes stale on the timer, then gives up and recovers", async (
 
   await env.advance(10000); // the backed-off retry succeeds
   assert.equal(env.stale.hidden, true, env.stale.textContent);
-  assert.equal(env.calls.length, 3);
+  assert.equal(env.calls.filter((c) => c.url === "/api/dashboard.html").length, 3);
 });
 
 test("the age is the snapshot's, not the fetch's", async () => {
   // A busy backend's cache can hand back a snapshot generated a
   // minute ago in a fetch that just landed. Calling that fresh
   // would be the same lie with better timing.
-  const env = load((e) => page(e.now - 60000));
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return page(e.now - 60000);
+  });
   await env.advance(0);
   assert.equal(env.stale.hidden, false);
   assert.match(env.stale.textContent, /Stale — this snapshot is 1 minute old/);
 });
 
 test("a 500 names itself, and a 401 stops polling a refused token", async () => {
-  const sick = load((e, n) =>
-    n === 1 ? page(e.now) : { ok: false, status: 500, text: async () => "{}" });
+  const sick = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return e.calls.filter((c) => c.url === "/api/dashboard.html").length === 1
+      ? page(e.now)
+      : { ok: false, status: 500, text: async () => "{}" };
+  });
   await sick.advance(0);
   await sick.advance(5000);
   assert.match(sick.stale.textContent, /Disconnected — farmd answered 500/);
 
-  const env = load((e, n) =>
-    n === 1 ? page(e.now) : { ok: false, status: 401, text: async () => "{}" });
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return e.calls.filter((c) => c.url === "/api/dashboard.html").length === 1
+      ? page(e.now)
+      : { ok: false, status: 401, text: async () => "{}" };
+  });
   await env.advance(0);
   await env.advance(5000);
   assert.equal(env.stale.hidden, false);
-  assert.match(env.stale.textContent, /didn't accept this token/);
+  assert.match(env.stale.textContent, /session expired/);
+  assert.match(env.stale.textContent, /farmd tray icon/);
   assert.doesNotMatch(env.stale.textContent, /Retrying/);
   assert.match(env.main.text, /3 running/, "the last snapshot stays, disowned");
   await env.advance(180000);
-  assert.equal(env.calls.length, 2, "a refused token can't start working");
+  assert.equal(env.calls.filter((c) => c.url === "/api/dashboard.html").length, 2, "a refused token can't start working");
   assert.match(env.stale.textContent, /generated 3 minutes 5 seconds ago/);
 });
 
-test("the token leaves the address bar and rides the header", async () => {
-  const env = load((e) => page(e.now));
+test("the token leaves the address bar, rides the header, and reload restores via session cookie", async () => {
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return page(e.now);
+  });
   await env.advance(0);
   assert.deepEqual(env.replaced, ["/"]);
-  assert.equal(env.calls[0].opts.headers.Authorization, "Bearer sekret");
-  assert.equal(env.calls[0].opts.cache, "no-store");
-  assert.ok(env.calls[0].opts.signal, "every fetch carries the timeout signal");
+  const htmlCall = env.calls.find((c) => c.url === "/api/dashboard.html");
+  assert.equal(htmlCall.opts.headers.Authorization, "Bearer sekret");
+  assert.equal(htmlCall.opts.cache, "no-store");
+  assert.ok(htmlCall.opts.signal, "every fetch carries the timeout signal");
 
-  const bare = load(() => { throw new Error("must not fetch"); }, "");
+  // Plain reload with valid HttpOnly cookie restores session transparently.
+  const reloaded = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") {
+      return { ok: true, status: 200, json: async () => ({ token: "restored-tok" }) };
+    }
+    return page(e.now);
+  }, "");
+  await reloaded.advance(0);
+  assert.equal(reloaded.calls[0].url, "/api/session");
+  assert.equal(reloaded.calls[1].url, "/api/dashboard.html");
+  assert.equal(reloaded.calls[1].opts.headers.Authorization, "Bearer restored-tok");
+  assert.match(reloaded.main.text, /3 running, 5 queued/);
+
+  // Bare open with no cookie shows a plain, actionable tray-icon prompt.
+  const bare = load(() => ({ ok: false, status: 401, json: async () => ({}) }), "");
   await bare.advance(60000);
-  assert.equal(bare.calls.length, 0);
-  assert.match(bare.main.text, /needs the full URL farmd printed/);
+  assert.equal(bare.calls.length, 1);
+  assert.equal(bare.calls[0].url, "/api/session");
+  assert.match(bare.main.text, /Open it again from the farmd tray icon/);
 });
 
 test("a fixture is old by design, but losing its server still says so", async () => {
-  const env = load((e, n) => {
-    if (n === 1) return page(e.now - 3 * 3600000, "fixture");
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (e.calls.filter((c) => c.url === "/api/dashboard.html").length === 1) return page(e.now - 3 * 3600000, "fixture");
     throw new TypeError("Failed to fetch");
   });
   await env.advance(0);
@@ -205,7 +239,10 @@ test("a fixture is old by design, but losing its server still says so", async ()
 });
 
 test("the first fetch hanging says it's waiting, then retries", async () => {
-  const env = load((e, n, opts) => (n === 1 ? hung(opts) : page(e.now)));
+  const env = load((e, _n, opts) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return e.calls.filter((c) => c.url === "/api/dashboard.html").length === 1 ? hung(opts) : page(e.now);
+  });
   await env.advance(10000);
   assert.match(env.main.text, /farmd hasn't answered yet/);
   await env.advance(30000); // abort at forty seconds

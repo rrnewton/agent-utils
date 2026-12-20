@@ -3447,6 +3447,7 @@ fn install_gui(
                 status: 200,
                 content_type: ct,
                 body: body.as_bytes().to_vec(),
+                set_cookie: None,
             };
             let given = match dashboard::header(req, "authorization") {
                 Ok(v) => v
@@ -3480,6 +3481,7 @@ fn install_gui(
                     status: 204,
                     content_type: "image/x-icon",
                     body: Vec::new(),
+                    set_cookie: None,
                 },
                 ("GET", "/api/install.json")
                 | ("POST", "/api/plan")

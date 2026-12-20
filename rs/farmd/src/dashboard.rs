@@ -660,11 +660,29 @@ fn bytes(n: u64) -> String {
 fn cores(millicores: u64) -> String {
     if millicores % 1000 == 0 {
         format!("{} CPU", millicores / 1000)
-    } else if millicores >= 1000 {
-        format!("{:.1} CPU", millicores as f64 / 1000.0)
     } else {
-        format!("{millicores} millicores")
+        format!("{:.1} CPU", millicores as f64 / 1000.0)
     }
+}
+
+fn cores_decimal(millicores: u64) -> String {
+    format!("{:.1} CPUs", millicores as f64 / 1000.0)
+}
+
+/// Extract `(portal_origin, host_label)` from a configured HTTPS server URL
+/// (e.g. `https://farm.example.com/farm-api/v1` -> `("https://farm.example.com", "farm.example.com")`).
+fn portal_origin(server_target: Option<&str>) -> Option<(String, String)> {
+    let raw = server_target?.trim();
+    let rest = raw.strip_prefix("https://")?;
+    let authority = rest.split('/').next().filter(|a| !a.is_empty())?;
+    if authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some((format!("https://{authority}"), authority.to_string()))
 }
 
 /// A duration at the precision it's worth reading at.
@@ -841,17 +859,19 @@ fn human_problem(code: &str, detail: &str) -> (String, String) {
     }
 }
 
-fn control_buttons(ctrl: &crate::tray::ControlState, now: u64) -> String {
+fn control_buttons(ctrl: &crate::tray::ControlState, health: &Health, now: u64) -> String {
     let eff = ctrl.effective(now);
     let active = |cond: bool| if cond { " active" } else { "" };
+    let light_desc = crate::tray::light_limit_summary(Some(health));
     let mut out =
         String::from("<div class=\"ctrl-group\" role=\"group\" aria-label=\"Farm mode controls\">");
+    out.push_str("<span class=\"ctrl-label\">When you're away:</span>");
     out.push_str(&format!(
-        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use full configured capacity for farm jobs\">Full</button>",
+        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use 100% of configured capacity while you are away; drops to Light while you are active\">Full</button>",
         active(eff.mode == "full")
     ));
     out.push_str(&format!(
-        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"light\" title=\"Run farm jobs at reduced CPU while you work\">Light</button>",
+        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"light\" title=\"Keep the farm in Light mode even when you are away: {light_desc}\">Light</button>",
         active(eff.mode == "light")
     ));
     if eff.mode == "paused" {
@@ -878,23 +898,36 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
     let eff = ctrl.effective(now);
     let running = h.jobs.as_ref().map_or(0, |j| j.by_state.running);
     let queued = h.jobs.as_ref().map_or(0, |j| j.by_state.queued);
-    let mode_label = eff.mode_label(now);
+    let presence = if d.source == "live" {
+        Some(crate::tray::probe_user_presence(&eff, now))
+    } else {
+        None
+    };
+    let user_present = presence.as_ref().is_some_and(|p| p.state == "active");
+    let effective_pill = if eff.mode == "paused" {
+        format!("Farm now: {}", eff.mode_label(now))
+    } else if eff.mode == "light" || user_present {
+        "Farm now: Light".into()
+    } else {
+        "Farm now: Full".into()
+    };
     let pill_class = match eff.mode.as_str() {
         "paused" => "pill grey",
         "light" => "pill amber",
+        _ if user_present => "pill amber",
         _ if running > 0 => "pill green",
         _ => "pill grey",
     };
     let headline = if eff.mode == "paused" {
-        format!("{mode_label} — not taking new jobs")
+        format!("{} — not taking new jobs", eff.mode_label(now))
     } else if running == 1 {
-        format!("Running 1 job · {mode_label}")
+        "Running 1 job".into()
     } else if running > 1 {
-        format!("Running {running} jobs · {mode_label}")
+        format!("Running {running} jobs")
     } else if queued > 0 {
-        format!("{queued} queued · {mode_label}")
+        format!("No jobs running · {queued} queued")
     } else {
-        format!("Idle · {mode_label}")
+        "No farm jobs running".into()
     };
 
     let mut metrics = String::new();
@@ -935,41 +968,145 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         }
     }
     if let Some(w) = &h.workers {
+        // Compute true job-allocated CPU/RAM separately from presence-throttled
+        // offered capacity so CPUs reserved for an active desktop user are never
+        // misreported as "in use by the farm".
+        let mut offered_cpu_milli = 0u64;
+        let mut alloc_cpu_milli = 0u64;
+        let mut offered_mem = 0u64;
+        let mut alloc_mem = 0u64;
+        let mut online_parts: Vec<String> = Vec::new();
+        let mut desktop_worker: Option<&crate::health::WorkerItem> = None;
+
+        for item in w.items.iter().filter(|i| !i.stale) {
+            let pct = item.budget_percent.unwrap_or(100).min(100);
+            let w_off_cpu = if item.vetoed {
+                0
+            } else {
+                (item.cpu_millicores * pct / 100).max(item.free_cpu_millicores)
+            };
+            let w_off_mem = if item.vetoed {
+                0
+            } else {
+                (item.memory_bytes * pct / 100).max(item.free_memory_bytes)
+            };
+            let w_alloc_cpu = if item.running == 0 {
+                0
+            } else {
+                w_off_cpu.saturating_sub(item.free_cpu_millicores)
+            };
+            let w_alloc_mem = if item.running == 0 {
+                0
+            } else {
+                w_off_mem.saturating_sub(item.free_memory_bytes)
+            };
+            offered_cpu_milli = offered_cpu_milli.saturating_add(w_off_cpu);
+            alloc_cpu_milli = alloc_cpu_milli.saturating_add(w_alloc_cpu);
+            offered_mem = offered_mem.saturating_add(w_off_mem);
+            alloc_mem = alloc_mem.saturating_add(w_alloc_mem);
+            online_parts.push(format!("{} {}", esc(&item.id), cores(item.cpu_millicores)));
+            if desktop_worker.is_none()
+                && (item.budget_reason.is_some() || item.gpu_memory_bytes.is_some())
+            {
+                desktop_worker = Some(item);
+            }
+        }
         let c = &w.capacity_fresh;
-        let used_cpu = c.cpu_millicores.saturating_sub(c.free_cpu_millicores);
-        let used_mem = c.memory_bytes.saturating_sub(c.free_memory_bytes);
+        if w.items.is_empty() {
+            // Fixture/summary-only fallback when per-worker rows aren't present.
+            offered_cpu_milli = c.cpu_millicores;
+            alloc_cpu_milli = if running == 0 {
+                0
+            } else {
+                c.cpu_millicores.saturating_sub(c.free_cpu_millicores)
+            };
+            offered_mem = c.memory_bytes;
+            alloc_mem = if running == 0 {
+                0
+            } else {
+                c.memory_bytes.saturating_sub(c.free_memory_bytes)
+            };
+        }
+
+        if let Some(dw) = desktop_worker {
+            let pct = dw.budget_percent.unwrap_or(100).min(100);
+            let dw_off_cpu = if dw.vetoed {
+                0
+            } else {
+                (dw.cpu_millicores * pct / 100).max(dw.free_cpu_millicores)
+            };
+            let dw_alloc_cpu = if dw.running == 0 {
+                0
+            } else {
+                dw_off_cpu.saturating_sub(dw.free_cpu_millicores)
+            };
+            let gpu_bit = match (dw.free_gpu_memory_bytes, dw.gpu_memory_bytes) {
+                (Some(fg), Some(tg)) if tg > 0 => {
+                    format!(" · {} of {} GPU offered", bytes(fg), bytes(tg))
+                }
+                _ => String::new(),
+            };
+            metrics.push_str(&format!(
+                "<div class=\"metric-box\">\
+                 <div class=\"metric-head\"><span>This machine (<code>{}</code>) — job CPUs allocated</span>\
+                 <strong>{} / {} offered</strong></div>\
+                 {}<div class=\"metric-sub\">Offering {} of {} ({pct}% cap){gpu_bit}</div></div>",
+                esc(&dw.id),
+                cores_decimal(dw_alloc_cpu),
+                cores_decimal(dw_off_cpu),
+                bar(dw_alloc_cpu, dw_off_cpu),
+                cores_decimal(dw_off_cpu),
+                cores(dw.cpu_millicores),
+            ));
+        }
+
+        let breakdown = if online_parts.is_empty() {
+            format!("{} of {} workers online", w.fresh, w.total)
+        } else {
+            format!(
+                "{} of {} online ({})",
+                w.fresh,
+                w.total,
+                online_parts.join(" + ")
+            )
+        };
         metrics.push_str(&format!(
             "<div class=\"metric-box\">\
-             <div class=\"metric-head\"><span>Farm CPU in use</span><strong>{} / {}</strong></div>\
-             {}<div class=\"metric-sub\">{} of {} workers online</div></div>",
-            cores(used_cpu),
+             <div class=\"metric-head\"><span>Farm job CPUs allocated</span>\
+             <strong>{} / {} offered</strong></div>\
+             {}<div class=\"metric-sub\">{} total configured · {breakdown}</div></div>",
+            cores_decimal(alloc_cpu_milli),
+            cores_decimal(offered_cpu_milli),
+            bar(alloc_cpu_milli, offered_cpu_milli),
             cores(c.cpu_millicores),
-            bar(used_cpu, c.cpu_millicores),
-            w.fresh,
-            w.total
         ));
         metrics.push_str(&format!(
             "<div class=\"metric-box\">\
-             <div class=\"metric-head\"><span>Farm RAM in use</span><strong>{} / {}</strong></div>\
-             {}<div class=\"metric-sub\">{} running · {} queued</div></div>",
-            bytes(used_mem),
+             <div class=\"metric-head\"><span>Farm job RAM allocated</span>\
+             <strong>{} / {} offered</strong></div>\
+             {}<div class=\"metric-sub\">Sum reserved by running job containers ({} total configured · {} running · {} queued)</div></div>",
+            bytes(alloc_mem),
+            bytes(offered_mem),
+            bar(alloc_mem, offered_mem),
             bytes(c.memory_bytes),
-            bar(used_mem, c.memory_bytes),
             running,
             queued
         ));
     }
 
-    let presence_line = if d.source == "live" {
-        let pres = crate::tray::probe_user_presence(&eff, now);
-        if pres.state != "unavailable" {
-            format!("<div class=\"muted\">{}</div>", esc(&pres.label))
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
+    let presence_line = presence
+        .as_ref()
+        .filter(|p| p.state != "unavailable")
+        .map_or_else(String::new, |p| {
+            format!("<div class=\"presence-readout\">{}</div>", esc(&p.label))
+        });
+    let legend = "<div class=\"color-legend\" aria-label=\"Icon color legend\">\
+        <span>Icon colors:</span>\
+        <span class=\"legend-item\"><span class=\"dot green\"></span>Running (Full)</span>\
+        <span class=\"legend-item\"><span class=\"dot amber\"></span>Light / throttled</span>\
+        <span class=\"legend-item\"><span class=\"dot grey\"></span>Connected, no jobs or paused</span>\
+        <span class=\"legend-item\"><span class=\"dot red\"></span>Offline / error</span>\
+        </div>";
     format!(
         "<section class=\"hero\">\
          <div class=\"hero-top\">\
@@ -977,11 +1114,12 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
            {}\
          </div>\
          <div class=\"metrics-row\">{metrics}</div>\
+         {legend}\
          </section>",
-        esc(&mode_label),
+        esc(&effective_pill),
         esc(&headline),
         presence_line,
-        control_buttons(&eff, now),
+        control_buttons(&eff, h, now),
     )
 }
 
@@ -1087,14 +1225,21 @@ fn jobs_card(d: &Dashboard) -> String {
     out
 }
 
-fn workers_card(h: &Health) -> String {
+fn workers_card(h: &Health, server_target: Option<&str>) -> String {
     let Some(w) = &h.workers else {
         return String::new();
     };
-    let mut out = format!(
-        "<section><h2>Workers</h2><div class=\"card-sub\">{} of {} online · {} ready</div>",
-        w.fresh, w.total, w.can_claim
-    );
+    let fleet_head = match portal_origin(server_target) {
+        Some((origin, host)) => format!(
+            "Farm: {} of {} workers online (from {}) · <a class=\"portal-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">Open farm portal ↗</a>",
+            w.fresh,
+            w.total,
+            esc(&host),
+            esc(&origin),
+        ),
+        None => format!("Farm: {} of {} workers online · {} ready", w.fresh, w.total, w.can_claim),
+    };
+    let mut out = format!("<section><h2>Workers</h2><div class=\"card-sub\">{fleet_head}</div>");
     if w.items.is_empty() {
         out.push_str("<p class=\"muted\">No workers registered yet.</p>");
     } else {
@@ -1380,7 +1525,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
     out.push_str(&format!(
         "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
          <div class=\"brand\">{}<div><h1>{}</h1>\
-         <div class=\"sub-meta\">Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}{}</div></div></div>\
+         <div class=\"sub-meta\">Auto-refreshes every 5 s · Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}{}</div></div></div>\
          <span class=\"dot {}\" aria-hidden=\"true\"></span>\
          </header>",
         h.generated_ms,
@@ -1454,7 +1599,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
 
     out.push_str(&jobs_card(d));
 
-    let workers_html = workers_card(h);
+    let workers_html = workers_card(h, d.server_target.as_deref());
     let storage_html = storage_card(d);
     if !workers_html.is_empty() || !storage_html.is_empty() {
         out.push_str("<div class=\"sys-grid\">");
@@ -1551,6 +1696,23 @@ pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) content_type: &'static str,
     pub(crate) body: Vec<u8>,
+    pub(crate) set_cookie: Option<String>,
+}
+
+fn cookie_token(req: &Request) -> Option<&str> {
+    let raw = header(req, "cookie").ok().flatten()?;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == "farmd_session" && !v.trim().is_empty() {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn session_cookie_header(token: &str) -> String {
+    format!("farmd_session={token}; HttpOnly; SameSite=Strict; Path=/")
 }
 
 pub(crate) fn error(status: u16, code: &str) -> Response {
@@ -1558,6 +1720,7 @@ pub(crate) fn error(status: u16, code: &str) -> Response {
         status,
         content_type: "application/json",
         body: format!("{{\"error\":{code:?}}}\n").into_bytes(),
+        set_cookie: None,
     }
 }
 
@@ -1622,6 +1785,7 @@ fn respond(cache: &Cache, token: &str, host: &str, req: &Request) -> Response {
         status: 200,
         content_type,
         body: body.as_bytes().to_vec(),
+        set_cookie: None,
     };
     match req.path.as_str() {
         // The shell carries no data and couldn't carry a token
@@ -1649,12 +1813,14 @@ fn respond(cache: &Cache, token: &str, host: &str, req: &Request) -> Response {
                             status: 200,
                             content_type: "application/json",
                             body: json.into_bytes(),
+                            set_cookie: None,
                         }
                     } else {
                         Response {
                             status: 200,
                             content_type: "text/html; charset=utf-8",
                             body: html.into_bytes(),
+                            set_cookie: None,
                         }
                     }
                 }
@@ -1670,6 +1836,7 @@ fn respond(cache: &Cache, token: &str, host: &str, req: &Request) -> Response {
             status: 204,
             content_type: "image/x-icon",
             body: Vec::new(),
+            set_cookie: None,
         },
         _ => error(404, "not-found"),
     }
@@ -1693,11 +1860,15 @@ fn reason(status: u16) -> &'static str {
 }
 
 fn write_response(stream: &mut impl Write, r: &Response) {
-    let extra = match r.status {
-        401 => "WWW-Authenticate: Bearer\r\n",
-        405 => "Allow: GET\r\n",
-        _ => "",
-    };
+    let mut extra = String::new();
+    match r.status {
+        401 => extra.push_str("WWW-Authenticate: Bearer\r\n"),
+        405 => extra.push_str("Allow: GET\r\n"),
+        _ => {}
+    }
+    if let Some(ref cookie) = r.set_cookie {
+        extra.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+    }
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Connection: close\r\nCache-Control: no-store\r\n\
@@ -2004,6 +2175,44 @@ pub(crate) fn serve_with_controls(
                     status: 200,
                     content_type: "application/json",
                     body: serde_json::json!({"token": token}).to_string().into_bytes(),
+                    set_cookie: Some(session_cookie_header(&token)),
+                };
+            }
+            if req.path == "/api/session" && req.method == "POST" {
+                if let Err(r) = guard(req, &host, &["POST"]) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !given.is_some_and(|g| token_matches(g, &token)) {
+                    return error(401, "unauthorized");
+                }
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: br#"{"ok":true}"#.to_vec(),
+                    set_cookie: Some(session_cookie_header(&token)),
+                };
+            }
+            if req.path == "/api/session" && req.method == "GET" {
+                if let Err(r) = guard(req, &host, &["GET"]) {
+                    return r;
+                }
+                if let Ok(Some(site)) = header(req, "sec-fetch-site") {
+                    if !matches!(site, "same-origin" | "none") {
+                        return error(403, "foreign-origin");
+                    }
+                }
+                if !cookie_token(req).is_some_and(|c| token_matches(c, &token)) {
+                    return error(401, "unauthorized");
+                }
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({"token": token}).to_string().into_bytes(),
+                    set_cookie: None,
                 };
             }
             if req.path == "/api/control" && req.method == "POST" {
@@ -2052,6 +2261,7 @@ pub(crate) fn serve_with_controls(
                     body: serde_json::json!({"control": next})
                         .to_string()
                         .into_bytes(),
+                    set_cookie: None,
                 };
             }
             if req.method == "GET" && req.path.starts_with("/api/job-log?") {
@@ -2088,6 +2298,7 @@ pub(crate) fn serve_with_controls(
                     body: serde_json::json!({"job": job_id, "log": log_text})
                         .to_string()
                         .into_bytes(),
+                    set_cookie: None,
                 };
             }
             respond(&cache, &token, &host, req)
@@ -2242,8 +2453,92 @@ mod tests {
             None,
             storage_not_configured(),
         ));
-        assert!(page.contains("Farm CPU in use"), "{page}");
+        assert!(page.contains("Farm job CPUs allocated"), "{page}");
+        assert!(page.contains("Auto-refreshes every 5 s"), "{page}");
+        assert!(page.contains("Icon colors:"), "{page}");
         assert!(page.contains("Workers"), "{page}");
+    }
+
+    #[test]
+    fn presence_throttled_idle_worker_reports_zero_job_cpus_allocated_and_portal_link() {
+        let mut doc = fixture_doc("busy");
+        doc.server_target = Some("https://farm.example.com/farm-api/v1".into());
+        if let Some(ref mut j) = doc.health.jobs {
+            j.by_state.running = 0;
+            j.by_state.queued = 0;
+        }
+        doc.health.workers = Some(crate::health::Workers {
+            total: 4,
+            fresh: 2,
+            stale: 2,
+            can_claim: 2,
+            vetoed: 0,
+            governed: 0,
+            frozen: 0,
+            running_reported: 0,
+            capacity_fresh: crate::health::Capacity {
+                slots: 17,
+                cpu_millicores: 17_000,
+                free_cpu_millicores: 9_000,
+                memory_bytes: 49 * (1u64 << 30),
+                free_memory_bytes: 25 * (1u64 << 30),
+                disk_bytes: 20 * (1u64 << 30),
+                free_disk_bytes: 20 * (1u64 << 30),
+            },
+            items: vec![
+                crate::health::WorkerItem {
+                    id: "desk1".into(),
+                    stale: false,
+                    vetoed: false,
+                    can_claim: true,
+                    running: 0,
+                    slots: 16,
+                    cpu_millicores: 16_000,
+                    free_cpu_millicores: 8_000,
+                    memory_bytes: 48 * (1u64 << 30),
+                    free_memory_bytes: 24 * (1u64 << 30),
+                    disk_bytes: 10 * (1u64 << 30),
+                    free_disk_bytes: 10 * (1u64 << 30),
+                    age_ms: 3_000,
+                    governor: None,
+                    gpu_memory_bytes: Some(16 * (1u64 << 30)),
+                    free_gpu_memory_bytes: Some(8 * (1u64 << 30)),
+                    budget_percent: Some(50),
+                    budget_reason: Some("desktop-active".into()),
+                },
+                crate::health::WorkerItem {
+                    id: "srv1".into(),
+                    stale: false,
+                    vetoed: false,
+                    can_claim: true,
+                    running: 0,
+                    slots: 1,
+                    cpu_millicores: 1_000,
+                    free_cpu_millicores: 1_000,
+                    memory_bytes: 1u64 << 30,
+                    free_memory_bytes: 1u64 << 30,
+                    disk_bytes: 10 * (1u64 << 30),
+                    free_disk_bytes: 10 * (1u64 << 30),
+                    age_ms: 4_000,
+                    governor: None,
+                    gpu_memory_bytes: None,
+                    free_gpu_memory_bytes: None,
+                    budget_percent: None,
+                    budget_reason: None,
+                },
+            ],
+            items_omitted: 0,
+        });
+        let page = render(&doc);
+        assert!(page.contains("0.0 CPUs / 9.0 CPUs offered"), "{page}");
+        assert!(page.contains("0.0 CPUs / 8.0 CPUs offered"), "{page}");
+        assert!(
+            page.contains("Farm: 2 of 4 workers online (from farm.example.com)"),
+            "{page}"
+        );
+        assert!(page.contains("href=\"https://farm.example.com\""), "{page}");
+        assert!(page.contains("No farm jobs running"), "{page}");
+        assert!(!page.contains("Idle · Full"), "{page}");
     }
 
     #[test]
@@ -2286,7 +2581,7 @@ mod tests {
         assert_eq!(bytes(u64::MAX), "16383.9 PiB");
         assert_eq!(cores(16000), "16 CPU");
         assert_eq!(cores(14400), "14.4 CPU");
-        assert_eq!(cores(250), "250 millicores");
+        assert_eq!(cores(250), "0.2 CPU");
         assert_eq!(duration(800), "800 ms");
         assert_eq!(duration(14 * 60000), "14 min");
         assert_eq!(duration(3 * 86400000 + 5 * 3600000), "3 d 5 h");
@@ -2980,6 +3275,7 @@ mod tests {
                 status: 200,
                 content_type: "application/json",
                 body: req.body.clone(),
+                set_cookie: None,
             }
         });
         let payload = br#"{"ok":true}"#;

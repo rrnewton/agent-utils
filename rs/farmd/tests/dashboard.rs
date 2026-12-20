@@ -821,3 +821,56 @@ fn handoff_dashboard_mints_fresh_codes_on_the_same_port() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn session_cookie_restores_reload_and_blocks_cross_site() {
+    let d = Dashboard::start("busy");
+    // Unauthenticated GET /api/session refuses with 401.
+    let (s0, _, _) = d.get("/api/session", "");
+    assert_eq!(s0, 401);
+
+    // POST /api/session with valid bearer token mints an HttpOnly SameSite=Strict cookie.
+    let (s1, h1, _) = d.raw(&format!(
+        "POST /api/session HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+        d.addr, d.token
+    ));
+    assert_eq!(s1, 200, "{h1}");
+    let cookie_line = h1
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("POST /api/session must set Set-Cookie");
+    assert!(cookie_line.contains("HttpOnly"), "{cookie_line}");
+    assert!(cookie_line.contains("SameSite=Strict"), "{cookie_line}");
+    let cookie_kv = cookie_line
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim();
+
+    // Plain reload (same-origin) with the cookie restores the token.
+    let (s2, _, b2) = d.get(
+        "/api/session",
+        &format!("Cookie: {cookie_kv}\r\nSec-Fetch-Site: same-origin\r\n"),
+    );
+    assert_eq!(s2, 200, "{b2}");
+    let parsed: Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(parsed["token"].as_str(), Some(d.token.as_str()));
+
+    // Cross-site fetch is rejected even with the cookie.
+    let (s3, _, _) = d.get(
+        "/api/session",
+        &format!("Cookie: {cookie_kv}\r\nSec-Fetch-Site: cross-site\r\n"),
+    );
+    assert_eq!(s3, 403);
+
+    // Wrong cookie is rejected with 401.
+    let (s4, _, _) = d.get(
+        "/api/session",
+        "Cookie: farmd_session=deadbeef\r\nSec-Fetch-Site: same-origin\r\n",
+    );
+    assert_eq!(s4, 401);
+}

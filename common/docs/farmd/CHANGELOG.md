@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.7] - 2026-12-20
+
+### Changed
+
+- Improved tray and dashboard UX based on live operator feedback:
+  - Unified the tray menu, tooltip, icon color, and dashboard hero around ONE effective state (`"Farm now: Light (you're active, input N s ago)"` vs `"Farm now: Full (you're away N min)"` / `"Farm now: Paused ..."`), and renamed the mode ceiling controls to `"When you're away: Full (100%)"` and `"When you're away: Light (max N CPUs / N GiB GPU)"` alongside `"Pause farm ..."` items so active presence and the away ceiling never contradict each other.
+  - Added a consistent icon color legend (`Green=running Full · Yellow=Light · Grey=idle/paused · Red=offline`) to both the tray menu and dashboard, with the tray icon and tooltip following the effective state.
+  - Removed the redundant `"Refresh farm status"` tray menu item (both tray and dashboard auto-refresh every 5 s, now stated explicitly in the dashboard header).
+  - Fixed dashboard CPU/RAM accounting so CPUs/RAM reserved for an active desktop user are no longer misreported as `"in use"` by farm jobs; clearly separated **job CPUs/RAM allocated** (sum reserved by running job containers) from **offered** and **configured** capacity, with a per-machine card and decimal CPU formatting.
+  - Enabled seamless browser reload on the local dashboard via an `HttpOnly; SameSite=Strict` cookie (`farmd_session`) issued on `/api/handoff` and `/api/session` (preserving `Host`, `Origin`, and `Sec-Fetch-Site` anti-CSRF guards), with a plain expired-session prompt pointing back to the tray icon.
+  - Labeled fleet worker counts explicitly as `"Farm: N of M workers online (from <host>)"` with a direct link to the farm portal.
+
 ## [0.49.6] - 2026-12-20
 
 ### Security
