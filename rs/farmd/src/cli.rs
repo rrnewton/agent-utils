@@ -195,7 +195,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         #[cfg(not(windows))]
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
         #[cfg(windows)]
-        "collect" => "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success, and\n  < > \" | ? * can't appear in a name at all. The whole set is judged\n  together, because Windows folds case: JOB.JSON is the record collect\n  writes itself, and Out/a.txt beside out/a.txt is one file, so a\n  collision with job.json, job.log, or another artifact refuses the\n  same way rather than quietly keeping one of them. Collect\n  that job on Linux, or declare the output under another name.\n",
+        "collect" => "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success, and\n  < > \" | ? * can't appear in a name at all. The whole set is judged\n  together, because Windows folds case: JOB.JSON is the record collect\n  writes itself, and Out/a.txt beside out/a.txt is one file, so a\n  collision with job.json, job.log, or another artifact refuses the\n  same way rather than quietly keeping one of them. A component\n  shaped like an 8.3 short name refuses too, directory included,\n  since Windows may already be using it as the alias of a longer\n  name: JOB~1.JSO commonly answers for the job.json collect just\n  wrote, and which file won ~1 depends on the volume and on what\n  the directory held first, so there's nothing sound to predict.\n  An ordinary tilde stays ordinary, and notes~draft.txt,\n  verylongname~1.txt, and backup~1.json all collect fine. Collect\n  that job on Linux, or declare the output under another name.\n",
         #[cfg(not(windows))]
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
         #[cfg(windows)]
@@ -2160,9 +2160,9 @@ mod tests {
         }
         assert!(help("health").unwrap().contains("not-configured"));
         assert!(help("health").unwrap().contains("unix-socket-unsupported"));
-        assert!(help("collect")
-            .unwrap()
-            .contains("output-path-unsupported:"));
+        let collect = help("collect").unwrap();
+        assert!(collect.contains("output-path-unsupported:"), "{collect}");
+        assert!(collect.contains("JOB~1.JSO"), "{collect}");
         assert!(help("ping").unwrap().contains("SSH forward"));
         let install = help("install").unwrap();
         for said in [
