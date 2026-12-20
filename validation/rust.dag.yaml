@@ -37,7 +37,7 @@ steps:
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
       scratch="$(mktemp -d /dev/shm/at.XXXXXX 2>/dev/null || mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/at.XXXXXX")" &&
       trap 'rm -rf "$scratch"' EXIT &&
-      TMPDIR="$scratch" RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      TMPDIR="$scratch" RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p agentctl ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -69,7 +69,7 @@ steps:
     desc: claude-stream-session Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p claude-stream-session ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -87,7 +87,7 @@ steps:
     desc: agent-queue Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p agent-queue ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -100,7 +100,7 @@ steps:
     desc: agent-harness Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p agent-harness ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -113,7 +113,7 @@ steps:
     desc: term-backend Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p term-backend ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -126,7 +126,7 @@ steps:
     desc: chat-subscription core Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p chat-subscription ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -139,7 +139,7 @@ steps:
     desc: chat-subscription plugin Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p chat-subscription-plugin ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -152,7 +152,7 @@ steps:
     desc: chat-subscription fake plugin Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p chat-subscription-fake ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -165,7 +165,7 @@ steps:
     desc: chat-subscription Discord provider Rust tests (fake transport, no network)
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p chat-subscription-discord ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -178,7 +178,7 @@ steps:
     desc: chat-subscription Slack provider Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p chat-subscription-slack ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
@@ -191,7 +191,7 @@ steps:
     desc: dagrun and testrun-core Rust tests, including boxed integration tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p dagrun -p dagrun-model -p testrun-core ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-dagrun]
@@ -236,7 +236,7 @@ steps:
     desc: herdr-run Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p herdr-run ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-herdr-run]
@@ -249,7 +249,7 @@ steps:
     desc: pr-landing-planner Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p pr-landing-planner ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-planner]
@@ -262,7 +262,7 @@ steps:
     desc: gh-paced Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p gh-paced ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-gh-paced]
@@ -275,7 +275,7 @@ steps:
     desc: agent-usage Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p agent-usage ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agent-usage]
@@ -288,7 +288,7 @@ steps:
     desc: tick-hub Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p tick-hub ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-tick-hub]
@@ -307,7 +307,7 @@ steps:
     desc: wrkslots daemon Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      WRKSLOTS_LOCK_ORDER_CHECK=1 RUST_TEST_THREADS=4 scripts/with-private-tmp --host-temp python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      WRKSLOTS_LOCK_ORDER_CHECK=1 RUST_TEST_THREADS=4 scripts/with-private-tmp --host-temp python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p wrkslotsd ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-wrkslots]
@@ -325,7 +325,7 @@ steps:
     desc: wrkviz Rust tests
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p wrkviz ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-wrkviz]
@@ -353,7 +353,7 @@ steps:
     desc: agent-teams Rust tests, including the bounded exactly-once harness pass
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p agent-teams ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agent-teams]
@@ -366,7 +366,7 @@ steps:
     desc: build-stamp Rust tests (the hash-bound stamp a binary reads its commit from)
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p build-stamp ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-build-stamp]
@@ -379,7 +379,7 @@ steps:
     desc: change-classifier Rust tests, including the golden glob and rule-order vectors
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p change-classifier ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-change-classifier]
@@ -416,7 +416,7 @@ steps:
     # environment variable and no test revision is involved.
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo --stamp-package merge-queue -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo --stamp-package merge-queue -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p merge-queue ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-merge-queue]
@@ -429,7 +429,7 @@ steps:
     desc: local-ci-hub Rust tests (synthetic ledger fixtures)
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p local-ci-hub ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-local-ci-hub]
@@ -442,7 +442,7 @@ steps:
     desc: dirsize Rust tests (hand-computed fixture trees, thread-count invariance)
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p dirsize ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-dirsize]
@@ -455,7 +455,7 @@ steps:
     desc: farmd Rust tests (loopback acceptance, real server and workers)
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=1 python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p farmd ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-farmd]
