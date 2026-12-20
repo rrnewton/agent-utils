@@ -5,8 +5,8 @@ Report-only on purpose. The scheduled workflow isn't everything and isn't
 green, and a super run built straight on top of it would inherit the red.
 This tool is the part that can land first: it says what "everything" means
 tonight, proves whether a run was cold from checks made before the first
-step, and routes failures from the structured records validate already
-writes rather than from log scraping. Nothing here runs a test.
+step, and reports failures from structured records rather than log scraping.
+Routing them to owners, with timing and classification, is later work. Nothing here runs a test.
 
     python3 scripts/nightly_report.py inventory
     python3 scripts/nightly_report.py cold-receipt --cache rs/target --cache ~/.cargo
@@ -50,7 +50,7 @@ LANES: tuple[dict[str, object], ...] = (
     {"name": "disabled-optin", "venue": "real-host", "scheduled": False,
      "note": "report-only: how many pass today is data, not a gate"},
     {"name": "vibe-talk-msrv", "venue": "hosted", "scheduled": False,
-     "note": "vibe-talk's own toolchain floor, on push only"},
+     "note": "vibe-talk's own toolchain floor, on pushes and pull requests"},
     {"name": "name-drift", "venue": "hosted", "scheduled": True,
      "note": "weekly rather than nightly, which suits what it checks"},
     {"name": "pages", "venue": "hosted", "scheduled": False,
@@ -156,7 +156,11 @@ def cold_receipt(caches: list[str]) -> dict[str, object]:
 
 
 def _read_json(path: Path) -> dict[str, object]:
-    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    """A truncated file is unmeasured evidence, not a crash (#3244)."""
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
     return raw if isinstance(raw, dict) else {}
 
 
@@ -211,7 +215,9 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # A plan and a verdict, not merely a non-empty records file.
             # Partial means some planned step never ran, and nothing yet
             # says which, so that lane can't prove a fix (#3244).
-            "complete": bool(tags) and well and records.get("verdict") in ("pass", "failed"),
+            "complete": (bool(tags) and well
+                         and records.get("verdict") in ("pass", "failed")
+                         and bool(failed_tags) == (records.get("verdict") == "failed")),
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
@@ -242,7 +248,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             well_formed = (
                 before == {t for x in parsed
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
-                and all(set(x["failed"]) <= set(x.get("planned") or [])
+                and all(isinstance(x.get("planned"), list)
+                        and set(x["failed"]) <= set(t for t in x["planned"] if isinstance(t, str))
                         and x.get("complete") is True
                         and x.get("failed_steps_recorded") is True for x in parsed))
         if not measured:
@@ -261,6 +268,9 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
     return {
         "schema": SCHEMA,
         "kind": "report",
+        "commit": subprocess.run(("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
+                                 capture_output=True, text=True,
+                                 check=False).stdout.strip() or None,
         "lanes": lanes,
         "red_steps": sorted(red),
         "red_by_namespace": by_namespace,
@@ -273,7 +283,12 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         # get fixed, it stopped being asked about.
         "new_red": sorted(qualified_red - qualified_before) if comparable else None,
         "still_red": sorted(qualified_red & qualified_before) if comparable else None,
-        "no_longer_red": sorted((qualified_before & qualified_planned) - qualified_red) if comparable else None,
+        # A failed lane skips dependents, so only a passing lane can show
+        # a step isn't red any more.
+        "no_longer_red": sorted(
+            x for x in (qualified_before & qualified_planned) - qualified_red
+            if x.split("/")[0] in {str(l["name"]) for l in lanes
+                                   if l["verdict"] == "pass"}) if comparable else None,
         "not_planned_tonight": sorted(qualified_before - qualified_planned) if comparable else None,
         "unclassified": sorted(red),
     }
