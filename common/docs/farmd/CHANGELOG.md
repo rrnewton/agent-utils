@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.8] - 2026-12-20
+
+### Fixed
+
+- The smoke doesn't hand the tray a pipe to hold: cmd writes to a file, since a tray working exactly as intended inherits captured handles and the pipes never reach end of file, and the checks flush so a future hang shows the last one that finished (#3105 farmd-tray-dashboard).
+
 ## [0.38.7] - 2026-12-20
 
 ### Fixed
