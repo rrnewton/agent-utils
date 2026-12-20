@@ -646,7 +646,7 @@ fn recovery_believes_the_pointer_about_the_flip() {
 }
 
 #[test]
-fn a_handoff_candidate_isn't_restarted_out_of_its_own_handoff() {
+fn a_handoff_candidate_is_not_restarted_out_of_its_own_handoff() {
     let fixture = Fixture::new(Layout::Symlink);
     let (manifest, files) = offer("example-runner", 7, 'b');
     let mut source = source_with(&manifest, files);
