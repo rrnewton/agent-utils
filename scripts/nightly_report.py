@@ -209,7 +209,9 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             "failed": failed_tags,
             "failed_steps_recorded": isinstance(failed, list),
             # A plan and a verdict, not merely a non-empty records file.
-            "complete": bool(tags) and well and bool(records.get("verdict")),
+            # Partial means some planned step never ran, and nothing yet
+            # says which, so that lane can't prove a fix (#3244).
+            "complete": bool(tags) and well and records.get("verdict") in ("pass", "failed"),
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
@@ -236,6 +238,13 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                 f"{x['name']}/{t}" for x in parsed
                 for t in (x["failed"] if isinstance(x["failed"], list) else [])}
             before = {x for x in raw_red if isinstance(x, str)}
+            # The previous report has to agree with itself.
+            well_formed = (
+                before == {t for x in parsed
+                           for t in (x["failed"] if isinstance(x["failed"], list) else [])}
+                and all(set(x["failed"]) <= set(x.get("planned") or [])  # type: ignore[arg-type]
+                        and x.get("complete") is True
+                        and x.get("failed_steps_recorded") is True for x in parsed))
         if not measured:
             reason = "tonight has an unmeasured lane"
         elif not well_formed or old.get("measured") is not True:
@@ -264,7 +273,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         # get fixed, it stopped being asked about.
         "new_red": sorted(qualified_red - qualified_before) if comparable else None,
         "still_red": sorted(qualified_red & qualified_before) if comparable else None,
-        "fixed": sorted((qualified_before & qualified_planned) - qualified_red) if comparable else None,
+        "no_longer_red": sorted((qualified_before & qualified_planned) - qualified_red) if comparable else None,
         "not_planned_tonight": sorted(qualified_before - qualified_planned) if comparable else None,
         "unclassified": sorted(red),
     }
@@ -303,10 +312,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if result["comparable"]:
             print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
-                  f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed, "  # type: ignore[arg-type]
+                  f"{len(result['still_red'])} lane still red, {len(result['no_longer_red'])} lane no longer red, "  # type: ignore[arg-type]
                   f"{len(result['not_planned_tonight'])} not planned tonight")  # type: ignore[arg-type]
         else:
             print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
+                  f"unmeasured lanes: {result['unmeasured_lanes']}; "
                   f"not comparable: {result['comparison_reason']}")
         for tag in result["red_steps"]:  # type: ignore[attr-defined]
             print(f"  {tag}")
