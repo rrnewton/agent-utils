@@ -57,3 +57,36 @@ def test_a_lane_without_failed_steps_is_unmeasured_not_clean(tmp_path: Path) -> 
     (evidence / "records.json").write_text(json.dumps({"verdict": "FAILED", "exit_code": 1}))
     result = nightly_report.report([str(evidence)], None)
     assert result["lanes"][0]["failed_steps_recorded"] is False  # type: ignore[index]
+
+
+def test_an_unmeasured_lane_never_becomes_a_fixed_step(tmp_path: Path) -> None:
+    evidence = tmp_path / "lane"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
+    (evidence / "records.json").write_text(
+        json.dumps({"verdict": "FAILED", "exit_code": 1, "failed_steps": None}))
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True}))
+    result = nightly_report.report([str(evidence)], str(previous))
+    assert result["measured"] is False
+    assert result["fixed"] is None and result["new_red"] is None
+    assert result["unmeasured_lanes"]
+
+
+def test_the_lane_inventory_covers_the_workflows() -> None:
+    """A hardcoded tuple nobody pins is how a lane goes missing quietly."""
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    text = "\n".join(p.read_text() for p in sorted(workflows.glob("*.yml")))
+    for job in ("rust-msrv:", "python-minimum:", "windows:", "musl:", "drift:",
+                "container:", "msrv:", "contract:"):
+        assert job in text, job
+    names = {str(lane["name"]) for lane in nightly_report.LANES}
+    assert {"rust-msrv", "python-minimum", "farmd-windows", "farmd-static",
+            "name-drift", "vibe-talk-container", "vibe-talk-msrv",
+            "portable-contract"} <= names
+
+
+def test_a_cache_that_is_a_file_is_not_cold(tmp_path: Path) -> None:
+    path = tmp_path / "cache"
+    path.write_text("not a directory")
+    assert not nightly_report.cold_receipt([str(path)])["cold"]
