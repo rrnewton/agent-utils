@@ -881,7 +881,23 @@ mod tests {
                     None => thread::sleep(POLL),
                 }
             };
-            Ok((status, join_reader(out), join_reader(err)))
+            let bounded = |h: Option<thread::JoinHandle<String>>| {
+                let started = Instant::now();
+                match h {
+                    Some(h)
+                        if {
+                            while !h.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                                thread::sleep(POLL);
+                            }
+                            h.is_finished()
+                        } =>
+                    {
+                        h.join().unwrap_or_default()
+                    }
+                    _ => "<pipe held>".to_string(),
+                }
+            };
+            Ok((status, bounded(out), bounded(err)))
         });
         if !matches!(probe, Ok(ref o) if o.0.success()) {
             eprintln!("SKIP bus_init_identity_refusal: {probe:?}");
