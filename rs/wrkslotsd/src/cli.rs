@@ -519,9 +519,9 @@ pub(crate) enum Readers {
     ShellCommand {
         /// Registered slot name (omitted with --box)
         slot: Option<String>,
-        /// Slot type (default: agent)
-        #[arg(long, value_name = "TYPE", default_value = "agent", value_parser = ["agent", "validate"])]
-        slot_type: String,
+        /// Slot type; slot names are unique, so the record supplies it when omitted, and a type the record doesn't hold refuses (default: the record's)
+        #[arg(long, value_name = "TYPE", value_parser = ["agent", "validate"])]
+        slot_type: Option<String>,
         /// Enter a coordinator box instead of a slot's box; no SLOT
         #[arg(long = "box")]
         box_mode: bool,
@@ -543,7 +543,7 @@ pub(crate) enum Readers {
         /// Passed to run: also bind an Eden slot's checkout at this absolute path inside the box
         #[arg(long, value_name = "PATH")]
         checkout_alias: Option<String>,
-        /// Output format: text prints the command line; json for a slot prints {command, slot_path, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd, where slot_path is the box's working directory
+        /// Output format: text prints the command line; json for a slot prints {command, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory
         #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
         format: String,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
@@ -3193,7 +3193,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 root.as_deref(),
                 machine.as_deref(),
                 slot.as_deref(),
-                &slot_type,
+                slot_type.as_deref(),
                 box_mode,
                 &name,
                 writable.as_deref(),

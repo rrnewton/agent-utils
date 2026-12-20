@@ -7,6 +7,31 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-20
+
+### Changed
+
+- A validate slot refuses a lane by name, with the routes that
+  stand (#3132 slot-type-launch, both editions in the same words).
+  Wrkslots now infers the record's type and carries it in the
+  `shell-command` reply, so the launch call itself can judge it
+  before a record, tab or pane exists, which covers start, the
+  root relay line, revive and restart beside Rust's write-sandbox
+  and coercion routes. The lifecycle decides it rather than the
+  launch: a validate slot can't carry the handoff a plain stop
+  requires, wrkslots doesn't salvage its work, and recycle refuses
+  it, so supporting the bind would mean redefining the type. The
+  refusal names a fresh agent slot for the lane and `wrkslots run`
+  at the checkout itself for a command, never at an alias that
+  exists only inside its box. The owner bind refuses a validate
+  status row too, since a hand-written record can still name one.
+  Pairings keep their order: the #3195 landing check runs first,
+  and a #3195-era manager that names a landing directory but no
+  type keeps launching agent slots, because its own mismatch
+  check already proved the type. Type gets no record field, since
+  it can't change while a slot stands. Hermetic Git and Eden tests
+  are the evidence; no live lane ran.
+
 ## [0.42.2] - 2026-12-20
 
 ### Fixed

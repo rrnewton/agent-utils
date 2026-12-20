@@ -696,7 +696,7 @@ def test_launch_refusal_wired_through_cmd_run(
 ) -> None:
     import argparse
 
-    from wrkslots import imagecmd
+    from wrkslots import imagecmd, sandbox
 
     control, _mount_dir, slot_path = _mounted_pair(tmp_path, sys_block)
     monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [])
@@ -710,14 +710,31 @@ def test_launch_refusal_wired_through_cmd_run(
     config.reservation_image = _settings()  # type: ignore[attr-defined]
     config.sandbox_settings = object()  # type: ignore[attr-defined]
     monkeypatch.setattr(imagecmd, "_config", lambda _args: config)
-    monkeypatch.setattr(
-        imagecmd, "slot_view", lambda *a, **k: object()
+    # The real view type, not an object(): _cmd_run judges the
+    # reservation launch by the type the view carries (#3132), and
+    # the args below name no type at all, as the parser hands them
+    # over when --slot-type is omitted.
+    view = sandbox.SlotView(
+        slot="lane-a",
+        slot_type="agent",
+        slot_path=slot_path,
+        state_directory=control / "slot-state" / "agent" / "lane-a",
+        git_directories=(),
+        control_directory=control,
+        representation="worktree",
     )
-    monkeypatch.setattr(cli, "_slot_directory", lambda _c, _s, _t: slot_path)
+    monkeypatch.setattr(imagecmd, "slot_view", lambda *a, **k: view)
+    judged: list[str] = []
+
+    def slot_directory(_c: object, _s: str, slot_type: str) -> Path:
+        judged.append(slot_type)
+        return slot_path
+
+    monkeypatch.setattr(cli, "_slot_directory", slot_directory)
     monkeypatch.setattr(imagecmd, "_override_settings", lambda s, _a: s)
     args = argparse.Namespace(
         slot="lane-a",
-        slot_type="agent",
+        slot_type=None,
         git_config_policy=None,
         checkout_alias=None,
         deadline_monotonic_ns=None,
@@ -734,6 +751,7 @@ def test_launch_refusal_wired_through_cmd_run(
     )
     with pytest.raises(Exception, match="lane-a"):
         imagecmd._cmd_run(args)
+    assert judged == ["agent"]
 
 
 def test_launch_refusal_without_config_key_through_imagecmd(
@@ -1161,8 +1179,8 @@ def test_box_cwd_inside_unproven_reservation_slot_refuses(
     with pytest.raises(Exception, match="lane-a"):
         imagecmd._cmd_box(args)
     shell = argparse.Namespace(
-        box=True, slot=None, name="coord", cwd=str(slot_path), command=[],
-        checkout_alias=None, raw_arguments=[],
+        box=True, slot=None, slot_type=None, name="coord", cwd=str(slot_path),
+        command=[], checkout_alias=None, raw_arguments=[],
     )
     with pytest.raises(Exception, match="lane-a"):
         imagecmd._cmd_shell_command(shell)
