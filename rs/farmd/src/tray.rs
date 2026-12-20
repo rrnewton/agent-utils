@@ -244,4 +244,90 @@ mod tests {
         assert!(why.starts_with("tray-platform-unimplemented:"), "{why}");
         assert!(why.contains("--once"), "{why}");
     }
+    #[test]
+    fn loop_backs_off_recovers_and_quits() {
+        let mut a = Headless::default();
+        let mut n = 0;
+        let mut delays = Vec::new();
+        run_loop(
+            &mut a,
+            || {
+                n += 1;
+                if n == 3 {
+                    Ok(tray("busy"))
+                } else {
+                    Err("x".into())
+                }
+            },
+            |d| {
+                delays.push(d.as_secs());
+                None
+            },
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(
+            a.applied
+                .iter()
+                .map(|s| s.color.as_str())
+                .collect::<Vec<_>>(),
+            ["red", "red", "green", "red"]
+        );
+        assert_eq!(delays, [10, 20, 5]);
+        let mut a = Headless::default();
+        run_loop(
+            &mut a,
+            || Ok(tray("idle")),
+            |_| Some("quit-tray".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.applied.len(), 1);
+    }
+}
+
+/// Poll cadence: health's contract is a five-second floor, backing
+/// off while the backend fails. The tray owns no second contract.
+pub(crate) const POLL_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const POLL_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Next delay after one poll. Success returns to the floor at once,
+/// because a tray that stays slow after recovery looks broken.
+pub(crate) fn next_delay(current: std::time::Duration, ok: bool) -> std::time::Duration {
+    if ok {
+        POLL_FLOOR
+    } else {
+        (current * 2).clamp(POLL_FLOOR, POLL_CEILING)
+    }
+}
+
+/// One tray process: poll, draw the whole state, sleep. Actions
+/// arrive from the adapter between polls; quitting stops only this
+/// process. `polls` bounds tests, `None` runs until quit.
+pub(crate) fn run_loop(
+    adapter: &mut dyn Adapter,
+    mut poll: impl FnMut() -> Result<TrayState, String>,
+    mut sleep: impl FnMut(std::time::Duration) -> Option<String>,
+    polls: Option<usize>,
+) -> Result<(), String> {
+    let mut delay = POLL_FLOOR;
+    let mut done = 0;
+    loop {
+        let (state, ok) = match poll() {
+            Ok(s) => (s, true),
+            Err(_) => (
+                unavailable(crate::dashboard::SNAPSHOT_FAILED, crate::now_ms()),
+                false,
+            ),
+        };
+        adapter.apply(&state)?;
+        done += 1;
+        if polls.is_some_and(|n| done >= n) {
+            return Ok(());
+        }
+        delay = next_delay(delay, ok);
+        if sleep(delay).as_deref() == Some("quit-tray") {
+            return Ok(());
+        }
+    }
 }
