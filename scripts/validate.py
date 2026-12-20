@@ -528,22 +528,38 @@ def _groups_of_steps(
             if isinstance(label, str) and label in by_label}
 
 
-def _cargo_test_packages(tag: str, text: str) -> tuple[list[str], bool]:
+def _cargo_test_packages(
+    tag: str, text: str, cmdtype: object = None
+) -> tuple[list[str], bool]:
     """(the crates a step tests, whether it tests crates it doesn't name).
 
     The second half matters as much as the first (#3243). An empty list
     used to mean both "this step tests no crate" and "nobody could tell
     what it tests", and CI read either as the whole workspace until a
-    rustfmt plan made that absurd. A `--workspace` step, a crate-local
-    manifest or a spelling this reader doesn't know now says so out loud,
-    and CI fails closed on it. Vibe-talk is a separate workspace that
-    the MSRV lane never covered, so its steps aren't unnamed rs/ work.
+    rustfmt plan made that absurd. Each cargo invocation answers for
+    itself, so a named package beside a `--workspace` run, or a
+    `mkdir -p` that merely looks like one, can't cover for the other.
+    `cmdtype: cargo-test` is the better signal when the graph carries it:
+    a wrapper script or a spelling of cargo this reader doesn't know
+    still says it's testing something unnamed. Vibe-talk is a separate
+    workspace that the MSRV lane never covered, so its steps aren't
+    unnamed rs/ work.
     """
-    if "cargo test" not in text:
-        return [], False
-    packages = sorted(set(re.findall(
-        r"(?:^|\s)(?:-p|--package)(?:=|\s+)([A-Za-z0-9][A-Za-z0-9_-]*)", text)))
-    return packages, not packages and not tag.startswith("vibe-talk.")
+    invocations = [
+        match for segment in re.split(r"&&|;|\||\n", text)
+        for match in [re.search(
+            r"\bcargo\s+(?:[+-]\S+\s+)*test\b(.*)", segment)]
+        if match]
+    packages: set[str] = set()
+    unnamed = cmdtype == "cargo-test" and not invocations
+    for match in invocations:
+        rest = match.group(1)
+        named = set(re.findall(
+            r"(?:^|\s)(?:-p|--package)(?:=|\s+)([A-Za-z0-9][A-Za-z0-9_-]*)", rest))
+        packages |= named
+        if not named or re.search(r"(?:^|\s)--(?:workspace|all)\b", rest):
+            unnamed = True
+    return sorted(packages), unnamed and not tag.startswith("vibe-talk.")
 
 
 def fragment_steps(
@@ -4565,7 +4581,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                     cmd = graph_steps[str(tag)].get("cmd")
                     text = cmd if isinstance(cmd, str) else ""
                     step["packages"], step["unnamed_crates"] = _cargo_test_packages(
-                        str(tag), text)
+                        str(tag), text, graph_steps[str(tag)].get("cmdtype"))
         if args.json:
             json_plan["change"] = (None if change is None else {
                 "before": change.before, "target": change.target,
