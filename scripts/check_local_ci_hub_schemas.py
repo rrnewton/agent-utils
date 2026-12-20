@@ -29,7 +29,7 @@ def generate(target: Path) -> None:
     """Generate the schema into `target` with the crate example."""
     target.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["cargo", "run", "--quiet", "--manifest-path",
+        ["cargo", "run", "--locked", "--quiet", "--manifest-path",
          str(REPO_ROOT / "rs" / "Cargo.toml"), "-p", "local-ci-hub",
          "--example", "generate_run_schemas", "--", str(target)],
         check=True, cwd=REPO_ROOT)
