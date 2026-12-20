@@ -7,6 +7,10 @@ No `CHANGELOG-PROTOCOL.md` exists in this repository, and the root
 rule: one line per dated document, with its date and path. Replace this rule if a
 protocol is adopted.
 
+## 2026-12-19
+
+- [A TTL driver that heartbeats living lanes](plans/2026-12-19-wrkslots-ttl-driver.md) — observed renewal on exact-process and registry proof, a watch duty beside the lane lifecycle, and a staged report timer that never removes anything; preserved commits still come first (#3134). Design only, no timer installed.
+
 ## 2026-12-18
 
 - [Governed placement in a disposable HTCondor pool](reports/measurements/2026-12-18-htcondor-placement/REPORT.md) — twelve cases on a busy shared box, from consent and a full foreground band through drift reclaim and freeze beside veto, plus the isolation rerun's negative legs, with the sanitized rerun driver and the limits the run doesn't cross.
