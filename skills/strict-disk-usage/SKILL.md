@@ -60,6 +60,11 @@ per slot until originals are reclaimed, and reclaiming them is its own approval.
   directly on home instead of loop images. Violations reach the coordinator like
   other health issues, through tick-hub or the watcher.
 
+Schedule it through tick-hub rather than a private timer:
+`checks: [{use: disk-nested-images, checker: ..., teams: {...}}]`, with
+`tick-hub catalog` naming the rest of the host checks. The check reports
+gaps as a note, because the limits below don't support an alarm.
+
 See [wrkslots](../wrkslots/SKILL.md) for slot lifecycle and
 [agentctl](../agentctl/SKILL.md) for launch profiles and services.
 
