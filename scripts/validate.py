@@ -2396,7 +2396,7 @@ def _print_failed_run_coverage(
 
 
 def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
-    """--skip arguments for setup.node22 when Node 22 cannot be provisioned (#867).
+    """--skip arguments for the Node 22 setup steps when it can't be provisioned (#867).
 
     Provisioning is attempted first (it is cheap when already installed);
     only a failed attempt on a host whose own node is too old (or absent)
@@ -2404,7 +2404,11 @@ def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
     dependents dependency-skip instead of failing the gate.
     """
 
-    if "setup.node22" not in chosen_tags:
+    # The graph namespaces its setup steps by fragment, so a bare
+    # "setup.node22" matched nothing and this skip never fired.
+    setup_tags = sorted(tag for tag in chosen_tags
+                        if tag == "setup.node22" or tag.endswith(".setup.node22"))
+    if not setup_tags:
         return []
     try:
         provisioned = subprocess.run(
@@ -2439,8 +2443,9 @@ def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
         f"host node {host_node or 'missing'} < 20; Node 22 not provisioned "
         f"({provision_detail})"
     )
-    print(f"validate: runtime-skip setup.node22: {reason}")
-    return [f"setup.node22={reason}"]
+    for tag in setup_tags:
+        print(f"validate: runtime-skip {tag}: {reason}")
+    return [f"{tag}={reason}" for tag in setup_tags]
 
 
 def run(
