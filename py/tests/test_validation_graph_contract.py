@@ -2046,6 +2046,53 @@ def test_the_old_spellings_still_parse_as_aliases() -> None:
     assert validate._split_verb(["all", "--list"]) == (None, None, ["--all", "--list"])
     assert validate._split_verb(["--base", "x", "--list"]) == (None, None, ["--base", "x", "--list"])
     assert validate._split_verb(["commit", "HEAD", "--json"]) == ("commit", "HEAD", ["--json"])
+def test_a_routed_fragment_runs_its_own_steps_and_nothing_outside_depends_on_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3247: registering one light Rust step planned about 410 steps, 247
+    of them vibe-talk. A fragment now runs every step in it, which groups
+    alone couldn't say, since some steps carry only component labels."""
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for path, namespace in sorted(validate.FRAGMENTS.items()):
+        own = {tag for tag in steps if tag.startswith(f"{namespace}.")}
+        assert own, path
+        # The safety condition, stated rather than assumed: a step outside
+        # a routed fragment may not depend on one inside it. The repository
+        # fragment has 59 such dependents, which is why it stays global.
+        outside = {
+            tag for tag, step in steps.items()
+            if tag not in own
+            and isinstance(step.get("deps"), list)
+            and own.intersection(x for x in step["deps"] if isinstance(x, str))
+        }
+        assert not outside, (path, sorted(outside))
+        monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        listed = capsys.readouterr().out
+        chosen = {
+            line.split()[-1] for line in listed.splitlines() if "  STEP  " in line
+        }
+        enabled = {
+            tag for tag in own
+            if "disabled-optin" not in (steps[tag].get("labels") or [])
+        }
+        assert enabled <= chosen, (path, sorted(enabled - chosen))
+        assert not any(tag.startswith("vibe-talk.") for tag in chosen), path
+        assert "python.repository-infrastructure.validation-graph" in chosen, path
+
+
+def test_an_unrouted_fragment_still_buys_everything() -> None:
+    """#3247: a new fragment, the repository fragment and the registries
+    keep the global rule until somebody routes them on purpose."""
+    for path in (
+        "validation/brand-new.dag.yaml",
+        "validation/repository.dag.yaml",
+        "validation/known-red.toml",
+        "validation/editions.json",
+    ):
+        assert _selection([path])[0] == set(ALL_GROUPS), path
 
 
 def test_the_keep_going_flag_reaches_the_graph_run(
