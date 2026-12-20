@@ -80,12 +80,20 @@ struct QueuedGuard(Arc<AtomicUsize>);
 
 impl QueuedGuard {
     fn take(queued: &Arc<AtomicUsize>) -> Option<Self> {
-        queued
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                (count < MAX_QUEUED_REQUESTS).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self(Arc::clone(queued)))
+        // A compare-exchange loop rather than `try_update`, which
+        // arrived in Rust 1.95 and would break the declared 1.85
+        // floor; `fetch_update` is deprecated since 1.99.
+        let mut count = queued.load(Ordering::SeqCst);
+        loop {
+            if count >= MAX_QUEUED_REQUESTS {
+                return None;
+            }
+            match queued.compare_exchange_weak(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Self(Arc::clone(queued))),
+                Err(actual) => count = actual,
+            }
+        }
     }
 }
 
