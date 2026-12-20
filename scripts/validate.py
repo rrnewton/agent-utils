@@ -549,7 +549,10 @@ def _cargo_test_packages(
     """
     if tag.startswith("vibe-talk."):
         return [], False
-    spaced = re.sub(r"(&&|\|\||[;|&\n()])", r" \1 ", text.replace("\\\n", " "))
+    # A bare newline becomes ';', since shlex would otherwise discard it
+    # and the next shell command would read as cargo arguments.
+    spaced = re.sub(r"(&&|\|\||[;|&()])", r" \1 ",
+                    text.replace("\\\n", " ").replace("\n", " ; "))
     try:
         tokens = shlex.split(spaced)
     except ValueError:
@@ -559,7 +562,14 @@ def _cargo_test_packages(
     unnamed = False
     invocations = 0
     i = 0
+    in_vibe_talk = False
     while i < len(tokens):
+        if tokens[i] == "cd" and i + 1 < len(tokens):
+            in_vibe_talk = tokens[i + 1].strip("./") == "vibe-talk"
+            i += 2
+            continue
+        if tokens[i] == ")":
+            in_vibe_talk = False
         if tokens[i].rsplit("/", 1)[-1] not in ("cargo", "cargo-nextest"):
             i += 1
             continue
@@ -582,7 +592,8 @@ def _cargo_test_packages(
             j += 1
         if subcommand in ("fmt", "clippy", "build", "b", "check", "c", "clean",
                           "run", "r", "doc", "metadata", "tree", "fetch",
-                          "update", "init", "new", "add", "remove"):
+                          "update", "init", "new", "add", "remove",
+                          "--version", "-V", "--help", "-h", "deny", "audit"):
             i = j
             continue
         if subcommand not in ("test", "t", "nextest", "bench"):
@@ -611,22 +622,34 @@ def _cargo_test_packages(
                 value = word.split("=", 1)[1]
             elif re.fullmatch(r"-p.+", word):
                 value = word[2:]
-            elif word.startswith("--package"):
+            elif word.startswith("--package") or re.fullmatch(
+                    r"-[A-Za-z]*p[A-Za-z0-9=_-]*", word):
+                # A short cluster like -qp really does name a package, and
+                # this reader won't pretend it parsed one.
                 bad = True
             if value is not None:
                 if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value):
                     named.add(value)
                 else:
                     bad = True
-        packages |= named
-        unnamed = unnamed or bad or not named
+        if in_vibe_talk:
+            invocations -= 1
+        else:
+            packages |= named
+            unnamed = unnamed or bad or not named
         i = j
     if cmdtype in ("cargo-test", "cargo-nextest"):
         # The graph says this step tests Rust. Work the tokenizer can't
         # see — a script beside a named run included — stays unnamed.
-        scripts = [x for x in tokens if x.endswith(".sh")
-                   or ("/" in x and x.endswith(".py")
-                       and "case_timings.py" not in x)]
+        # Extensionless helpers count too, apart from the two the
+        # current graph genuinely wraps its runs in. A wrapper step
+        # without cmdtype still reports no work; the graph contract
+        # requires cmdtype wherever cargo tests visibly, and a wholly
+        # hidden wrapper needs that structural rule, not this reader.
+        scripts = [x for x in tokens
+                   if (x.endswith((".sh", ".py")) or "scripts/" in x)
+                   and not any(known in x for known in
+                               ("case_timings.py", "with-private-tmp"))]
         unnamed = unnamed or not invocations or bool(scripts)
     return sorted(packages), unnamed
 

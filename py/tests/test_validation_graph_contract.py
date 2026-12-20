@@ -2142,7 +2142,14 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
                     ["make", "-B", "-n", "--no-print-directory", *where, *args],
                     cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
                     env={**os.environ, "MAKEFLAGS": ""})
-                if done.returncode == 0 and re.search(direct, done.stdout):
+                # A failed dry run is this test's problem to name, not a
+                # quiet "doesn't invoke the policy": a redirection or a
+                # trailing comment would otherwise open a silent hole.
+                assert done.returncode == 0, (cmd, done.stdout, done.stderr)
+                # Dry runs execute recursive-make lines with the shell
+                # around them; today's Makefiles pass -n themselves and
+                # use no $(shell), so this stays a read in practice.
+                if re.search(direct, done.stdout):
                     return True
         return False
 
@@ -2976,3 +2983,17 @@ def test_the_handover_keeps_raw_records_on_partial_and_failed_runs(
         assert files["cross-coverage/link.txt"] == {
             "path": "cross-coverage/link.txt", "symlink": True}
         assert any(path.startswith("case-timings/") for path in files)
+
+
+def test_visible_cargo_tests_carry_a_cmdtype() -> None:
+    """#3243: cmdtype is what lets CI fail closed on a wrapper, so a
+    visible rs/ cargo test without one is a structural gap, not a
+    tokenizer problem."""
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for tag, step in steps.items():
+        if tag.startswith("vibe-talk."):
+            continue
+        packages, unnamed = validate._cargo_test_packages(tag, str(step.get("cmd", "")))
+        if packages or unnamed:
+            assert step.get("cmdtype") in ("cargo-test", "cargo-nextest"), tag
