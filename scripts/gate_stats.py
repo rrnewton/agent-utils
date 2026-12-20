@@ -281,7 +281,7 @@ def compute(history: list[Row], ledger: list[Row], day: str) -> Report:
 
     notes = [
         "Day is by queued time in America/New_York.",
-        "Flake attribution is a proxy: rerun rows do not name their steps, so a same-head passing solo rerun credits that head's earlier failed steps.",
+        "Flakes use named passed steps where reruns carry them; historical rows without them stay a proxy, counted as inferred.",
         "Red-batch rate is null until batching writes batch records; the column is kept ready.",
         "Aborted full gates are excluded from first-try and red-gate rates.",
     ]
@@ -320,13 +320,13 @@ def _first_try(ledger: list[Row], in_day: InDay) -> FirstTry:
 def _flakes(ledger: list[Row], in_day: InDay) -> Flakes:
     # Exact where the ledger allows it (#3246): rerun=False isn't a
     # rerun, and a rerun naming passed_steps credits only those. The
-    # proxy remains for historical rows that lack either flag, counted
+    # proxy remains for reruns that don't name steps, counted
     # separately in the range report. Reruns are searched after the
     # range too, since a cohort's reruns happen after its gates.
     reruns: dict[str, list[tuple[float, set[str] | None]]] = defaultdict(list)
     for row in ledger:
         if ledger_class(row) != "exclusive" or not row.get("head_sha") \
-                or row.get("rerun_passed") is not True or row.get("rerun") is False:
+                or row.get("rerun_passed") is not True or row.get("nested_phase") is True:
             continue
         ts = parse_iso(row.get("finished_utc")) or parse_iso(row.get("started_utc"))
         if ts is None:
@@ -678,7 +678,7 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "basis": "admitted rows by queued time, refusals by started time; "
                  "unfinished runs can't appear; concurrency counts "
                  "intervals overlapping the range, so its intervals can "
-                 "exceed records queued in it",
+                 "exceed records queued in it, and zero-length waits aren't intervals",
         "ledger_records": len(ledger), "records_in_range": len(rows),
         "malformed_lines": MALFORMED,
         "populations": {"gates": population(gates),
@@ -726,10 +726,10 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         },
         "target": {
             name: {
-                "before_gib": dist([x / 2**30 for x in _nums(chosen, "target_bytes_before")]),
+                "before_prune_gib": dist([x / 2**30 for x in _nums(chosen, "target_bytes_before")]),
                 "prune_delta_gib": dist([
                     (float(r["target_bytes_after"]) - float(r["target_bytes_before"])) / 2**30  # type: ignore[arg-type]
-                    for r in chosen if isinstance(r.get("target_bytes_before"), (int, float))
+                    for r in chosen if isinstance(r.get("target_bytes_before"), (int, float)) and not isinstance(r.get("target_bytes_before"), bool)
                     and isinstance(r.get("target_bytes_after"), (int, float))]),
             } for name, chosen in (("gates", gates), ("exclusive_rerun_kind", exclusive))},
         "missing": [
@@ -737,8 +737,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             "report can't name their time",
             "GitHub CI isn't in this ledger",
             "local validate before this recording isn't in its ledger",
-            "target bytes aren't cache warmth: a large target can still "
-            "miss, and pip itself isn't recorded",
+            "target bytes measure pruning after the gate, not cache "
+            "warmth; older rows haven't got toolchain versions",
             "per-step duration covers only gates that kept a journal",
             "hold wait and passing preflight aren't recorded; defer and "
             "memory waits mix time before enqueue with in-queue rechecks, "
@@ -914,6 +914,16 @@ def render_timing(report: dict[str, object]) -> str:
         lines += [f"Local validate: {local['runs']} runs, duration p50 "
                   f"{_fmt(local['duration']['p50_s'], 's')} "
                   f"(n={local['duration']['n']}), verdicts {local['verdicts']}.", ""]
+    target = report.get("target")
+    if isinstance(target, dict):
+        for name, values in target.items():
+            if isinstance(values, dict):
+                lines += [f"Target before pruning ({name}): p50 "
+                          f"{_fmt(values['before_prune_gib']['p50_s'])} GiB "
+                          f"(n={values['before_prune_gib']['n']}), prune delta p50 "
+                          f"{_fmt(values['prune_delta_gib']['p50_s'])} GiB.", ""]
+    lines += [f"Gates without toolchain versions: "
+              f"{report.get('gates_without_toolchain')}.", ""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
