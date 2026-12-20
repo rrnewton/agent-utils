@@ -5,6 +5,9 @@
 //! pool is `rs/farmd/htcondor-demo.py`; this pins the mapping,
 //! idempotency, quarantine, and refusals without one.
 
+// Not on Windows: the HTCondor backend refuses on Windows, which speaks only the reference wire.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

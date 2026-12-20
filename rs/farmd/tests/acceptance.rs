@@ -2,6 +2,9 @@
 //! condition-based waits (timeouts are hang backstops, never verdicts;
 //! timings are reported, not asserted). State lives under TMPDIR.
 
+// Not on Windows: a real server and worker, neither of which the Windows client runs.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

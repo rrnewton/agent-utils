@@ -659,16 +659,10 @@ pub fn delegated_cgroup_shape_error(
     None
 }
 
-/// Declared limits a cgroup enforces, and the default everywhere.
-pub const LIMITS_CGROUP: &str = "cgroup";
-/// No cgroup limits at all, named by the operator (#3172
-/// farmd-controllers-missing). For a host whose administrator hasn't
-/// delegated the controllers to the user session, where an ordinary
-/// container profile rightly refuses every job: the worker still
-/// enforces the job's wall timeout, the declarations still decide
-/// admission, thread caps, and tmpfs sizes, and nothing bounds CPU,
-/// memory, or processes inside the attempt.
-pub const LIMITS_WALL_TIMEOUT_ONLY: &str = "wall-timeout-only";
+// The two limits words live in `shared`, since the wire and a
+// client without an executor judge them too. They're re-exported
+// here so nothing that names this module for them has to move.
+pub use crate::shared::{LIMITS_CGROUP, LIMITS_WALL_TIMEOUT_ONLY};
 fn limits_default() -> String {
     LIMITS_CGROUP.into()
 }

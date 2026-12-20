@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.0] - 2026-12-20
+
+### Added
+
+- A Windows client (#3105 farmd-tray-dashboard). It carries the client
+  verbs, health, dashboard, tray, installer, and embedded guides,
+  and it speaks only the reference wire over numeric loopback TCP,
+  which in practice means an SSH forward; there's still no TLS.
+  There's no Windows worker or server. Those commands, HTCondor and
+  worker configs, and `unix:` servers refuse by name, tokens want a
+  DACL nobody beyond the owner, SYSTEM, and Administrators can read
+  through, and the tray uses the legacy `Shell_NotifyIconW` callback
+  encoding on purpose. The same v1 installer schemas and transaction
+  manage `farmd.exe`, `client.json`, a tray launcher, and a Startup
+  stub in the folder the caller supplies, so rollback, recovery, and
+  the four autostart states keep their meaning; `unit` still names the
+  launcher, while `token_file_mode` is null with no `token-file-mode`
+  problem, the one status combination Linux never produces. Status
+  proves those managed files, not Task Manager's StartupApproved
+  switch. The evidence for the Windows client is a cross-build and an import check on the farm, plus a `windows-latest` CI smoke, and no interactive shell click is proven yet.
+
 ## [0.37.20] - 2026-12-20
 
 ### Fixed

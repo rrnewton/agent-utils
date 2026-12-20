@@ -13,8 +13,15 @@
 //!
 //! Credentials stay out. The request names a token file the operator
 //! already has; this code never mints, reads, or copies one.
+//!
+//! Windows runs this same transaction over the same four artifacts,
+//! with two batch files standing where Linux has a unit and its
+//! enabled link. The differences stay in small helpers for paths,
+//! contents, the lock, and what a mode means, because a second
+//! rollback and recovery implementation would only drift.
 
 use crate::*;
+#[cfg(not(windows))]
 use std::os::unix::fs::PermissionsExt;
 
 /// Which farm the tray and dashboard read. The token is a path, and
@@ -46,6 +53,25 @@ pub(crate) const CLIENT_SCHEMA: &str = "farmd/client/v1";
 pub(crate) const REQUEST_SCHEMA: &str = "farmd/install-request/v1";
 pub(crate) const REPORT_SCHEMA: &str = "farmd/install/v1";
 
+/// How the walkthrough names the tray step. The step id stays
+/// `tray-unit` on both platforms, since ids are the schema and this
+/// is only the wording a person reads.
+pub(crate) const TRAY_STEP_LABEL: &str = if cfg!(windows) {
+    "Write the tray launcher"
+} else {
+    "Write the tray unit"
+};
+
+const BINARY_NAME: &str = if cfg!(windows) { "farmd.exe" } else { "farmd" };
+/// The previous binary's whole name, spelled out because
+/// `with_extension("prev")` would turn `farmd.exe` into `farmd.prev`
+/// and lose what the file is.
+const PREVIOUS_BINARY_NAME: &str = if cfg!(windows) {
+    "farmd.exe.prev"
+} else {
+    "farmd.prev"
+};
+
 /// One install request. Paths are absolute, because a GUI shouldn't
 /// inherit a working directory's opinion about where home is.
 #[derive(Clone, Deserialize)]
@@ -56,9 +82,10 @@ pub(crate) struct Request {
     pub(crate) prefix: PathBuf,
     /// Where `client.json` goes.
     pub(crate) config_dir: PathBuf,
-    /// systemd user units directory.
+    /// systemd user units directory, or the per-user Startup folder
+    /// on Windows. The caller supplies it either way.
     pub(crate) units_dir: PathBuf,
-    /// Write and enable the tray unit, or remove the managed one.
+    /// Write and enable the tray, or remove the managed pair.
     pub(crate) tray_autostart: bool,
     pub(crate) client: Client,
 }
@@ -81,8 +108,9 @@ pub(crate) struct Report {
 }
 
 /// What stands on disk, read-only and bounded. Status executes
-/// nothing and asks systemd nothing: the enabled link is the fact,
-/// and a service manager that isn't running can't hang a tray poll.
+/// nothing and asks the service manager nothing: the enabled link,
+/// or the Startup stub's exact bytes on Windows, is the fact, and a
+/// service manager that isn't running can't hang a tray poll.
 #[derive(Clone, Serialize)]
 pub(crate) struct Status {
     pub(crate) binary: String,
@@ -113,8 +141,13 @@ struct Artifact {
     path: PathBuf,
     /// None removes the managed file.
     bytes: Option<Vec<u8>>,
+    /// Unix mode, set exactly and compared exactly. Windows has no
+    /// mode to manage, so the field doesn't exist there rather than
+    /// sitting unused.
+    #[cfg(not(windows))]
     mode: u32,
-    /// A symlink target instead of bytes.
+    /// A symlink target instead of bytes. The Windows stub is bytes,
+    /// so this is always None there.
     link: Option<PathBuf>,
 }
 
@@ -132,6 +165,28 @@ fn absolute(path: &Path, what: &str) -> Result<(), String> {
 }
 
 pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
+    // A Windows client speaks only to a reference server over
+    // numeric loopback TCP. Refusing the rest here, by the same
+    // names the commands use, means the installer can't write a
+    // config the tray couldn't use, and a planted client.json reads
+    // back as the same refusal. The checks come first so a backend
+    // config is named as what it is, not as a mixture.
+    #[cfg(windows)]
+    {
+        if client.backend_config.is_some() {
+            return Err("windows-client-only: backend_config names the HTCondor backend, and there's no Windows backend; name a reference server over loopback TCP instead".into());
+        }
+        if client.worker_config.is_some() {
+            return Err("windows-client-only: worker_config names this machine's worker, and there's no Windows worker".into());
+        }
+        if client
+            .server
+            .as_deref()
+            .is_some_and(|s| s.starts_with("unix:"))
+        {
+            return Err("unix-socket-unsupported: a unix: server doesn't exist on Windows; forward the farm over numeric loopback TCP instead".into());
+        }
+    }
     match (
         &client.server,
         &client.server_key,
@@ -163,6 +218,9 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
 }
 
 fn validate(request: &Request) -> Result<(), String> {
+    // Windows has no root refusal and asks for no elevation, since
+    // every path the caller supplies belongs to the one user.
+    #[cfg(not(windows))]
     if unsafe { libc::geteuid() } == 0 {
         return Err(
             "install-root: farmd installs for one user; run it as that user, not root".into(),
@@ -176,6 +234,10 @@ fn validate(request: &Request) -> Result<(), String> {
     absolute(&request.prefix, "prefix")?;
     absolute(&request.config_dir, "config_dir")?;
     absolute(&request.units_dir, "units_dir")?;
+    // std reports a Windows reparse point as a symlink, so this
+    // refuses a junction or a directory symlink on that platform
+    // too. A junction would otherwise let the transaction land
+    // somewhere the request never named, exactly as a symlink would.
     for (path, what) in [
         (&request.prefix, "prefix"),
         (&request.config_dir, "config_dir"),
@@ -195,6 +257,19 @@ fn validate(request: &Request) -> Result<(), String> {
             }
         }
     }
+    // Batch paths are refused at validation time, so a plan refuses
+    // them too rather than promising an apply that can't happen.
+    // All three directories count while autostart is on: the
+    // launcher names the first two, and cmd parses the Startup
+    // stub's own path when the shell runs it. With autostart off no
+    // batch file is written, so a plainer tray path isn't a reason
+    // to refuse the client itself.
+    #[cfg(windows)]
+    if request.tray_autostart {
+        batch_path(&request.prefix, "prefix")?;
+        batch_path(&request.config_dir, "config_dir")?;
+        batch_path(&request.units_dir, "units_dir")?;
+    }
     validate_client(&request.client)
 }
 
@@ -213,6 +288,7 @@ pub(crate) fn load_client(path: &Path) -> Result<ClientConfig, String> {
     Ok(cfg)
 }
 
+#[cfg(not(windows))]
 fn systemd_word(s: &str) -> String {
     format!(
         "\"{}\"",
@@ -224,6 +300,7 @@ fn systemd_word(s: &str) -> String {
     )
 }
 
+#[cfg(not(windows))]
 fn tray_unit(binary: &Path, client: &Path) -> Vec<u8> {
     format!(
         "[Unit]\nDescription=farmd tray\nStartLimitIntervalSec=300\nStartLimitBurst=3\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nExecStart={} tray --client-config {}\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=graphical-session.target\n",
@@ -231,6 +308,210 @@ fn tray_unit(binary: &Path, client: &Path) -> Vec<u8> {
         systemd_word(&client.to_string_lossy())
     )
     .into_bytes()
+}
+
+/// Whether a path can ride a batch file at all. Quoting isn't
+/// enough, because cmd expands `%NAME%` even inside quotes and
+/// expands `!NAME!` the same way wherever delayed expansion is on,
+/// while a quote ends the quoting and a control character can end
+/// the line. There's no escape that covers all of those, so the
+/// path refuses by name instead. A path that isn't Unicode refuses
+/// for the plainer reason that UTF-8 bytes can't name it faithfully.
+#[cfg(any(windows, test))]
+fn batch_path(path: &Path, what: &str) -> Result<(), String> {
+    let Some(text) = path.to_str() else {
+        return Err(format!(
+            "install-batch-path: {what} isn't valid Unicode, and a batch file can't name it faithfully; install the tray under a plainer path, or turn tray autostart off"
+        ));
+    };
+    let bad = text.chars().find_map(|c| match c {
+        '%' => Some("%"),
+        '!' => Some("!"),
+        '"' => Some("a quote"),
+        c if c.is_control() => Some("a control character"),
+        _ => None,
+    });
+    match bad {
+        Some(bad) => Err(format!(
+            "install-batch-path: {what} carries {bad}, which a batch file can't carry safely because cmd expands % and ! even inside quotes; install the tray under a plainer path, or turn tray autostart off"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The managed launcher beside client.json, as pure bytes so the
+/// Linux suite can pin them. The file is UTF-8 without a byte-order
+/// mark, which cmd wouldn't strip from the first line, and
+/// `chcp 65001` is what makes cmd read the paths that follow as
+/// UTF-8. `start /b` matters as much as `--detach-console`: run
+/// directly, cmd would wait for the tray and its console window
+/// would live as long as the tray does, whatever the tray detached
+/// itself from. Output goes to nul because a detached tray has no
+/// console worth printing to, and the handles stay valid.
+#[cfg(any(windows, test))]
+fn tray_launcher(binary: &Path, client: &Path) -> Vec<u8> {
+    format!(
+        "@echo off\r\nchcp 65001 >nul\r\nstart \"\" /b \"{}\" tray --client-config \"{}\" --detach-console >nul 2>&1\r\n",
+        binary.display(),
+        client.display()
+    )
+    .into_bytes()
+}
+
+/// The Startup stub, which does nothing but call the launcher.
+/// Keeping the real command in the config directory means the stub's
+/// bytes are a complete test of whether autostart is enabled, and
+/// an edit to the stub reads as not enabled rather than as close enough.
+#[cfg(any(windows, test))]
+fn tray_stub(launcher: &Path) -> Vec<u8> {
+    format!(
+        "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\"\r\n",
+        launcher.display()
+    )
+    .into_bytes()
+}
+
+// More of the platform seam: where files go, what counts as the
+// same file, and how a rename or a removal behaves. The lock, the
+// tray pair, and staging sit beside their callers below, and the
+// journal, rollback, and recovery stay shared.
+
+fn binary_path(request: &Request) -> PathBuf {
+    request.prefix.join("bin").join(BINARY_NAME)
+}
+
+/// The managed tray file and the file that enables it.
+#[cfg(not(windows))]
+fn tray_paths(request: &Request) -> (PathBuf, PathBuf) {
+    (
+        request.units_dir.join("farmd-tray.service"),
+        request
+            .units_dir
+            .join("graphical-session.target.wants")
+            .join("farmd-tray.service"),
+    )
+}
+/// The launcher in the config directory and the stub in the Startup
+/// folder the caller supplied as `units_dir`.
+#[cfg(windows)]
+fn tray_paths(request: &Request) -> (PathBuf, PathBuf) {
+    (
+        request.config_dir.join("farmd-tray.cmd"),
+        request.units_dir.join("farmd-tray.cmd"),
+    )
+}
+
+#[cfg(not(windows))]
+fn tray_enabled(tray: &Path, enables: &Path) -> bool {
+    std::fs::read_link(enables).is_ok_and(|t| t.as_path() == tray)
+}
+/// Enabled means the stub is an ordinary file holding exactly the
+/// bytes we'd write. Status proves the managed files and nothing
+/// more, so Task Manager's own StartupApproved switch isn't in
+/// this answer; the docs say that plainly.
+#[cfg(windows)]
+fn tray_enabled(launcher: &Path, stub: &Path) -> bool {
+    std::fs::symlink_metadata(stub).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && std::fs::read(stub).is_ok_and(|b| b == tray_stub(launcher))
+}
+
+#[cfg(not(windows))]
+fn mode_matches(artifact: &Artifact, meta: &std::fs::Metadata) -> bool {
+    meta.permissions().mode() & 0o777 == artifact.mode
+}
+/// Windows compares bytes alone. Attributes and ACLs aren't part of
+/// the managed set, so a read-only file with the right bytes is
+/// unchanged rather than a reason to rewrite it.
+#[cfg(windows)]
+fn mode_matches(_artifact: &Artifact, _meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+fn token_file_mode(meta: &std::fs::Metadata) -> Option<String> {
+    Some(format!("{:03o}", meta.permissions().mode() & 0o777))
+}
+/// Null, which is the one status combination Linux never produces:
+/// `token_file_mode` is null and the `token-file-mode` problem
+/// doesn't fire, because that problem is keyed on a mode being
+/// there at all. Whether an ACL keeps the token private is a
+/// question for the code that reads it, and the installer never
+/// reads it.
+#[cfg(windows)]
+fn token_file_mode(_meta: &std::fs::Metadata) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn rename_managed(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+#[cfg(not(windows))]
+fn remove_managed(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+/// Antivirus and search indexing hold a fresh executable open for a
+/// moment, and Windows answers a rename or a removal in that window
+/// with a sharing violation or access denied rather than letting it
+/// through. The bound is twenty attempts a tenth of a second apart,
+/// about two seconds: long enough for a scan to let go, and short
+/// enough that a real refusal still reports promptly. Only those
+/// two errors retry, so a missing file or a full disk fails at once.
+#[cfg(windows)]
+fn retry_managed(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    for attempt in 0..20 {
+        match op() {
+            Err(e)
+                if attempt + 1 < 20
+                    && matches!(
+                        e.raw_os_error(),
+                        Some(ACCESS_DENIED) | Some(SHARING_VIOLATION)
+                    ) =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+    unreachable!("the last attempt returns whatever it got")
+}
+
+/// Clear a read-only bit the transaction is about to move or remove
+/// past. A reparse point is left alone, since following one would
+/// change attributes on a file the request never named.
+#[cfg(windows)]
+fn clear_readonly(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() && meta.permissions().readonly() {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+#[cfg(windows)]
+fn rename_managed(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_managed(|| {
+        // Read-only can deny the rename from either end. The
+        // destination matters for farmd.exe.prev, which is the one
+        // rename here that replaces a file already standing; std
+        // replaces an ordinary destination on Windows, as it does
+        // on Linux.
+        clear_readonly(from);
+        clear_readonly(to);
+        std::fs::rename(from, to)
+    })
+}
+#[cfg(windows)]
+fn remove_managed(path: &Path) -> std::io::Result<()> {
+    retry_managed(|| {
+        clear_readonly(path);
+        std::fs::remove_file(path)
+    })
 }
 
 /// One in-flight install, written before anything moves. A crash
@@ -252,6 +533,9 @@ struct JournalEntry {
     staged: Option<PathBuf>,
 }
 
+const INSTALL_BUSY: &str = "install-busy: another install holds the lock; wait for it rather than interleaving two transactions";
+
+#[cfg(not(windows))]
 fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::io::AsRawFd;
     std::fs::create_dir_all(config_dir)
@@ -263,9 +547,34 @@ fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
         .open(config_dir.join(".install.lock"))
         .map_err(|e| format!("install lock: {e}"))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("install-busy: another install holds the lock; wait for it rather than interleaving two transactions".into());
+        return Err(INSTALL_BUSY.into());
     }
     Ok(file)
+}
+
+/// The open handle is the lock here. `share_mode(0)` asks Windows
+/// for the file alone, so a second install gets a sharing violation
+/// (32) rather than a handle, and a crash releases it because the
+/// handle closes with the process. The lock file itself stays,
+/// exactly as it does on Linux.
+#[cfg(windows)]
+fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("install mkdir {}: {e}", config_dir.display()))?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(config_dir.join(".install.lock"))
+        .map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                INSTALL_BUSY.into()
+            } else {
+                format!("install lock: {e}")
+            }
+        })
 }
 
 /// Restore a crashed install, checked: the journal may name only
@@ -332,60 +641,38 @@ fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
                 );
             }
             if staged.symlink_metadata().is_ok() {
-                std::fs::remove_file(staged)
+                remove_managed(staged)
                     .map_err(|e| format!("install recovery {}: {e}", staged.display()))?;
             }
         }
         if entry.backup.symlink_metadata().is_ok() {
             if entry.path.symlink_metadata().is_ok() {
-                std::fs::remove_file(&entry.path)
+                remove_managed(&entry.path)
                     .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
             }
-            std::fs::rename(&entry.backup, &entry.path)
+            rename_managed(&entry.backup, &entry.path)
                 .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
         } else if !entry.had_existing && entry.path.symlink_metadata().is_ok() {
-            std::fs::remove_file(&entry.path)
+            remove_managed(&entry.path)
                 .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
         }
     }
-    std::fs::remove_file(&path).map_err(|e| format!("install journal: {e}"))?;
+    remove_managed(&path).map_err(|e| format!("install journal: {e}"))?;
     Ok(())
 }
 
-fn artifacts(request: &Request, self_bytes: &[u8]) -> Result<Vec<Artifact>, String> {
-    let binary = request.prefix.join("bin/farmd");
-    let client_path = request.config_dir.join("client.json");
-    let unit = request.units_dir.join("farmd-tray.service");
-    let link = request
-        .units_dir
-        .join("graphical-session.target.wants/farmd-tray.service");
-    let cfg = ClientConfig {
-        schema: CLIENT_SCHEMA.into(),
-        client: request.client.clone(),
-    };
-    let mut client_bytes = serde_json::to_vec_pretty(&cfg).unwrap();
-    client_bytes.push(b'\n');
-    Ok(vec![
-        Artifact {
-            kind: "binary",
-            path: binary.clone(),
-            bytes: Some(self_bytes.to_vec()),
-            mode: 0o755,
-            link: None,
-        },
-        Artifact {
-            kind: "client-config",
-            path: client_path.clone(),
-            bytes: Some(client_bytes),
-            mode: 0o600,
-            link: None,
-        },
+/// The tray pair, in the last two artifact slots. Both platforms
+/// keep the v1 kinds and the order, because the walkthrough and any
+/// script reading the report shouldn't need to know which platform
+/// wrote it; only the paths and the contents differ.
+#[cfg(not(windows))]
+fn tray_artifacts(request: &Request, binary: &Path, client: &Path) -> [Artifact; 2] {
+    let (unit, link) = tray_paths(request);
+    [
         Artifact {
             kind: "tray-unit",
             path: unit.clone(),
-            bytes: request
-                .tray_autostart
-                .then(|| tray_unit(&binary, &client_path)),
+            bytes: request.tray_autostart.then(|| tray_unit(binary, client)),
             mode: 0o644,
             link: None,
         },
@@ -396,7 +683,62 @@ fn artifacts(request: &Request, self_bytes: &[u8]) -> Result<Vec<Artifact>, Stri
             mode: 0o777,
             link: request.tray_autostart.then_some(unit),
         },
-    ])
+    ]
+}
+/// Two ordinary files on Windows, so the journal, the rollback, and
+/// all four autostart states stay true. A Run key wouldn't be part
+/// of the transaction at all, and a lone shortcut would make one of
+/// the walkthrough steps lie.
+#[cfg(windows)]
+fn tray_artifacts(request: &Request, binary: &Path, client: &Path) -> [Artifact; 2] {
+    let (launcher, stub) = tray_paths(request);
+    [
+        Artifact {
+            kind: "tray-unit",
+            path: launcher.clone(),
+            bytes: request
+                .tray_autostart
+                .then(|| tray_launcher(binary, client)),
+            link: None,
+        },
+        Artifact {
+            kind: "tray-enabled-link",
+            path: stub,
+            bytes: request.tray_autostart.then(|| tray_stub(&launcher)),
+            link: None,
+        },
+    ]
+}
+
+fn artifacts(request: &Request, self_bytes: &[u8]) -> Result<Vec<Artifact>, String> {
+    let binary = binary_path(request);
+    let client_path = request.config_dir.join("client.json");
+    let cfg = ClientConfig {
+        schema: CLIENT_SCHEMA.into(),
+        client: request.client.clone(),
+    };
+    let mut client_bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+    client_bytes.push(b'\n');
+    let mut items = vec![
+        Artifact {
+            kind: "binary",
+            path: binary.clone(),
+            bytes: Some(self_bytes.to_vec()),
+            #[cfg(not(windows))]
+            mode: 0o755,
+            link: None,
+        },
+        Artifact {
+            kind: "client-config",
+            path: client_path.clone(),
+            bytes: Some(client_bytes),
+            #[cfg(not(windows))]
+            mode: 0o600,
+            link: None,
+        },
+    ];
+    items.extend(tray_artifacts(request, &binary, &client_path));
+    Ok(items)
 }
 
 fn same(artifact: &Artifact) -> bool {
@@ -407,7 +749,7 @@ fn same(artifact: &Artifact) -> bool {
         (Some(bytes), None) => meta.is_ok_and(|m| {
             m.is_file()
                 && !m.file_type().is_symlink()
-                && m.permissions().mode() & 0o777 == artifact.mode
+                && mode_matches(artifact, &m)
                 && std::fs::read(&artifact.path).is_ok_and(|b| &b == bytes)
         }),
         _ => false,
@@ -434,11 +776,59 @@ fn actions(items: &[Artifact]) -> Vec<Action> {
         .collect()
 }
 
+/// Write one staged artifact beside its destination, synced before
+/// any rename can put it in place.
+#[cfg(not(windows))]
+fn stage_artifact(artifact: &Artifact, tmp: &Path) -> Result<(), String> {
+    if let Some(bytes) = &artifact.bytes {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(artifact.mode)
+            .open(tmp)
+            .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
+        // The umask doesn't get a vote on the final mode.
+        std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(artifact.mode))
+            .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
+    } else if let Some(target) = &artifact.link {
+        std::os::unix::fs::symlink(target, tmp)
+            .map_err(|e| format!("install stage link {}: {e}", tmp.display()))?;
+    }
+    Ok(())
+}
+/// Bytes only, since Windows has neither a mode to set nor a link to
+/// make: the stub is a file like the rest. The new file takes the
+/// destination directory's ACL, which is the per-user directory the
+/// caller chose.
+#[cfg(windows)]
+fn stage_artifact(artifact: &Artifact, tmp: &Path) -> Result<(), String> {
+    let bytes = artifact
+        .bytes
+        .as_ref()
+        .ok_or("install: a Windows artifact carries bytes or removes a file, never a link")?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("install stage {}: {e}", tmp.display()))
+}
+
 /// Commit every changed artifact, or restore every one. Staging
 /// happens beside each destination first, so the commit itself is
 /// renames on one filesystem; backups keep the previous set until
 /// the last rename lands. `fail_at` is the test seam that proves a
-/// failure in the middle leaves no partial install.
+/// failure in the middle leaves no partial install. Self-copy rides
+/// the same sequence on Windows, and that's the point: Windows
+/// won't write over or delete a running image, but it will rename
+/// one, so the running farmd.exe moves aside and the staged one
+/// takes its name.
 fn commit(
     request: &Request,
     items: &[Artifact],
@@ -450,7 +840,7 @@ fn commit(
     let mut staged: Vec<Option<PathBuf>> = Vec::new();
     let cleanup = |staged: &[Option<PathBuf>]| {
         for p in staged.iter().flatten() {
-            let _ = std::fs::remove_file(p);
+            let _ = remove_managed(p);
         }
     };
     for (i, a) in changed.iter().enumerate() {
@@ -467,29 +857,9 @@ fn commit(
             continue;
         }
         let tmp = dir.join(format!(".farmd-install-{stamp}-{i}"));
-        let made = (|| -> Result<(), String> {
-            if let Some(bytes) = &a.bytes {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(a.mode)
-                    .open(&tmp)
-                    .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
-                f.write_all(bytes)
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
-                // The umask doesn't get a vote on the final mode.
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(a.mode))
-                    .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
-            } else if let Some(target) = &a.link {
-                std::os::unix::fs::symlink(target, &tmp)
-                    .map_err(|e| format!("install stage link {}: {e}", tmp.display()))?;
-            }
-            Ok(())
-        })();
+        let made = stage_artifact(a, &tmp);
         if let Err(e) = made {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = remove_managed(&tmp);
             cleanup(&staged);
             return Err(e);
         }
@@ -534,7 +904,7 @@ fn commit(
                     .parent()
                     .unwrap()
                     .join(format!(".farmd-backup-{stamp}-{i}"));
-                std::fs::rename(&a.path, &backup)
+                rename_managed(&a.path, &backup)
                     .map_err(|e| format!("install backup {}: {e}", a.path.display()))?;
                 backups[i] = Some(backup);
             }
@@ -544,7 +914,7 @@ fn commit(
                 return Err("install: injected failure".into());
             }
             if let Some(tmp) = &staged[i] {
-                std::fs::rename(tmp, &a.path)
+                rename_managed(tmp, &a.path)
                     .map_err(|e| format!("install commit {}: {e}", a.path.display()))?;
             }
             landed = i + 1;
@@ -556,12 +926,12 @@ fn commit(
         let mut rollback = Vec::new();
         for (i, a) in changed.iter().enumerate() {
             if (i < landed || backups[i].is_some()) && a.path.symlink_metadata().is_ok() {
-                if let Err(x) = std::fs::remove_file(&a.path) {
+                if let Err(x) = remove_managed(&a.path) {
                     rollback.push(format!("{}: {x}", a.path.display()));
                 }
             }
             if let Some(backup) = &backups[i] {
-                if let Err(x) = std::fs::rename(backup, &a.path) {
+                if let Err(x) = rename_managed(backup, &a.path) {
                     rollback.push(format!("{}: {x}", a.path.display()));
                 }
             }
@@ -575,17 +945,18 @@ fn commit(
                 rollback.join(", ")
             ));
         }
-        std::fs::remove_file(&journal_path)
+        remove_managed(&journal_path)
             .map_err(|x| format!("{e}; rolled back, but the journal wouldn't clear: {x}"))?;
         return Err(format!("{e}; the previous install stands unchanged"));
     }
-    // The previous binary keeps the name install.sh taught people.
+    // The previous binary keeps the name install.sh taught people,
+    // spelled farmd.exe.prev on Windows.
     for (i, a) in changed.iter().enumerate() {
         if let Some(backup) = &backups[i] {
             let done = if a.kind == "binary" {
-                std::fs::rename(backup, a.path.with_extension("prev"))
+                rename_managed(backup, &a.path.with_file_name(PREVIOUS_BINARY_NAME))
             } else {
-                std::fs::remove_file(backup)
+                remove_managed(backup)
             };
             done.map_err(|e| {
                 format!(
@@ -594,18 +965,21 @@ fn commit(
                 )
             })?;
         }
+        // Best effort, and on Windows it simply doesn't happen:
+        // std won't open a directory this way. Each staged file was
+        // synced before its rename, which is the part that matters.
         if let Ok(dir) = std::fs::File::open(a.path.parent().unwrap()) {
             let _ = dir.sync_all();
         }
     }
     if journal_path.exists() {
-        std::fs::remove_file(&journal_path).map_err(|e| format!("install journal: {e}"))?;
+        remove_managed(&journal_path).map_err(|e| format!("install journal: {e}"))?;
     }
     Ok(())
 }
 
 pub(crate) fn status(request: &Request, self_bytes: &[u8]) -> Status {
-    let binary = request.prefix.join("bin/farmd");
+    let binary = binary_path(request);
     let mut problems = Vec::new();
     let (state, hash) = match std::fs::symlink_metadata(&binary) {
         Err(_) => ("absent", None),
@@ -632,10 +1006,7 @@ pub(crate) fn status(request: &Request, self_bytes: &[u8]) -> Status {
             Ok(cfg) => {
                 let token = cfg.client.token_file.as_ref().map(|p| {
                     let m = std::fs::metadata(p).ok();
-                    (
-                        m.is_some(),
-                        m.map(|m| format!("{:03o}", m.permissions().mode() & 0o777)),
-                    )
+                    (m.is_some(), m.as_ref().and_then(token_file_mode))
                 });
                 if token.as_ref().is_some_and(|(present, _)| !present) {
                     problems.push("token-file-absent".into());
@@ -655,12 +1026,11 @@ pub(crate) fn status(request: &Request, self_bytes: &[u8]) -> Status {
             }
         }
     };
-    let unit = request.units_dir.join("farmd-tray.service");
-    let link = request
-        .units_dir
-        .join("graphical-session.target.wants/farmd-tray.service");
+    // `unit` names the launcher on Windows. The field keeps its v1
+    // name for the same reason the artifact kinds do.
+    let (unit, enables) = tray_paths(request);
     let unit_present = unit.is_file();
-    let enabled = std::fs::read_link(&link).is_ok_and(|t| t == unit);
+    let enabled = tray_enabled(&unit, &enables);
     Status {
         binary: binary.to_string_lossy().into_owned(),
         binary_state: state.into(),
@@ -755,12 +1125,17 @@ pub(crate) fn run_progress(
 mod tests {
     use super::*;
 
+    // The original five tests stay Linux tests, because their
+    // fixture names a unix: server and they assert modes. Windows
+    // mirrors the ones that carry weight further down, and the batch
+    // rendering runs everywhere.
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("farmd-install-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
+    #[cfg(not(windows))]
     fn request(d: &Path, autostart: bool) -> Request {
         std::fs::create_dir_all(d.join("cred")).unwrap();
         let token = d.join("cred/worker.token");
@@ -784,6 +1159,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn apply_is_idempotent_and_status_names_autostart() {
         let d = scratch("idem");
@@ -819,6 +1195,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_failure_in_the_middle_leaves_no_partial_install() {
         let d = scratch("rollback");
@@ -852,6 +1229,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_crashed_install_recovers_before_the_next_one() {
         let d = scratch("journal");
@@ -902,6 +1280,7 @@ mod tests {
         assert!(run("apply", &r, b"old-binary").is_err());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn corrupt_or_unreadable_journal_owes_recovery() {
         let d = scratch("corrupt");
@@ -919,6 +1298,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn requests_cannot_mix_backends_or_wander() {
         let d = scratch("bad");
@@ -933,6 +1313,381 @@ mod tests {
         assert!(run("plan", &r, b"x").is_err());
         let mut r = request(&d, true);
         r.client.server_key = Some("XYZ".into());
+        assert!(run("plan", &r, b"x").is_err());
+    }
+
+    /// Paths with spaces, an ampersand, and non-ASCII ride inside
+    /// quotes unchanged, and the line endings are cmd's.
+    #[test]
+    fn tray_batch_files_are_exact_bytes() {
+        let binary = Path::new(r"C:\Users\a b & café\farmd\bin\farmd.exe");
+        let client = Path::new(r"C:\Users\a b & café\config\client.json");
+        assert_eq!(
+            tray_launcher(binary, client),
+            "@echo off\r\nchcp 65001 >nul\r\nstart \"\" /b \"C:\\Users\\a b & café\\farmd\\bin\\farmd.exe\" tray --client-config \"C:\\Users\\a b & café\\config\\client.json\" --detach-console >nul 2>&1\r\n"
+                .as_bytes()
+        );
+        assert_eq!(
+            tray_stub(Path::new(r"C:\Users\a b & café\config\farmd-tray.cmd")),
+            "@echo off\r\nchcp 65001 >nul\r\ncall \"C:\\Users\\a b & café\\config\\farmd-tray.cmd\"\r\n"
+                .as_bytes()
+        );
+        // The wording the walkthrough reads, pinned on both targets.
+        #[cfg(windows)]
+        assert_eq!(TRAY_STEP_LABEL, "Write the tray launcher");
+        #[cfg(not(windows))]
+        assert_eq!(TRAY_STEP_LABEL, "Write the tray unit");
+    }
+
+    #[test]
+    fn batch_paths_refuse_what_quoting_cant_hold() {
+        for (path, said) in [
+            (PathBuf::from(r"C:\pre%PATH%fix"), "%"),
+            (PathBuf::from(r"C:\con!fig"), "!"),
+            (PathBuf::from("C:\\a\"b"), "a quote"),
+            (PathBuf::from("C:\\a\nb"), "a control character"),
+            (PathBuf::from("C:\\a\rb"), "a control character"),
+            (PathBuf::from("C:\\a\tb"), "a control character"),
+            (PathBuf::from("C:\\a\u{7f}b"), "a control character"),
+        ] {
+            let e = batch_path(&path, "prefix").err().unwrap();
+            assert!(e.starts_with("install-batch-path: prefix"), "{e}");
+            assert!(e.contains(said), "{e}");
+        }
+        // Ordinary Windows awkwardness passes, because quotes do
+        // hold all of this.
+        for plain in [
+            r"C:\Program Files (x86)\a b & sons",
+            r"C:\Users\café\farmd",
+            r"D:\a^ b;c,d=e",
+        ] {
+            assert!(batch_path(Path::new(plain), "prefix").is_ok(), "{plain}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = PathBuf::from(std::ffi::OsString::from_vec(b"C:\\bad-\xff".to_vec()));
+            assert!(batch_path(&bad, "config_dir")
+                .err()
+                .unwrap()
+                .starts_with("install-batch-path: config_dir"));
+        }
+    }
+
+    /// A Windows request under the temp directory, wherever that is.
+    /// The token file stands there and the installer never reads it.
+    #[cfg(windows)]
+    fn windows_request(d: &Path, autostart: bool) -> Request {
+        std::fs::create_dir_all(d.join("cred")).unwrap();
+        let token = d.join("cred").join("worker.token");
+        if !token.exists() {
+            std::fs::write(&token, "canary-token\n").unwrap();
+        }
+        Request {
+            schema: REQUEST_SCHEMA.into(),
+            prefix: d.join("prefix"),
+            config_dir: d.join("config"),
+            units_dir: d.join("Startup"),
+            tray_autostart: autostart,
+            client: Client {
+                server: Some("127.0.0.1:7411".into()),
+                server_key: Some("a".repeat(64)),
+                token_file: Some(token),
+                backend_config: None,
+                worker_config: None,
+            },
+        }
+    }
+    #[cfg(windows)]
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(readonly);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_apply_is_idempotent_and_status_names_every_autostart_state() {
+        let d = scratch("win-idem");
+        let r = windows_request(&d, true);
+        let binary = r.prefix.join("bin").join("farmd.exe");
+        let launcher = r.config_dir.join("farmd-tray.cmd");
+        let stub = r.units_dir.join("farmd-tray.cmd");
+        let plan = run("plan", &r, b"binary-v1").unwrap();
+        assert!(!plan.changed && plan.actions.iter().all(|a| a.action == "create"));
+        assert_eq!(
+            plan.actions
+                .iter()
+                .map(|a| a.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["binary", "client-config", "tray-unit", "tray-enabled-link"]
+        );
+        assert_eq!(
+            plan.actions
+                .iter()
+                .map(|a| PathBuf::from(&a.path))
+                .collect::<Vec<_>>(),
+            [
+                binary.clone(),
+                r.config_dir.join("client.json"),
+                launcher.clone(),
+                stub.clone()
+            ]
+        );
+        assert!(!r.prefix.exists(), "a plan wrote something");
+        let first = run("apply", &r, b"binary-v1").unwrap();
+        assert!(first.changed && first.status.binary_matches_self);
+        assert_eq!(first.status.tray_autostart.state, "enabled");
+        assert_eq!(
+            first.status.tray_autostart.unit,
+            launcher.to_string_lossy().into_owned()
+        );
+        assert_eq!(first.status.client_state, "valid");
+        // The Windows-only combination: no mode, and no problem.
+        assert_eq!(first.status.token_file_present, Some(true));
+        assert_eq!(first.status.token_file_mode, None);
+        assert!(
+            first.status.problems.is_empty(),
+            "{:?}",
+            first.status.problems
+        );
+        assert_eq!(
+            std::fs::read(&launcher).unwrap(),
+            tray_launcher(&binary, &r.config_dir.join("client.json"))
+        );
+        assert_eq!(std::fs::read(&stub).unwrap(), tray_stub(&launcher));
+        let again = run("apply", &r, b"binary-v1").unwrap();
+        assert!(!again.changed);
+        assert!(again.actions.iter().all(|a| a.action == "unchanged"));
+        assert!(!serde_json::to_string(&again)
+            .unwrap()
+            .contains("canary-token"));
+        // An edited stub isn't enabled, however close it looks.
+        std::fs::write(&stub, b"@echo off\r\n").unwrap();
+        assert_eq!(status(&r, b"binary-v1").tray_autostart.state, "unit-only");
+        run("apply", &r, b"binary-v1").unwrap();
+        assert_eq!(status(&r, b"binary-v1").tray_autostart.state, "enabled");
+        // The stub alone, pointing at a launcher that went away.
+        std::fs::remove_file(&launcher).unwrap();
+        assert_eq!(status(&r, b"binary-v1").tray_autostart.state, "link-only");
+        run("apply", &r, b"binary-v1").unwrap();
+        // Turning autostart off removes only the managed pair.
+        let off = run("apply", &windows_request(&d, false), b"binary-v1").unwrap();
+        assert_eq!(off.status.tray_autostart.state, "disabled");
+        assert!(off.status.binary_matches_self);
+        assert!(!launcher.exists() && !stub.exists());
+        // An upgrade keeps the previous binary under its whole name.
+        run("apply", &windows_request(&d, false), b"binary-v2").unwrap();
+        assert_eq!(
+            std::fs::read(r.prefix.join("bin").join("farmd.exe.prev")).unwrap(),
+            b"binary-v1"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_failure_in_the_middle_leaves_no_partial_install() {
+        let d = scratch("win-rollback");
+        let r = windows_request(&d, true);
+        run("apply", &r, b"old-binary").unwrap();
+        let launcher = r.config_dir.join("farmd-tray.cmd");
+        let stub = r.units_dir.join("farmd-tray.cmd");
+        let (launcher_bytes, stub_bytes) = (
+            std::fs::read(&launcher).unwrap(),
+            std::fs::read(&stub).unwrap(),
+        );
+        let mut changed = windows_request(&d, false);
+        changed.client.server = Some("127.0.0.1:9999".into());
+        let items = artifacts(&changed, b"new-binary").unwrap();
+        // Fail at every commit position; the old set must stand whole.
+        for at in 0..4 {
+            assert!(
+                commit(&changed, &items, Some(at), &|_| {}).is_err(),
+                "position {at}"
+            );
+            assert_eq!(
+                std::fs::read(r.prefix.join("bin").join("farmd.exe")).unwrap(),
+                b"old-binary",
+                "{at}"
+            );
+            let cfg = load_client(&r.config_dir.join("client.json")).unwrap();
+            assert_eq!(cfg.client.server.as_deref(), Some("127.0.0.1:7411"), "{at}");
+            assert_eq!(std::fs::read(&launcher).unwrap(), launcher_bytes, "{at}");
+            assert_eq!(std::fs::read(&stub).unwrap(), stub_bytes, "{at}");
+            assert_eq!(
+                status(&r, b"old-binary").tray_autostart.state,
+                "enabled",
+                "{at}"
+            );
+            assert!(!r.config_dir.join("install-journal.json").exists(), "{at}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_crashed_install_recovers_before_the_next_one() {
+        let d = scratch("win-journal");
+        let r = windows_request(&d, true);
+        run("apply", &r, b"old-binary").unwrap();
+        // A crash after the binary landed and before the rest: the
+        // journal and the backup stand, the new binary is in place.
+        let binary = r.prefix.join("bin").join("farmd.exe");
+        let backup = r.prefix.join("bin").join(".farmd-backup-crash-0");
+        std::fs::rename(&binary, &backup).unwrap();
+        std::fs::write(&binary, b"half-new").unwrap();
+        let journal = Journal {
+            schema: "farmd/install-journal/v1".into(),
+            entries: vec![JournalEntry {
+                path: binary.clone(),
+                backup,
+                had_existing: true,
+                staged: None,
+            }],
+        };
+        atomic_write(
+            &r.config_dir.join("install-journal.json"),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        let report = run("apply", &r, b"old-binary").unwrap();
+        assert!(
+            !report.changed,
+            "recovery plus the same request changes nothing"
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old-binary");
+        assert!(!r.config_dir.join("install-journal.json").exists());
+        // A planted journal naming anything else touches nothing.
+        let journal = Journal {
+            schema: "farmd/install-journal/v1".into(),
+            entries: vec![JournalEntry {
+                path: d.join("elsewhere"),
+                backup: d.join(".farmd-backup-x-0"),
+                had_existing: false,
+                staged: None,
+            }],
+        };
+        atomic_write(
+            &r.config_dir.join("install-journal.json"),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(run("apply", &r, b"old-binary").is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old-binary");
+        // A journal that isn't one owes recovery, and it stands.
+        let j = r.config_dir.join("install-journal.json");
+        std::fs::write(&j, b"{not json").unwrap();
+        let e = run_progress("apply", &r, b"new", &|_| {}).err().unwrap();
+        assert!(e.recovery_owed, "{}", e.message);
+        assert_eq!(std::fs::read(&j).unwrap(), b"{not json");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_only_files_dont_wedge_an_upgrade() {
+        let d = scratch("win-readonly");
+        let r = windows_request(&d, true);
+        run("apply", &r, b"binary-v1").unwrap();
+        let binary = r.prefix.join("bin").join("farmd.exe");
+        let previous = r.prefix.join("bin").join("farmd.exe.prev");
+        let launcher = r.config_dir.join("farmd-tray.cmd");
+        // The binary, the config, and the launcher all read-only,
+        // then everything changes at once: backups have to move
+        // aside and the managed ones have to be removable after.
+        set_readonly(&binary, true);
+        set_readonly(&r.config_dir.join("client.json"), true);
+        set_readonly(&launcher, true);
+        let mut changed = windows_request(&d, false);
+        changed.client.server = Some("127.0.0.1:9999".into());
+        run("apply", &changed, b"binary-v2").unwrap();
+        assert_eq!(std::fs::read(&binary).unwrap(), b"binary-v2");
+        assert_eq!(std::fs::read(&previous).unwrap(), b"binary-v1");
+        assert!(!launcher.exists());
+        assert_eq!(
+            load_client(&r.config_dir.join("client.json"))
+                .unwrap()
+                .client
+                .server
+                .as_deref(),
+            Some("127.0.0.1:9999")
+        );
+        // A read-only farmd.exe.prev already standing is replaced by
+        // the next upgrade, which is the one rename that lands on a
+        // file that's already there.
+        set_readonly(&previous, true);
+        run("apply", &changed, b"binary-v3").unwrap();
+        assert_eq!(std::fs::read(&binary).unwrap(), b"binary-v3");
+        assert_eq!(std::fs::read(&previous).unwrap(), b"binary-v2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_held_lock_refuses_a_second_install() {
+        let d = scratch("win-lock");
+        let r = windows_request(&d, true);
+        let held = install_lock(&r.config_dir).unwrap();
+        let e = run("apply", &r, b"x").err().unwrap();
+        assert!(e.starts_with("install-busy:"), "{e}");
+        drop(held);
+        run("apply", &r, b"x").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_requests_refuse_what_the_client_cant_use() {
+        let d = scratch("win-bad");
+        let mut r = windows_request(&d, true);
+        r.client.backend_config = Some(d.join("backend.json"));
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(
+            e.starts_with("windows-client-only:") && e.contains("backend_config"),
+            "{e}"
+        );
+        let mut r = windows_request(&d, true);
+        r.client.worker_config = Some(d.join("worker.json"));
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(
+            e.starts_with("windows-client-only:") && e.contains("worker_config"),
+            "{e}"
+        );
+        let mut r = windows_request(&d, true);
+        r.client.server = Some("unix:/run/farmd.sock".into());
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(e.starts_with("unix-socket-unsupported:"), "{e}");
+        // The same refusal reads a planted config back, which is what
+        // keeps the tray from being handed one it can't use.
+        std::fs::create_dir_all(&r.config_dir).unwrap();
+        let planted = ClientConfig {
+            schema: CLIENT_SCHEMA.into(),
+            client: r.client.clone(),
+        };
+        std::fs::write(
+            r.config_dir.join("client.json"),
+            serde_json::to_vec(&planted).unwrap(),
+        )
+        .unwrap();
+        assert!(load_client(&r.config_dir.join("client.json"))
+            .err()
+            .unwrap()
+            .starts_with("unix-socket-unsupported:"));
+        // Every directory the batch files touch, refused on a plan.
+        let mut r = windows_request(&d, true);
+        r.prefix = d.join("pre%fix");
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(e.starts_with("install-batch-path: prefix"), "{e}");
+        let mut r = windows_request(&d, true);
+        r.config_dir = d.join("con!fig");
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(e.starts_with("install-batch-path: config_dir"), "{e}");
+        let mut r = windows_request(&d, true);
+        r.units_dir = d.join("Start\"up");
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(e.starts_with("install-batch-path: units_dir"), "{e}");
+        // With no tray there's no batch file, so the client installs.
+        let mut r = windows_request(&d, false);
+        r.prefix = d.join("pre%fix");
+        run("plan", &r, b"x").unwrap();
+        let mut r = windows_request(&d, true);
+        r.prefix = PathBuf::from("relative");
         assert!(run("plan", &r, b"x").is_err());
     }
 }

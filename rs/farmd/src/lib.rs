@@ -1,4 +1,7 @@
-//! A trusted-machine pull-worker job farm prototype for Linux.
+//! A trusted-machine pull-worker job farm prototype. The farm
+//! itself is Linux; Windows gets the client alone, over numeric
+//! loopback TCP, and the modules that run a server or a worker
+//! aren't built there at all.
 //!
 //! The reference server holds durable file-per-record state; workers dial
 //! out, claim only when local admission allows (config, veto file, current
@@ -21,50 +24,66 @@
 //! current/last attempt's (a fresh claim resets log and artifacts; attempt
 //! history keeps the reasons), and a `get-log` verb joins the plan's verb
 //! list because collecting a durable log needs it. The optional
-//! foreground-aware governor ([`governor`]) governs host profiles and
-//! Podman `network="none"` profiles (`--cgroups=split` in the job cgroup);
+//! foreground-aware governor (`governor`, where it's built) governs
+//! host profiles and Podman `network="none"` profiles (`--cgroups=split`
+//! in the job cgroup);
 //! a worker without a governor block admits from its config, veto file,
 //! and accounting alone.
 
 /// Cache custody acceptance: prove the slot and the destination.
+#[cfg(not(windows))]
 pub(crate) mod cache_custody;
 /// Checkout-plus-target custody: one exclusive lease over the pair.
+#[cfg(not(windows))]
 pub mod checkout_target_lease;
 /// Command-line interface.
 pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.
+#[cfg(not(windows))]
 pub mod cpuset;
 /// Host and per-job container executors.
+#[cfg(not(windows))]
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
+#[cfg(not(windows))]
 pub mod governor;
 /// Recorded successor custody for an ungoverned host group.
+#[cfg(not(windows))]
 pub(crate) mod host_custody;
 /// Host object-store trait and process plugin; credentials stay on the host.
+#[cfg(not(windows))]
 pub mod host_store;
 /// HTCondor behind the scheduler trait, and its execute wrapper.
+#[cfg(not(windows))]
 pub mod htcondor;
 /// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
+#[cfg(not(windows))]
 pub mod image_gc;
 /// Canonical hash-addressed job, profile, and result manifests.
+#[cfg(not(windows))]
 pub mod manifest;
 /// A standing HTCondor pool: templates, capacity ad, host launcher.
 /// Set by the HTCondor wrapper's signal handler, checked inside
 /// setup's git waits so an eviction during a clone stops promptly.
 pub static WRAPPER_SIGNALLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(windows))]
 pub mod pool;
 /// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
+#[cfg(not(windows))]
 pub mod quarantine;
 /// Account, machine, and worker-key registration; pure contract, unwired.
+#[cfg(not(windows))]
 pub mod registration;
 /// The client scheduler trait and the dumb reference backend behind it.
 pub mod scheduler;
 /// Queue server and its locked transactions.
+#[cfg(not(windows))]
 pub mod server;
 /// Types the client surfaces and the worker both need.
 pub mod shared;
 /// Pull worker.
+#[cfg(not(windows))]
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
@@ -78,6 +97,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Loopback dashboard page and its typed snapshot (`farmd/dashboard/v1`).
 pub(crate) mod dashboard;
 /// Read-only storage lines for `doctor --config`.
+#[cfg(not(windows))]
 pub(crate) mod doctor_storage;
 /// Bounded read-only health snapshot (`farmd/health/v1`).
 pub(crate) mod health;
@@ -85,9 +105,14 @@ pub(crate) mod health;
 pub(crate) mod install;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
+#[cfg(not(windows))]
 pub(crate) mod tray_dbus;
-#[cfg(unix)]
+#[cfg(not(windows))]
 pub(crate) mod tray_linux;
+#[cfg(any(windows, test))]
+pub(crate) mod tray_windows;
+#[cfg(any(windows, test))]
+pub(crate) mod win32;
 
 /// Wire schema name. v4 breaks v3 on purpose, as v3 broke v2 over
 /// strict-schema `peaks` and v2 broke v1 (millicores, network modes,
@@ -191,7 +216,9 @@ pub fn truncate_str(s: &str, max: usize) -> String {
 }
 
 /// Create a state root mode 0700, or refuse an existing wider one. Bundles,
-/// logs, and artifacts must not be readable by other local users.
+/// logs, and artifacts must not be readable by other local users. Only a
+/// server or a worker keeps state, so the Windows client hasn't got one.
+#[cfg(not(windows))]
 pub fn secure_state_root(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if path.exists() {
@@ -215,18 +242,47 @@ pub fn secure_state_root(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("mkdir {}: {e}", path.display()))
 }
 
-/// Publish `bytes` at `path` by exclusive temp write (0600), fsync, rename,
-/// directory fsync.
+/// Fill `bytes` from the operating system's generator. The wire's
+/// challenge nonce and the dashboard's bearer token both come from
+/// here, so neither grows its own idea of where randomness lives,
+/// and a failure refuses rather than minting a weaker secret.
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::random_bytes(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(bytes))
+            .map_err(|e| format!("urandom: {e}"))
+    }
+}
+
+/// Publish `bytes` at `path` by exclusive temp write beside the
+/// destination, sync, and rename over it. Unix keeps the temp at
+/// 0600 in a 0700 directory and syncs the directory afterwards.
+/// Windows has no mode to set here and no directory to sync through
+/// std, so the file takes the permissions it inherits; the rename
+/// still replaces, because std calls `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`, and keeping the temp beside the
+/// destination is what makes it one volume's rename rather than a
+/// copy. A destination another program holds open refuses there,
+/// which the installer handles in its own sequence.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(not(windows))]
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or("no parent directory")?;
+    #[cfg(not(windows))]
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let tmp = dir.join(format!(
         ".tmp-{}-{}-{}",
         std::process::id(),
@@ -234,10 +290,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         N.fetch_add(1, Ordering::SeqCst)
     ));
     let write = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(not(windows))]
+        options.mode(0o600);
+        let mut f = options
             .open(&tmp)
             .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         f.write_all(bytes)
@@ -248,7 +305,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename to {}: {e}", path.display()));
+    }
+    #[cfg(not(windows))]
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
@@ -290,10 +351,10 @@ fn is_network_none(s: &String) -> bool {
     s == "none"
 }
 fn limits_cgroup() -> String {
-    executor::LIMITS_CGROUP.into()
+    shared::LIMITS_CGROUP.into()
 }
 fn is_limits_cgroup(s: &String) -> bool {
-    s == executor::LIMITS_CGROUP
+    s == shared::LIMITS_CGROUP
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -1145,6 +1206,7 @@ pub(crate) fn bounded(s: &str, max: usize) -> bool {
 }
 /// Replace control characters (git stderr carries escapes and carriage
 /// returns) so a genuine reason survives the record validator.
+#[cfg(not(windows))]
 pub(crate) fn clean_text(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -1599,7 +1661,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
     if let Some(p) = ad
         .profiles
         .iter()
-        .find(|p| p.limits == executor::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
+        .find(|p| p.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
     {
         return Err(format!(
             "limits-wall-timeout-slots: profile {} names wall-timeout-only on a {}-slot worker (want slots 1; declared CPU and memory decide admission only, so concurrent attempts would share a host nothing divides)",
@@ -1707,9 +1769,9 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                 || !NETWORKS.contains(&p.network.as_str())
                 || !matches!(
                     p.limits.as_str(),
-                    executor::LIMITS_CGROUP | executor::LIMITS_WALL_TIMEOUT_ONLY
+                    shared::LIMITS_CGROUP | shared::LIMITS_WALL_TIMEOUT_ONLY
                 )
-                || (p.limits == executor::LIMITS_WALL_TIMEOUT_ONLY
+                || (p.limits == shared::LIMITS_WALL_TIMEOUT_ONLY
                     && (p.network != "none" || ad.slots != 1 || ad.governor.is_some()))
                 || p.classes.iter().any(|c| !CLASSES.contains(&c.as_str()))
                 || !unique(&p.classes)
@@ -1988,24 +2050,28 @@ pub(crate) struct ServerAuth {
 /// Loopback TCP or a Unix socket (the SSH stream-local forwarding shape).
 pub(crate) enum WireStream {
     Tcp(TcpStream),
+    #[cfg(not(windows))]
     Unix(std::os::unix::net::UnixStream),
 }
 impl WireStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(d),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.set_read_timeout(d),
         }
     }
     fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(d),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.set_write_timeout(d),
         }
     }
     pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.shutdown(how),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.shutdown(how),
         }
     }
@@ -2014,6 +2080,7 @@ impl Read for WireStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.read(buf),
         }
     }
@@ -2022,12 +2089,14 @@ impl Write for WireStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            #[cfg(not(windows))]
             Self::Unix(s) => s.flush(),
         }
     }
@@ -2035,6 +2104,7 @@ impl Write for WireStream {
 
 /// Both parent and socket must be ours, parent 0700: another local user
 /// can then neither squat the path nor connect to it.
+#[cfg(not(windows))]
 pub(crate) fn check_unix_socket(path: &Path, must_exist: bool) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let parent = path
@@ -2066,6 +2136,7 @@ pub(crate) fn check_unix_socket(path: &Path, must_exist: bool) -> Result<(), Str
 /// backlog parks indefinitely — a wedged endpoint could hold a lease
 /// renewal forever — so connect nonblocking, retry a full backlog,
 /// and poll an in-progress connect, all inside `timeout`.
+#[cfg(not(windows))]
 pub(crate) fn unix_connect(
     path: &Path,
     timeout: Duration,
@@ -2222,14 +2293,43 @@ fn response_caps(verb: &str) -> (u64, u64) {
     }
 }
 
+/// A `unix:` server where Unix sockets exist. Both parent and
+/// socket have to be ours before anything connects, since the token
+/// rides this stream once the proof checks out.
+#[cfg(not(windows))]
+fn connect_unix(path: &str, remaining: Duration) -> Result<WireStream, String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(format!("bad-server: unix:{path:?} must be absolute"));
+    }
+    check_unix_socket(path, true)?;
+    Ok(WireStream::Unix(
+        unix_connect(path, remaining.min(Duration::from_secs(10)))
+            .map_err(|e| format!("connect unix:{}: {e}", path.display()))?,
+    ))
+}
+
+/// The same address on Windows, refused by name. The name keeps the
+/// `unix-socket` prefix on purpose: health maps that prefix to an
+/// unreachable backend, so a tray pointed at a Unix socket goes red
+/// instead of reporting a generic error nobody can act on.
+#[cfg(windows)]
+fn connect_unix(path: &str, _remaining: Duration) -> Result<WireStream, String> {
+    Err(format!(
+        "unix-socket-unsupported: unix:{path} can't be reached from Windows; \
+         the client speaks only numeric loopback TCP, usually through an SSH \
+         forward to the farm"
+    ))
+}
+
 /// One request per connection. The server first signs a fresh client nonce
 /// with its Ed25519 identity and the client verifies it against the pinned
 /// `server_key`: a squatter acting alone receives no token and no
 /// command. This is not channel binding — an attacker who can
 /// independently reach the genuine server could relay the challenge;
-/// the durable fix is SSH stdio or TLS. Numeric loopback or a Unix
-/// socket only: a bearer token never rides plaintext to a remote or
-/// DNS-resolved address. Returns the body
+/// the durable fix is SSH stdio or TLS. Numeric loopback, or a Unix
+/// socket where those exist: a bearer token never rides plaintext
+/// to a remote or DNS-resolved address. Returns the body
 /// and blob, or the named refusal.
 pub fn request(
     addr: &str,
@@ -2280,22 +2380,24 @@ pub fn request_with_deadline(
         .filter(|d| !d.is_zero())
         .ok_or("overall deadline before connect")?;
     let stream = if let Some(path) = addr.strip_prefix("unix:") {
-        let path = Path::new(path);
-        if !path.is_absolute() {
-            return Err(format!("bad-server: unix:{path:?} must be absolute"));
-        }
-        check_unix_socket(path, true)?;
-        WireStream::Unix(
-            unix_connect(path, remaining.min(Duration::from_secs(10)))
-                .map_err(|e| format!("connect unix:{}: {e}", path.display()))?,
-        )
+        connect_unix(path, remaining)?
     } else {
-        let a: SocketAddr = addr.parse().map_err(|e| {
-            format!("bad-server: {addr} is not a numeric socket address or unix:PATH: {e}")
-        })?;
+        // The refusals name only what this build can actually dial,
+        // so a Windows reader isn't sent to a socket it hasn't got.
+        let (want, allowed) = if cfg!(windows) {
+            ("a numeric socket address", "numeric loopback only")
+        } else {
+            (
+                "a numeric socket address or unix:PATH",
+                "loopback or unix: only",
+            )
+        };
+        let a: SocketAddr = addr
+            .parse()
+            .map_err(|e| format!("bad-server: {addr} is not {want}: {e}"))?;
         if !a.ip().is_loopback() {
             return Err(format!(
-                "non-loopback-server: {a} refused; loopback or unix: only, no TLS"
+                "non-loopback-server: {a} refused; {allowed}, no TLS"
             ));
         }
         WireStream::Tcp(
@@ -2305,9 +2407,7 @@ pub fn request_with_deadline(
     };
     let mut r = BufReader::new(DeadlineStream { stream, deadline });
     let mut nonce = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut nonce))
-        .map_err(|e| format!("urandom: {e}"))?;
+    random_bytes(&mut nonce)?;
     let hello = serde_json::to_string(&Challenge {
         schema: WIRE.into(),
         challenge: hex(&nonce),
@@ -2370,19 +2470,30 @@ pub fn request_with_deadline(
     }
 }
 
-/// Read a token from a mode-600 file; a wider mode refuses by name.
+/// Read a token from a private file. Unix wants mode 600 and
+/// Windows wants a DACL nobody beyond the owner, SYSTEM, and
+/// Administrators can read through; either way, a wider file
+/// refuses by name before its contents are touched.
 pub fn read_token_file(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("token file {}: {e}", path.display()))?
-        .permissions()
-        .mode()
-        & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "token-file-mode: {} is {mode:03o}, must be 600",
-            path.display()
-        ));
+    // Metadata first on both platforms, so a missing token reads
+    // as a missing token rather than as a permissions puzzle.
+    let found =
+        std::fs::metadata(path).map_err(|e| format!("token file {}: {e}", path.display()))?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = found.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token-file-mode: {} is {mode:03o}, must be 600",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = found;
+        win32::token_file_private(path)?;
     }
     let t = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())?
@@ -2558,6 +2669,9 @@ mod tests {
         ad.allowed_submitters = (0..256).map(|i| format!("s{i}")).collect();
         assert!((serde_json::to_string(&ad).unwrap().len() as u64) < REQUEST_BODY_CAP);
     }
+    // The cgroup counters are the governor's, and the governor
+    // isn't built for a client that runs no worker.
+    #[cfg(not(windows))]
     #[test]
     fn peaks_parser_keeps_what_it_can_read() {
         let d = std::env::temp_dir().join(format!("farmd-peaks-{}", std::process::id()));
