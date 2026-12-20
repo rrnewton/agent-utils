@@ -112,3 +112,8 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
     [step] = [x for x in tests["steps"] if "cargo test" in str(x.get("run",""))]
     assert step["env"]["CRATES"] == "${{ matrix.crates }}"
     assert any("cargo check --locked --workspace --all-targets" in str(x.get("run","")) for x in check["steps"])
+
+
+def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    for path in ("rustfmt.toml", "scripts/check_no_any.py", "cross/differential.py"):
+        assert json.loads(_decide([path], monkeypatch)["msrv_shards"]) == [], path
