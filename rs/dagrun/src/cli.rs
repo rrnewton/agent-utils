@@ -141,7 +141,16 @@ fn write_failed_file(result: &crate::model::RunResult) {
             })
         })
         .collect();
-    let body = serde_json::to_string_pretty(&failed).unwrap_or_else(|_| "[]".to_string());
+    let mut not_launched: Vec<&String> =
+        result.not_launched.iter().chain(result.skipped.iter()).collect();
+    not_launched.sort();
+    not_launched.dedup();
+    let body = serde_json::to_string_pretty(&serde_json::json!({
+        "failed": failed,
+        "not_launched": not_launched,
+        "aborted": result.outcomes.iter().filter(|o| o.aborted)
+            .map(|o| &o.tag).collect::<Vec<_>>(),
+    })).unwrap_or_else(|_| "{}".to_string());
     if let Err(error) = std::fs::write(&path, body + "\n") {
         eprintln!("{PROG}: cannot write failed file {path}: {error}");
     }
