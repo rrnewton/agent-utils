@@ -27,6 +27,7 @@ spec.loader.exec_module(gate_cache)
 def cache(tmp_path: Path, tree: str = "strict") -> Cache:
     value: Cache = gate_cache.resolve(
         build_cache_root=tmp_path / "build-out",
+        expected_mount_root=tmp_path / "build-out",
         project_slug="dev-agent-utils-823807aa",
         slot="storage030",
         checkout=tmp_path / "slot" / tree,
@@ -93,6 +94,9 @@ def test_unmounted_configured_cache_refuses(tmp_path: Path) -> None:
         gate_cache.require_usable(
             value, mounted_roots={Path("/"), tmp_path / "build-outside"}
         )
+    # A non-root ancestor such as /data isn't the expected cache image.
+    with pytest.raises(ValueError, match="refusing to fall back"):
+        gate_cache.require_usable(value, mounted_roots={Path("/"), tmp_path})
     (tmp_path / "build-out").mkdir()
     assert gate_cache.require_usable(
         value, mounted_roots={Path("/"), tmp_path / "build-out"}

@@ -55,7 +55,7 @@ steps, then prove none of `rs/target`, `vibe-talk/target`,
 `ext/minibeads/target`, or in-tree `node_modules` appeared. It should also
 prove an unmounted configured cache refuses before preflight.
 
-Mount proof uses the longest containing mount. Root alone never proves a
+Mount proof requires the longest containing mount to equal the expected root wrkslots supplies. Root or /data alone never proves a
 build image, sibling text prefixes don't count, and the nearest existing
 cache ancestor must be writable. Routing is named per consumer: only rs
 receives `CARGO_TARGET_DIR`, hostile parent cache variables are stripped,

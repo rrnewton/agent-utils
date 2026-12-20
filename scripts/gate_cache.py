@@ -23,6 +23,7 @@ ENV = "AGENT_UTILS_GATE_CACHE_ROOT"
 class GateCache:
     root: Path
     configured_root: Path
+    expected_mount_root: Path
     cargo_rs: Path
     cargo_vibe_talk: Path
     minibeads: Path
@@ -72,6 +73,7 @@ def _key(value: str) -> str:
 def resolve(
     *,
     build_cache_root: Path,
+    expected_mount_root: Path,
     project_slug: str,
     slot: str,
     checkout: Path,
@@ -86,6 +88,7 @@ def resolve(
     return GateCache(
         root=root,
         configured_root=build_cache_root.resolve(),
+        expected_mount_root=expected_mount_root.resolve(),
         cargo_rs=root / "cargo-rs",
         cargo_vibe_talk=root / "cargo-vibe-talk",
         minibeads=root / f"minibeads-{_key(minibeads_commit[:12])}",
@@ -102,15 +105,15 @@ def from_environment(env: dict[str, str] | None = None) -> Path | None:
 def require_usable(cache: GateCache, *, mounted_roots: set[Path]) -> GateCache:
     """Refuse a configured cache that isn't writable on its mounted image.
 
-    The longest mount containing the cache must be the configured root or
-    an ancestor below /. Root alone doesn't prove a build image, and a
-    sibling prefix isn't containment.
+    Wrkslots supplies the expected mount root, and the longest mount
+    containing the cache must equal it. Root or /data alone doesn't prove
+    a build image, and a sibling prefix isn't containment.
     """
     mounts = [root.resolve() for root in mounted_roots if cache.root.is_relative_to(root.resolve())]
     longest = max(mounts, key=lambda root: len(root.parts), default=None)
     if (
         longest is None
-        or longest == Path("/")
+        or longest != cache.expected_mount_root
         or not cache.configured_root.is_relative_to(longest)
     ):
         raise ValueError(
