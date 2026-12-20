@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.3] - 2026-12-20
+
+### Fixed
+
+- Windows folds case, and the client knows it now: a collect whose artifacts collide with `job.json`, `job.log`, or each other refuses before it writes, characters a name can't carry included, and so does an install request whose directories overlap until two artifacts would be one path, where a prefix that's the config directory refuses on Linux too rather than locking itself out. Dropping the journal is the transaction's commit point now, with backup cleanup best effort after it, and recovery renames a standing binary aside instead of deleting it, so neither antivirus nor a running tray leaves a half-install. Only the tray's first shell refusal ends it, since a Startup stub restarts nothing, and the CI artifact links its C runtime statically and checks its embedded guides whole, so it's the binary the evidence describes (#3105 farmd-tray-dashboard).
+
 ## [0.38.2] - 2026-12-20
 
 ### Fixed
