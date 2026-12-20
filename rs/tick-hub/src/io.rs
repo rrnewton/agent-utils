@@ -750,7 +750,7 @@ const CATALOG_EXTERNAL: &str = r#"
 import subprocess, sys
 mode, argv = sys.argv[1], sys.argv[2:]
 try:
-    run = subprocess.run(argv, capture_output=True, text=True)
+    run = subprocess.run(argv, capture_output=True, text=True, errors="replace")
 except OSError as error:
     print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
@@ -759,15 +759,20 @@ detail = " ".join((lines[0] if lines else "no output").split())[:240]
 print(f"exit={run.returncode}\ndetail={detail}")
 if run.returncode == 0:
     raise SystemExit(1)
-fire = {"bridge": {1, 3}, "nonzero": None, "ready": None}[mode]
-raise SystemExit(0 if fire is None or run.returncode in fire else 75)
+# Only documented verdict exits fire. A broken dependency, usage error,
+# or missing tool is could-not-check, never a host violation.
+fire = {"bridge": {1, 3}, "nonzero": {1}, "ready": {7, 22, 28}}[mode]
+if run.returncode not in fire:
+    print(f"summary=could-not-check: {argv[0]} exited {run.returncode}: {detail}")
+    raise SystemExit(75)
+raise SystemExit(0)
 "#;
 const CATALOG_BTRFS: &str = r#"
 import re, subprocess, sys
 mount, warn = sys.argv[1], int(sys.argv[2])
 try:
     out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, errors="replace")
 except OSError as error:
     print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
@@ -799,15 +804,33 @@ raise SystemExit(0 if len(points) > maximum else 1)
 "#;
 const CATALOG_DISK: &str = r#"
 import json, subprocess, sys
+requested = [sys.argv[i + 1].split("=", 1)[0] for i, a in enumerate(sys.argv) if a == "--team"]
 try:
-    run = subprocess.run([sys.executable, *sys.argv[1:]],
-                         capture_output=True, text=True)
+    run = subprocess.run([sys.executable, *sys.argv[1:]], capture_output=True, text=True, errors="replace")
+    if run.returncode:
+        raise ValueError(f"checker exited {run.returncode}")
     report = json.loads(run.stdout)
+    if not isinstance(report, dict) or not isinstance(report.get("teams"), list):
+        raise ValueError("report has no teams list")
     teams = report["teams"]
+    seen = []
+    gaps = []
+    for team in teams:
+        if not isinstance(team, dict) or not isinstance(team.get("team"), str) \
+                or not isinstance(team.get("gaps"), list) \
+                or not all(isinstance(g, str) for g in team["gaps"]):
+            raise ValueError("a team row has no name or gaps list")
+        seen.append(team["team"])
+        gaps += [(team["team"], gap) for gap in team["gaps"]]
+    if sorted(seen) != sorted(requested):
+        raise ValueError(f"report covers {seen}, not the requested {requested}")
+    host = report["gaps"]
+    if not isinstance(host, list) or not all(isinstance(g, str) for g in host):
+        raise ValueError("host gaps aren't a list of strings")
+    gaps += [("host", gap) for gap in host]
 except Exception as error:
     print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
-gaps = [(t["team"], gap) for t in teams for gap in t.get("gaps", [])]
 print(f"teams={len(teams)}")
 print(f"gaps={len(gaps)}")
 print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
@@ -824,7 +847,7 @@ fn catalog_cmd(script: &str, args: &[String]) -> String {
     // Python is a declared dependency of the catalog, and a missing
     // one is could-not-check rather than a quiet 127.
     format!(
-        "{}; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then echo 'summary=could-not-check: python3 is not available for catalog checks'; exit 75; fi; exit $rc",
+        "{}; rc=$?; case $rc in 0|1|75) exit $rc;; *) echo \"summary=could-not-check: catalog wrapper exited $rc\"; exit 75;; esac",
         parts.join(" ")
     )
 }
@@ -862,7 +885,7 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         ("agent-watch", &["registry", "agentctl"], 900, 300),
         ("slot-orphans", &["project_root", "wrkslots"], 21600, 600),
         ("vibe-talk-ready", &["url"], 300, 30),
-        ("disk-nested-images", &["checker", "teams"], 21600, 300),
+        ("disk-nested-images", &["checker", "teams", "top_coordinator_cwd"], 21600, 300),
     ];
     let Some((_, params, default_cadence, timeout)) = specs.iter().find(|(n, _, _, _)| *n == use_)
     else {
@@ -982,11 +1005,15 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                 };
                 args.push(format!("{team}={root}"));
             }
+            if object.contains_key("top_coordinator_cwd") {
+                args.push("--top-coordinator-cwd".into());
+                args.push(catalog_str(object, "top_coordinator_cwd", where_, "")?);
+            }
             (catalog_cmd(CATALOG_DISK, &args),
-             "strict disk report: {gaps} gaps over {teams} teams — {detail} (reporter only; deleted scopes and loop writeback limit it, #3330)".into())
+             "strict disk report: {gaps} gaps over {teams} teams — {detail} (report only, not enforcement)".into())
         }
     };
-    let mut emit = Emit::action("health-check", title);
+    let mut emit = Emit::action("tick-hub", title);
     emit.fields.insert("check".into(), use_);
     Ok(Reminder {
         name,
@@ -1700,7 +1727,7 @@ mod tests {
         );
         // Disk delivers as an action whose title says reporter (#3330).
         assert_eq!(config.reminders[2].emit.kind, EmitKind::Action);
-        assert!(config.reminders[2].emit.title.contains("loop writeback"));
+        assert!(config.reminders[2].emit.title.contains("report only, not enforcement"));
         assert!(config
             .reminders
             .iter()

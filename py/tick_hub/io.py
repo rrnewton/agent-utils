@@ -422,7 +422,7 @@ _CATALOG_EXTERNAL = r"""
 import subprocess, sys
 mode, argv = sys.argv[1], sys.argv[2:]
 try:
-    run = subprocess.run(argv, capture_output=True, text=True)
+    run = subprocess.run(argv, capture_output=True, text=True, errors="replace")
 except OSError as error:
     print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
@@ -445,7 +445,7 @@ import re, subprocess, sys
 mount, warn = sys.argv[1], int(sys.argv[2])
 try:
     out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, errors="replace")
 except OSError as error:
     print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
@@ -481,7 +481,7 @@ _CATALOG_DISK = r"""
 import json, subprocess, sys
 requested = [sys.argv[i + 1].split("=", 1)[0] for i, a in enumerate(sys.argv) if a == "--team"]
 try:
-    run = subprocess.run([sys.executable, *sys.argv[1:]], capture_output=True, text=True)
+    run = subprocess.run([sys.executable, *sys.argv[1:]], capture_output=True, text=True, errors="replace")
     if run.returncode:
         raise ValueError(f"checker exited {run.returncode}")
     report = json.loads(run.stdout)
@@ -499,7 +499,7 @@ try:
         gaps += [(team["team"], gap) for gap in team["gaps"]]
     if sorted(seen) != sorted(requested):
         raise ValueError(f"report covers {seen}, not the requested {requested}")
-    host = report.get("gaps", [])
+    host = report["gaps"]
     if not isinstance(host, list) or not all(isinstance(g, str) for g in host):
         raise ValueError("host gaps aren't a list of strings")
     gaps += [("host", gap) for gap in host]
@@ -518,7 +518,9 @@ def _catalog_quote(value: str) -> str:
 
 
 def _catalog_cmd(script: str, *args: str) -> str:
-    return " ".join([_catalog_quote(sys.executable), "-c", _catalog_quote(script), *map(_catalog_quote, args)])
+    inner = " ".join([_catalog_quote(sys.executable), "-c", _catalog_quote(script), *map(_catalog_quote, args)])
+    return (f"{inner}; rc=$?; case $rc in 0|1|75) exit $rc;; *) "
+            "echo \"summary=could-not-check: catalog wrapper exited $rc\"; exit 75;; esac")
 
 
 def _catalog_str(obj: Mapping[str, object], key: str, where: str, default: str = "") -> str:
@@ -540,7 +542,7 @@ def _check_from(value: object, where: str) -> Reminder:
         "agent-watch": (frozenset({"registry", "agentctl"}), 900, 300),
         "slot-orphans": (frozenset({"project_root", "wrkslots"}), 21600, 600),
         "vibe-talk-ready": (frozenset({"url"}), 300, 30),
-        "disk-nested-images": (frozenset({"checker", "teams"}), 21600, 300),
+        "disk-nested-images": (frozenset({"checker", "teams", "top_coordinator_cwd"}), 21600, 300),
     }
     if use not in specs:
         raise TickConfigError(
@@ -599,12 +601,14 @@ def _check_from(value: object, where: str) -> Reminder:
         args = [_catalog_str(obj, "checker", where)]
         for team in sorted(teams):
             args += ["--team", f"{team}={os.path.expanduser(teams[team])}"]
+        if "top_coordinator_cwd" in obj:
+            args += ["--top-coordinator-cwd", _catalog_str(obj, "top_coordinator_cwd", where)]
         cmd = _catalog_cmd(_CATALOG_DISK, *args)
         title = ("strict disk report: {gaps} gaps over {teams} teams — {detail} "
-                 "(reporter only; deleted scopes and loop writeback limit it, #3330)")
+                 "(report only, not enforcement)")
     # Every check delivers as an action, disk included: tick-deliver
     # never delivers notes, and the title carries the reporter limit.
-    emit = Emit(kind=EmitKind.ACTION, title=title, skill="health-check",
+    emit = Emit(kind=EmitKind.ACTION, title=title, skill="tick-hub",
                 fields={"check": use})
     return Reminder(
         name=name, emit=emit, cadence_secs=cadence,

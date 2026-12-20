@@ -70,11 +70,12 @@ as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.
 
-`disk-nested-images` is a reporter rather than an alarm. The checker always
-exits 0, so the wrapper judges its JSON; deleted cgroup scopes vanish between
-samples and direct writes include loop writeback, which the emitted action says
-out loud (#3330). Unknown names, unknown parameters, and bad thresholds refuse
-by name, and `name` or `cadence_secs` may override the defaults on any entry.
+`disk-nested-images` reports rather than enforces. The checker always exits
+0, so the wrapper validates its JSON shape and requested teams before judging
+gaps. It takes an explicit `top_coordinator_cwd` for the one named temporary
+exception; there is no role guess, and sub-coordinators get slots like every
+lane. Unknown names, unknown parameters, and bad thresholds refuse by name,
+and `name` or `cadence_secs` may override the defaults on any entry.
 Agent queues, services-current, and file freshness wait: the watcher already
 owns queues and turnover rows, and freshness has `health_checks:` already.
 

@@ -49,7 +49,7 @@ def test_one_line_by_name_expands_into_reminders() -> None:
     # Disk is a reporter, never an alarm it can't support (#3330).
     disk = config.reminders[-1]
     assert disk.emit.kind is EmitKind.ACTION  # notes never deliver
-    assert "deleted scopes and loop writeback" in disk.emit.title
+    assert "report only, not enforcement" in disk.emit.title
     assert all(r.emit.kind is EmitKind.ACTION for r in config.reminders)
 
 
@@ -99,7 +99,7 @@ def test_could_not_check_is_no_result_never_healthy(tmp_path: Path) -> None:
 def test_disk_reporter_judges_json_not_the_always_zero_exit(tmp_path: Path) -> None:
     checker = tmp_path / "check.py"
     checker.write_text(
-        'import json; print(json.dumps({"teams":[{"team":"a","gaps":["no image"]}]}))\n',
+        'import json; print(json.dumps({"teams":[{"team":"a","gaps":["no image"]}],"gaps":[]}))\n',
         encoding="utf-8",
     )
     config = config_from_json(
@@ -140,3 +140,14 @@ def test_broken_dependencies_are_no_result(tmp_path: Path) -> None:
             "'wrkslots'", f"'{tmp_path}/tool'", 1)
         result = _run(cmd)
         assert result.returncode == 75 and "summary=could-not-check" in result.stdout
+
+def test_wrapper_constants_match_across_editions() -> None:
+    import re
+    root = Path(__file__).resolve().parents[2]
+    python = (root / "py/tick_hub/io.py").read_text(encoding="utf-8")
+    rust = (root / "rs/tick-hub/src/io.rs").read_text(encoding="utf-8")
+    for name in ("EXTERNAL", "BTRFS", "EDEN", "DISK"):
+        left = re.search(rf'_CATALOG_{name} = r"""(.*?)"""', python, re.S)
+        right = re.search(rf'const CATALOG_{name}: &str = r#"(.*?)"#;', rust, re.S)
+        assert left and right, name
+        assert left.group(1) == right.group(1), name
