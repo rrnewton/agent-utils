@@ -196,6 +196,30 @@ pub fn safe_output(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 255 && p != "." && p != "..")
 }
 
+/// One path component as Windows compares it. NTFS folds names
+/// through an upcase table, so `JOB.JSON` and `job.json` are one
+/// file there, and so are `Ä.txt` and `ä.txt`; an ASCII-only fold
+/// would miss the second pair, and a lowercase fold would miss
+/// names whose only shared form is the uppercase one (`ſ` and `S`,
+/// say). Unicode uppercase isn't the NTFS table exactly — it maps
+/// `ß` to `SS`, where NTFS keeps it — and that difference is on
+/// the refusing side of the checks that use this, which is the side
+/// a client write should err on.
+pub(crate) fn windows_case_key(component: &str) -> String {
+    component.to_uppercase()
+}
+
+/// Whether two paths, already split into compared components, can't
+/// both stand: they're the same path, or one is a directory the
+/// other needs to be a file. The ancestor half matters as much as
+/// equality, because `out` beside `Out/a.txt` is the same collision
+/// wearing a directory's clothes, and finding it partway through a
+/// write is finding it too late.
+pub(crate) fn path_keys_collide(a: &[String], b: &[String]) -> bool {
+    let shared = a.len().min(b.len());
+    !a.is_empty() && !b.is_empty() && a[..shared] == b[..shared]
+}
+
 /// Whether `s` is a lowercase SHA-256 hex digest.
 pub fn sha256_id(s: &str) -> bool {
     s.len() == 64

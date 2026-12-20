@@ -2,18 +2,24 @@
 """Windows client smoke (#3105 farmd-tray-dashboard), run by CI.
 
 A cross-build proves the client links and nothing more, so this runs
-the real .exe on a Windows machine: help in its client-only reading,
-named refusals for the server and worker it doesn't have, a tray state
-from a fixture, the dashboard fixture over raw HTTP with its guards,
-health against nothing (a red snapshot, exit 3), and the installer
+the real .exe on a Windows machine: the DLLs it imports, help in its
+client-only reading, the embedded guides whole, named refusals for
+the server and worker it doesn't have, a tray state from a fixture,
+the dashboard fixture over raw HTTP with its guards, health against
+nothing with a token whose DACL is judged both ways, and the installer
 applying, reporting, and applying again into a temp tree that stands
-in for the profile and the Startup folder.
+in for the profile and the Startup folder. A second install goes into
+a tree with spaces, an ampersand, and non-ASCII in its name, and the
+smoke runs that Startup stub through cmd and waits for the tray it
+starts to dial a local listener, which is what proves the batch files
+rather than their bytes.
 
 What it can't prove is the shell. A CI runner may have no interactive
 Explorer, and even one that does can't click, so the bare tray gets
-one bounded attempt whose outcome is reported either way: alive until
-killed, or the named refusal. Nobody should read either as an icon
-someone saw.
+one bounded attempt whose outcome is reported either way: the named
+refusal, or a window that answers a sent message and quits when it's
+closed. Staying alive on its own isn't a pass here, since a hung pump
+stays alive too. Nobody should read any of it as an icon someone saw.
 
     rs/farmd/windows-smoke.py --farmd PATH/farmd.exe
 """
@@ -21,9 +27,14 @@ someone saw.
 from __future__ import annotations
 
 import argparse
+import csv
+import ctypes
+import io
 import json
+import os
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +43,11 @@ import urllib.parse
 
 FIXTURES = pathlib.Path(__file__).parent / "tests" / "fixtures"
 failures: list[str] = []
+# A real Ed25519 public key (the RFC 8032 test vector's), because a
+# key that doesn't parse would make every health check below red for
+# a reason that has nothing to do with what it's testing.
+SERVER_KEY = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+TRAY_CLASS = "agent-utils-farmd-tray"
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
@@ -41,9 +57,109 @@ def check(label: str, ok: bool, detail: str = "") -> None:
 
 
 def run(farmd: pathlib.Path, *args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
+    # UTF-8 by name: farmd prints it whatever the console code page
+    # says, and a runner's locale would otherwise mangle the guides.
     return subprocess.run(
-        [str(farmd), *args], capture_output=True, text=True, timeout=timeout
+        [str(farmd), *args], capture_output=True, text=True,
+        encoding="utf-8", timeout=timeout
     )
+
+
+def pe_imports(exe: pathlib.Path) -> list[str]:
+    """The DLL names in the import directory, read directly.
+
+    This is the property a cross-build can't speak for. The farm's
+    GNU build imported msvcrt and the system DLLs, while the default
+    MSVC toolchain here would have wanted VCRUNTIME140.dll, which a
+    clean Windows install may not have -- and this artifact is the
+    one a person would actually download to install from.
+    """
+    data = exe.read_bytes()
+
+    def u16(at: int) -> int:
+        return struct.unpack_from("<H", data, at)[0]
+
+    def u32(at: int) -> int:
+        return struct.unpack_from("<I", data, at)[0]
+
+    if data[:2] != b"MZ":
+        return []
+    pe = u32(0x3C)
+    if data[pe:pe + 4] != b"PE\0\0":
+        return []
+    sections_at, count = pe + 24 + u16(pe + 20), u16(pe + 6)
+    optional = pe + 24
+    # The import directory is the second data directory, and where
+    # those start is the one thing PE32 and PE32+ disagree about here.
+    directories = optional + (112 if u16(optional) == 0x20B else 96)
+    import_rva = u32(directories + 8)
+    sections = []
+    for i in range(count):
+        at = sections_at + i * 40
+        sections.append((u32(at + 12), max(u32(at + 8), u32(at + 16)), u32(at + 20)))
+
+    def offset(rva: int) -> int:
+        for addr, size, raw in sections:
+            if addr <= rva < addr + size:
+                return raw + (rva - addr)
+        return rva
+
+    names = []
+    at = offset(import_rva) if import_rva else 0
+    while at and any(data[at:at + 20]):
+        name_at = offset(u32(at + 12))
+        names.append(data[name_at:data.index(b"\0", name_at)].decode("ascii").lower())
+        at += 20
+    return names
+
+
+def icacls(path: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["icacls", str(path), *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=30)
+
+
+def owner_only(path: pathlib.Path) -> bool:
+    """One allow entry, this user's, whatever the temp tree inherited."""
+    who = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=30)
+    rows = list(csv.reader(io.StringIO(who.stdout)))
+    if who.returncode != 0 or not rows or len(rows[0]) < 2:
+        return False
+    return icacls(path, "/inheritance:r",
+                  "/grant:r", f"*{rows[0][1]}:(F)").returncode == 0
+
+
+def tray_window(pid: int | None = None) -> int:
+    """The hidden tray window's handle, or 0 where there isn't one."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.FindWindowW.restype = ctypes.c_void_p
+    hwnd = user32.FindWindowW(TRAY_CLASS, None) or 0
+    if hwnd and pid is not None:
+        found = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(found))
+        if found.value != pid:
+            return 0
+    return hwnd
+
+
+def close_tray(hwnd: int) -> None:
+    """Ask a tray this smoke started to quit, and don't leave it.
+
+    WM_CLOSE is the tray's own quit path, so this exercises the pump
+    rather than killing around it; taskkill is only for a window that
+    won't go, because a leftover tray would answer the next check.
+    """
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
+    deadline = time.time() + 10
+    while time.time() < deadline and user32.IsWindow(ctypes.c_void_p(hwnd)):
+        time.sleep(0.1)
+    if user32.IsWindow(ctypes.c_void_p(hwnd)):
+        found = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(found))
+        subprocess.run(["taskkill", "/PID", str(found.value), "/F"],
+                       capture_output=True, timeout=30)
 
 
 def http(port: int, request: bytes) -> tuple[int, bytes]:
@@ -68,11 +184,42 @@ def main() -> int:
     args = ap.parse_args()
     farmd = args.farmd.resolve()
 
+    imports = pe_imports(farmd)
+    print(f"note imports {imports}")
+    check("no C runtime to install first",
+          bool(imports) and not any(
+              name.startswith(("vcruntime", "msvcp", "msvcr1", "ucrtbase",
+                               "libgcc", "libwinpthread", "libstdc"))
+              for name in imports), str(imports))
+    check("the shell imports are the tray's",
+          "shell32.dll" in imports and "user32.dll" in imports, str(imports))
     r = run(farmd, "--version")
     check("version", r.returncode == 0 and r.stdout.startswith("farmd "), r.stdout.strip())
     r = run(farmd, "--help")
     check("help is the client reading", r.returncode == 0 and "tray" in r.stdout
           and "no Windows worker" in r.stdout)
+    # The guides are symlinks in the tree, and a Windows checkout that
+    # doesn't materialize symlinks turns each one into a small text
+    # file holding a path, which include_str! accepts without
+    # complaint. Length, content, and the file in this checkout are
+    # what tell a guide from a path.
+    for command, name, first, least, said in (
+            ("quickstart", "QUICKSTART.md", "# farmd quickstart", 10_000,
+             "interactive Windows shell"),
+            ("userguide", "USER_GUIDE.md", "# farmd user guide", 50_000,
+             "No interactive Windows shell")):
+        r = run(farmd, command)
+        source = pathlib.Path(__file__).resolve().parents[2] / "common" / "docs" / "farmd" / name
+        check(f"embedded {command} is the whole guide",
+              r.returncode == 0 and r.stdout.startswith(first)
+              and len(r.stdout) > least and "Windows" in r.stdout
+              and said in r.stdout,
+              f"rc={r.returncode} chars={len(r.stdout)} {r.stdout[:120]!r}")
+        if source.is_file():
+            check(f"embedded {command} matches {name}",
+                  r.stdout.replace("\r\n", "\n")
+                  == source.read_text(encoding="utf-8").replace("\r\n", "\n"),
+                  f"{len(r.stdout)} against {source.stat().st_size} bytes")
     for cmd in ("serve", "worker", "doctor", "token", "identity", "htcondor",
                 "governor", "storage", "unit-templates", "accept-cache"):
         r = run(farmd, cmd)
@@ -82,7 +229,7 @@ def main() -> int:
     check("htcondor backend refuses", r.returncode == 1
           and "windows-client-only:" in r.stderr, r.stderr.strip()[:160])
     r = run(farmd, "health", "--config", "worker.json",
-            "--server-key", "00" * 32, "--token-file", "t")
+            "--server-key", SERVER_KEY, "--token-file", "t")
     check("worker config refuses", r.returncode == 1
           and "windows-client-only:" in r.stderr, r.stderr.strip()[:160])
 
@@ -101,25 +248,54 @@ def main() -> int:
         d = pathlib.Path(td)
         token = d / "admin.token"
         token.write_text("smoke-token-canary\n")
+        # The DACL is set rather than inherited, because health
+        # against nothing is red whether the token was accepted or
+        # refused, and only the problem code tells those apart.
+        check("token DACL set to its owner", owner_only(token))
+
+        def health(server: str, which: pathlib.Path):
+            r = run(farmd, "health", "--server", server,
+                    "--server-key", SERVER_KEY, "--token-file", str(which))
+            snap = json.loads(r.stdout) if r.stdout.strip() else {}
+            return r, snap, [p.get("code") for p in snap.get("problems", [])]
+
         # Health against nothing: a red snapshot is the contract, and
         # a unix: address keeps that shape instead of becoming usage.
-        r = run(farmd, "health", "--server", "127.0.0.1:9",
-                "--server-key", "00" * 32, "--token-file", str(token))
-        snap = json.loads(r.stdout) if r.stdout.strip() else {}
+        # backend-unreachable is also the proof the DACL passed, since
+        # the token is judged before anything connects.
+        r, snap, codes = health("127.0.0.1:9", token)
         check("health unreachable is a snapshot", r.returncode == 3
               and snap.get("schema") == "farmd/health/v1"
-              and snap.get("tray", {}).get("icon") == "down",
-              f"rc={r.returncode} {r.stderr.strip()[:160]}")
-        r = run(farmd, "health", "--server", "unix:/run/farmd.sock",
-                "--server-key", "00" * 32, "--token-file", str(token))
-        snap = json.loads(r.stdout) if r.stdout.strip() else {}
+              and snap.get("tray", {}).get("icon") == "down"
+              and codes == ["backend-unreachable"],
+              f"rc={r.returncode} codes={codes} {r.stderr.strip()[:160]}")
+        r, snap, codes = health("unix:/run/farmd.sock", token)
         check("health unix: is red, not usage", r.returncode == 3
-              and snap.get("tray", {}).get("icon") == "down", f"rc={r.returncode}")
+              and snap.get("tray", {}).get("icon") == "down"
+              and codes == ["backend-unreachable"],
+              f"rc={r.returncode} codes={codes}")
+        # Everyone may read this one, so the client refuses it before
+        # it dials anything, and health says auth rather than reach.
+        wide = d / "wide.token"
+        wide.write_text("smoke-token-canary\n")
+        granted = owner_only(wide) and \
+            icacls(wide, "/grant", "*S-1-1-0:(R)").returncode == 0
+        check("wide token DACL granted", granted)
+        r, snap, codes = health("127.0.0.1:9", wide)
+        check("health refuses a token Everyone can read", r.returncode == 3
+              and codes == ["backend-auth"]
+              and "smoke-token-canary" not in r.stdout,
+              f"rc={r.returncode} codes={codes}")
+        r = run(farmd, "ping", "--server", "127.0.0.1:9",
+                "--server-key", SERVER_KEY, "--token-file", str(wide))
+        check("ping names the DACL refusal", r.returncode == 1
+              and "token-file-permissions:" in r.stderr, r.stderr.strip()[:200])
 
         dash = subprocess.Popen(
             [str(farmd), "dashboard", "--fixture", str(fixture),
              "--listen", "127.0.0.1:0"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8")
         try:
             assert dash.stdout is not None
             line = dash.stdout.readline()
@@ -150,7 +326,7 @@ def main() -> int:
             "schema": "farmd/install-request/v1",
             "prefix": str(d / "prefix"), "config_dir": str(d / "config"),
             "units_dir": str(d / "Startup"), "tray_autostart": True,
-            "client": {"server": "127.0.0.1:7411", "server_key": "00" * 32,
+            "client": {"server": "127.0.0.1:7411", "server_key": SERVER_KEY,
                        "token_file": str(token), "backend_config": None,
                        "worker_config": None},
         }
@@ -187,6 +363,77 @@ def main() -> int:
         state = json.loads(r.stdout) if r.returncode == 0 else {}
         check("installed tray --once is red, not broken",
               state.get("color") == "red", r.stderr.strip()[:200])
+        # Overlapping directories refuse on a plan, in either
+        # spelling, rather than writing the stub over the launcher or
+        # reporting install-busy against this very process.
+        for label, change in (
+                ("units_dir is config_dir", {"units_dir": str(d / "config")}),
+                ("units_dir is CONFIG", {"units_dir": str(d / "CONFIG")}),
+                ("config_dir is prefix", {"config_dir": str(d / "prefix")})):
+            overlapping = dict(req, **change)
+            request.write_text(json.dumps(overlapping))
+            r = run(farmd, "install", "plan", "--request", str(request))
+            check(f"install refuses where {label}", r.returncode == 1
+                  and "install-path-collision:" in r.stderr,
+                  r.stderr.strip()[:200])
+        request.write_text(json.dumps(req))
+
+        # The batch files run, from a tree cmd has to quote properly.
+        # The tray polls before it draws, so a local listener sees the
+        # wire challenge whether or not this runner has a shell to
+        # take an icon: chcp 65001, start /b, the quoted ampersand and
+        # non-ASCII paths, and the config the launcher names all have
+        # to have worked for those bytes to arrive. The challenge
+        # carries no token, which the check says out loud.
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(30)
+        awkward = d / "a b & café"
+        awkward.mkdir()
+        awkward_token = awkward / "admin.token"
+        awkward_token.write_text("smoke-token-canary\n")
+        check("awkward token DACL", owner_only(awkward_token))
+        awkward_req = {
+            "schema": "farmd/install-request/v1",
+            "prefix": str(awkward / "prefix"),
+            "config_dir": str(awkward / "config"),
+            "units_dir": str(awkward / "Startup"), "tray_autostart": True,
+            "client": {"server": f"127.0.0.1:{listener.getsockname()[1]}",
+                       "server_key": SERVER_KEY,
+                       "token_file": str(awkward_token), "backend_config": None,
+                       "worker_config": None},
+        }
+        awkward_request = d / "awkward-request.json"
+        awkward_request.write_text(json.dumps(awkward_req), encoding="utf-8")
+        r = run(farmd, "install", "apply", "--request", str(awkward_request))
+        awkward_stub = awkward / "Startup" / "farmd-tray.cmd"
+        check("install into an awkward tree", r.returncode == 0
+              and awkward_stub.is_file(), r.stderr.strip()[:200])
+        cmd = os.environ.get("COMSPEC", "cmd.exe")
+        r = subprocess.run([cmd, "/d", "/c", str(awkward_stub)],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30)
+        check("cmd runs the Startup stub", r.returncode == 0,
+              f"rc={r.returncode} {r.stdout[:160]} {r.stderr[:160]}")
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(10)
+                line = conn.makefile("rb").readline(65536)
+            hello = json.loads(line) if line.strip() else {}
+            check("the stub's tray dialled the farm it was configured for",
+                  hello.get("schema") == "farmd/wire/v4"
+                  and len(hello.get("challenge", "")) == 64
+                  and b"smoke-token-canary" not in line, repr(line[:200]))
+        except (OSError, ValueError) as e:
+            check("the stub's tray dialled the farm it was configured for",
+                  False, repr(e))
+        listener.close()
+        # That tray may still be running where a shell took its icon.
+        hwnd = tray_window()
+        if hwnd:
+            close_tray(hwnd)
         req["tray_autostart"] = False
         request.write_text(json.dumps(req))
         r = run(farmd, "install", "apply", "--request", str(request))
@@ -195,24 +442,59 @@ def main() -> int:
               off.get("status", {}).get("tray_autostart", {}).get("state") == "disabled"
               and not launcher.exists() and not stub.exists())
 
-    # The pump itself, bounded and reported rather than judged: a
-    # runner without an interactive shell should refuse by name, and
-    # one with a shell should keep the tray alive until we kill it.
+    # The pump itself, bounded and reported rather than judged. A
+    # runner without an interactive shell should refuse by name,
+    # since the first icon is the one refusal that ends a tray. A
+    # runner with a shell gets asked something a hung pump couldn't
+    # answer: the hidden window has to belong to this process, answer
+    # a sent message inside a timeout, and then quit cleanly when
+    # it's closed. None of that is a click, and the note says so.
     tray = subprocess.Popen(
         [str(farmd), "tray", "--fixture", str(fixture)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        rc = tray.wait(timeout=6)
-        err = (tray.stderr.read() if tray.stderr else "").strip()
-        print(f"note bare tray exited rc={rc}: {err[:300]}")
-        check("bare tray refuses by name where there's no shell",
-              rc == 1 and err.startswith("farmd: tray-"), err[:300])
-    except subprocess.TimeoutExpired:
-        print("note bare tray stayed alive for 6s (a shell took the icon, "
-              "or the pump is waiting; no click was proven)")
-        check("bare tray stays up", True)
-        tray.kill()
-        tray.wait(timeout=10)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8")
+    hwnd, deadline = 0, time.time() + 15
+    while time.time() < deadline and tray.poll() is None and not hwnd:
+        hwnd = tray_window(tray.pid)
+        if not hwnd:
+            time.sleep(0.1)
+    if tray.poll() is not None or not hwnd:
+        if tray.poll() is None:
+            tray.kill()
+            tray.wait(timeout=10)
+            check("bare tray either draws a window or refuses by name", False,
+                  "it did neither inside 15s")
+        else:
+            err = (tray.stderr.read() if tray.stderr else "").strip()
+            print(f"note bare tray exited rc={tray.returncode}: {err[:300]}")
+            check("bare tray refuses by name where there's no shell",
+                  tray.returncode == 1 and err.startswith("farmd: tray-"), err[:300])
+    else:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        result = ctypes.c_size_t(0)
+        answered = user32.SendMessageTimeoutW(
+            ctypes.c_void_p(hwnd), 0, 0, 0, 0x0002, 5000,  # WM_NULL, abort if hung
+            ctypes.byref(result))
+        if tray.poll() is not None:
+            err = (tray.stderr.read() if tray.stderr else "").strip()
+            print(f"note bare tray exited rc={tray.returncode}: {err[:300]}")
+            check("bare tray refuses by name where there's no shell",
+                  tray.returncode == 1 and err.startswith("farmd: tray-"), err[:300])
+        else:
+            print("note bare tray has a window that answers; a shell took "
+                  "the icon or the pump is waiting for one, and no click "
+                  "was proven")
+            check("bare tray pump answers a sent message", bool(answered),
+                  f"SendMessageTimeoutW={answered} error={ctypes.get_last_error()}")
+            user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
+            try:
+                rc = tray.wait(timeout=10)
+                check("bare tray quits when its window closes", rc == 0, f"rc={rc}")
+            except subprocess.TimeoutExpired:
+                check("bare tray quits when its window closes", False,
+                      "still running 10s after WM_CLOSE")
+                tray.kill()
+                tray.wait(timeout=10)
 
     if failures:
         print(f"windows-smoke FAIL: {failures}", file=sys.stderr)
