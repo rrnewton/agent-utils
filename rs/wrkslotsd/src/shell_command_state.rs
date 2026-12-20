@@ -320,7 +320,7 @@ fn shell_launch(
                 .is_ok_and(|b| crate::active_state::configured_eden_backing_root(cfg, &b).is_some())
             }),
             eden_cache: eden.first().and_then(|held| {
-                let b = eden_backing_repository(
+                eden_backing_repository(
                     held.get("repository")
                         .and_then(Value::as_str)
                         .unwrap_or_default(),

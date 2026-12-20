@@ -1273,7 +1273,7 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     final = worktreesimage.eden_backing_path(mount_point, backing_entry)
     cachepath = worktreesimage.hgcache_path(mount_point)
     if args.yes and not cachepath.exists() and not cachepath.is_symlink():
-        cachepath.mkdir(parents=True)
+        cachepath.mkdir(parents=True, exist_ok=True)
     staging_prefix = f".seeding-{name}-"
     staging_name = f"{staging_prefix}{secrets.token_hex(4)}"
     leftovers = (
@@ -2591,12 +2591,16 @@ def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Pa
     if entry is None:
         return False, cache, None
     lexical = root / entry.path
-    if not cache.exists() and not cache.is_symlink():
-        cache.mkdir()  # seeding never made it; a real directory is the repair
     for path, what in ((mount, "image mount"), (root, "Eden backing root"),
-                       (lexical, "Eden backing"), (cache, "Eden cache")):
+                       (lexical, "Eden backing")):
         if path.is_symlink() or not path.is_dir() or path.resolve() != path:
             return False, cache, f"{what} {path} is missing or linked; seed or repair the in-image backing first"
+    try:
+        cache.mkdir(exist_ok=True)
+    except OSError as exc:
+        return False, cache, f"Eden cache {cache} cannot be created: {exc}"
+    if cache.is_symlink() or not cache.is_dir() or cache.resolve() != cache:
+        return False, cache, f"Eden cache {cache} is missing or linked; seed or repair the in-image backing first"
     cli._ensure_no_symlink_components(mount, lexical, "Eden backing")
     cli._ensure_no_symlink_components(mount, cache, "Eden cache")
     return True, cache, None
