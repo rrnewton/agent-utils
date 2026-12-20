@@ -1263,7 +1263,11 @@ fn install_gui(
                                         s.report = Some(status);
                                     }
                                     s.steps[5].state = "done".into();
-                                    s.phase = "done".into();
+                                    s.phase = if s.health.is_some() {
+                                        "done".into()
+                                    } else {
+                                        "installed-health-failed".into()
+                                    };
                                 }
                             }
                         });
