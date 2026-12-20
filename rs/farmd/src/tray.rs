@@ -66,6 +66,15 @@ fn item(id: &str, label: &str, default: bool) -> MenuItem {
     }
 }
 
+fn disabled_item(id: &str, label: String) -> MenuItem {
+    MenuItem {
+        id: id.into(),
+        label,
+        default: false,
+        enabled: false,
+    }
+}
+
 /// The state for one snapshot. The tooltip is health's summary
 /// unchanged, and the menu holds no mutating entry: quitting the
 /// tray stops no worker, and veto, cancel, and drain need a
@@ -80,6 +89,7 @@ pub(crate) fn state(health: &Health) -> TrayState {
             item("open-dashboard", "Open dashboard", true),
             item("refresh", "Refresh", false),
             item("quit-tray", "Quit tray", false),
+            disabled_item("version", format!("farmd {}", env!("CARGO_PKG_VERSION"))),
         ],
         generated_ms: health.generated_ms,
     }
@@ -99,6 +109,7 @@ pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
             item("open-dashboard", "Open dashboard", true),
             item("refresh", "Refresh", false),
             item("quit-tray", "Quit tray", false),
+            disabled_item("version", format!("farmd {}", env!("CARGO_PKG_VERSION"))),
         ],
         generated_ms,
     }
@@ -286,8 +297,9 @@ mod tests {
     fn the_menu_opens_the_dashboard_by_default_and_mutates_nothing() {
         let s = tray("busy");
         let ids: Vec<&str> = s.menu.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["open-dashboard", "refresh", "quit-tray"]);
+        assert_eq!(ids, ["open-dashboard", "refresh", "quit-tray", "version"]);
         assert!(s.menu[0].default && s.menu[0].label == "Open dashboard");
+        assert!(!s.menu[3].enabled && s.menu[3].label.contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(s.menu.iter().filter(|m| m.default).count(), 1);
         let json = serde_json::to_string(&s).unwrap();
         for forbidden in ["http", "token", "veto", "cancel"] {

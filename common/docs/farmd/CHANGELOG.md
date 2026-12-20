@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.43.0] - 2026-12-20
+
+### Changed
+
+- Rewrote user-facing text across the installer wizard, tray menu, and dashboard to be short, direct, and actionable, removing awkward phrasing ("the request names", "the files stand", etc.). The installer wizard now displays the `farmd` version on every screen, updates its heading and title for each phase (e.g., `farmd 0.43.0 is installed`), diagnoses why a post-install connection test failed (missing token file, auth/permissions failure, server version mismatch, timeout, or unreachable address) with a concrete next action and a **Check connection again** button (`POST /api/recheck`). The tray menu now shows a disabled `farmd <version>` entry, and the dashboard header shows the client and server versions (#3105 farmd-tray-dashboard).
+
 ## [0.42.0] - 2026-12-20
 
 ### Changed

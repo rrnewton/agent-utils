@@ -1,13 +1,18 @@
 "use strict";
-// The walkthrough draws only what the typed verbs answer. A code in
-// the fragment exchanges once for the bearer token, so the token
-// itself never sat in another program's argv.
+// The installer UI renders state from the local farmd backend.
+// A one-time code in the URL fragment exchanges for a bearer token.
 const fragment = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null, "", location.pathname);
 let token = fragment.get("token") || "";
+const heading = document.getElementById("heading");
+const versionBadge = document.getElementById("version-badge");
+const summary = document.getElementById("summary");
+const healthHint = document.getElementById("health-hint");
 const steps = document.getElementById("steps");
+const plan = document.getElementById("plan");
 const outcome = document.getElementById("outcome");
 const button = document.getElementById("apply");
+const recheck = document.getElementById("recheck");
 const startTray = document.getElementById("start-tray");
 const setupForm = document.getElementById("setup-form");
 let formSeeded = false;
@@ -34,10 +39,53 @@ function seedForm(defaults) {
   document.getElementById("f-units-dir").value = defaults.units_dir || "";
   document.getElementById("f-autostart").checked = defaults.tray_autostart !== false;
 }
+function versionLabel(state) {
+  const v = state.version ? "farmd " + state.version : "farmd";
+  return v;
+}
+function headingFor(state) {
+  const name = versionLabel(state);
+  switch (state.phase) {
+    case "setup": return "Install " + name;
+    case "planned": return "Ready to install " + name;
+    case "running": return "Installing " + name + "…";
+    case "done": return name + " is installed";
+    case "installed-health-failed": return name + " is installed (not connected yet)";
+    case "rolled-back": return name + " install canceled";
+    case "recovery-owed": return name + " install needs repair";
+    default: return "Install " + name;
+  }
+}
+function summaryFor(state) {
+  switch (state.phase) {
+    case "setup":
+      return "Enter your server details below and click Preview plan. No files have been changed yet.";
+    case "planned":
+      return "Review the files below, then click Install. No files have been changed yet.";
+    case "running":
+      return "Copying files and testing the connection to your farm server…";
+    case "done":
+      return "Installed and connected to the farm server. Click Launch tray now to show the tray icon.";
+    case "installed-health-failed":
+      return "Installed, but could not reach the farm server yet. Follow the step below to connect, or click Launch tray now.";
+    case "recovery-owed":
+      return "Installation stopped partway through and automatic cleanup failed. Run the installer again to repair the partial files.";
+    case "rolled-back":
+      return "Installation failed and all changes were undone. Fix the error below and try again.";
+    default:
+      return state.phase;
+  }
+}
 function draw(state) {
-  // The binary says what it's installing, since only it knows which
-  // platform it was built for. Drawing the line here from a guess
-  // about the browser would be wrong on a forwarded page.
+  const titleText = headingFor(state);
+  heading.textContent = titleText;
+  document.title = titleText;
+  if (state.version) {
+    versionBadge.hidden = false;
+    versionBadge.textContent = "v" + state.version + (state.commit ? " (" + state.commit + ")" : "");
+  } else {
+    versionBadge.hidden = true;
+  }
   document.getElementById("scope").textContent = state.scope || "";
   if (state.defaults) {
     seedForm(state.defaults);
@@ -45,35 +93,39 @@ function draw(state) {
   } else {
     setupForm.hidden = true;
   }
-  document.getElementById("summary").textContent =
-    state.phase === "setup" ? "Fill in your farm details and click Preview plan. Nothing has changed yet." :
-    state.phase === "planned" ? "Here's what will change. Nothing has yet." :
-    state.phase === "running" ? "Installing…" :
-    state.phase === "done" ? "Installed, and the farm answered." :
-    state.phase === "installed-health-failed" ? "Installed, but the farm didn't answer. The files stand; check the server and token." :
-    state.phase === "recovery-owed" ? "That didn't finish and rollback didn't either. The journal stands, and the next install recovers first." :
-    state.phase === "rolled-back" ? "That didn't finish, so the previous install stands unchanged." :
-    state.phase;
+  summary.textContent = summaryFor(state);
+  if (state.health_hint) {
+    healthHint.hidden = false;
+    healthHint.textContent = state.health_hint;
+  } else {
+    healthHint.hidden = true;
+    healthHint.textContent = "";
+  }
   steps.replaceChildren(...state.steps.map(s => {
     const li = document.createElement("li");
     li.textContent = s.label + " — " + s.state + (s.detail ? " (" + s.detail + ")" : "");
     li.dataset.state = s.state;
     return li;
   }));
-  const plan = document.getElementById("plan");
-  plan.replaceChildren(...(state.report ? state.report.actions.map(a => {
+  const actions = state.report ? state.report.actions : [];
+  plan.hidden = actions.length === 0;
+  plan.replaceChildren(...actions.map(a => {
     const p = document.createElement("p");
     p.textContent = a.action + " " + a.kind + ": " + a.path;
     return p;
-  }) : []));
+  }));
+  const finished = (state.phase === "done" || state.phase === "installed-health-failed");
+  button.hidden = finished;
   button.disabled = state.phase !== "planned";
-  const canLaunch = (state.phase === "done" || state.phase === "installed-health-failed");
-  startTray.hidden = !canLaunch;
+  recheck.hidden = state.phase !== "installed-health-failed";
+  recheck.disabled = false;
+  startTray.hidden = !finished;
   startTray.disabled = !!state.tray_launched;
-  startTray.textContent = state.tray_launched ? "Tray launched" : "Launch tray now";
+  startTray.textContent = state.tray_launched ? "Tray is running" : "Launch tray now";
   outcome.textContent = state.tray_launched ?
-    "Tray launched — look for the farmd icon in your notification area." :
-    state.health ? "Farm health: " + state.health.tray.summary : (state.error || "");
+    "Tray launched — look for the farmd icon in your system tray." :
+    state.health && state.health.backend && state.health.backend.reachable ?
+      "Farm status: " + state.health.tray.summary : (state.error || "");
 }
 async function refresh() {
   const state = await call("/api/install.json");
@@ -101,7 +153,7 @@ setupForm.addEventListener("submit", async (ev) => {
     const state = await call("/api/plan", "POST", req);
     draw(state);
   } catch (e) {
-    outcome.textContent = "Could not build plan: " + e.message;
+    outcome.textContent = "Could not build install plan: " + e.message;
   }
 });
 button.addEventListener("click", async () => {
@@ -111,8 +163,19 @@ button.addEventListener("click", async () => {
     try {
       const state = await refresh();
       if (state.phase !== "running") clearInterval(timer);
-    } catch (e) { outcome.textContent = "Lost the installer: " + e.message; clearInterval(timer); }
+    } catch (e) { outcome.textContent = "Lost connection to installer: " + e.message; clearInterval(timer); }
   }, 250);
+});
+recheck.addEventListener("click", async () => {
+  recheck.disabled = true;
+  outcome.textContent = "Checking connection…";
+  try {
+    const state = await call("/api/recheck", "POST");
+    draw(state);
+  } catch (e) {
+    recheck.disabled = false;
+    outcome.textContent = "Could not check connection: " + e.message;
+  }
 });
 startTray.addEventListener("click", async () => {
   startTray.disabled = true;

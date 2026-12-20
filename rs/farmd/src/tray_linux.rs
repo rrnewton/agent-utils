@@ -311,7 +311,9 @@ impl LinuxTray {
                     }
                     if id >= 1 {
                         if let Some(item) = self.state.menu.get((id - 1) as usize) {
-                            self.action = Some(item.id.clone());
+                            if item.enabled {
+                                self.action = Some(item.id.clone());
+                            }
                         }
                     }
                 }

@@ -1360,17 +1360,95 @@ fn tray_stream(o: &Opts) -> Result<(), String> {
 /// Linux the worker and the server are separate operator acts, and on
 /// Windows they don't exist at all.
 const INSTALL_SCOPE: &str = if cfg!(windows) {
-    "This installs the farmd tray and dashboard client for a Linux farm: \
-     farmd.exe, the client config that points it at an existing farm, and \
-     the tray autostart the request names. There's no Windows worker and no \
-     Windows server, so this machine submits and watches jobs while a Linux \
-     farm runs them. Nothing here mints or copies a token."
+    "Installs the farmd client and system tray on Windows so you can submit \
+     jobs and monitor your Linux job farm. Windows runs the client only — \
+     Linux workers run the jobs."
 } else {
-    "This installs farmd, the client config that points it at an existing \
-     farm, and the tray autostart the request names. It doesn't set up a \
-     worker or a server, and it doesn't mint or copy a token; those stay \
-     operator acts, and the request names a token file you already hold."
+    "Installs the farmd binary, client settings, and system tray autostart. \
+     Workers and servers are configured separately."
 };
+
+/// Map a post-install health failure to a short status code and one plain,
+/// actionable sentence telling the user what failed and what to do next.
+fn diagnose_install_health(
+    request: &install::Request,
+    health: &Result<health::Health, String>,
+) -> (String, String) {
+    if let Some(token_path) = &request.client.token_file {
+        if !token_path.exists() {
+            return (
+                "missing-token-file".into(),
+                format!(
+                    "Token file not found at {}. Register on the farm portal, save your token \
+                     to that path, then click Check connection again.",
+                    token_path.display()
+                ),
+            );
+        }
+    }
+    let server = request.client.server.as_deref().unwrap_or("127.0.0.1:7411");
+    match health {
+        Ok(h) => {
+            let codes: Vec<&str> = h.problems.iter().map(|p| p.code.as_str()).collect();
+            if codes.contains(&"backend-auth") {
+                (
+                    "auth-failed".into(),
+                    "The server rejected authentication, or the token file permissions are too \
+                     open. Make sure the token file is readable only by your user account and \
+                     the pinned server key matches your farm portal."
+                        .into(),
+                )
+            } else if codes.contains(&"backend-health-unsupported")
+                || codes.contains(&"backend-error")
+            {
+                (
+                    "server-version-mismatch".into(),
+                    "The farm server could not handle the health check. Make sure the server \
+                     is upgraded to a compatible farmd version."
+                        .into(),
+                )
+            } else if codes.contains(&"backend-timeout") {
+                (
+                    "connection-timed-out".into(),
+                    format!(
+                        "Timed out connecting to {server}. Check that your SSH tunnel and the \
+                         farm server are running, then click Check connection again."
+                    ),
+                )
+            } else {
+                (
+                    "server-unreachable".into(),
+                    format!(
+                        "Could not connect to {server}. Start your SSH tunnel forwarding {server} \
+                         to the farm server, or check the server address, then click Check \
+                         connection again."
+                    ),
+                )
+            }
+        }
+        Err(_) => (
+            "check-failed".into(),
+            format!(
+                "Could not check farm health at {server}. Verify the server address, pinned \
+                 server key, and token file, then click Check connection again."
+            ),
+        ),
+    }
+}
+
+fn check_installed_health(request: &install::Request) -> Result<health::Health, String> {
+    let mut o = Opts::default();
+    o.0.insert(
+        "client-config".into(),
+        vec![request
+            .config_dir
+            .join("client.json")
+            .to_string_lossy()
+            .into_owned()],
+    );
+    let (timeout, cfg, choice) = live_source(&o)?;
+    Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0)
+}
 
 #[derive(Clone, Serialize)]
 struct InstallDefaults {
@@ -1484,27 +1562,25 @@ fn install_gui(
     #[derive(Clone, Serialize)]
     struct Session {
         schema: String,
-        // Additive in v1: older readers ignore it, and the page
-        // this binary serves is the one reader that matters.
+        version: String,
+        commit: String,
         scope: String,
         phase: String,
         defaults: Option<InstallDefaults>,
         steps: Vec<Step>,
         report: Option<install::Report>,
         health: Option<health::Health>,
+        health_hint: String,
         tray_launched: bool,
         error: String,
     }
-    // Ids, order, and states are the schema and stay identical on
-    // both platforms; only the tray step's wording follows the file
-    // it writes, which `install` owns.
     const LABELS: [(&str, &str); 6] = [
-        ("binary", "Copy farmd"),
-        ("client-config", "Write the client config"),
+        ("binary", "Copy farmd binary"),
+        ("client-config", "Write client config"),
         ("tray-unit", install::TRAY_STEP_LABEL),
-        ("tray-enabled-link", "Enable the tray"),
-        ("health", "Ask the farm how it is"),
-        ("setup", "Read the finished setup"),
+        ("tray-enabled-link", "Enable autostart at sign-in"),
+        ("health", "Test farm connection"),
+        ("setup", "Verify installed files"),
     ];
     fn make_steps(plan: Option<&install::Report>) -> Vec<Step> {
         LABELS
@@ -1535,12 +1611,19 @@ fn install_gui(
     let active_request = Arc::new(Mutex::new(initial_request));
     let session = Arc::new(Mutex::new(Session {
         schema: "farmd/install-session/v1".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: option_env!("FARMD_SOURCE_COMMIT")
+            .unwrap_or("")
+            .chars()
+            .take(12)
+            .collect(),
         scope: INSTALL_SCOPE.into(),
         phase: initial_phase.into(),
         defaults,
         steps: make_steps(initial_plan.as_ref()),
         report: initial_plan,
         health: None,
+        health_hint: String::new(),
         tray_launched: false,
         error: String::new(),
     }));
@@ -1633,6 +1716,7 @@ fn install_gui(
                 ("GET", "/api/install.json")
                 | ("POST", "/api/plan")
                 | ("POST", "/api/apply")
+                | ("POST", "/api/recheck")
                 | ("POST", "/api/start-tray") => {
                     if !given
                         .as_deref()
@@ -1664,6 +1748,40 @@ fn install_gui(
                                 s.report = None;
                                 s.phase = "setup".into();
                                 s.error = msg;
+                            }
+                        }
+                        return page("application/json", &serde_json::to_string(&*s).unwrap());
+                    }
+                    if req.path == "/api/recheck" {
+                        let req_val = {
+                            let s = session.lock().unwrap();
+                            if !matches!(s.phase.as_str(), "done" | "installed-health-failed") {
+                                return dashboard::error(409, "not-installed");
+                            }
+                            active_request.lock().unwrap().clone()
+                        };
+                        let Some(req_val) = req_val else {
+                            return dashboard::error(409, "not-installed");
+                        };
+                        let health = check_installed_health(&req_val);
+                        let mut s = session.lock().unwrap();
+                        match &health {
+                            Ok(h) if h.backend.reachable => {
+                                s.health = Some(h.clone());
+                                s.steps[4].state = "done".into();
+                                s.steps[4].detail.clear();
+                                s.health_hint.clear();
+                                s.phase = "done".into();
+                            }
+                            _ => {
+                                if let Ok(h) = &health {
+                                    s.health = Some(h.clone());
+                                }
+                                let (detail, hint) = diagnose_install_health(&req_val, &health);
+                                s.steps[4].state = "failed".into();
+                                s.steps[4].detail = detail;
+                                s.health_hint = hint;
+                                s.phase = "installed-health-failed".into();
                             }
                         }
                         return page("application/json", &serde_json::to_string(&*s).unwrap());
@@ -1745,34 +1863,27 @@ fn install_gui(
                                     drop(s);
                                     // Real health through the config just
                                     // written, then the finished setup.
-                                    let health = (|| -> Result<health::Health, String> {
-                                        let mut o = Opts::default();
-                                        o.0.insert(
-                                            "client-config".into(),
-                                            vec![request
-                                                .config_dir
-                                                .join("client.json")
-                                                .to_string_lossy()
-                                                .into_owned()],
-                                        );
-                                        let (timeout, cfg, choice) = live_source(&o)?;
-                                        Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0)
-                                    })();
+                                    let health = check_installed_health(&request);
                                     let mut s = session.lock().unwrap();
-                                    match health {
+                                    match &health {
                                         Ok(h) if h.backend.reachable => {
-                                            s.health = Some(h);
+                                            s.health = Some(h.clone());
                                             s.steps[4].state = "done".into();
+                                            s.steps[4].detail.clear();
+                                            s.health_hint.clear();
                                         }
-                                        Ok(h) => {
-                                            s.health = Some(h);
+                                        _ => {
+                                            if let Ok(h) = &health {
+                                                s.health = Some(h.clone());
+                                            }
+                                            if let Err(e) = &health {
+                                                eprintln!("farmd install health: {e}");
+                                            }
+                                            let (detail, hint) =
+                                                diagnose_install_health(&request, &health);
                                             s.steps[4].state = "failed".into();
-                                            s.steps[4].detail = "backend-unreachable".into();
-                                        }
-                                        Err(e) => {
-                                            s.steps[4].state = "failed".into();
-                                            s.steps[4].detail = dashboard::SNAPSHOT_FAILED.into();
-                                            eprintln!("farmd install health: {e}");
+                                            s.steps[4].detail = detail;
+                                            s.health_hint = hint;
                                         }
                                     }
                                     if let Ok(status) =
@@ -2330,21 +2441,48 @@ mod tests {
     fn the_installer_scope_claims_no_farm() {
         #[cfg(windows)]
         {
-            assert!(INSTALL_SCOPE.contains("tray and dashboard client"));
-            assert!(INSTALL_SCOPE.contains("no Windows worker and no Windows server"));
+            assert!(INSTALL_SCOPE.contains("client and system tray"));
+            assert!(INSTALL_SCOPE.contains("client only"));
         }
         #[cfg(not(windows))]
         {
-            assert!(INSTALL_SCOPE.contains("doesn't set up a"));
+            assert!(INSTALL_SCOPE.contains("configured separately"));
             assert!(!INSTALL_SCOPE.contains("farmd.exe"));
         }
-        assert!(INSTALL_SCOPE.contains("mint") && INSTALL_SCOPE.contains("token"));
         // The step label follows the file the installer writes, and
         // the browser walkthrough asserts the Linux spelling.
         #[cfg(not(windows))]
         assert_eq!(install::TRAY_STEP_LABEL, "Write the tray unit");
         #[cfg(windows)]
         assert_eq!(install::TRAY_STEP_LABEL, "Write the tray launcher");
+    }
+
+    #[test]
+    fn install_health_diagnosis_names_exact_cause() {
+        let missing = PathBuf::from("/nonexistent/farmd-missing-token-canary");
+        let req = install::Request {
+            schema: "farmd/install-request/v1".into(),
+            prefix: PathBuf::from("/tmp/p"),
+            config_dir: PathBuf::from("/tmp/c"),
+            units_dir: PathBuf::from("/tmp/u"),
+            tray_autostart: true,
+            client: install::Client {
+                server: Some("127.0.0.1:7411".into()),
+                server_key: Some("a".repeat(64)),
+                token_file: Some(missing),
+                backend_config: None,
+                worker_config: None,
+            },
+        };
+        let (code, hint) = diagnose_install_health(&req, &Err("nope".into()));
+        assert_eq!(code, "missing-token-file");
+        assert!(hint.contains("Token file not found") && hint.contains("Check connection again"));
+
+        let mut req_existing = req.clone();
+        req_existing.client.token_file = Some(PathBuf::from("/"));
+        let (code2, hint2) = diagnose_install_health(&req_existing, &Err("nope".into()));
+        assert_eq!(code2, "check-failed");
+        assert!(hint2.contains("127.0.0.1:7411"));
     }
 
     #[cfg(windows)]

@@ -94,7 +94,7 @@ def main() -> int:
                         page.goto(url, wait_until="networkidle", timeout=15000)
                     page.wait_for_selector("#steps li", timeout=10000)
                     text = page.inner_text("main")
-                    for said in ("Copy farmd", "Write the tray unit", "Ask the farm"):
+                    for said in ("Copy farmd binary", "Write the tray unit", "Test farm connection"):
                         if said not in text:
                             failures.append(f"{label}: plan lacks {said!r}")
                     if token.read_text().strip() in text:

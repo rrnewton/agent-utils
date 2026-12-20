@@ -4,33 +4,38 @@
 <title>Install farmd</title><link rel="stylesheet" href="/app.css"></head>
 <body>
 <main>
-<h1>Install farmd</h1>
+<div class="wizard-header">
+  <h1 id="heading">Install farmd</h1>
+  <span id="version-badge" class="version-badge" hidden></span>
+</div>
 <p id="scope"></p>
-<p id="summary" class="muted">Reading the plan…</p>
+<p id="summary" class="summary-line">Loading setup…</p>
+<div id="health-hint" class="banner" hidden></div>
 <form id="setup-form" hidden>
 <section class="setup-card">
-<h2>Client Configuration</h2>
-<label for="f-server">Farm server (loopback TCP)</label>
+<h2>Connection &amp; Install Folders</h2>
+<label for="f-server">Farm server address (local SSH forward)</label>
 <input id="f-server" type="text" required placeholder="127.0.0.1:7411">
-<label for="f-server-key">Pinned server public key (64 hex chars)</label>
-<input id="f-server-key" type="text" required placeholder="64 lowercase hex characters from your farm portal">
+<label for="f-server-key">Server public key (64 hex characters from your farm portal)</label>
+<input id="f-server-key" type="text" required placeholder="Paste the 64-character server key from the portal">
 <label for="f-token-file">Token file path</label>
 <input id="f-token-file" type="text" required>
-<p class="muted">You can install first and drop your private token file here later; health checks wait for the token and SSH forward.</p>
-<label for="f-prefix">Install directory</label>
+<p class="muted">You can install now and save your private token file here afterward.</p>
+<label for="f-prefix">Install folder</label>
 <input id="f-prefix" type="text" required>
-<label for="f-config-dir">Config directory</label>
+<label for="f-config-dir">Settings folder</label>
 <input id="f-config-dir" type="text" required>
-<label for="f-units-dir">Autostart directory</label>
+<label for="f-units-dir">Startup folder</label>
 <input id="f-units-dir" type="text" required>
-<label class="check-row"><input id="f-autostart" type="checkbox" checked> Start tray automatically at sign-in</label>
+<label class="check-row"><input id="f-autostart" type="checkbox" checked> Start the tray icon automatically at sign-in</label>
 <button id="preview" type="submit">Preview plan</button>
 </section>
 </form>
-<ol id="steps"></ol>
-<section id="plan"></section>
+<ol id="steps" class="install-steps"></ol>
+<section id="plan" hidden></section>
 <div class="actions">
 <button id="apply" disabled>Install</button>
+<button id="recheck" type="button" class="secondary-btn" hidden>Check connection again</button>
 <button id="start-tray" type="button" hidden>Launch tray now</button>
 </div>
 <p id="outcome" role="status"></p>

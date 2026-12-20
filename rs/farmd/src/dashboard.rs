@@ -819,43 +819,28 @@ fn health_panel(h: &Health) -> String {
 // platform, which is why the Windows wording talks about the
 // snapshot rather than only about this machine.
 #[cfg(not(windows))]
-const NO_LOCAL_CAPS: &str = "<p class=\"muted\">No worker config was named, so this page doesn't \
-     know what this machine gives. Start the dashboard with \
-     <code>--config worker.json</code> for its caps and storage.</p>";
+const NO_LOCAL_CAPS: &str = "<p class=\"muted\">No local worker config was provided. \
+     Start the dashboard with <code>--config worker.json</code> to view local CPU, memory, and storage limits.</p>";
 #[cfg(windows)]
-const NO_LOCAL_CAPS: &str = "<p class=\"muted\">This snapshot carries no worker config, and \
-     there's no Windows worker to read one from. The caps and storage a Linux \
-     worker would show here aren't this machine's to give, so the workers \
-     panel below is where the farm's capacity lives.</p>";
+const NO_LOCAL_CAPS: &str =
+    "<p class=\"muted\">Windows runs the farmd client only (no local worker). \
+     See the Workers panel below for farm capacity.</p>";
 #[cfg(not(windows))]
-const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No worker config was named, so this \
-     machine's tiers and filesystems aren't shown.</div>";
+const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No local worker config was provided, so local storage tiers are not shown.</div>";
 #[cfg(windows)]
-const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No local worker tiers ride in this \
-     snapshot. A Windows client runs no worker, so it has no attempts, \
-     bundles, or image store of its own to show.</div>";
+const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">Windows runs the farmd client only and has no local worker storage tiers.</div>";
 #[cfg(not(windows))]
-const STORAGE_NOTE: &str = "<p class=\"muted\">One <code>statvfs</code> per tier, as \
-     <code>doctor</code> reads them and with doctor's findings beside the sum: \
-     nothing walks a tier to price present bytes, paths and profile names stay \
-     in <code>doctor</code>, and the image store is unbounded because farmd \
-     never pulls or prunes.</p></section>";
+const STORAGE_NOTE: &str = "<p class=\"muted\">Shows one filesystem check per tier. \
+     Run <code>farmd doctor</code> to see full paths and profile names. Container images are not automatically pruned.</p></section>";
 #[cfg(windows)]
-const STORAGE_NOTE: &str = "<p class=\"muted\">Local tiers in a saved snapshot were read on \
-     the Linux worker that produced it, one <code>statvfs</code> per tier, with \
-     paths and profile names left in that machine's <code>doctor</code>. A live \
-     Windows client probes no local tiers, and the image store stays unbounded \
-     because farmd never pulls or prunes.</p></section>";
+const STORAGE_NOTE: &str = "<p class=\"muted\">Windows clients do not probe local worker storage. \
+     Saved Linux snapshots include filesystem totals from the worker that created them.</p></section>";
 #[cfg(not(windows))]
-const VM_NOTE: &str = "A profile may receive <code>/dev/kvm</code>, and after \
-     that the guest is the profile program's business, so farmd records no \
-     install, image, or boot. The KVM profile count above is the real \
-     configured fact.";
+const VM_NOTE: &str = "farmd does not manage VM installs or boot counts directly. \
+     The KVM profile count above shows configured profiles with <code>/dev/kvm</code> access.";
 #[cfg(windows)]
-const VM_NOTE: &str = "A Linux worker profile may receive <code>/dev/kvm</code>, and \
-     after that the guest is the profile program's business, so farmd records \
-     no install, image, or boot. This client runs no worker, so a local KVM \
-     count here can only have come with a saved snapshot.";
+const VM_NOTE: &str =
+    "farmd does not manage VM installs or boot counts directly, and Windows runs no local worker.";
 
 fn caps_panel(d: &Dashboard) -> String {
     let h = &d.health;
@@ -958,8 +943,7 @@ fn caps_panel(d: &Dashboard) -> String {
     }
     out.push_str(&format!(
         "<div class=\"gap\"><strong>GPU caps: unavailable</strong> \
-         (<code>{}</code>). Farmd models no GPU yet — no device allowlist entry, \
-         no cap, no probe — so there's no figure here to show.</div></section>",
+         (<code>{}</code>). GPU resource tracking is not yet implemented in farmd.</div></section>",
         text(&d.gpu.reason)
     ));
     out
@@ -967,8 +951,7 @@ fn caps_panel(d: &Dashboard) -> String {
 
 fn workers_panel(h: &Health) -> String {
     let Some(w) = &h.workers else {
-        return "<section><h2>Workers</h2><p class=\"muted\">No worker records, \
-                because the backend didn't answer.</p></section>"
+        return "<section><h2>Workers</h2><p class=\"muted\">No worker data available because the farm server could not be reached.</p></section>"
             .into();
     };
     let c = &w.capacity_fresh;
@@ -1043,9 +1026,8 @@ fn workers_panel(h: &Health) -> String {
         ));
     }
     out.push_str(
-        "<p class=\"muted\">Capacity counts fresh workers only: a stale \
-         advertisement is a record, not capacity. Running reported is the \
-         workers' own sum, which may disagree with the job counts.</p></section>",
+        "<p class=\"muted\">Capacity totals include active workers only. \
+         Reported running counts come from worker heartbeats and may briefly differ from job counts.</p></section>",
     );
     out
 }
@@ -1054,8 +1036,7 @@ fn storage_panel(d: &Dashboard) -> String {
     let mut out = String::from("<section><h2>Storage</h2>");
     match &d.health.storage {
         None => out.push_str(
-            "<p class=\"muted\">The backend didn't answer, so its buckets aren't \
-             known.</p>",
+            "<p class=\"muted\">Server storage data is unavailable because the farm server could not be reached.</p>",
         ),
         Some(s) if s.status != "ok" => out.push_str(&format!(
             "<p>Backend buckets <strong>{}</strong> (<code>{}</code>, {}). \
@@ -1211,12 +1192,9 @@ fn donated_panel(d: &Dashboard) -> String {
          <div><div class=\"big\">{}</div><div class=\"muted\">terminal records</div></div>\
          <div><div class=\"big\">{}</div><div class=\"muted\">succeeded</div></div>\
          <div><div class=\"big\">{}</div><div class=\"muted\">failed</div></div></div>{}\
-         <p class=\"muted\">Scope <code>{}</code>{}: these counts sit inside a \
-         retention window, so they aren't a lifetime total and this page won't \
-         call them one.</p>\
+         <p class=\"muted\">Scope <code>{}</code>{}: recent retained jobs only, not a lifetime total.</p>\
          <div class=\"gap\"><strong>CPU time: unavailable</strong> (<code>{}</code>). \
-         The governor samples cgroup usage to price external CPU and persists none \
-         of it, and a job record's timestamps aren't CPU time.</div></section>",
+         farmd does not persist cumulative CPU-time totals yet.</div></section>",
         opt(n.terminal_jobs, |v| v.to_string()),
         opt(n.succeeded, |v| v.to_string()),
         opt(n.failed, |v| v.to_string()),
@@ -1287,19 +1265,26 @@ pub(crate) fn render(d: &Dashboard) -> String {
             esc(&d.local_storage.relative_paths.join(", "))
         ));
     }
+    let server_ver = h
+        .backend
+        .version
+        .as_deref()
+        .map(|v| format!(" · server {v}"))
+        .unwrap_or_default();
     out.push_str(&format!(
         "<header data-generated-ms=\"{}\" data-source=\"{}\"><span class=\"dot {}\" aria-hidden=\"true\"></span>\
-         <h1>farmd</h1><span class=\"summary\">{}</span></header>\
-         <p class=\"muted\">{} · snapshot {} · the server polls at most once \
-         every five seconds, however many tabs are open.</p>",
+         <h1>farmd {}</h1><span class=\"summary\">{}</span></header>\
+         <p class=\"muted\">{}{} · snapshot {} · refreshes at most once every 5 seconds.</p>",
         h.generated_ms,
         esc(&d.source),
         esc(&tray.color),
+        esc(&h.client.version),
         esc(tray
             .tooltip
             .strip_prefix("farmd: ")
             .unwrap_or(&tray.tooltip)),
         esc(&h.status),
+        esc(&server_ver),
         utc(h.generated_ms)
     ));
     if !h.problems.is_empty() {
@@ -1324,9 +1309,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
     out.push_str(&vm_panel(d));
     out.push_str("</div>");
     out.push_str(
-        "<footer class=\"muted\">Read-only. This page can't veto, cancel, drain, \
-         or submit anything, and the snapshot behind it carries no token, path, \
-         address, job id, submitter, profile name, or raw error.</footer>",
+        "<footer class=\"muted\">Read-only view. Tokens, file paths, job IDs, and raw errors are never shown here.</footer>",
     );
     out
 }
@@ -1991,13 +1974,10 @@ mod tests {
         assert!(page.contains("--config worker.json"), "{page}");
         #[cfg(windows)]
         {
-            // There's no worker to configure here, so the page
-            // mustn't send the reader after one, and the KVM count
-            // it hasn't got isn't called a configured fact.
             assert!(!page.contains("--config worker.json"), "{page}");
-            assert!(page.contains("there's no Windows worker"), "{page}");
-            assert!(!page.contains("real configured fact"), "{page}");
-            assert!(!page.contains("paths and profile names stay"), "{page}");
+            assert!(page.contains("client only"), "{page}");
+            assert!(!page.contains("configured profiles with"), "{page}");
+            assert!(!page.contains("full paths and profile names"), "{page}");
         }
     }
 
