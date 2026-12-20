@@ -45,3 +45,12 @@ directory bytes.
 build commands. This branch touches none of them. Adoption should land as one
 reviewed lane with a real gate proving no `rs/target`, `vibe-talk/target`, or
 `ext/minibeads/target` appears in a clean nested tree.
+
+The current explicit consumers are 44 references across gate, build-stamped,
+case timings, repository/Rust/Python component DAGs, the rust-only container
+smoke, node provisioning, component tests, and timeline. Adoption isn't done
+when the environment looks right: its gate must start from a clean nested
+tree, run representative Rust, vibe-talk, browser, package, and issue-parse
+steps, then prove none of `rs/target`, `vibe-talk/target`,
+`ext/minibeads/target`, or in-tree `node_modules` appeared. It should also
+prove an unmounted configured cache refuses before preflight.

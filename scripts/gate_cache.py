@@ -73,3 +73,19 @@ def resolve(
 def from_environment(env: dict[str, str] | None = None) -> Path | None:
     value = (env if env is not None else os.environ).get(ENV)
     return Path(value).expanduser().resolve() if value else None
+
+
+def require_usable(cache: GateCache, *, mounted_roots: set[Path]) -> GateCache:
+    """Refuse a configured cache that isn't on its mounted image.
+
+    Falling back to the checkout would look successful while putting
+    targets back on home. Adoption passes the mount points gate.py read
+    from /proc/mounts; tests can therefore prove the refusal without
+    mounting anything.
+    """
+    if not any(cache.root.is_relative_to(root) for root in mounted_roots):
+        raise ValueError(
+            f"configured gate cache {cache.root} isn't below a mounted build cache; "
+            "refusing to fall back into the checkout"
+        )
+    return cache

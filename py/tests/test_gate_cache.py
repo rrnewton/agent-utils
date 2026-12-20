@@ -62,3 +62,14 @@ def test_environment_names_each_contract(tmp_path: Path) -> None:
     assert env["AGENT_UTILS_MINIBEADS_TARGET_DIR"].endswith("minibeads-abc123def456")
     assert env["AGENT_UTILS_NODE_MODULES"].endswith("node-" + "f" * 16)
     assert env["TMPDIR"] == env["TMP"] == env["TEMP"]
+
+
+def test_unmounted_configured_cache_refuses(tmp_path: Path) -> None:
+    import pytest
+
+    value = cache(tmp_path)
+    with pytest.raises(ValueError, match="refusing to fall back"):
+        gate_cache.require_usable(value, mounted_roots={tmp_path / "elsewhere"})
+    assert gate_cache.require_usable(
+        value, mounted_roots={tmp_path / "build-out"}
+    ) is value
