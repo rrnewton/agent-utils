@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.36.4] - 2026-12-19
+
+### Added
+
+- The Linux tray adapter speaks StatusNotifierItem over the session bus socket — registration, properties, dbusmenu, and activation — and a headless box refuses by name (#3105 farmd-tray-dashboard).
+
 ## [0.36.3] - 2026-12-19
 
 ### Added

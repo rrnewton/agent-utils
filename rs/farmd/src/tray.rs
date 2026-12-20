@@ -110,6 +110,11 @@ pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
 #[allow(dead_code)] // driven by the adapter slice's event loop
 pub(crate) trait Adapter {
     fn apply(&mut self, state: &TrayState) -> Result<(), String>;
+    /// Wait up to `delay`, answering the platform; return an action id.
+    fn wait(&mut self, delay: std::time::Duration) -> Option<String> {
+        std::thread::sleep(delay);
+        None
+    }
 }
 
 /// The headless adapter tests and emulation drive: it records what
@@ -118,6 +123,8 @@ pub(crate) trait Adapter {
 #[allow(dead_code)] // the adapter slice's emulation seam; tests drive it today
 pub(crate) struct Headless {
     pub(crate) applied: Vec<TrayState>,
+    pub(crate) waits: Vec<std::time::Duration>,
+    pub(crate) quit: bool,
 }
 
 impl Adapter for Headless {
@@ -125,20 +132,22 @@ impl Adapter for Headless {
         self.applied.push(state.clone());
         Ok(())
     }
+    fn wait(&mut self, delay: std::time::Duration) -> Option<String> {
+        self.waits.push(delay);
+        self.quit.then(|| "quit-tray".to_string())
+    }
 }
 
 /// This platform's adapter, or the reason there isn't one. Callers
 /// name this to the operator; nothing starts and draws nothing.
 pub(crate) fn platform() -> Result<Box<dyn Adapter>, String> {
-    Err(
-        "tray-platform-unimplemented: no tray adapter exists yet (Linux wants a \
-         StatusNotifierItem dependency decision, Windows wants a client-core port \
-         first, since this crate is Unix throughout); `farmd tray --once` prints \
-         the state an adapter would draw, and `farmd dashboard` serves the page"
-            .into(),
-    )
+    #[cfg(unix)]
+    {
+        Ok(Box::new(crate::tray_linux::LinuxTray::new()?))
+    }
+    #[cfg(not(unix))]
+    Err("tray-platform-unimplemented: this build has no adapter".into())
 }
-
 /// A filled circle in the state's colour, `size` by `size` RGBA.
 /// StatusNotifierItem wants pixmaps and Windows will want an icon
 /// handle, and a generated circle avoids shipping binary assets
@@ -240,15 +249,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["grey", "red"]
         );
-        let why = platform().err().unwrap();
-        assert!(why.starts_with("tray-platform-unimplemented:"), "{why}");
-        assert!(why.contains("--once"), "{why}");
+        // No session bus in tests: a named refusal, never a crash.
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            assert!(platform()
+                .err()
+                .unwrap()
+                .starts_with("tray-no-session-bus:"));
+        }
     }
     #[test]
     fn loop_backs_off_recovers_and_quits() {
         let mut a = Headless::default();
         let mut n = 0;
-        let mut delays = Vec::new();
         run_loop(
             &mut a,
             || {
@@ -258,10 +270,6 @@ mod tests {
                 } else {
                     Err("x".into())
                 }
-            },
-            |d| {
-                delays.push(d.as_secs());
-                None
             },
             Some(4),
         )
@@ -273,15 +281,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["red", "red", "green", "red"]
         );
-        assert_eq!(delays, [10, 20, 5]);
-        let mut a = Headless::default();
-        run_loop(
-            &mut a,
-            || Ok(tray("idle")),
-            |_| Some("quit-tray".into()),
-            None,
-        )
-        .unwrap();
+        assert_eq!(
+            a.waits.iter().map(|d| d.as_secs()).collect::<Vec<_>>(),
+            [10, 20, 5]
+        );
+        let mut a = Headless {
+            quit: true,
+            ..Default::default()
+        };
+        run_loop(&mut a, || Ok(tray("idle")), None).unwrap();
         assert_eq!(a.applied.len(), 1);
     }
 }
@@ -307,7 +315,6 @@ pub(crate) fn next_delay(current: std::time::Duration, ok: bool) -> std::time::D
 pub(crate) fn run_loop(
     adapter: &mut dyn Adapter,
     mut poll: impl FnMut() -> Result<TrayState, String>,
-    mut sleep: impl FnMut(std::time::Duration) -> Option<String>,
     polls: Option<usize>,
 ) -> Result<(), String> {
     let mut delay = POLL_FLOOR;
@@ -326,7 +333,7 @@ pub(crate) fn run_loop(
             return Ok(());
         }
         delay = next_delay(delay, ok);
-        if sleep(delay).as_deref() == Some("quit-tray") {
+        if adapter.wait(delay).as_deref() == Some("quit-tray") {
             return Ok(());
         }
     }
