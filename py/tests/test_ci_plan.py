@@ -183,3 +183,24 @@ def test_the_cargo_class_fails_closed_by_construction() -> None:
     for bad in broken:
         with pytest.raises(SystemExit):
             ci_plan.decide(bad)
+
+
+def test_cheap_cargo_shapes_stay_honest() -> None:
+    cases = {
+        "cargo test -qp wrkslotsd -p farmd": (["farmd"], True),
+        "cargo test -p farmd\nmkdir -p build/out": (["farmd"], False),
+        "cargo test -p farmd\ncargo clippy -p wrkslotsd": (["farmd"], False),
+        "cargo --version": ([], False),
+        "cargo deny check": ([], False),
+        "cd vibe-talk && cargo test -p vibe-talk": ([], False),
+        "cd vibe-talk && cargo test -p vibe-talk && cd .. && cargo test -p farmd":
+            (["farmd"], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages("repository.check.new", cmd) == want, cmd
+    assert validate._cargo_test_packages(
+        "rust.x.test", "scripts/with-private-tmp cargo test -p farmd",
+        "cargo-test") == (["farmd"], False)
+    assert validate._cargo_test_packages(
+        "rust.x.test", "cargo test -p farmd && scripts/run-more",
+        "cargo-test") == (["farmd"], True)
