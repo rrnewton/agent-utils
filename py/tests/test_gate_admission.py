@@ -2523,19 +2523,22 @@ def _gate_module() -> ModuleType:
     return module
 
 
-
-def test_sharding_modes_dont_gate_however_python_is_spelled() -> None:
+def test_sharding_modes_dont_gate_through_interpreter_flags() -> None:
     """#3244: land-main trusts the newest passing gate row, so a shard
-    mustn't reach the ledger through `python -u` either."""
+    mustn't reach the ledger through interpreter flags either."""
     gate = _gate_module()
     validate = str(GATE.parent / "validate.py")
     for command in ([PY, validate, "--steps", "x"],
                     [PY, "-u", validate, "--steps=x"],
                     [PY, "-uB", "--", validate, "--groups", "rust"],
+                    [PY, "-W", "ignore", validate, "--steps", "x"],
+                    [PY, "-uWignore", "-X", "dev", "-bbx", validate, "--steps", "x"],
+                    [PY, "-Xdev", "--check-hash-based-pycs", "always",
+                     validate, "--groups", "rust"],
                     [validate, "--steps", "x"]):
         assert gate._validate_script_index(command) is not None, command
         assert gate.run_admitted(argparse.Namespace(), command) == 2, command
-    # -c and -m name no script, and a same-named fake isn't this checkout.
+    # -c and -m name no script.
     assert gate._validate_script_index([PY, "-c", validate]) is None
     assert gate._validate_script_index([PY, "-m", "validate"]) is None
 

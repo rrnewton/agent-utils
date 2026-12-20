@@ -29,7 +29,6 @@ jobs:
       browser: ${{ steps.select.outputs.browser }}
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
-      contract: ${{ steps.select.outputs.contract }}
       crates: ${{ steps.select.outputs.crates }}
       full: ${{ steps.select.outputs.full }}
     steps:
@@ -158,11 +157,9 @@ jobs:
         # constraints a local run reads: a floating mypy once took a release
         # that reports errors in untouched files.
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
-      # vibe-talk's generated wire contract is checked for staleness and voice.js is type-checked
-      # against it, both with the generator's pinned, lockfile-installed tools (Ajv, TypeScript).
-      - name: install the vibe-talk contract tools
-        if: needs.plan.outputs.contract == 'true'
-        run: npm ci --prefix vibe-talk/contract --no-audit --no-fund
+      # No contract-tools install here: vibe-talk.setup.contract-tools brings
+      # the pinned tools and stamps the pin, so an unstamped workflow npm ci
+      # only bought the same install twice.
       - name: install Chromium only when the selected graph needs it
         if: needs.plan.outputs.browser == 'true'
         working-directory: py/tests/js/browser
