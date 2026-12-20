@@ -2273,10 +2273,10 @@ fn config_cli(rest: &[String]) -> Result<(), String> {
             pol.save(&policy_path)?;
             let now = now_ms();
             let cur = tray::ControlState::load(&control_path, now);
-            let snap = tray::publish_presence_beside(&control_path, &cur, now);
+            let _snap = tray::publish_presence_beside(&control_path, &cur, now);
             #[cfg(target_os = "linux")]
             let slice_msg = {
-                let eff_mode = snap
+                let eff_mode = _snap
                     .as_ref()
                     .and_then(|s| s.effective_mode.as_deref())
                     .unwrap_or(cur.mode.as_str());

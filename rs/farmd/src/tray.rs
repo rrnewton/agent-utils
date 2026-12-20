@@ -523,7 +523,7 @@ pub(crate) struct PresenceSnapshot {
 
 /// Derive a `PresenceSnapshot` from raw OS idle milliseconds and the user's
 /// tray control state.
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub(crate) fn presence_snapshot_for(
     idle_ms: Option<u64>,
     control: &ControlState,

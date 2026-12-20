@@ -114,6 +114,7 @@ impl ModePolicy {
         u64::from(self.away_after_mins.clamp(1, 240)) * 60_000
     }
 
+    #[allow(dead_code)]
     pub(crate) fn limits_for(&self, effective_mode: &str) -> &ModeLimits {
         match effective_mode {
             "full" => &self.full,
@@ -519,6 +520,7 @@ pub(crate) fn write_wslconfig_settings(
 
 /// Framework GPU memory-fraction environment variables passed to every GPU job
 /// based on the current mode's `gpu_memory_gb` cap.
+#[allow(dead_code)]
 pub(crate) fn gpu_env_vars(
     limits: &ModeLimits,
     total_gpu_memory_bytes: Option<u64>,
@@ -548,6 +550,7 @@ pub(crate) fn gpu_env_vars(
 
 /// Pure, testable decision function for per-job freeze/thaw and grace-timeout
 /// requeue on mode shifts.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct JobControlDecision {
     /// Whether this job's cgroup should be frozen right now.
@@ -559,6 +562,7 @@ pub(crate) struct JobControlDecision {
     pub(crate) reason: &'static str,
 }
 
+#[allow(dead_code)]
 pub(crate) fn evaluate_job_control(
     effective_mode: &str,
     policy: &ModePolicy,
