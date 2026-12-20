@@ -3721,7 +3721,8 @@ mod tests {
                     "health",
                     "dashboard",
                     "tray",
-                    "install"
+                    "install",
+                    "uninstall"
                 ]
             );
             assert!(USAGE.contains("no Windows worker and no Windows server"));
