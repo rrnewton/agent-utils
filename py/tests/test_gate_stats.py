@@ -219,7 +219,7 @@ def test_toolchains_group_by_versions() -> None:
 
 def test_local_validate_runs_join_the_report() -> None:
     local = [{"started_utc": "2026-11-09T15:00:00Z", "duration_s": 60.0,
-              "verdict": "failed", "steps": 42, "failed_steps": ["a"]}]
+              "verdict": "failed", "planned_steps": 42, "failed_steps": ["a"]}]
     report = gate_stats.timing(_ledger(), "2026-11-09", "2026-11-09", "h",
                                local=local)
     assert report["local_validate"]["runs"] == 1
@@ -240,3 +240,13 @@ def test_solo_sweep_distinguishes_overlap(tmp_path: Path) -> None:
         {"run_id": "r", "log_path": str(live), "passed_steps": ["a", "b"]}])
     solo = {x["step"]: x["solo"]["sum_s"] for x in result["solo_time"]}
     assert solo == {"a": 50.0, "b": 10.0}
+
+
+def test_target_bytes_appear_in_markdown() -> None:
+    ledger = _ledger()
+    for row in ledger:
+        row["target_bytes_before"] = 10 * 2**30
+        row["target_bytes_after"] = 7 * 2**30
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    assert report["target"]["gates"]["before_prune_gib"]["p50_s"] == 10.0
+    assert "before pruning" in gate_stats.render_timing(report)

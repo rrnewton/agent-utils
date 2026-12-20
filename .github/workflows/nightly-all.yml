@@ -24,33 +24,39 @@ permissions:
   issues: write
 
 jobs:
-  contract:
-    name: contract (${{ matrix.name }})
+  plan:
     runs-on: ubuntu-latest
-    # Eight explicit group jobs (#1594). Their union is the whole contract;
-    # shared dependencies may repeat. Vibe-talk page is a subset of vibe-talk.
-    # If a job routinely hits the limit, rebalance it rather than raising this.
-    timeout-minutes: 90
+    outputs:
+      matrix: ${{ steps.partition.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: install the canonical DAG loader dependency
+        run: python -m pip install -c validation/python-tools.txt pyyaml
+      - name: partition the contract by step namespace
+        id: partition
+        run: |
+          set -euo pipefail
+          python3 scripts/validate.py --all --json > /tmp/validation-plan.json
+          echo "matrix=$(python3 scripts/nightly_partition.py /tmp/validation-plan.json)" >> "$GITHUB_OUTPUT"
+
+  contract:
+    needs: plan
     strategy:
+      # A red shard mustn't cancel its siblings part-way through their own
+      # long steps, and each shard names exact steps (#3244) because the
+      # overlapping groups ran 534 step-runs for a 409-step contract.
       fail-fast: false
       matrix:
-        include:
-          - name: hygiene-docs-packages
-            groups: hygiene,docs,packages,python-packages,rust-packages
-          - name: python
-            groups: python,python-component-tests,pytest-shards
-          - name: namespace
-            groups: python-namespace-tests
-          - name: rust
-            groups: rust,rust-workspace-tests
-          - name: workspace
-            groups: workspace
-          - name: cross
-            groups: cross
-          - name: timeline
-            groups: timeline-browser
-          - name: vibe-talk
-            groups: vibe-talk
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: contract (${{ matrix.shard.name }})
+    runs-on: ubuntu-latest
+    # Generated namespace shards (#3244); rebalance before raising this.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
@@ -160,7 +166,8 @@ jobs:
         env:
           BOX_FLAGS: --allow-cgroup-failure
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
-        run: python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going
+          STEPS: ${{ matrix.shard.steps }}
+        run: python3 scripts/validate.py --steps "$STEPS" --keep-going
 
       # Same reasoning as the per-push workflow: the gate is a completely-broken detector, so the
       # value of the nightly run is the SERIES, and a series has to be kept to be a series.
@@ -168,7 +175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: timeline-redraw-benchmark-nightly-${{ matrix.name }}-${{ github.run_id }}
+          name: timeline-redraw-benchmark-nightly-${{ matrix.shard.name }}-${{ github.run_id }}
           path: py/tests/js/browser/benchmark-report.txt
           if-no-files-found: ignore
           retention-days: 90
@@ -176,10 +183,13 @@ jobs:
   # A separate job, because a step in the timed-out job cannot be trusted to
   # run after the 90-minute cancellation (#1594 nightly-timeout-notifier).
   notify:
-    needs: contract
+    # Plan belongs here too: a failed partition skips every contract
+    # shard, and a night that ran nothing is the one that most needs saying.
+    needs: [plan, contract]
     if: >-
       always() && github.event_name == 'schedule' &&
-      (needs.contract.result == 'failure' || needs.contract.result == 'cancelled')
+      (needs.plan.result == 'failure' || needs.plan.result == 'cancelled' ||
+      needs.contract.result == 'failure' || needs.contract.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -192,6 +202,7 @@ jobs:
       - name: say so, on main, where it will be seen
         env:
           RESULT: ${{ needs.contract.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -205,7 +216,9 @@ jobs:
             const minutes = Math.max(0, ...contract.map(job => job.completed_at
               ? (Date.parse(job.completed_at) - Date.parse(job.started_at)) / 60000
               : 0));
-            const outcome = process.env.RESULT === 'cancelled'
+            const outcome = process.env.PLAN_RESULT !== 'success'
+              ? `never ran, because the plan job ${process.env.PLAN_RESULT}`
+              : process.env.RESULT === 'cancelled'
               ? (minutes >= 89
                   ? `timed out after ${minutes.toFixed(1)} minutes (90-minute job timeout)`
                   : `was cancelled after ${minutes.toFixed(1)} minutes`)
