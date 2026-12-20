@@ -853,11 +853,18 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
 fn tray_cli(rest: &[String]) -> Result<(), String> {
     let o = dashboard_opts(rest, &[], &["once"])?;
     if !o.flag("once") {
-        // The adapter slice replaces this refusal with the event
-        // loop; until then the reason is the whole behaviour.
-        let _adapter = tray::platform()?;
-        return Err(
-            "tray-platform-unimplemented: an adapter exists but no event loop drives it yet".into(),
+        let mut adapter = tray::platform()?;
+        let source = tray_source(&o)?;
+        return tray::run_loop(
+            adapter.as_mut(),
+            move || match &source {
+                TraySource::Fixture(h) => Ok(tray::state(h)),
+                TraySource::Live(live) => {
+                    let (timeout, cfg, choice) = &**live;
+                    fetch_health(choice, cfg.as_ref(), *timeout).map(|(h, _)| tray::state(&h))
+                }
+            },
+            None,
         );
     }
     // A poll that couldn't be had at all is still a red tray, with
