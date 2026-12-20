@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.0] - 2026-12-20
+
+### Added
+
+- A cold runner doesn't claim work it can't run. Both backends probe each configured pinned image in the background — the reference worker on its own thread, the HTCondor launcher into a dated readiness file its capacity cron republishes — and claiming or matching skips a profile whose digest isn't in the store, while submit still queues it and the queue names the reason. Admission and the full fresh preflight stay the authorities behind the cache, pool-check names cold profiles without closing a partly ready node, and a legacy startd publishing no readiness keeps its old behavior. Upgrade the reference server before workers, because a cold profile carries a field an older server refuses. Nothing pulls: a disposable-store spike showed compression at export explains the archive digest trap, so published pins survive every route, and the background reconciliation design now waits on its owner decisions.
+
 ## [0.38.10] - 2026-12-20
 
 ### Fixed

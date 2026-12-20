@@ -172,6 +172,8 @@ impl Farm {
                  "MyAddress": "<[2001:db8::1]:19620?CCBID=[2001:db8::2]:19618&PrivNet=ep1-private>", "Cpus": 4, "TotalCpus": 4,
                  "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
                  "TotalDisk": 20000000, "State": "Unclaimed",
+                 "FarmReadyProfiles": "check", "FarmUnreadyProfiles": "",
+                 "FarmReadyObserved": now_secs(),
                  "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()},
                 // A claim outside the inventory: never shown, never matched.
                 {"Name": "slot1@fake", "FarmNode": "fake9",
@@ -644,6 +646,8 @@ fn startd_ad(name: Option<&str>, node: &str) -> Value {
         "Cpus": 4, "TotalCpus": 4,
         "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
         "TotalDisk": 20000000, "State": "Unclaimed",
+        "FarmReadyProfiles": "check", "FarmUnreadyProfiles": "",
+        "FarmReadyObserved": now_secs(),
         "LastHeardFrom": now_secs(), "FarmCapacityObserved": now_secs()});
     if let Some(name) = name {
         ad["Name"] = json!(name);
@@ -2847,9 +2851,12 @@ fn malformed_transfers_do_not_wedge_the_launcher() {
     let f = Farm::new("malformed");
     // The launcher takes Podman work only, so give it a container
     // profile; the malformed scratches never reach a container.
+    // The binary is missing on purpose: the readiness sweep probes
+    // at startup, and it shouldn't judge this host's real store.
     let mut cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
     cfg["profiles"]["check"]["executor"] = json!({"kind": "podman",
+        "binary": "/nonexistent/podman",
         "image": format!("localhost/x@sha256:{}", "a".repeat(64))});
     cfg["slots"] = json!(2);
     std::fs::write(&f.worker, cfg.to_string()).unwrap();
@@ -2934,7 +2941,9 @@ D=pathlib.Path("%%D%%"); MODE="%%MODE%%"
 a=sys.argv[1:]
 while a[:1] in (["--root"],["--runroot"]): a=a[2:]
 if a[:1]==["info"]:
- if "slowinfo" in MODE and not (D/"info-seen").exists():
+ # The launcher's readiness sweep probes too, without a spawn risk;
+ # slowinfo is about the wrapper's plan probes alone.
+ if "slowinfo" in MODE and os.environ.get("FARMD_SPAWN_RISK") and not (D/"info-seen").exists():
   (D/"info-seen").write_text(""); time.sleep(2)
  print(json.dumps({"version":{"Version":"0-fake"},"host":{"arch":"amd64","cgroupVersion":"v2","cgroupControllers":["cpuset","cpu","memory","pids"],"security":{"rootless":True}},"store":{"graphRoot":"/fake","graphDriverName":"overlay"}}))
 elif a[:2]==["image","inspect"]:
@@ -3593,6 +3602,217 @@ fn governed_records_are_honest_and_background_reasons_suppress_soak() {
         !ok && c["nodes"][0]["reasons"] == json!(["background-no-slot"]),
         "{c}"
     );
+}
+
+#[test]
+fn image_readiness_names_cold_profiles_without_closing_the_node() {
+    let f = Farm::new("image-readiness");
+    // Two configured profiles on one governed node, so a subset has
+    // a warm half to keep. The fake filters by `-attributes`, so a
+    // readiness attribute dropped from the projection fails here.
+    fn ads() -> (Value, Value) {
+        let (mut fg, mut bg) = governed_ads("ep1");
+        for a in [&mut fg, &mut bg] {
+            a["FarmProfiles"] = json!("check:ci:foreground:none,check:ci:none,check:batch:foreground:none,check:batch:background:none,other:ci:foreground:none,other:batch:background:none");
+        }
+        (fg, bg)
+    }
+    fn readiness(ad: &mut Value, ready: &str, unready: &str, at: u64) {
+        ad["FarmReadyProfiles"] = json!(ready);
+        ad["FarmUnreadyProfiles"] = json!(unready);
+        ad["FarmReadyObserved"] = json!(at);
+    }
+    let check = |f: &Farm| {
+        let out = Command::new(BIN)
+            .args(["htcondor", "pool-check", "--backend-config"])
+            .arg(&f.backend)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            serde_json::from_str::<Value>(&String::from_utf8(out.stdout).unwrap()).unwrap(),
+        )
+    };
+
+    // A fresh subset in both startds: pool-check names the cold
+    // profile per placement, and the node stays claimable with its
+    // soak record standing, since `check` work still runs there.
+    let (mut fg, mut bg) = ads();
+    for a in [&mut fg, &mut bg] {
+        readiness(a, "check", "other:image-absent", now_secs());
+    }
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    let ad = &q["workers"][0]["ad"];
+    assert_eq!(ad["can_claim"], true, "{q}");
+    assert_eq!(
+        ad["soak"]["concurrency"], 4,
+        "soak suppressed by a subset: {q}"
+    );
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
+    // Both profiles stay advertised, the cold one marked, so submit
+    // fit judges configuration rather than the store.
+    let profiles = ad["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2, "{q}");
+    let marked = |name: &str| {
+        profiles
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()
+            .get("image_ready")
+            .cloned()
+    };
+    assert_eq!(
+        (marked("check"), marked("other")),
+        (None, Some(json!(false))),
+        "{q}"
+    );
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["state"] == "not-ready"
+            && c["nodes"][0]["reasons"]
+                == json!([
+                    "profile-not-ready:other:image-absent",
+                    "background-profile-not-ready:other:image-absent"
+                ]),
+        "{c}"
+    );
+    // Work for the cold profile queues instead of refusing as
+    // unfittable, and its Requirements are what keep it off the
+    // node until the digest lands.
+    let cold = f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "cold",
+        "--profile",
+        "other",
+        "--class",
+        "ci",
+        "--memory-bytes",
+        "268435456",
+        "--disk-bytes",
+        "100000000",
+        "--output",
+        "out.txt",
+    ]);
+    assert_eq!(cold["job"]["state"], "queued", "{cold}");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    assert!(
+        sub.contains("member(\"other:ci:foreground:none\", split(FarmProfiles")
+            && sub.contains(
+                "(FarmReadyProfiles is undefined || (member(\"other\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -30 && (time() - FarmReadyObserved) <= 180))"
+            ),
+        "{sub}"
+    );
+
+    // Nothing ready flips both placements hard, with the codes
+    // still beside the hard names.
+    let (mut fg, mut bg) = ads();
+    for a in [&mut fg, &mut bg] {
+        readiness(
+            a,
+            "",
+            "check:image-absent,other:runtime-timeout",
+            now_secs(),
+        );
+    }
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], false, "{q}");
+    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    assert_eq!(
+        q["workers"][0]["ad"]["profiles"].as_array().unwrap().len(),
+        2,
+        "{q}"
+    );
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"]
+            == json!([
+                "no-ready-profiles",
+                "background-no-ready-profiles",
+                "profile-not-ready:check:image-absent",
+                "profile-not-ready:other:runtime-timeout",
+                "background-profile-not-ready:check:image-absent",
+                "background-profile-not-ready:other:runtime-timeout"
+            ]),
+        "{c}"
+    );
+
+    // A stale background sweep suppresses only the soak record. Its
+    // capacity stamp is fresh, so readiness is the term that does
+    // it, and the warm foreground keeps claiming.
+    let (mut fg, mut bg) = ads();
+    readiness(&mut fg, "check,other", "", now_secs());
+    readiness(&mut bg, "check,other", "", now_secs() - 1000);
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["background-stale-readiness"]),
+        "{c}"
+    );
+
+    // A stale foreground sweep closes claiming the same way, a
+    // missing readiness file included: this build's cron emits a
+    // zero date for one, never the legacy absence.
+    let (mut fg, mut bg) = ads();
+    readiness(
+        &mut fg,
+        "",
+        "check:readiness-unavailable,other:readiness-unavailable",
+        0,
+    );
+    readiness(&mut bg, "check,other", "", now_secs());
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], false, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["soak"]["concurrency"], 4, "{q}");
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"] == json!(["stale-readiness"]),
+        "{c}"
+    );
+
+    // Undefined in a generated pool is advice alone: the cron
+    // predates readiness, so the node claims and soaks while
+    // pool-check says why cold digests can still burn attempts.
+    let (mut fg, mut bg) = ads();
+    for a in [&mut fg, &mut bg] {
+        for k in [
+            "FarmReadyProfiles",
+            "FarmUnreadyProfiles",
+            "FarmReadyObserved",
+        ] {
+            a.as_object_mut().unwrap().remove(k);
+        }
+    }
+    f.set_ads(json!([fg.clone(), bg.clone()]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["soak"]["concurrency"], 4, "{q}");
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"]
+            == json!(["readiness-unpublished", "background-readiness-unpublished"]),
+        "{c}"
+    );
+    // A hand-wired pool promised no cron, so the same ads are ready
+    // there and nothing is named.
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.backend).unwrap()).unwrap();
+    cfg.as_object_mut()
+        .unwrap()
+        .remove("capacity_staleness_secs");
+    std::fs::write(&f.backend, cfg.to_string()).unwrap();
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["not_ready_nodes"], json!([]), "{q}");
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+    let (ok, c) = check(&f);
+    assert!(ok && c["nodes"][0]["state"] == "ready", "{c}");
 }
 
 #[test]
