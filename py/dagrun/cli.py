@@ -33,6 +33,7 @@ def _build_commit(env: str) -> str:
 
 import argparse
 import dataclasses
+import json
 import math
 import os
 import resource
@@ -153,6 +154,9 @@ CGROUP_SETUP_ENVIRONMENT_ERROR = (
 #: even when the list is empty, so "no no-result steps" and "the runner
 #: never reported" stay distinct. Mirrors the other edition.
 NO_RESULT_FILE_ENV = "DAGRUN_NO_RESULT_FILE"
+#: The failed steps as JSON, for a consumer that routes reds (#3244).
+#: Aborted and no-result steps aren't failures, so they stay out.
+FAILED_FILE_ENV = "DAGRUN_FAILED_FILE"
 
 
 def run_exit_code(ok: bool, no_result: int) -> int:
@@ -178,6 +182,22 @@ def _write_no_result_file(result: RunResult) -> None:
         Path(path).write_text(body, encoding="utf-8")
     except OSError as exc:
         print(f"{PROG}: cannot write no-result file {path}: {exc}", file=sys.stderr)
+
+def _write_failed_file(result: RunResult) -> None:
+    """Write failed steps with their reasons to ``$DAGRUN_FAILED_FILE``."""
+    path = os.environ.get(FAILED_FILE_ENV)
+    if not path:
+        return
+    body = json.dumps([
+        {"tag": o.tag, "reason": o.reason, "returncode": o.returncode,
+         "timed_out": o.timed_out, "cpu_timed_out": o.cpu_timed_out,
+         "oomed": o.oomed, "duration_s": o.duration_s}
+        for o in result.outcomes if not o.ok and not o.aborted and not o.no_result
+    ], indent=2, sort_keys=True) + "\n"
+    try:
+        Path(path).write_text(body, encoding="utf-8")
+    except OSError as exc:
+        print(f"{PROG}: cannot write failed file {path}: {exc}", file=sys.stderr)
 
 #: Default profile-store directory, RELATIVE TO THE CURRENT WORKING DIRECTORY, used when neither
 #: ``--perf-dir`` nor ``$DAGRUN_PROFILE_DIR`` is set and ``--no-profile`` is absent. Created on
@@ -4794,6 +4814,7 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
         if outcome.no_result:
             print(f"{PROG}: no-result {outcome.tag}: {outcome.reason}", file=sys.stderr)
     _write_no_result_file(result)
+    _write_failed_file(result)
     if result.not_launched:
         print(f"{PROG}: not launched: {', '.join(result.not_launched)}", file=sys.stderr)
     if perf_dir is not None:

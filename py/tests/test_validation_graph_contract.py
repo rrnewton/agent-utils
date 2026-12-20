@@ -2093,6 +2093,14 @@ def test_an_unrouted_fragment_still_buys_everything() -> None:
         "validation/editions.json",
     ):
         assert _selection([path])[0] == set(ALL_GROUPS), path
+def test_failed_steps_reach_the_records(tmp_path: Path) -> None:
+    """#3244: records.json carried no reds, so a nightly couldn't route them."""
+    validate = _validate_module()
+    path = tmp_path / "failed.json"
+    path.write_text(json.dumps(
+        [{"tag": "rust.a", "reason": "exit 7"}, {"reason": "no tag"}, "junk"]))
+    assert validate._read_failed_steps(path) == [{"tag": "rust.a", "reason": "exit 7"}]
+    assert validate._read_failed_steps(path) == []  # cleared, so phases don't double-count
 
 
 def test_the_keep_going_flag_reaches_the_graph_run(
