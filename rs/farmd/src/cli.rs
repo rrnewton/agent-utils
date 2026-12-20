@@ -1845,6 +1845,40 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
             )?;
             let wcfg=worker::load_config(Path::new(o.req("config")?))?;
             if wcfg.governor.is_some() && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref()==Ok("disposable") { governor::ensure_scope(&wcfg.state_dir,&std::env::args().skip(1).collect::<Vec<_>>())?; }
+            // The environment the wrapper runs in, adopted before the
+            // launcher starts a thread. The pool's `run_wrapper`
+            // strips every inherited `CONTAINERS_*` from the wrapper,
+            // while the executor's pin removes only the config and
+            // connections files and names its own override -- it
+            // drops `CONTAINERS_STORAGE_CONF` only where a profile
+            // configures a storage root. Left alone, an in-process
+            // image probe for a profile on the runtime's own store
+            // could judge a store the wrapper won't use, which is the
+            // one answer readiness exists to get right.
+            // `CONTAINER_HOST` stays: the wrapper inherits it too, and
+            // both refuse a remote one by name. This sits after
+            // `ensure_scope` so it runs in the process that actually
+            // serves, rather than in one a re-exec is about to replace
+            // with whatever environment the user manager hands it.
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("CONTAINERS_") {
+                    // SAFETY: this arm is the process entry, and
+                    // nothing ahead of it has spawned a thread. The
+                    // dispatch and the option parse read arguments,
+                    // `load_config` reads and validates one file, and
+                    // `ensure_scope` either didn't run, found the
+                    // scope already its own, or replaced this process
+                    // through `systemd-run`, in which case this is the
+                    // fresh one. Its recovery and its `--help` probe
+                    // may run child processes, which carry their own
+                    // copy of the environment; they start no threads
+                    // here. The governor, heartbeat, readiness, and
+                    // handler threads all belong to
+                    // `serve`, below, and a test that calls `serve`
+                    // in-process never reaches this.
+                    unsafe { std::env::remove_var(&key) };
+                }
+            }
             pool::Launcher::new(
                 Path::new(o.req("config")?),
                 o.req("node")?,

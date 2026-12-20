@@ -1912,6 +1912,31 @@ impl RuntimeInfo {
     }
 }
 
+/// Whether an error is one `Executor::probe_image` itself could
+/// have returned, which is what makes it a fact an image cache may
+/// hold. A dead runtime belongs here beside a cold digest: the
+/// probe runs `info` and `image inspect` through the same bounded
+/// CLI calls preflight does, so it meets a missing binary, a
+/// refused remote endpoint, a failed endpoint pin, an unavailable
+/// runtime, and a timeout in exactly these words. What preflight
+/// judges past the probe doesn't. Rootless state, controllers,
+/// cgroup version, and split cgroups aren't questions the probe
+/// asks, some of them turn on the profile or the job rather than
+/// the store, and the next probe round would overwrite any of them
+/// with a warm verdict about the digest alone.
+pub(crate) fn image_probe_error(error: &str) -> bool {
+    let code = error.split_once(':').map_or(error, |(code, _)| code);
+    code.starts_with("image-")
+        || matches!(
+            code,
+            "runtime-absent"
+                | "runtime-unavailable"
+                | "runtime-timeout"
+                | "runtime-remote-refused"
+                | "runtime-endpoint-pin"
+        )
+}
+
 fn norm_arch(a: &str) -> String {
     match a {
         "x86_64" => "amd64".into(),
@@ -2140,10 +2165,15 @@ impl Executor {
         }
         self.image_inspection_within(&info, left)
     }
-    /// The production image probe: the same fifteen seconds one
-    /// preflight call gets, shared across its two calls.
+    /// The production image probe: thirty seconds across its two
+    /// calls, which is the fifteen preflight gives `info` plus the
+    /// fifteen it gives `image inspect`. Sharing one call's bound
+    /// would make the probe stricter than the preflight it stands
+    /// in for, and a busy host whose two calls each need most of
+    /// their own bound would read cold here while every job it
+    /// turned away would have run.
     pub(crate) fn probe_image(&self) -> Result<ImageInspection, String> {
-        self.probe_image_within(Duration::from_secs(15))
+        self.probe_image_within(Duration::from_secs(30))
     }
     /// Preflight one container attempt: present, rootless, pinned image
     /// present for this architecture, the `cpuset` controller too
@@ -4302,6 +4332,43 @@ mod tests {
             (true, "done\n".to_string())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_dead_runtime_speaks_the_probes_vocabulary_and_policy_doesnt() {
+        // Everything the probe's own two CLI calls can return, in the
+        // words those calls use. A cache that took only `image-*`
+        // kept advertising a digest warm through a runtime that had
+        // stopped answering, and every job learned it again.
+        for why in [
+            "image-absent: localhost/x@sha256:aa is not in the podman store",
+            "image-digest-mismatch: store does not name localhost/x",
+            "image-volumes: localhost/x declares volumes",
+            "runtime-absent: podman binary \"/nonexistent/podman\": no such file",
+            "runtime-unavailable: podman info: cannot connect",
+            "runtime-timeout: podman Some(\"info\")",
+            "runtime-timeout: podman image probe used its whole bound on info",
+            "runtime-remote-refused: CONTAINER_HOST does not name a local unix socket",
+            "runtime-endpoint-pin: containers.conf override: no space",
+        ] {
+            assert!(image_probe_error(why), "{why}");
+        }
+        // What preflight judges past the probe. The split case carries
+        // a timeout inside its own name, which is why the predicate
+        // reads the code rather than searching the prose.
+        for why in [
+            "runtime-rootful: podman is not rootless",
+            "runtime-controllers-missing: podman cgroup controllers [] lack [\"cpu\"]",
+            "runtime-cgroup-unsupported: podman cgroup version \"1\", want v2",
+            "governor-container-split-unavailable: podman run --help does not name split among the --cgroups values (runtime-timeout: podman Some(\"run\"))",
+            "limits-wall-timeout-unneeded: podman cgroup controllers can enforce the declaration",
+            "cpuset-unenforceable: a wall-timeout-only profile has no cgroup to pin",
+            "device-absent: /dev/kvm",
+            "identity-tmpdir-ancestry: a mode-700 ancestor",
+            "oci-runner-unenforced-limits: its memory setting does not enforce a bound",
+            "",
+        ] {
+            assert!(!image_probe_error(why), "{why}");
+        }
     }
     #[test]
     fn governed_refusals_and_split_help() {

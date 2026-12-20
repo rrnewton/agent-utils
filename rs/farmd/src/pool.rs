@@ -1583,30 +1583,14 @@ impl Launcher {
         })
     }
 
-    /// Bind the socket and answer until the process stops.
+    /// Bind the socket and answer until the process stops. The
+    /// production caller drops the inherited `CONTAINERS_*`
+    /// variables before it gets here, in `cli`, because that's the
+    /// process entry and this isn't: a test serves in-process, on a
+    /// thread beside other tests, where mutating the environment
+    /// would race whatever they're reading.
     pub fn serve(&self) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
-        // The environment the wrapper runs in, adopted before any
-        // thread starts. `run_wrapper` strips every inherited
-        // `CONTAINERS_*` from the wrapper, while the executor's pin
-        // removes only the config and connections files and names
-        // its own override -- it drops `CONTAINERS_STORAGE_CONF`
-        // only where a profile configures a storage root. Left
-        // alone, an in-process image probe for a profile on the
-        // runtime's own store could judge a store the wrapper
-        // won't use, which is the one answer readiness exists to
-        // get right. `CONTAINER_HOST` stays: the wrapper inherits
-        // it too, and both refuse a remote one by name.
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("CONTAINERS_") {
-                // SAFETY: this runs at the top of `serve`, before
-                // the governor, heartbeat, readiness, or handler
-                // threads exist. The launcher is its own process in
-                // production; a test that serves in-process loses
-                // variables nothing in the suite sets.
-                unsafe { std::env::remove_var(&key) };
-            }
-        }
         if !safe_id(&self.node) {
             return Err(format!("bad-id: node {:?} must be a safe id", self.node));
         }

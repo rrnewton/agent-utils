@@ -3706,7 +3706,11 @@ fn image_readiness_names_cold_profiles_without_closing_the_node() {
     );
 
     // Nothing ready flips both placements hard, with the codes
-    // still beside the hard names.
+    // still beside the hard names. The foreground stops claiming,
+    // but the soak record stands: static fit wants one for
+    // background work, so dropping it here would refuse that work
+    // at submit while the same cold store only queues foreground
+    // and reference work.
     let (mut fg, mut bg) = ads();
     for a in [&mut fg, &mut bg] {
         readiness(
@@ -3719,7 +3723,11 @@ fn image_readiness_names_cold_profiles_without_closing_the_node() {
     f.set_ads(json!([fg, bg]));
     let q = f.ok(&["queue"]);
     assert_eq!(q["workers"][0]["ad"]["can_claim"], false, "{q}");
-    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    assert_eq!(
+        q["workers"][0]["ad"]["soak"]["concurrency"], 4,
+        "a wholly cold store suppressed soak: {q}"
+    );
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
     assert_eq!(
         q["workers"][0]["ad"]["profiles"].as_array().unwrap().len(),
         2,
@@ -3738,17 +3746,60 @@ fn image_readiness_names_cold_profiles_without_closing_the_node() {
             ]),
         "{c}"
     );
+    // Background work for a cold profile queues on that record,
+    // which is the whole point of keeping it: `f.ok` would fail on
+    // the `no-worker-can-fit` a suppressed soak record produced.
+    // Its Requirements still ask for the background token and a
+    // fresh ready list, so matching stays closed until the digest
+    // lands.
+    let cold_bg = f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "cold-background",
+        "--profile",
+        "other",
+        "--class",
+        "batch",
+        "--placement",
+        "background",
+        "--memory-bytes",
+        "268435456",
+        "--disk-bytes",
+        "100000000",
+        "--output",
+        "out.txt",
+    ]);
+    assert_eq!(cold_bg["job"]["state"], "queued", "{cold_bg}");
+    let sub = std::fs::read_to_string(
+        f.dir
+            .join("state/spool")
+            .join(cold_bg["job"]["id"].as_str().unwrap())
+            .join("job.sub"),
+    )
+    .unwrap();
+    assert!(
+        sub.contains("member(\"other:batch:background:none\", split(FarmProfiles")
+            && sub.contains(
+                "(FarmReadyProfiles is undefined || (member(\"other\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -30 && (time() - FarmReadyObserved) <= 180))"
+            ),
+        "{sub}"
+    );
 
-    // A stale background sweep suppresses only the soak record. Its
-    // capacity stamp is fresh, so readiness is the term that does
-    // it, and the warm foreground keeps claiming.
+    // A stale background sweep names the node and does no more. Its
+    // capacity stamp is fresh, so readiness is the only term in
+    // play, and the warm foreground keeps claiming beside a soak
+    // record background submit can still fit against.
     let (mut fg, mut bg) = ads();
     readiness(&mut fg, "check,other", "", now_secs());
     readiness(&mut bg, "check,other", "", now_secs() - 1000);
     f.set_ads(json!([fg, bg]));
     let q = f.ok(&["queue"]);
     assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
-    assert!(q["workers"][0]["ad"]["soak"].is_null(), "{q}");
+    assert_eq!(
+        q["workers"][0]["ad"]["soak"]["concurrency"], 4,
+        "a stale background sweep suppressed soak: {q}"
+    );
+    assert_eq!(q["not_ready_nodes"], json!(["ep1"]), "{q}");
     let (ok, c) = check(&f);
     assert!(
         !ok && c["nodes"][0]["reasons"] == json!(["background-stale-readiness"]),
