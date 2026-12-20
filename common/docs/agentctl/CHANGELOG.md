@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-20
+
+### Fixed
+
+- A finished Muse lane whose top editor rule carries `ctrl+o to expand` reads idle again in both editions (#3165), so its queue drains. Quoted and indented lookalikes still refuse.
+
 ## [0.42.0] - 2026-12-18
 
 ### Added
