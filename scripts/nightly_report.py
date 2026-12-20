@@ -5,8 +5,8 @@ Report-only on purpose. The scheduled workflow isn't everything and isn't
 green, and a super run built straight on top of it would inherit the red.
 This tool is the part that can land first: it says what "everything" means
 tonight, proves whether a run was cold from checks made before the first
-step, and reports what structured records can prove. Clean passes
-measure today; failed lanes wait on validate recording their failures.
+step, and reports what structured records can prove. Records carry failures and no-result steps, so a mixed lane
+stays unmeasured rather than hiding what never ran.
 Routing them to owners, with timing and classification, is later work. Nothing here runs a test.
 
     python3 scripts/nightly_report.py inventory
@@ -165,6 +165,10 @@ def _read_json(path: Path) -> dict[str, object]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _strings_of(value: object) -> list[str]:
+    return sorted(x for x in value if isinstance(x, str)) if isinstance(value, list) else []
+
+
 def report(evidence: list[str], previous: str | None) -> dict[str, object]:
     """Route one night's evidence, beside last night's reds.
 
@@ -198,7 +202,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                        if isinstance(x, str)}) if well else []
         planned.update(tags)
         failed = records.get("failed_steps")
-        if failed is None and records.get("verdict") == "pass" and type(records.get("exit_code")) is int and records.get("exit_code") == 0:
+        if ("failed_steps" not in records and records.get("verdict") == "pass"
+                and type(records.get("exit_code")) is int and records.get("exit_code") == 0):
             # A clean pass already proves no step failed. A failed lane
             # without the field stays unmeasured until records carry it.
             failed = []
@@ -220,7 +225,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # A plan and a verdict, not merely a non-empty records file.
             # Partial means some planned step never ran, and nothing yet
             # says which, so that lane can't prove a fix (#3244).
-            "complete": (bool(tags) and well
+            "no_result": _strings_of(records.get("no_result_steps")),
+            "complete": (bool(tags) and well and not records.get("no_result_steps")
                          and records.get("verdict") in ("pass", "failed")
                          and bool(failed_tags) == (records.get("verdict") == "failed")),
         })
