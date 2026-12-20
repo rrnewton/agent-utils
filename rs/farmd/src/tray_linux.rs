@@ -135,22 +135,26 @@ impl LinuxTray {
     }
     /// Read what's available and answer calls. Returns parsed messages.
     pub(crate) fn pump(&mut self) -> Result<Vec<Message>, String> {
-        let mut buf = [0u8; 8192];
-        match self.stream.read(&mut buf) {
-            Ok(0) => return Err("tray-bus: closed".into()),
-            Ok(n) => {
-                if self.incoming.len() + n > 1 << 20 {
-                    return Err("tray-bus: oversize".into());
+        // Buffered messages go first, since a quiet socket shouldn't
+        // strand the 65th message of a flood behind a read timeout.
+        if parse(&self.incoming)?.is_none() {
+            let mut buf = [0u8; 8192];
+            match self.stream.read(&mut buf) {
+                Ok(0) => return Err("tray-bus: closed".into()),
+                Ok(n) => {
+                    if self.incoming.len() + n > 1 << 20 {
+                        return Err("tray-bus: oversize".into());
+                    }
+                    self.incoming.extend(&buf[..n])
                 }
-                self.incoming.extend(&buf[..n])
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(Vec::new())
+                }
+                Err(e) => return Err(format!("tray-bus: {e}")),
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Ok(Vec::new())
-            }
-            Err(e) => return Err(format!("tray-bus: {e}")),
         }
         let mut out = Vec::new();
         let mut count = 0;
