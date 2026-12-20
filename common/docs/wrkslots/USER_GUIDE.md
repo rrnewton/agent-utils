@@ -2174,6 +2174,35 @@ interrupted removal of a released slot whose owner is still alive must be finish
 from a version that has `release`; an older `recover` refuses and the journal blocks other mutations
 until a newer `recover` runs or the owner exits.
 
+## Scheduled jobs: one process as both coordinator and owner
+
+A scheduled job or automation script that runs without a long-lived parent coordinator can still
+create, use, and remove its own slot by passing its own PID for both `--coordinator-pid` and
+`--owner-pid`:
+
+- **Agent slot** (for a job that commits and pushes a branch, then tears down before exiting):
+  create with `--slot-type agent --coordinator-authorized --coordinator-pid "$$" --owner-pid "$$"`,
+  do the work, leave the slot directory (`cd` outside it), then publish a handoff and release it
+  before removing:
+
+  ```sh
+  wrkslots write-handoff SLOT --agent JOB --owner-pid "$$" \
+    --expected-generation 1 --from-file /tmp/job-handoff.md
+  wrkslots read-handoff SLOT --coordinator-pid "$$"
+  wrkslots release SLOT --agent JOB --owner-pid "$$" --expected-generation 1
+  wrkslots remove SLOT --coordinator-authorized --coordinator-pid "$$" \
+    --expected-generation 1
+  ```
+
+  `release` satisfies the owner-liveness and heartbeat-TTL gates while the job process is still
+  running, and every content, remote-containment, and process-use guard still runs.
+
+- **Validation slot** (for a job that checks a revision and tears down on pass): create with
+  `--slot-type validate --coordinator-authorized --coordinator-pid "$$" --owner-pid "$$"`, and on
+  pass remove with `wrkslots remove SLOT --validate-complete --coordinator-pid "$$" --owner-pid "$$" --expected-generation 1`.
+  To keep a failed validation slot for inspection, run `wrkslots hold SLOT --reason "..."` instead
+  of removing it.
+
 ## Removing a slot whose agent was never registered
 
 The registered running command can vouch only for agents its registry knows. A slot created for an

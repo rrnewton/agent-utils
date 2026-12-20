@@ -18,6 +18,7 @@ from wrkslots.tests.test_lifecycle import (
     git,
     make_project,
     mark_owner_dead,
+    raw_command_with_census_authority_stub,
     remove,
     set_liveness,
     update_configuration,
@@ -469,3 +470,148 @@ def test_salvage_recheck_names_ignored_flip(tmp_path: Path) -> None:
     assert "stray.log (content changed" in recovered.stderr
     assert "later.log (newly in ignored set" in recovered.stderr
     assert tree.exists()
+
+
+@_HOST_CENSUS_BACKSTOP
+def test_self_owned_scheduled_job_agent_slot_lifecycle(tmp_path: Path) -> None:
+    """A scheduled job may act as both coordinator and owner for an agent slot."""
+    project, _repository, _remote = make_project(tmp_path)
+    for directory in (tmp_path, project, project / "worktrees"):
+        directory.chmod(0o755)
+    # Liveness reports alive throughout: the job process never exits before remove.
+    set_liveness(project, "alive")
+    pid = str(os.getpid())
+    created = command(
+        project,
+        "create",
+        "job-agent",
+        "--slot-type",
+        "agent",
+        "--coordinator-authorized",
+        "--agent",
+        "nightly-job",
+        "--task",
+        "scheduled-bump",
+        "--purpose",
+        "self-owned scheduled job",
+        "--coordinator-pid",
+        pid,
+        "--owner-pid",
+        pid,
+        "--repo",
+        "product=repo",
+        "--branch",
+        "product=job/bump",
+        "--start",
+        "product=refs/remotes/origin/main",
+    )
+    assert created.returncode == 0, created.stdout + created.stderr
+    tree = checkout(project, "job-agent")
+    (tree / "note.txt").write_text("job output\n", encoding="utf-8")
+    git(tree, "add", "note.txt")
+    git(tree, "commit", "-q", "-m", "scheduled update")
+    git(tree, "push", "-q", "origin", "job/bump")
+
+    notes = tmp_path / "job-handoff.md"
+    notes.write_text("# Scheduled job handoff\n\nPushed job/bump.\n", encoding="utf-8")
+    wrote = command(
+        project,
+        "write-handoff",
+        "job-agent",
+        "--agent",
+        "nightly-job",
+        "--owner-pid",
+        pid,
+        "--expected-generation",
+        "1",
+        "--from-file",
+        str(notes),
+    )
+    assert wrote.returncode == 0, wrote.stdout + wrote.stderr
+    read_back = command(
+        project,
+        "read-handoff",
+        "job-agent",
+        "--coordinator-pid",
+        pid,
+    )
+    assert read_back.returncode == 0, read_back.stdout + read_back.stderr
+    released = command(
+        project,
+        "release",
+        "job-agent",
+        "--agent",
+        "nightly-job",
+        "--owner-pid",
+        pid,
+        "--expected-generation",
+        "1",
+    )
+    assert released.returncode == 0, released.stdout + released.stderr
+    removed = command(
+        project,
+        "remove",
+        "job-agent",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        pid,
+        "--expected-generation",
+        "1",
+        "--no-lock-budget",
+    )
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not tree.exists()
+    assert active_slots(project) == []
+
+
+@_HOST_CENSUS_BACKSTOP
+def test_self_owned_scheduled_job_validate_slot_lifecycle(tmp_path: Path) -> None:
+    """A scheduled job may act as both coordinator and owner for a validate slot."""
+    project, _repository, _remote = make_project(tmp_path)
+    for directory in (tmp_path, project, project / "worktrees"):
+        directory.chmod(0o755)
+    set_liveness(project, "alive")
+    pid = str(os.getpid())
+    created = command(
+        project,
+        "create",
+        "job-validate",
+        "--slot-type",
+        "validate",
+        "--coordinator-authorized",
+        "--agent",
+        "nightly-val",
+        "--task",
+        "scheduled-validate",
+        "--purpose",
+        "self-owned validation job",
+        "--coordinator-pid",
+        pid,
+        "--owner-pid",
+        pid,
+        "--repo",
+        "product=repo",
+        "--branch",
+        "product=job/val",
+        "--start",
+        "product=refs/remotes/origin/main",
+    )
+    assert created.returncode == 0, created.stdout + created.stderr
+    tree = project / "worktrees" / "validate" / "job-validate" / "product"
+    assert tree.is_dir()
+    (project / "worktrees" / "validate").chmod(0o755)
+    removed = raw_command_with_census_authority_stub(
+        project,
+        "remove",
+        "job-validate",
+        "--validate-complete",
+        "--coordinator-pid",
+        pid,
+        "--owner-pid",
+        pid,
+        "--expected-generation",
+        "1",
+    )
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not tree.exists()
+    assert active_slots(project) == []
