@@ -7298,6 +7298,230 @@ def test_locked_calls_draw_on_the_tighter_pool(
     assert budget.pre_destructive_seconds == 250.0
 
 
+
+def _offset_item_clocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[float], list[float]]:
+    """The item clocks, real underneath with a jumpable offset (#3187).
+
+    Only ``_wall_now`` and ``_process_cpu_seconds`` move, so the
+    censuses and lock waits that read ``time.monotonic`` direct
+    keep their real deadlines while an Eden pass spends what a
+    lazy checkout really spent.
+    """
+
+    cpu, wall = [0.0], [0.0]
+    real_cpu, real_wall = wrkslots_cli._process_cpu_seconds, wrkslots_cli._wall_now
+    monkeypatch.setattr(wrkslots_cli, "_process_cpu_seconds", lambda: real_cpu() + cpu[0])
+    monkeypatch.setattr(wrkslots_cli, "_wall_now", lambda: real_wall() + wall[0])
+    return cpu, wall
+
+
+def _slow_first_enumeration(
+    monkeypatch: pytest.MonkeyPatch, cpu: list[float], wall: list[float]
+) -> list[wrkslots_cli._ItemDeadline]:
+    """Spend the reported reclaim's time in the first enumeration (#3187).
+
+    The jump lands in the in-process FUSE walk between Sapling
+    calls, not in a call, so excusing external calls alone can't
+    pass this.  Later enumerations stay fast, which keeps the
+    Eden pools honest: in-process time never reaches a pool.
+    """
+
+    real = wrkslots_cli._eden_expanded_entries
+    seen: list[wrkslots_cli._ItemDeadline] = []
+
+    def expanded(
+        mount: Path, checkout_name: str, entries: Sequence[eden.StatusEntry]
+    ) -> list[tuple[str, str, str | None]]:
+        if not seen:
+            deadline = wrkslots_cli._ITEM_DEADLINE.get()
+            assert deadline is not None
+            assert deadline.phase == "Eden enumeration"
+            seen.append(deadline)
+            cpu[0] += 775.9
+            wall[0] += 836.0
+        return real(mount, checkout_name, entries)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_expanded_entries", expanded)
+    return seen
+
+
+@pytest.mark.parametrize("salvaged", [False, True])
+def test_liveness_runs_after_an_eden_pass_past_the_item_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, salvaged: bool,
+) -> None:
+    """#3187: the item budget isn't a second Eden bound.
+
+    A clean checkout's pre-lock enumeration spent 775.9
+    CPU-seconds and 836 wall-seconds in practice, against a
+    60-second item budget and its 600-second backstop, and
+    removal then refused at the registered liveness command
+    without spawning it.  Both shapes run whole here, because
+    liveness sits in a different place in each: a salvaged
+    checkout asks it inside the pre-lock pass, between the
+    enumeration and the archive, while a clean one asks it in
+    the lock-free validation that follows.  The marker the
+    probe itself writes is the evidence it ran, since a removal
+    that merely succeeded couldn't tell a spawned probe from a
+    skipped one.
+    """
+
+    root = _eden_project(tmp_path)
+    marker = tmp_path / "liveness-ran"
+    (root / "live.py").write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(marker)!r}).write_text(sys.argv[1])\n"
+    )
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenSalvage(mount) if salvaged else _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    cpu, wall = _offset_item_clocks(monkeypatch)
+    seen = _slow_first_enumeration(monkeypatch, cpu, wall)
+
+    assert _remove_eden_a(root) == 0
+
+    assert marker.read_text(encoding="utf-8") == "agent-eden-a"
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert len(seen) == 1
+    # What stands against the budget is the registry, census and
+    # liveness work alone, on both clocks.
+    assert seen[0].cpu_elapsed() < 60.0
+    assert seen[0].wall_elapsed() < 600.0
+
+
+def test_a_locked_inline_finish_keeps_its_pools_and_the_item_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: deferral isn't what makes the exclusion work.
+
+    Recovery and the other inline routes hold the mutation locks
+    through the fresh proof and the removal sequence, so this
+    finish runs with the locks held and an item deadline active.
+    The proof's in-process time spends neither item clock, while
+    its calls still charge the locked pool and the sequence
+    still draws the destructive reserve.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", _StubEdenRemoval(mount))
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    cpu, wall = _offset_item_clocks(monkeypatch)
+    seen = _slow_first_enumeration(monkeypatch, cpu, wall)
+    budget = wrkslots_cli._EdenRemovalBudget(slot=record.slot)
+    context = wrkslots_cli._AgentRemoveBatchContext({}, item_seconds=60.0)
+    token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
+    try:
+        with (
+            wrkslots_cli._agent_batch_item_deadline(context),
+            wrkslots_cli._eden_removal_budget_scope(budget),
+        ):
+            journal = wrkslots_cli._finish_remove_paths(
+                config, record, {"removed": [], "removing": []},
+                wrkslots_cli._GitVcs(),
+                wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+                journal_path=tmp_path / "finish.journal",
+            )
+            assert wrkslots_cli._item_seconds_left("the path fence") is not None
+    finally:
+        wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
+
+    assert journal["removed"] == ["main"] and not mount.exists()
+    assert budget.locked_seconds > 0.0 and budget.destructive_seconds > 0.0
+    assert seen[0].cpu_elapsed() < 60.0 and seen[0].wall_elapsed() < 600.0
+
+
+def test_eden_accounting_is_a_stretch_and_the_pools_still_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3187: the handoff tail's classification, and the bounds.
+
+    Draft accounting sits in the Eden branch of a check whose
+    other branch is Git, so the stretch has to cover that branch
+    rather than the function.  The second half keeps the pools
+    exact under an item deadline: locked proof calls still
+    refuse on the locked pool, and the destructive reserve still
+    gives ``eden remove`` its whole cap afterwards.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    clock = _fake_clock(monkeypatch)
+    cpu = [0.0]
+    monkeypatch.setattr(wrkslots_cli, "_process_cpu_seconds", lambda: cpu[0])
+    real_classify = eden.classify_drafts
+    phases: list[str] = []
+
+    def classify(*args: object, **kwargs: object) -> dict[str, object]:
+        deadline = wrkslots_cli._ITEM_DEADLINE.get()
+        assert deadline is not None
+        phases.append(deadline.phase)
+        cpu[0] += 500.0
+        clock[0] += 500.0
+        return real_classify(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(eden, "classify_drafts", classify)
+    context = wrkslots_cli._AgentRemoveBatchContext({}, item_seconds=60.0)
+    budget = wrkslots_cli._EdenRemovalBudget(slot=record.slot)
+    with (
+        wrkslots_cli._agent_batch_item_deadline(context),
+        wrkslots_cli._eden_removal_budget_scope(budget),
+    ):
+        sink: list[dict[str, object]] = []
+        wrkslots_cli._assert_checkout_safe(
+            config, record.checkouts[0], wrkslots_cli._GitVcs(),
+            accounting=True, accounting_sink=sink,
+            eden_slot=record.slot, eden_generation=record.generation,
+            eden_created_at=record.created_at, removal_eden=True,
+            eden_slot_path=wrkslots_cli._record_slot_directory(config, record),
+        )
+        assert phases == ["Eden accounting"] and len(sink) == 1
+        assert wrkslots_cli._item_seconds_left("a Git command") == pytest.approx(60.0)
+
+        calls: list[tuple[tuple[str, ...], float]] = []
+
+        def runner(
+            argv: Sequence[str], timeout: float | None = None
+        ) -> tuple[int, str, str]:
+            assert timeout is not None
+            calls.append((tuple(argv), timeout))
+            if argv[0] == "sl" and timeout < 119.0:
+                clock[0] += timeout + 10.0
+                cpu[0] += 130.0
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            clock[0] += 119.0 if argv[0] == "sl" else timeout
+            cpu[0] += 200.0
+            return (0, "", "")
+
+        monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+        token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
+        try:
+            for _ in range(2):
+                wrkslots_cli._eden_remove_runner(["sl", "-R", "/m", "status"])
+            with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal) as caught:
+                wrkslots_cli._eden_remove_runner(["sl", "-R", "/m", "status"])
+            assert "pool=locked" in str(caught.value)
+            assert calls[-1][1] == 2.0 and budget.locked_seconds == 250.0
+            wrkslots_cli._assert_eden_budget_before_removing()
+            with wrkslots_cli._eden_destructive_calls():
+                wrkslots_cli._eden_remove_runner(
+                    ["eden", "--config-dir", "/slot/.eden-state", "remove", "-y", "/m"]
+                )
+        finally:
+            wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
+        assert calls[-1][1] == 180.0
+        assert budget.locked_seconds == 250.0
+        assert budget.destructive_seconds == 180.0
+        assert wrkslots_cli._item_seconds_left("a Git command") == pytest.approx(60.0)
+
+
 def test_eden_call_caps_and_the_destructive_reserve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

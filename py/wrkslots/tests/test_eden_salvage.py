@@ -1594,6 +1594,14 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "parent sizes and kinds read in batches",
         "parent filenode for every changed tracked path",
         "gone or not-mounted checkout refuses on it",
+        # The pools are Eden's only bound: the item budget that
+        # also refused a clean checkout at liveness doesn't
+        # charge Eden stretches, and Git keeps it (#3187).
+        "These pools are the only bound Eden work answers to",
+        "doesn't charge an Eden stretch on either of its clocks",
+        "refused at the registered liveness command without ever spawning it",
+        "phase names the Eden pass while it runs",
+        "every Git command keep the item budget exactly as they had it",
     ):
         assert phrase in flat, phrase
     # The census section carries the other half of the grouped

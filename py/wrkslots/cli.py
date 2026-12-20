@@ -24563,7 +24563,10 @@ class _ItemDeadline:
     is ``active`` while the budget bounds work, ``paused`` across a stretch
     that must not be interrupted (both clocks keep running), and ``ended``
     once deletion may begin.  ``started_at``/``wall_started`` keep wall
-    elapsed for the ``seconds_before_deletion`` report field.
+    elapsed for the ``seconds_before_deletion`` report field.  Eden
+    stretches are the one exclusion (#3187): the Eden pools bound their
+    external calls, so ``cpu_elapsed`` and ``wall_elapsed`` subtract the
+    time they spent, while the report field keeps the real wall time.
     """
 
     seconds: float
@@ -24580,19 +24583,41 @@ class _ItemDeadline:
     label: str = "remove-agent-batch item"
     #: The refusal's remedy when ``label`` is not the agent-batch default.
     remedy: str | None = None
+    # Eden time the item budget doesn't charge (#3187).  Stretches
+    # nest through one outermost interval, the way a census pause
+    # does, so work an outer stretch already excludes isn't
+    # credited back twice.  The clocks below subtract the interval
+    # in progress too: a check that lands inside one mustn't read
+    # the Eden work's own time as the item's.
+    _eden_cpu_seconds: float = 0.0
+    _eden_wall_seconds: float = 0.0
+    _eden_depth: int = 0
+    _eden_since_cpu: float | None = None
+    _eden_since_wall: float | None = None
 
     @property
     def expires_at(self) -> float:
-        return self.wall_started + self.wall_seconds
+        now = _wall_now()
+        excluded = self._eden_wall_seconds
+        if self._eden_since_wall is not None:
+            excluded += max(0.0, now - self._eden_since_wall)
+        return self.wall_started + self.wall_seconds + excluded
 
     def cpu_elapsed(self) -> float:
-        return max(0.0, _process_cpu_seconds() - self.cpu_started)
+        now = _process_cpu_seconds()
+        excluded = self._eden_cpu_seconds
+        if self._eden_since_cpu is not None:
+            excluded += max(0.0, now - self._eden_since_cpu)
+        return max(0.0, now - self.cpu_started - excluded)
 
     def wall_elapsed(self) -> float:
-        return max(0.0, _wall_now() - self.wall_started)
+        now = _wall_now()
+        excluded = self._eden_wall_seconds
+        if self._eden_since_wall is not None:
+            excluded += max(0.0, now - self._eden_since_wall)
+        return max(0.0, now - self.wall_started - excluded)
 
 
-# Set only while one remove-agent-batch item holds the registry lock.
 #: Set while one unit-proof teardown runs its removal (#2392 F3): the path
 #: fence then takes the bind down with one non-lazy unmount (no holder scan,
 #: no retry), and EBUSY refuses as checkout-in-use-through-host-path.
@@ -25351,6 +25376,87 @@ def _set_item_phase(phase: str) -> None:
         deadline.phase = phase
 
 
+@contextlib.contextmanager
+def _eden_item_stretch(phase: str) -> Iterator[None]:
+    """Don't charge one stretch of Eden work to the item budget (#3187).
+
+    The item deadline starts when the pre-lock Eden pass begins,
+    and its CPU clock is own CPU plus reaped children, so every
+    Sapling child landed on the 60-second budget in full while
+    the wall backstop took the enumeration's whole wall time.
+    A clean checkout that fits its Eden pools could therefore
+    die at the registered liveness command, whose check was
+    just the first bounded step to notice; liveness hadn't run
+    at all, and it got blamed for time it never spent.  The
+    Eden pools are the bound for Eden calls, and this stretch
+    is what keeps the item budget from becoming a second,
+    tighter one that nobody chose.
+
+    A stretch covers the in-process work beside the calls --
+    FUSE hashing and walks, the archive re-hash, scratch proofs
+    -- because charging those while excusing the calls they
+    sit between would leave the same failure in a smaller
+    shape.  It covers nothing else, and that's the callers'
+    half of the bargain: stretches wrap Eden functions and the
+    Eden branch of a mixed check, never a whole removal, so
+    admission and liveness, censuses and scans, registry work
+    and every Git command (mixed rows included) keep spending
+    the item budget exactly as they did.  ``_eden_budgeted_external``
+    takes a stretch of its own as the net under the inline
+    calls, so a new Eden call can't quietly restore the bug.
+
+    The phase names the Eden pass while it runs, and the stretch
+    puts the earlier phase back when it ends.  Eden time isn't
+    charged, so a later Git or liveness refusal that named the
+    Eden pass would blame the one stretch that can't have spent
+    the budget; a refusal inside the stretch still names Eden.
+    The deadline reads ``paused`` throughout, so the item budget
+    doesn't bound a Sapling child either, and an already paused
+    deadline -- the path-fence repair of a mixed row -- stays
+    paused afterwards with only its Eden part excluded.  Eden
+    stretches on a route without an item deadline (recovery,
+    validate, ``--no-lock-budget``, finish and rebind) do
+    nothing here, since the pools already govern them alone,
+    and the undeclared-scan deadline keeps its own time, since
+    it bounds a walk rather than an item.
+    """
+
+    deadline = _ITEM_DEADLINE.get()
+    if (
+        deadline is None
+        or deadline.state == "ended"
+        or deadline.label != "remove-agent-batch item"
+    ):
+        yield
+        return
+    previous_phase = deadline.phase
+    previous_state = deadline.state
+    if deadline._eden_depth == 0:
+        deadline._eden_since_cpu = _process_cpu_seconds()
+        deadline._eden_since_wall = _wall_now()
+        deadline.state = "paused"
+    deadline._eden_depth += 1
+    deadline.phase = phase
+    try:
+        yield
+    finally:
+        deadline._eden_depth -= 1
+        deadline.phase = previous_phase
+        if deadline._eden_depth == 0:
+            if deadline._eden_since_cpu is not None:
+                deadline._eden_cpu_seconds += max(
+                    0.0, _process_cpu_seconds() - deadline._eden_since_cpu
+                )
+                deadline._eden_since_cpu = None
+            if deadline._eden_since_wall is not None:
+                deadline._eden_wall_seconds += max(
+                    0.0, _wall_now() - deadline._eden_since_wall
+                )
+                deadline._eden_since_wall = None
+            if deadline.state == "paused":
+                deadline.state = previous_state
+
+
 def _new_item_deadline(
     seconds: float, *, label: str = "remove-agent-batch item", remedy: str | None = None
 ) -> _ItemDeadline:
@@ -25670,8 +25776,9 @@ def _communicate_within(
                 break
             live = _live_pid_cpu_seconds(process.pid) or 0.0
             if item_active is not None:
-                # cpu_started already includes own delta; live adds child.
-                total = _process_cpu_seconds() - item_active.cpu_started + live
+                # cpu_elapsed already includes own delta, Eden
+                # stretches excluded; live adds the running child.
+                total = item_active.cpu_elapsed() + live
                 if total >= item_active.seconds:
                     kill_group()
                     raise (
@@ -25721,8 +25828,9 @@ def _agent_batch_item_deadline(
 ) -> Iterator[None]:
     """Bound the pre-deletion work of one remove-agent-batch item.
 
-    Entered once the item holds the registry lock, and again around its
-    out-of-lock deletion and completion (#894): re-entry resumes the
+    Entered first around the pre-lock Eden pass, then around the
+    lock-free validation, the locked phase and the out-of-lock
+    deletion and completion (#894, #3187): re-entry resumes the
     item's existing budget rather than starting a new one, so the work
     up to the first deletion is bounded exactly as when the whole
     removal ran under the lock.  Outside a batch it does nothing.
@@ -41289,6 +41397,16 @@ def _assert_eden_checkout_safe(
     runner: eden.Runner | None = None,
     slot_path: Path | None = None,
 ) -> Checkout:
+    with _eden_item_stretch("Eden proof"):
+        return _assert_eden_checkout_safe_timed(config, checkout, runner, slot_path)
+
+
+def _assert_eden_checkout_safe_timed(
+    config: Config,
+    checkout: Checkout,
+    runner: eden.Runner | None = None,
+    slot_path: Path | None = None,
+) -> Checkout:
     """Eden analogue of the git safety proof: daemon, revision, clean tree."""
 
     if runner is None:
@@ -41885,6 +42003,24 @@ def _enumerate_eden_parents(
 
 
 def _enumerate_eden_manifest(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    *,
+    runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
+) -> _EdenManifest:
+    with _eden_item_stretch("Eden enumeration"):
+        return _enumerate_eden_manifest_timed(
+            config,
+            record,
+            checkout,
+            runner=runner,
+            bytes_runner=bytes_runner,
+        )
+
+
+def _enumerate_eden_manifest_timed(
     config: Config,
     record: ActiveRecord,
     checkout: Checkout,
@@ -42797,6 +42933,26 @@ def _verify_eden_archive(
     full: bool = True,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
 ) -> dict[str, object]:
+    with _eden_item_stretch("Eden proof"):
+        return _verify_eden_archive_timed(
+            archive_dir,
+            receipt,
+            runner=runner,
+            source=source,
+            full=full,
+            expected_parents=expected_parents,
+        )
+
+
+def _verify_eden_archive_timed(
+    archive_dir: Path,
+    receipt: Mapping[str, object],
+    *,
+    runner: eden.Runner,
+    source: Path,
+    full: bool = True,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
+) -> dict[str, object]:
     """Read back one Eden salvage archive (#2824).
 
     ``expected_parents`` binds the receipt's parent records to
@@ -43057,6 +43213,30 @@ def _verify_eden_archive(
 
 
 def _salvage_eden_checkout(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    *,
+    gate: _EdenSalvageGate,
+    archive_root: Path | None,
+    manifest: _EdenManifest | None = None,
+    runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
+) -> _EdenSalvageProof | None:
+    with _eden_item_stretch("Eden salvage"):
+        return _salvage_eden_checkout_timed(
+            config,
+            record,
+            checkout,
+            gate=gate,
+            archive_root=archive_root,
+            manifest=manifest,
+            runner=runner,
+            bytes_runner=bytes_runner,
+        )
+
+
+def _salvage_eden_checkout_timed(
     config: Config,
     record: ActiveRecord,
     checkout: Checkout,
@@ -43370,6 +43550,28 @@ def _assert_eden_salvage_current(
     runner: eden.Runner | None = None,
     bytes_runner: eden.BytesRunner | None = None,
 ) -> Checkout:
+    with _eden_item_stretch("Eden proof"):
+        return _assert_eden_salvage_current_timed(
+            config,
+            record,
+            checkout,
+            proof,
+            full_verify=full_verify,
+            runner=runner,
+            bytes_runner=bytes_runner,
+        )
+
+
+def _assert_eden_salvage_current_timed(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    proof: _EdenSalvageProof,
+    *,
+    full_verify: bool = False,
+    runner: eden.Runner | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
+) -> Checkout:
     """The clean re-check: fresh state still matches the salvage (#2824)."""
 
     if runner is None:
@@ -43434,6 +43636,28 @@ def _assert_eden_salvage_current(
 
 
 def _find_eden_salvage_proof(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    roots: Sequence[Path],
+    *,
+    digest: str | None = None,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
+    runner: eden.Runner | None = None,
+) -> _EdenSalvageProof | None:
+    with _eden_item_stretch("Eden proof"):
+        return _find_eden_salvage_proof_timed(
+            config,
+            record,
+            checkout,
+            roots,
+            digest=digest,
+            expected_parents=expected_parents,
+            runner=runner,
+        )
+
+
+def _find_eden_salvage_proof_timed(
     config: Config,
     record: ActiveRecord,
     checkout: Checkout,
@@ -43539,6 +43763,11 @@ def _find_eden_salvage_proof(
 
 
 def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
+    with _eden_item_stretch("Eden proof"):
+        return _eden_not_mounted_timed(config, record, checkout)
+
+
+def _eden_not_mounted_timed(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
     mount = _stored_path(config, checkout.path, "checkout path")
     slot_path = _record_slot_directory(config, record)
     config_dir = str(slot_path / ".eden-state")
@@ -43549,6 +43778,11 @@ def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) 
 
 
 def _eden_checkout_gone(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
+    with _eden_item_stretch("Eden proof"):
+        return _eden_checkout_gone_timed(config, record, checkout)
+
+
+def _eden_checkout_gone_timed(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
     """Whether Eden itself already removed this checkout (#3076).
 
     Both halves are required. The mount path is absent by lstat, and
@@ -43618,44 +43852,45 @@ def _assert_checkout_safe(
             slot_path=eden_slot_path,
         )
         if accounting and accounting_sink is not None:
-            # Sapling draft accounting (#1702): without this the
-            # finish totals rested entirely on the --validation
-            # text for an Eden slot. Scoped to this checkout's own
-            # draft ledger (#1925) whenever the caller names its
-            # slot; slot-less internal callers get the mount's own
-            # draft stack, never the shared store's drafts (#2067).
-            mount = _stored_path(config, safe.path, "checkout path")
-            try:
-                if eden_slot is None:
-                    acct_entry = eden.classify_drafts(
-                        _accounting_runner(eden_runner),
-                        str(mount), safe.name, safe.head
-                    )
-                else:
-                    own_nodes = _eden_scoped_draft_nodes(
-                        config, safe, slot=eden_slot,
-                        generation=eden_generation,
-                        runner=eden_runner,
-                        author=(
-                            None if config.identity is None else
-                            f"{config.identity.name} <{config.identity.email}>"
-                        ),
-                        created_at=eden_created_at,
-                        candidates_since=eden_candidates_since,
-                        slot_path=eden_slot_path,
-                    )
-                    acct_entry = eden.classify_drafts(
-                        _accounting_runner(eden_runner),
-                        str(mount), safe.name, safe.head,
-                        own_nodes=own_nodes,
-                        own_author=(
-                            None if config.identity is None else
-                            f"{config.identity.name} <{config.identity.email}>"
-                        ),
-                    )
-            except eden.EdenError as exc:
-                raise Refusal(str(exc)) from exc
-            accounting_sink.append(acct_entry)
+            with _eden_item_stretch("Eden accounting"):
+                # Sapling draft accounting (#1702): without this the
+                # finish totals rested entirely on the --validation
+                # text for an Eden slot. Scoped to this checkout's own
+                # draft ledger (#1925) whenever the caller names its
+                # slot; slot-less internal callers get the mount's own
+                # draft stack, never the shared store's drafts (#2067).
+                mount = _stored_path(config, safe.path, "checkout path")
+                try:
+                    if eden_slot is None:
+                        acct_entry = eden.classify_drafts(
+                            _accounting_runner(eden_runner),
+                            str(mount), safe.name, safe.head
+                        )
+                    else:
+                        own_nodes = _eden_scoped_draft_nodes(
+                            config, safe, slot=eden_slot,
+                            generation=eden_generation,
+                            runner=eden_runner,
+                            author=(
+                                None if config.identity is None else
+                                f"{config.identity.name} <{config.identity.email}>"
+                            ),
+                            created_at=eden_created_at,
+                            candidates_since=eden_candidates_since,
+                            slot_path=eden_slot_path,
+                        )
+                        acct_entry = eden.classify_drafts(
+                            _accounting_runner(eden_runner),
+                            str(mount), safe.name, safe.head,
+                            own_nodes=own_nodes,
+                            own_author=(
+                                None if config.identity is None else
+                                f"{config.identity.name} <{config.identity.email}>"
+                            ),
+                        )
+                except eden.EdenError as exc:
+                    raise Refusal(str(exc)) from exc
+                accounting_sink.append(acct_entry)
         return safe
     path = _stored_path(config, checkout.path, "checkout path")
     _relative, repository = _stored_repository_path(config, checkout.repository)
@@ -60001,8 +60236,12 @@ def _eden_salvage_before_locks(
 #: hang a plain read under the mutation locks there.  Ordinary
 #: removals defer that proof, which is the part the deferral
 #: fixes; calling the remainder bounded wouldn't make it so.
-#: Nothing here reuses the item deadline, whose CPU budget a
-#: hanging daemon never spends.
+#: The item deadline isn't reused here, and it doesn't charge
+#: this work either (``_eden_item_stretch``): its CPU clock counts
+#: reaped Sapling children in full, so an enumeration that fits
+#: these pools used to spend the 60-second item budget many
+#: times over and refuse at whichever bounded step came next.
+#: Git, liveness, census and registry work keep that budget.
 #: A caller wrapping ``wrkslots remove`` in its own timeout needs
 #: one above the pre-destructive and destructive pools together,
 #: cleanup grace included, or the caller stays the thing that
@@ -60274,7 +60513,8 @@ def _eden_budgeted_external(
     included, since a budget that excluded its own cleanup
     wouldn't bound even the calls.  With no budget installed the
     call still takes its per-call cap, so a direct internal route
-    never runs a daemon unbounded.
+    never runs a daemon unbounded.  The call runs in an Eden item stretch of its own, as the
+    net under the inline calls no Eden function wraps.
     """
 
     budget = _EDEN_REMOVAL_BUDGET.get() or _EdenRemovalBudget(
@@ -60296,21 +60536,22 @@ def _eden_budgeted_external(
         raise budget._refusal(
             f"Eden removal budget spent before {label}", phase, pool
         )
-    started = _wall_now()
-    try:
-        result = run(allowance)
-    except subprocess.TimeoutExpired:
+    with _eden_item_stretch("Eden call"):
+        started = _wall_now()
+        try:
+            result = run(allowance)
+        except subprocess.TimeoutExpired:
+            budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
+            raise budget._refusal(
+                f"Eden removal call timed out after {allowance:g} seconds: {label}",
+                phase,
+                pool,
+            ) from None
+        except BaseException:
+            budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
+            raise
         budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
-        raise budget._refusal(
-            f"Eden removal call timed out after {allowance:g} seconds: {label}",
-            phase,
-            pool,
-        ) from None
-    except BaseException:
-        budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
-        raise
-    budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
-    return result
+        return result
 
 
 def _eden_call_cap(argv: Sequence[str]) -> float:
@@ -61516,6 +61757,11 @@ def _eden_host_mount_entries() -> list[slotimage.MountEntry]:
 
 
 def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
+    with _eden_item_stretch("Eden peer unmount"):
+        return _unmount_eden_peer_group_timed(mount, roots)
+
+
+def _unmount_eden_peer_group_timed(mount: str, roots: Sequence[str]) -> None:
     """Unmount every FUSE peer copy of ``mount`` on the host (#1805).
 
     Runs before ``eden remove`` so Eden's rmdir finds no copy pinning the
@@ -90382,6 +90628,10 @@ def _finish_remove_paths_in_policy(
         _assert_eden_slot_entries(record, slot_path)
 
         def judge_agent_checkout(checkout: Checkout, mount: Path) -> None:
+            with _eden_item_stretch("Eden proof"):
+                judge_agent_checkout_timed(checkout, mount)
+
+        def judge_agent_checkout_timed(checkout: Checkout, mount: Path) -> None:
             # The clean re-check immediately before eden remove
             # (#2824): a salvaged checkout must still match its
             # archive exactly, with the archive read back in
@@ -90648,29 +90898,30 @@ def _finish_remove_paths_in_policy(
                             "receipt recording the failed check; the "
                             "slot and journal are unchanged"
                         )
-            if gone or not_mounted:
-                redirections = _eden_derived_redirections(config, slot_path)
-                orphaned_before = 0
-            else:
-                rc, out, stderr = _eden_remove_runner(
-                    ["eden", "--config-dir", config_dir, "redirect", "list",
-                     "--mount", str(mount), "--json"]
-                )
-                if rc != 0:
-                    raise Refusal(f"Eden redirect list failed: {stderr.strip()}")
-                redirections = _eden_derived_redirections(
-                    config,
-                    slot_path,
-                    tuple(item.target for item in eden.parse_redirections(out)),
-                )
-                # A ``du`` that fails still falls back to zero
-                # orphaned bytes; a ``du`` that hangs refuses by
-                # name (#3187), because a tolerance for an answer
-                # isn't a tolerance for no answer.
-                rc, out, _e = _eden_remove_runner(
-                    ["eden", "--config-dir", config_dir, "du", "--json", str(mount)]
-                )
-                orphaned_before = eden.parse_orphaned_bytes(out) if rc == 0 else 0
+            with _eden_item_stretch("Eden proof"):
+                if gone or not_mounted:
+                    redirections = _eden_derived_redirections(config, slot_path)
+                    orphaned_before = 0
+                else:
+                    rc, out, stderr = _eden_remove_runner(
+                        ["eden", "--config-dir", config_dir, "redirect", "list",
+                         "--mount", str(mount), "--json"]
+                    )
+                    if rc != 0:
+                        raise Refusal(f"Eden redirect list failed: {stderr.strip()}")
+                    redirections = _eden_derived_redirections(
+                        config,
+                        slot_path,
+                        tuple(item.target for item in eden.parse_redirections(out)),
+                    )
+                    # A ``du`` that fails still falls back to zero
+                    # orphaned bytes; a ``du`` that hangs refuses by
+                    # name (#3187), because a tolerance for an answer
+                    # isn't a tolerance for no answer.
+                    rc, out, _e = _eden_remove_runner(
+                        ["eden", "--config-dir", config_dir, "du", "--json", str(mount)]
+                    )
+                    orphaned_before = eden.parse_orphaned_bytes(out) if rc == 0 else 0
             _unmount_eden_peer_group(
                 str(mount), _eden_peer_managed_roots(config, record)
             )
@@ -90689,7 +90940,7 @@ def _finish_remove_paths_in_policy(
             _write_journal(config, journal, journal_path=journal_path)
             if budget is not None:
                 budget._note_journal(sorted(removed), sorted(removing))
-            with _eden_destructive_calls():
+            with _eden_destructive_calls(), _eden_item_stretch("Eden removal"):
                 problems = eden.remove_sequence(
                     _eden_remove_runner,
                     config_dir,
@@ -90717,20 +90968,21 @@ def _finish_remove_paths_in_policy(
         # state the create made (.eden-state, the mount point, and the
         # in-slot redirection targets) so the slot directory can go.
         # Anything else refuses and stays for inspection (#1554).
-        _assert_eden_slot_entries(record, slot_path)
-        if slot_path.is_dir() and not slot_path.is_symlink():
-            for entry in sorted(slot_path.iterdir()):
-                shutil.rmtree(entry)
-        for checkout in record.checkouts:
-            mount = _stored_path(config, checkout.path, "checkout path")
-            if mount != slot_path / "checkout" and mount.is_dir() and not mount.is_symlink():
-                shutil.rmtree(mount)
-        # A resume interrupted after the slot directory itself was
-        # removed finds it already gone (#2824): the journal's
-        # removed set proves the teardown ran, so completion only
-        # records the state update.
-        if slot_path.exists() or slot_path.is_symlink():
-            _remove_slot_directory(config, slot_path)
+        with _eden_item_stretch("Eden removal"):
+            _assert_eden_slot_entries(record, slot_path)
+            if slot_path.is_dir() and not slot_path.is_symlink():
+                for entry in sorted(slot_path.iterdir()):
+                    shutil.rmtree(entry)
+            for checkout in record.checkouts:
+                mount = _stored_path(config, checkout.path, "checkout path")
+                if mount != slot_path / "checkout" and mount.is_dir() and not mount.is_symlink():
+                    shutil.rmtree(mount)
+            # A resume interrupted after the slot directory itself was
+            # removed finds it already gone (#2824): the journal's
+            # removed set proves the teardown ran, so completion only
+            # records the state update.
+            if slot_path.exists() or slot_path.is_symlink():
+                _remove_slot_directory(config, slot_path)
         return journal
     # A remove-agent-batch item whose budget is spent stops before its fence.
     _item_seconds_left("the path fence")
