@@ -5,6 +5,43 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.14] - 2026-12-20
+
+### Fixed
+
+- A custody-only Eden archive with its custody emptied or
+  deleted no longer verifies (#3187
+  wrkslots-eden-remove-aggregate-timeout; Python edition, since
+  the Rust edition refuses Eden removal). Custody was the only
+  thing that archive preserved, and reading its absence as an
+  older archive was wrong in the same way the parent bytes once
+  were: an older archive always had files, drafts or a moved
+  revision, so a receipt with none of those and no custody, at
+  its recorded head, isn't a shape any version wrote.
+  Verification now fails that hollow archive by name and the
+  manifest rebuild refuses it. The digest lookup gives it the
+  same no-proof answer a malformed list gets, because finding
+  it would skip the salvage that repairs it and refuse under
+  the locks instead, so mounted reuse rewrites both shapes from
+  the current census while a gone or not-mounted checkout
+  refuses. The fix goes no further than the invariant, and
+  deliberately so: custody still isn't compared against a fresh
+  census, since sibling activity mustn't invalidate a standing
+  proof. The custody sentences around it now carry their real
+  width too. A list edited while a proof stands in memory fails
+  the re-check by name, where a well-formed list edited between
+  attempts is the snapshot reuse adopts; the census covers the
+  unrecorded candidates rather than whatever a failed capture
+  missed, with rewrite relatives of recorded drafts staying
+  accounted; and the ledger is the only thing that feeds the
+  bundle and the exports, though a bundle carries intermediate
+  draft ancestors down to the public bases, so a custody draft
+  can ride in one as an ancestor. The real removal's 859 drafts
+  aren't called foreign any more either, since the split between
+  ledger nodes and adopted orphans isn't recoverable from that
+  archive. The stack still hasn't regated, landed or touched a
+  real daemon.
+
 ## [0.21.13] - 2026-12-20
 
 ### Fixed
@@ -31,9 +68,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
   the daemon and the slot's state, while the backing is shared
   storage outside the slot, so the drafts stay readable there and
   the context is what's worth keeping. A stack abandoned between
-  captures and whatever a failed capture missed are both in that
-  list, a sibling's recorded draft isn't, and a disowned one
-  stays disowned. Custody alone still takes the gated path and
+  captures is in that list, and so is a stack a failed capture
+  never recorded, since the census covers the unrecorded
+  candidates. Rewrite relatives of recorded drafts stay
+  accounted rather than listed -- a hidden predecessor is in
+  neither custody nor the bundle -- beside a sibling's recorded
+  draft, which isn't custody, and a disowned one, which stays
+  disowned. Custody alone still takes the gated path and
   archives a receipt and nothing else. A merge this slot owns
   isn't exported either, since `sl export --git` diffs one against
   its first parent and verification only ever re-hashed the
@@ -45,7 +86,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   for a clone of the backing graph. Custody sits outside the
   manifest digest, so a sibling committing during a removal can't
   invalidate a proof that stands and reuse keeps the archive's
-  snapshot, while an edited list fails the re-check by name and an
+  snapshot. A list edited while that proof stands in memory
+  fails the re-check by name, while a well-formed list edited
+  between attempts is the snapshot reuse adopts, and an
   orphan appearing after a clean census refuses for the rerun to
   record. Nothing yet refuses to delete or reseed a backing while
   custody receipts name unjudged drafts in it, and the guide says
