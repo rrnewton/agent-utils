@@ -51,7 +51,7 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["lane/rust.a"]
-    assert result["no_longer_red"] == ["lane/python.b"]
+    assert result["no_longer_red"] == []  # a failed lane may not have run it
     assert result["new_red"] == []
 
 
@@ -175,3 +175,24 @@ def test_overlapping_lanes_cannot_manufacture_a_fix(tmp_path: Path) -> None:
          f"portable={night('p2', ['rust.a'], [])}"], str(saved))
     assert second["no_longer_red"] == []
     assert second["not_planned_tonight"] == ["boxed/rust.a"]
+
+
+def test_a_failed_lane_cannot_show_a_step_is_no_longer_red(tmp_path: Path) -> None:
+    def night(name: str, planned: list[str], failed: list[str]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
+        (root / "records.json").write_text(json.dumps(
+            {"verdict": "failed" if failed else "pass",
+             "exit_code": 1 if failed else 0, "failed_steps": failed}))
+        return root
+
+    first = nightly_report.report([f"lane={night('a', ['g.a', 'g.b'], ['g.b'])}"], None)
+    saved = tmp_path / "first.json"
+    saved.write_text(json.dumps(first))
+    # g.a fails tonight, so g.b may never have launched.
+    second = nightly_report.report([f"lane={night('b', ['g.a', 'g.b'], ['g.a'])}"], str(saved))
+    assert second["no_longer_red"] == []
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{truncated")
+    assert nightly_report.report([f"lane={tmp_path / 'b'}"], str(corrupt))["comparable"] is False
