@@ -12,8 +12,8 @@ therefore pairs every rule with a check, and nobody claims compliance from prose
 Run the checker first and after every change:
 
 ```sh
-python3 scripts/check.py --team agent-utils=$HOME/work/dev-agent-utils \
-  --team dev-hermit=$HOME/work/dev-hermit --io 30
+python3 scripts/check.py --team team-a=$HOME/work/team-a \
+  --team team-b=$HOME/work/team-b --io 30
 ```
 
 It prints, per team, compliant, partial with named gaps, or not started, plus
@@ -42,7 +42,7 @@ Salvage always comes first, with read-back on another machine where another team
 owns the paths. Destructive work needs per-path words before the act, and every
 destructive step needs a dry run listing exact paths, checked against the worded
 list, before the first delete. The script must refuse when its candidate count or
-any candidate prefix doesn't match the approved list. Devbig030 learned that the
+any candidate prefix doesn't match the approved list. One host learned that the
 expensive way when an unscoped subvolume listing deleted paths outside the worded
 targets.
 
