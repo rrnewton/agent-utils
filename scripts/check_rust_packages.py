@@ -333,6 +333,13 @@ def _doc_violations(crate: Crate, text: str, *, document_name: str | None = None
         if (crate.name == "agentctl" and foreign.group(0).lower() == "python"
                 and document_name in ("src/embedded_userguide.md", "src/embedded_agent_userguide.md")):
             continue
+        # Tick-hub catalog wrappers honestly depend on an interpreter, and
+        # its disk check takes an explicit checker script path. Hiding
+        # either would make the standalone guide claim no dependency.
+        if (crate.name == "tick-hub"
+                and foreign.group(0).lower() in ("python3", "check.py")
+                and document_name == "src/embedded_userguide.md"):
+            continue
         errors.append(f"foreign-package term {foreign.group(0)!r}")
     for description, pattern in _COMMON_DOC_TERMS:
         match = pattern.search(text)
@@ -358,6 +365,9 @@ def _doc_violations(crate: Crate, text: str, *, document_name: str | None = None
         )
     elif crate.name == "chat-subscription-plugin":
         machine_values = ("agentctl-chat-subscription",)
+    elif crate.name == "tick-hub":
+        # A registry directory an operator configures, never an import.
+        machine_values = (".agentctl",)
     elif crate.name == "dagrun-model":
         # The crate's own name contains a sibling's name; remove the complete
         # machine values only, so a prose mention of either remains a violation.
