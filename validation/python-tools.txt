@@ -3,8 +3,9 @@
 # needs, so the plan job doesn't buy mypy and the minimum lane doesn't
 # buy Playwright. Locally it's the readable answer to "which versions":
 #   python3 -m pip install -c validation/python-tools.txt mypy pytest pyyaml types-PyYAML setuptools
-# Bump a pin deliberately, with its new diagnostics fixed in the same
-# change; a floating mypy once reddened untouched files in CI.
+# Bump a pin deliberately: re-resolve the closure on both Pythons,
+# since a new transitive dependency floats otherwise, and fix new
+# diagnostics in the same change; a floating mypy once reddened untouched files in CI.
 mypy==1.18.2
 playwright==1.61.0
 pytest==9.1.1

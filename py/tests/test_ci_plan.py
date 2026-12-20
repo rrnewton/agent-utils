@@ -50,7 +50,7 @@ def test_rust_only_and_docs_only_do_not_buy_python_shards(
 
 
 def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _crates(_decide(["rs/farmd/src/lib.rs"], monkeypatch)) == "-p wrkslotsd -p farmd"  # the RUST group carries the wrkslots debug test
+    assert _crates(_decide(["rs/farmd/src/lib.rs"], monkeypatch)) == "-p farmd"  # the RUST group carries the wrkslots debug test
     broad = _decide(["rs/Cargo.toml"], monkeypatch)
     # Every package the graph tests, not 21 of 27.
     assert len(_crates(broad).split("-p ")) - 1 >= 27, broad
@@ -88,8 +88,7 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
     bad = tmp_path / "Cargo.toml"; bad.write_text(f"[workspace]\nmembers={members!r}\n".replace("'", '"'))
     with pytest.raises(SystemExit): ci_plan.check_partition(bad)
     farm = json.loads(_decide(["rs/farmd/src/lib.rs"], monkeypatch)["msrv_shards"])
-    assert farm == [{"name": "wrkslotsd", "crates": "-p wrkslotsd"},
-                    {"name": "small", "crates": "-p farmd"}]
+    assert farm == [{"name": "small", "crates": "-p farmd"}]
     broad = json.loads(_decide(["rs/Cargo.toml"], monkeypatch)["msrv_shards"])
     assert len(broad) == 6
     assert sum(x["crates"].count("-p ") for x in broad) == 27
