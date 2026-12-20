@@ -3251,3 +3251,26 @@ def test_a_registry_runs_its_checker_not_everything(
         assert "python.repository-infrastructure.test" in chosen
         assert "python.repository-infrastructure.validation-graph" in chosen
         assert not any(tag.startswith("vibe-talk.") for tag in chosen)
+
+
+def test_steps_mode_covers_a_partition_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, everything = validate.selected_graph(
+        frozenset(), frozenset(), all_contract=True)
+    everything, _ = validate.drop_disabled_optin(steps, everything)
+    namespaces = sorted({tag.split(".")[0] for tag in everything})
+    planned: list[set[str]] = []
+    for name in namespaces:
+        wanted = sorted(tag for tag in everything if tag.split(".")[0] == name)
+        assert validate.main(["--steps", ",".join(wanted), "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        assert set(wanted) <= chosen, name
+        planned.append(chosen)
+    assert set().union(*planned) == everything
+    # Dependencies repeat where a shard needs them; named work doesn't.
+    assert sum(len(x) for x in planned) < 534
+    with pytest.raises(SystemExit):
+        validate.main(["--steps", "no.such.step", "--list"])

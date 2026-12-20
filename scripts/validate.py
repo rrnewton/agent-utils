@@ -4342,6 +4342,13 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         "its component-only differentials. For sharded CI, not a local validate pass. "
         "Example: python3 scripts/validate.py --groups rust,rust-workspace-tests",
     )
+    parser.add_argument(
+        "--steps", metavar="TAG[,TAG...]",
+        help="run only these exact steps, with dependencies (#3244). For "
+        "partitioned sharding, where groups overlap and can't cover the "
+        "contract once; unknown tags refuse. Not a local validate pass. "
+        "Example: python3 scripts/validate.py --steps rust.farmd.test",
+    )
     parser.add_argument("--list", action="store_true", help="print the plan and exit without running")
     parser.add_argument(
         "--json", action="store_true",
@@ -4377,7 +4384,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     if args.verb:
         parser.error(f"unexpected argument(s): {' '.join(args.verb)}")
     change = change_range(verb, verb_value) if verb and verb_value else None
-    if change is not None and (args.all or args.groups or args.self_test or args.base):
+    if change is not None and (args.all or args.groups or args.steps or args.self_test or args.base):
         parser.error(f"{verb} can't combine with --all, --groups, --self-test or --base")
     if args.json and args.self_test:
         parser.error("--json and --self-test cannot be combined")
@@ -4422,9 +4429,10 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     # no paths at all, which isn't the same as reading an empty change.
     plan_paths: list[str] | None = None
     diffs: dict[str, FileDiff] = {}
-    mode = "groups" if args.groups else "all" if args.all else "path"
-    if args.groups and args.all:
-        parser.error("--groups and --all cannot be combined")
+    mode = "steps" if args.steps else "groups" if args.groups else \
+        "all" if args.all else "path"
+    if sum(bool(x) for x in (args.groups, args.all, args.steps)) > 1:
+        parser.error("--groups, --all and --steps cannot be combined")
     if args.groups:
         selected = parse_groups(args.groups)
         because, components, component_because, paths = (
@@ -4471,19 +4479,27 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                     file=sys.stderr,
                 )
                 return 2
-    elif not args.groups and not args.all:
+    elif not args.groups and not args.all and not args.steps:
         paths = changed_paths(args.base)
         plan_paths = paths
         diffs = changed_file_diffs(args.base, paths)
         selected, because, components, component_because = selection_for(
             paths, diffs=diffs, lock_text=_working_tree_lock_text()
         )
+    if args.steps:
+        selected, because, components, component_because, paths = frozenset(), {}, frozenset(), {}, []
     all_contract = args.all or selected == ALL_GROUPS
     graph_steps, graph_chosen = selected_graph(
         selected, components, all_contract=all_contract, graph_root=graph_root
     )
     if args.groups:
         graph_chosen = explicit_group_steps(graph_steps, selected, graph_chosen)
+    if args.steps:
+        wanted = {x for x in args.steps.split(",") if x}
+        if not wanted or not wanted <= set(graph_steps):
+            parser.error(f"unknown step(s): {sorted(wanted - set(graph_steps))}")
+        graph_chosen = _close_over_deps(graph_steps, set(wanted))
+        print(f"validate: --steps {len(wanted)} named, {len(graph_chosen)} with dependencies")
     # A cross-group trigger from a shared input — the differential runner
     # itself, a workspace manifest, examples — can change every paired
     # implementation at once, so it plans the whole cross fragment, the
@@ -4930,7 +4946,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         announce_partial(
             verdict, [*coverage_state.lines, *stranded_lines], os.environ)
         print(f"\n{verdict}")
-        if not args.groups and not stranded:
+        if not args.groups and not args.steps and not stranded:
             # A tree whose selected steps didn't all run hasn't passed
             # locally, whatever the exit code says.
             record_local_validate_pass()
