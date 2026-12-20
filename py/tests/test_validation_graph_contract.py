@@ -2443,7 +2443,16 @@ def test_a_stale_root_of_a_dead_run_is_swept_and_live_or_fresh_ones_kept(
 def _workflow(name: str) -> dict[str, object]:
     import yaml
 
-    loaded = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+    class NoDuplicates(yaml.SafeLoader):
+        # YAML keeps the last duplicate key and says nothing, which once
+        # dropped the nightly's BOX_FLAGS when STEPS got its own env block.
+        def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[object, object]:
+            keys = [self.construct_object(key, deep=True) for key, _ in node.value]
+            assert len(keys) == len(set(keys)), f"{name}: duplicate key in {keys}"
+            return super().construct_mapping(node, deep=deep)
+
+    text = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    loaded = yaml.load(text, Loader=NoDuplicates)  # noqa: S506 - SafeLoader subclass
     assert isinstance(loaded, dict)
     return loaded
 
@@ -2473,7 +2482,7 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     assert any("python3 scripts/validate.py $VALIDATE_ARGS --keep-going" in run
                for run in _runs(validate_job))
     nightly = _job(_workflow("nightly-all.yml"), "contract")
-    assert "python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going" in _runs(nightly)
+    assert 'python3 scripts/validate.py --steps "$STEPS" --keep-going' in _runs(nightly)
 
 
 def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() -> None:
@@ -2515,31 +2524,45 @@ def test_the_farmd_target_lanes_see_pull_requests() -> None:
 
 
 def test_the_nightly_matrix_covers_the_whole_contract() -> None:
-    contract = _job(_workflow("nightly-all.yml"), "contract")
+    """#3244: the plan job generates namespaces from validate's own plan,
+    so a new step can't be forgotten and named work runs once."""
+    workflow = _workflow("nightly-all.yml")
+    contract, plan = _job(workflow, "contract"), _job(workflow, "plan")
+    assert contract["needs"] == "plan"
     assert contract["strategy"]["fail-fast"] is False  # type: ignore[index]
-    matrix = contract["strategy"]["matrix"]["include"]  # type: ignore[index]
-    assert len(matrix) == 8
-    steps, whole = selected_graph(ALL_GROUPS, frozenset(), all_contract=True)
-    union: set[str] = set()
-    owned: list[str] = []
-    for row in matrix:
-        groups = parse_groups(str(row["groups"]))
-        owned.extend(groups)
-        _steps, chosen = selected_graph(groups, frozenset(), all_contract=False)
-        union |= explicit_group_steps(steps, groups, chosen)
-    assert union == whole
-    # Vibe-talk page is a subset of vibe-talk; every other group is owned once.
-    assert Counter(owned) == Counter(ALL_GROUPS - {"vibe-talk-page"})
-    with pytest.raises(SystemExit, match="unknown"):
-        parse_groups("rust,not-a-group")
-
+    shard = contract["strategy"]["matrix"]["shard"]  # type: ignore[index]
+    assert shard == "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    assert contract["timeout-minutes"] == 90
+    runs = " ".join(_runs(plan))
+    assert "validate.py --all --json" in runs and "nightly_partition.py" in runs
+    validate = _validate_module()
+    steps, whole = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    whole, _ = validate.drop_disabled_optin(steps, whole)
+    spec = importlib.util.spec_from_file_location(
+        "nightly_partition", SCRIPTS / "nightly_partition.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shards = module.partition({"all_contract": True,
+                                 "phases": {"main": sorted(whole), "gate_exclusive": []}})
+    named = [set(s["steps"].split(",")) for s in shards]
+    assert set().union(*named) == whole
+    assert sum(len(x) for x in named) == len(whole)
+    planned = [validate._close_over_deps(steps, set(x)) for x in named]
+    # Repeats are dependencies of named work, measured rather than capped
+    # at a number ordinary growth would eventually cross.
+    assert all(p - n <= whole - n for p, n in zip(planned, named, strict=True))
+    assert sum(len(p) for p in planned) - len(whole) == sum(
+        len(p - n) for p, n in zip(planned, named, strict=True))
 
 
 def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     workflow = _workflow("nightly-all.yml")
     contract = _job(workflow, "contract")
     notify = _job(workflow, "notify")
-    assert notify["needs"] == "contract"
+    # Plan too: its failure skips every shard, so contract alone would
+    # leave the emptiest night silent.
+    assert notify["needs"] == ["plan", "contract"]
     assert notify["permissions"] == {
         "actions": "read",
         "contents": "read",
@@ -2548,8 +2571,14 @@ def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     condition = " ".join(str(notify["if"]).split())
     assert condition == (
         "always() && github.event_name == 'schedule' && "
-        "(needs.contract.result == 'failure' || needs.contract.result == 'cancelled')"
+        "(needs.plan.result == 'failure' || needs.plan.result == 'cancelled' || "
+        "needs.contract.result == 'failure' || needs.contract.result == 'cancelled')"
     )
+    assert "matrix.name" not in str(contract)
+    [run_step] = [s for s in _steps(contract) if "--steps" in str(s.get("run", ""))]
+    env = run_step["env"]
+    assert isinstance(env, dict)
+    assert set(env) == {"BOX_FLAGS", "AGENT_UTILS_CROSS_ALLOW_SKIP", "STEPS"}
     assert not any("github-script" in str(step.get("uses", "")) for step in _steps(contract))
     [step] = _steps(notify)
     script = str(step["with"]["script"])  # type: ignore[index]
@@ -2557,6 +2586,7 @@ def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     assert "open[0].number" in script
     assert "timed out after" in script
     assert "was cancelled after" in script
+    assert "never ran, because the plan job" in script
 
 
 def test_the_rust_suites_run_past_a_failing_test_binary() -> None:
@@ -3192,7 +3222,7 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
         assert "PIP_CONSTRAINT=" not in text and "PIP_REQUIREMENT=" not in text
         for run, directory in runs_in(yaml.safe_load(text)):
             installs += check_run(str(path), run, directory)
-    assert installs == 6, installs
+    assert installs == 7, installs
     for bad in ("python -mpip install ruff", "uvx mypy .",
                 "Scripts/pip.exe install ruff", "pip3.12 install ruff",
                 "python -m pip install -c validation/python-tools.txt ruff",
@@ -3254,7 +3284,7 @@ def test_a_registry_runs_its_checker_not_everything(
 
 
 def test_steps_mode_covers_a_partition_once(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str]
 ) -> None:
     validate = _validate_module()
     steps, everything = validate.selected_graph(
@@ -3267,10 +3297,14 @@ def test_steps_mode_covers_a_partition_once(
         assert validate.main(["--steps", ",".join(wanted), "--list"]) == 0
         chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
                   if "  STEP  " in line}
-        assert set(wanted) <= chosen, name
+        # Exactly the named work plus its dependencies, whatever the
+        # contract's size happens to be that month.
+        assert chosen == validate._close_over_deps(steps, set(wanted)) & everything, name
         planned.append(chosen)
     assert set().union(*planned) == everything
-    # Dependencies repeat where a shard needs them; named work doesn't.
-    assert sum(len(x) for x in planned) < 534
+    # Artifact producers close too, not only deps.
+    assert validate._close_over_deps(
+        {"a": {"deps": [], "artifact_deps": [{"step": "b", "artifact": "x"}]},
+         "b": {"deps": ["c"]}, "c": {}}, {"a"}) == {"a", "b", "c"}
     with pytest.raises(SystemExit):
         validate.main(["--steps", "no.such.step", "--list"])
