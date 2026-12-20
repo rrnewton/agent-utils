@@ -3379,3 +3379,36 @@ def test_a_launcher_link_runs_its_tool_not_everything(
     assert groups == validate.ALL_GROUPS
     # Python without a suffix keeps its language lane by name.
     assert "python" in validate.selection_for(["common/bin/wrkslots-shadow"])[0]
+
+
+def test_node22_runtime_skip_names_the_graphs_setup_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#867: the skip looked for a bare setup.node22, while the graph
+    namespaces both setup steps, so an offline host got a red gate."""
+    validate = _validate_module()
+    steps, whole = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    setup = {t for t in whole if t.endswith(".setup.node22")}
+    assert setup >= {"timeline.setup.node22", "vibe-talk.setup.node22"}
+    assert all("provision-node22" in str(steps[t]["cmd"]) for t in setup)
+
+    def fake(provision_rc: int, node: str) -> object:
+        def run(command: list[str], **_kw: object) -> object:
+            if "provision-node22" in command[0]:
+                return validate.subprocess.CompletedProcess(
+                    command, provision_rc, "", "download failed" if provision_rc else "")
+            return validate.subprocess.CompletedProcess(command, 0, node, "")
+        return run
+
+    monkeypatch.setattr(validate.subprocess, "run", fake(1, "v16.20.2"))
+    skips = validate._node22_runtime_skips(set(whole))
+    assert {s.split("=", 1)[0] for s in skips} == setup
+    assert all("host node v16.20.2 < 20" in s for s in skips)
+    # Only the chosen setup step, and nothing when none is chosen.
+    assert len(validate._node22_runtime_skips({"timeline.setup.node22", "rust.farmd.test"})) == 1
+    assert validate._node22_runtime_skips({"rust.farmd.test"}) == []
+    # Provisioning that succeeds, or a usable host node, skips nothing.
+    monkeypatch.setattr(validate.subprocess, "run", fake(0, "v16.20.2"))
+    assert validate._node22_runtime_skips(set(whole)) == []
+    monkeypatch.setattr(validate.subprocess, "run", fake(1, "v22.23.3"))
+    assert validate._node22_runtime_skips(set(whole)) == []
