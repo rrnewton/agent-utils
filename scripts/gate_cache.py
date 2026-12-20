@@ -86,7 +86,7 @@ def resolve(
     if expected_mount_root.resolve() == Path("/"):
         raise ValueError("expected gate cache mount can't be /; wrkslots must name the image")
     tree = hashlib.sha256(str(checkout.resolve()).encode()).hexdigest()[:12]
-    root = build_cache_root / _key(project_slug) / _key(slot) / "gates" / tree
+    root = build_cache_root.resolve() / _key(project_slug) / _key(slot) / "gates" / tree
     return GateCache(
         root=root,
         configured_root=build_cache_root.resolve(),

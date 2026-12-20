@@ -69,3 +69,8 @@ consumer set for each step, since applying node after vibe-talk would strip
 vibe-talk again. Unknown-consumer refusal still won't catch a step that
 bypasses `apply`, so adoption needs an inventory proof that every target
 consumer routes through it.
+
+Wrkslots must supply the actual slot mount, including a nested bind when one
+exists, because anything else fails closed. The resolver canonicalizes the
+configured build-cache root before deriving paths, so symlinks can't make
+the cache and its mount proof disagree.
