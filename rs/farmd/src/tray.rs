@@ -205,10 +205,10 @@ pub(crate) fn run_loop_opening(
     let mut done = 0;
     loop {
         let (state, ok) = match poll() {
-            Ok((s, busy)) => (s, !busy),
+            Ok((s, busy)) => (s, Some(busy)),
             Err(_) => (
                 unavailable(crate::dashboard::SNAPSHOT_FAILED, crate::now_ms()),
-                false,
+                None,
             ),
         };
         adapter.apply(&state)?;
@@ -216,13 +216,21 @@ pub(crate) fn run_loop_opening(
         if polls.is_some_and(|n| done >= n) {
             return Ok(());
         }
-        let delay = if ok {
-            sick = 0;
-            POLL_FLOOR
-        } else {
-            let d = crate::dashboard::failure_floor(sick);
-            sick += 1;
-            d
+        let delay = match ok {
+            Some(false) => {
+                sick = 0;
+                POLL_FLOOR
+            }
+            Some(true) => {
+                let d = crate::dashboard::scaled_floor(sick + 1);
+                sick += 1;
+                d
+            }
+            None => {
+                let d = crate::dashboard::failure_floor(sick);
+                sick += 1;
+                d
+            }
         };
         match adapter.wait(delay).as_deref() {
             Some("quit-tray") => return Ok(()),
