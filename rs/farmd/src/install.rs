@@ -482,7 +482,11 @@ fn retry_managed(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result
 /// Clear a read-only bit the transaction is about to move or remove
 /// past. A reparse point is left alone, since following one would
 /// change attributes on a file the request never named.
+// The lint guards Unix, where clearing read-only through std makes
+// a file world-writable. This function only exists on Windows, and
+// there the call clears the one attribute and touches no ACL.
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
