@@ -496,6 +496,19 @@ def main() -> int:
         hwnd = tray_window()
         if hwnd:
             close_tray(hwnd)
+        # Prove --launch-tray does not leak inherited stdout/stderr pipes to
+        # the spawned tray (which would hang subprocess.run(..., capture_output=True)).
+        r_pipe = subprocess.run(
+            [str(farmd), "install", "apply", "--request", str(awkward_request), "--launch-tray"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=15,
+        )
+        check("install apply --launch-tray exits under captured pipe",
+              r_pipe.returncode == 0 and '"binary"' in r_pipe.stdout,
+              f"rc={r_pipe.returncode} err={r_pipe.stderr.strip()[:200]}")
+        hwnd = tray_window()
+        if hwnd:
+            close_tray(hwnd)
         req["tray_autostart"] = False
         request.write_text(json.dumps(req))
         r = run(farmd, "install", "apply", "--request", str(request))

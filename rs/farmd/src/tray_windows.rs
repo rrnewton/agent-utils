@@ -109,11 +109,47 @@ struct WndClassW {
     class_name: *const u16,
 }
 
+/// Custom IPC message allowing `farmd tray --invoke <action>` to drive the
+/// running tray instance directly (reusing its persistent dashboard server).
+#[cfg(windows)]
+const WM_APP_INVOKE: u32 = 0x8002;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const INVOKE_ACTIONS: [&str; 11] = [
+    "open-dashboard",
+    "mode-full",
+    "mode-light",
+    "resume",
+    "pause-1h",
+    "pause-4h",
+    "pause-forever",
+    "autostart-toggle",
+    "refresh",
+    "uninstall",
+    "quit-tray",
+];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn invoke_action_code(action: &str) -> Option<usize> {
+    INVOKE_ACTIONS
+        .iter()
+        .position(|a| *a == action)
+        .map(|i| i + 1)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn invoke_code_to_action(code: usize) -> Option<&'static str> {
+    code.checked_sub(1)
+        .and_then(|i| INVOKE_ACTIONS.get(i).copied())
+}
+
 /// What a tray callback asks for, once it's been validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Callback {
     OpenDashboard,
     ShowMenu,
+    #[cfg(windows)]
+    Invoke(usize),
 }
 
 /// Classify one window message as a tray callback, or `None` if
@@ -418,6 +454,23 @@ pub(crate) fn close_existing_tray() {
     }
 }
 
+/// Forward a `--invoke <action>` command to an already-running tray window
+/// so actions like `open-dashboard` execute through the running tray's own
+/// persistent dashboard server and state loop. Returns `true` if a running
+/// tray window accepted the message.
+#[cfg(windows)]
+pub(crate) fn send_action_to_running_tray(action: &str) -> bool {
+    let Some(code) = invoke_action_code(action) else {
+        return false;
+    };
+    let class = wide("agent-utils-farmd-tray");
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe { PostMessageW(hwnd, WM_APP_INVOKE, code, 0) != 0 }
+}
+
 #[cfg(windows)]
 #[link(name = "shell32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -719,6 +772,12 @@ unsafe extern "system" fn window_proc(
                 let callback = classify_callback(message, wparam, lparam)
                     .filter(|_| state.callbacks.len() < CALLBACK_CAP);
                 state.callbacks.extend(callback);
+                true
+            }
+            WM_APP_INVOKE => {
+                if invoke_code_to_action(wparam).is_some() && state.callbacks.len() < CALLBACK_CAP {
+                    state.callbacks.push_back(Callback::Invoke(wparam));
+                }
                 true
             }
             // Answering close ourselves keeps the window alive
@@ -1103,6 +1162,11 @@ impl WindowsTray {
                 }
                 Pending::Callback(Callback::OpenDashboard) => {
                     return Some("open-dashboard".into());
+                }
+                Pending::Callback(Callback::Invoke(code)) => {
+                    if let Some(action) = invoke_code_to_action(code) {
+                        return Some(action.into());
+                    }
                 }
                 Pending::Callback(Callback::ShowMenu) => {
                     if let Some(action) = self.show_menu() {
@@ -1539,5 +1603,16 @@ mod tests {
         assert_eq!(preferred_app_mode_for_light_theme(Some(0)), 2); // ForceDark
         assert_eq!(preferred_app_mode_for_light_theme(Some(1)), 3); // ForceLight
         assert_eq!(preferred_app_mode_for_light_theme(None), 1); // AllowDark fallback
+    }
+
+    #[test]
+    fn invoke_action_codes_round_trip() {
+        for a in INVOKE_ACTIONS {
+            let code = invoke_action_code(a).expect("known action");
+            assert_eq!(invoke_code_to_action(code), Some(a));
+        }
+        assert_eq!(invoke_action_code("bogus"), None);
+        assert_eq!(invoke_code_to_action(0), None);
+        assert_eq!(invoke_code_to_action(999), None);
     }
 }

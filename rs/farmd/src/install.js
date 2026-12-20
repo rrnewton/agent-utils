@@ -91,7 +91,9 @@ function summaryFor(state) {
     case "running":
       return "Copying files and checking the connection to the farm…";
     case "done":
-      return "Installed and connected to the farm server. Click Launch tray now, or click Finish to close this installer.";
+      return state.tray_launched
+        ? "Installed, connected to the farm, and the system tray is running. Click Finish to close this installer."
+        : "Installed and connected to the farm server. Click Launch tray now, or click Finish to close this installer.";
     case "installed-health-failed":
       return "Files were installed, but the connection check failed. Follow the hint below and click Try again, or click Undo install to remove everything that was installed.";
     case "uninstall-confirm":
@@ -118,7 +120,10 @@ function draw(state) {
   } else {
     versionBadge.hidden = true;
   }
-  document.getElementById("scope").textContent = state.scope || "";
+  const scopeEl = document.getElementById("scope");
+  const hideScope = state.phase === "done" || state.phase === "uninstalled" || state.phase === "uninstall-confirm";
+  scopeEl.hidden = hideScope;
+  scopeEl.textContent = hideScope ? "" : (state.scope || "");
   if (state.defaults) {
     seedForm(state.defaults);
     setupForm.hidden = !(state.phase === "setup" || state.phase === "planned");
@@ -185,7 +190,7 @@ function draw(state) {
     undoBtn.disabled = false;
     undoBtn.textContent = isUninstallConfirm ? "Uninstall farmd" : "Undo install";
   }
-  startTray.hidden = !(isDone || isFailed);
+  startTray.hidden = !(isFailed || (isDone && !state.tray_launched));
   startTray.disabled = !!state.tray_launched;
   startTray.textContent = state.tray_launched ? "Tray is running" : "Launch tray now";
   if (closeBtn) {
@@ -193,10 +198,24 @@ function draw(state) {
     closeBtn.disabled = state.phase === "running";
     closeBtn.textContent = (isDone || isUninstalled) ? "Finish" : "Close installer";
   }
-  outcome.textContent = state.tray_launched ?
-    "Tray launched — look for the farmd tractor icon in your system tray. You can click Finish to close this installer." :
-    state.health && state.health.backend && state.health.backend.reachable ?
-      "Farm status: " + state.health.tray.summary : (state.error || "");
+  function friendlyHealth(h) {
+    if (!h || !h.backend || !h.backend.reachable) return "";
+    const running = h.jobs && typeof h.jobs.running === "number" ? h.jobs.running : 0;
+    const queued = h.jobs && typeof h.jobs.queued === "number" ? h.jobs.queued : 0;
+    const activity = running > 0
+      ? "running " + running + (running === 1 ? " job" : " jobs")
+      : queued > 0
+        ? queued + " queued"
+        : "idle";
+    const workers = h.workers
+      ? ", " + h.workers.fresh + " of " + h.workers.registered + " workers online"
+      : "";
+    return "Connected to the farm: " + activity + workers + ".";
+  }
+  const healthLine = friendlyHealth(state.health);
+  outcome.textContent = healthLine || (state.tray_launched
+    ? "Tray launched — look for the farmd tractor icon in your system tray."
+    : (state.error || ""));
 }
 async function refresh() {
   const state = await call("/api/install.json");

@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.5] - 2026-12-20
+
+### Fixed
+
+- Cleared `HANDLE_FLAG_INHERIT` on std handles (`win32::disable_std_handle_inheritance`) and detached spawned tray/dashboard/uninstall child processes on Windows (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `.stderr(Stdio::null())`), fixing the pipe-inheritance hang where callers capturing `farmd install apply --launch-tray` or `farmd tray --invoke` waited indefinitely for EOF (#3105 farmd-tray-dashboard).
+- Forwarded `farmd tray --invoke <action>` on Windows directly to the running tray window (`WM_APP_INVOKE`) so `open-dashboard` and mode/pause/quit actions execute through the live tray instance and reuse its single persistent dashboard server on one stable loopback port.
+- Stopped all running `farmd.exe` processes launched from the install prefix (both tray and dashboard processes) during Windows upgrade and uninstall (`win32::terminate_processes_under`), removed `farmd.exe.prev` and `.farmd-backup-*` leftovers, and retried self-deletion plus empty directory cleanup on Windows uninstall.
+- Defaulted `farmd install status` with no arguments to inspect the current install, stopped creating `credentials/id_ed25519` merely on opening the HTTPS installer GUI, automatically launched the tray when install succeeds with autostart enabled (simplifying the finished screen copy and removing raw `(enabled)` / `farmd: idle, 1/4 workers fresh` strings), formatted dashboard timestamps in local time with a first-load spinner, hid the empty admin-only Storage card for worker tokens, formatted offline workers and >=1000 millicore free counts cleanly, and added a captured-pipe `--launch-tray` exit test to `windows-smoke.py`.
+
 ## [0.44.4] - 2026-12-20
 
 ### Changed

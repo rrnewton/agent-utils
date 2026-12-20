@@ -657,8 +657,8 @@ fn bytes(n: u64) -> String {
 fn cores(millicores: u64) -> String {
     if millicores % 1000 == 0 {
         format!("{} CPU", millicores / 1000)
-    } else if millicores % 100 == 0 {
-        format!("{}.{} CPU", millicores / 1000, millicores % 1000 / 100)
+    } else if millicores >= 1000 {
+        format!("{:.1} CPU", millicores as f64 / 1000.0)
     } else {
         format!("{millicores} millicores")
     }
@@ -1097,15 +1097,24 @@ fn workers_card(h: &Health) -> String {
                     if g.frozen { " (paused)" } else { "" }
                 )
             });
-            out.push_str(&format!(
-                "<div class=\"entry\"><div class=\"entry-head\"><code>{}</code> {status_tag}</div>\
-                 <div class=\"muted\">{}/{} slots · {} free{gov} · seen {} ago</div></div>",
-                esc(&i.id),
-                i.running,
-                i.slots,
-                cores(i.free_cpu_millicores),
-                duration(i.age_ms),
-            ));
+            if !i.stale {
+                out.push_str(&format!(
+                    "<div class=\"entry\"><div class=\"entry-head\"><code>{}</code> {status_tag}</div>\
+                     <div class=\"muted\">{}/{} slots · {} free{gov} · seen {} ago</div></div>",
+                    esc(&i.id),
+                    i.running,
+                    i.slots,
+                    cores(i.free_cpu_millicores),
+                    duration(i.age_ms),
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<div class=\"entry\"><div class=\"entry-head\"><code>{}</code> {status_tag}</div>\
+                     <div class=\"muted\">last seen {} ago</div></div>",
+                    esc(&i.id),
+                    duration(i.age_ms),
+                ));
+            }
         }
         if w.items_omitted > 0 {
             out.push_str(&format!(
@@ -1167,7 +1176,7 @@ fn storage_card(d: &Dashboard) -> String {
         out.push_str("</details>");
     }
     if !has_any {
-        out.push_str("<p class=\"muted\">Server storage totals require an admin token.</p>");
+        return String::new();
     }
     out.push_str("</section>");
     out
@@ -1299,13 +1308,14 @@ pub(crate) fn render(d: &Dashboard) -> String {
     out.push_str(&format!(
         "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
          <div class=\"brand\">{}<div><h1>{}</h1>\
-         <div class=\"sub-meta\">Updated {}{}</div></div></div>\
+         <div class=\"sub-meta\">Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}</div></div></div>\
          <span class=\"dot {}\" aria-hidden=\"true\"></span>\
          </header>",
         h.generated_ms,
         esc(&d.source),
         tractor_svg(&tray.color),
         esc(&ver_title),
+        h.generated_ms,
         utc(h.generated_ms),
         esc(&server_note),
         esc(&tray.color),

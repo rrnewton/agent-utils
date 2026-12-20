@@ -1502,6 +1502,29 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             }
         };
         let now = now_ms();
+        #[cfg(windows)]
+        {
+            if crate::tray_windows::send_action_to_running_tray(action) {
+                match action {
+                    "quit-tray" => {
+                        crate::tray_windows::close_existing_tray();
+                    }
+                    "mode-full" | "mode-light" | "resume" | "pause-1h" | "pause-4h"
+                    | "pause-forever" => {
+                        control.apply_action(action, now);
+                        if let Some(path) = &control_path {
+                            control.save(path)?;
+                        }
+                    }
+                    _ => {}
+                }
+                println!(
+                    "{}",
+                    json!({"invoked": action, "ok": true, "via": "running-tray"})
+                );
+                return Ok(());
+            }
+        }
         match action {
             "open-dashboard" => {
                 let mut args = dashboard_args(rest);
@@ -1525,9 +1548,21 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             }
             "uninstall" => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .args(["install", "gui", "--uninstall"])
-                        .spawn();
+                    #[cfg(windows)]
+                    crate::win32::disable_std_handle_inheritance();
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(["install", "gui", "--uninstall"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+                    }
+                    let _ = cmd.spawn();
                 }
                 println!("{}", json!({"invoked": action, "ok": true}));
             }
@@ -1759,6 +1794,30 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         None
     } else if let Some(ref code) = initial_code {
         Some(default_request_for_code(code))
+    } else if mode == "status" {
+        let d = default_install_defaults();
+        let cfg_path = PathBuf::from(&d.config_dir).join("client.json");
+        let existing_client = install::load_client(&cfg_path).ok().map(|c| c.client);
+        let client = existing_client.unwrap_or_else(|| install::Client {
+            server: Some(d.server),
+            server_key: if d.server_key.is_empty() {
+                Some("0".repeat(64))
+            } else {
+                Some(d.server_key)
+            },
+            token_file: Some(PathBuf::from(d.token_file)),
+            backend_config: None,
+            worker_config: None,
+            ssh_tunnel: None,
+        });
+        Some(install::Request {
+            schema: "farmd/install-request/v1".into(),
+            prefix: PathBuf::from(d.prefix),
+            config_dir: PathBuf::from(d.config_dir),
+            units_dir: PathBuf::from(d.units_dir),
+            tray_autostart: d.tray_autostart,
+            client,
+        })
     } else {
         return Err("missing --request (or pass --code-file FILE)".into());
     };
@@ -1787,8 +1846,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     if mode == "apply" {
         if let Some(code) = initial_code {
             let existing_version = detect_existing_version(&request.prefix);
-            #[cfg(windows)]
-            crate::tray_windows::close_existing_tray();
+            stop_installed_processes(&request.prefix);
             let (tok, worker_id, role) =
                 https_wire::redeem_pairing_code(&code, Duration::from_secs(15))?;
             if let Some(tf) = request.client.token_file.as_deref() {
@@ -1800,6 +1858,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 }
             }
             let report = install::run("apply", &request, &self_bytes)?;
+            cleanup_prev_binary(&request.prefix);
             #[cfg(windows)]
             crate::win32::register_windows_uninstall_entry(
                 &request.prefix,
@@ -1840,10 +1899,11 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             return Ok(());
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&install::run(mode, &request, &self_bytes)?).unwrap()
-    );
+    let report = install::run(mode, &request, &self_bytes)?;
+    if mode == "apply" && o.flag("launch-tray") {
+        let _child = spawn_installed_tray(&request)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())
 }
 
@@ -2374,6 +2434,25 @@ fn windows_double_click() -> Result<(), String> {
     res
 }
 
+fn stop_installed_processes(prefix: &Path) {
+    #[cfg(windows)]
+    {
+        crate::tray_windows::close_existing_tray();
+        let _ = crate::win32::terminate_processes_under(prefix);
+    }
+    #[cfg(not(windows))]
+    let _ = prefix;
+}
+
+fn cleanup_prev_binary(prefix: &Path) {
+    let prev = prefix.join("bin").join(if cfg!(windows) {
+        "farmd.exe.prev"
+    } else {
+        "farmd.prev"
+    });
+    let _ = std::fs::remove_file(prev);
+}
+
 fn managed_install_paths(
     prefix: &Path,
     config_dir: &Path,
@@ -2387,6 +2466,7 @@ fn managed_install_paths(
         paths.push(config_dir.join("farmd-tray.cmd"));
         paths.push(config_dir.join("client.json"));
         paths.push(config_dir.join("control.json"));
+        paths.push(prefix.join("bin").join("farmd.exe.prev"));
         paths.push(prefix.join("bin").join("farmd.exe"));
     }
     #[cfg(not(windows))]
@@ -2399,7 +2479,22 @@ fn managed_install_paths(
         paths.push(units_dir.join("farmd-tray.service"));
         paths.push(config_dir.join("client.json"));
         paths.push(config_dir.join("control.json"));
+        paths.push(prefix.join("bin").join("farmd.prev"));
         paths.push(prefix.join("bin").join("farmd"));
+    }
+    for dir in [
+        prefix.join("bin"),
+        config_dir.to_path_buf(),
+        units_dir.to_path_buf(),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(".farmd-backup-") {
+                    paths.push(entry.path());
+                }
+            }
+        }
     }
     if let Some(tf) = token_file {
         if tf.starts_with(config_dir)
@@ -2436,11 +2531,9 @@ fn remove_managed_install(
     units_dir: &Path,
     token_file: Option<&Path>,
 ) -> Vec<String> {
+    stop_installed_processes(prefix);
     #[cfg(windows)]
-    {
-        crate::tray_windows::close_existing_tray();
-        crate::win32::unregister_windows_uninstall_entry();
-    }
+    crate::win32::unregister_windows_uninstall_entry();
     let self_exe = std::env::current_exe().ok();
     let mut removed = Vec::new();
     for path in managed_install_paths(prefix, config_dir, units_dir, token_file) {
@@ -2455,19 +2548,25 @@ fn remove_managed_install(
             });
             if is_self {
                 // Running binary on Windows cannot unlink itself directly;
-                // schedule deletion after process exit via cmd.exe.
+                // schedule retried deletion + empty-dir cleanup after process exit.
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                crate::win32::disable_std_handle_inheritance();
+                let bin_dir = prefix.join("bin");
+                let cred_dir = prefix.join("credentials");
+                let script = format!(
+                    "for /L %i in (1,1,6) do (ping -n 2 127.0.0.1 >nul & del /f /q \"{}\" >nul 2>&1 & if not exist \"{}\" goto done) & :done & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1",
+                    path.display(),
+                    path.display(),
+                    bin_dir.display(),
+                    config_dir.display(),
+                    cred_dir.display(),
+                    prefix.display(),
+                );
                 let _ = std::process::Command::new("cmd.exe")
-                    .args([
-                        "/d",
-                        "/c",
-                        &format!(
-                            "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\"",
-                            path.display()
-                        ),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/d", "/c", &script])
+                    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -2525,6 +2624,8 @@ fn spawn_installed_tray(request: &install::Request) -> Result<std::process::Chil
     let bin_name = if cfg!(windows) { "farmd.exe" } else { "farmd" };
     let bin = request.prefix.join("bin").join(bin_name);
     let client_json = request.config_dir.join("client.json");
+    #[cfg(windows)]
+    crate::win32::disable_std_handle_inheritance();
     let mut command = std::process::Command::new(&bin);
     command
         .arg("tray")
@@ -2538,7 +2639,8 @@ fn spawn_installed_tray(request: &install::Request) -> Result<std::process::Chil
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     command
         .spawn()
@@ -2647,10 +2749,13 @@ fn install_gui(
                         d.server_key = code.server_key.clone();
                     }
                     let ev = detect_existing_version(Path::new(&d.prefix));
-                    if let Some(cred_dir) = Path::new(&d.ssh_identity_file).parent() {
-                        if let Some((key_path, pub_key)) = ensure_ssh_keypair(cred_dir) {
-                            d.ssh_identity_file = key_path.display().to_string();
-                            d.ssh_public_key = pub_key;
+                    // Read-only check for an existing SSH public key; never write
+                    // files before the user clicks Install (and HTTPS mode needs no SSH key).
+                    let pub_path = PathBuf::from(&d.ssh_identity_file).with_extension("pub");
+                    if let Ok(pub_key) = std::fs::read_to_string(&pub_path) {
+                        let trimmed = pub_key.trim().to_string();
+                        if !trimmed.is_empty() {
+                            d.ssh_public_key = trimmed;
                         }
                     }
                     ("setup", None, Some(d), Vec::new(), ev)
@@ -3036,8 +3141,14 @@ fn install_gui(
                                 s.steps[4].state = "done".into();
                                 s.steps[4].detail.clear();
                                 s.steps[5].state = "done".into();
-                                s.steps[5].detail = "ready".into();
+                                s.steps[5].detail.clear();
                                 s.health_hint.clear();
+                                if req_val.tray_autostart && !s.tray_launched {
+                                    if let Ok(child) = spawn_installed_tray(&req_val) {
+                                        *launched_tray.lock().unwrap() = Some(child);
+                                        s.tray_launched = true;
+                                    }
+                                }
                                 s.phase = "done".into();
                             }
                             _ => {
@@ -3124,11 +3235,16 @@ fn install_gui(
                         let code_file_to_delete = pending_code_file.lock().unwrap().take();
                         s.phase = "running".into();
                         drop(s);
-                        let (session, self_bytes) = (session.clone(), self_bytes.clone());
+                        let (session, self_bytes, launched_tray) =
+                            (session.clone(), self_bytes.clone(), launched_tray.clone());
                         std::thread::spawn(move || {
-                            // Stop any running older tray before upgrading files in place.
-                            #[cfg(windows)]
-                            crate::tray_windows::close_existing_tray();
+                            // Stop any running older tray and dashboards before upgrading files in place.
+                            stop_installed_processes(&request.prefix);
+                            if let Some(ref tunnel) = request.client.ssh_tunnel {
+                                if let Some(cred_dir) = tunnel.identity_file.parent() {
+                                    let _ = ensure_ssh_keypair(cred_dir);
+                                }
+                            }
                             let mut redeem_err: Option<String> = None;
                             if let Some(code) = code_to_redeem {
                                 match https_wire::redeem_pairing_code(
@@ -3218,6 +3334,7 @@ fn install_gui(
                                         }
                                     }
                                     s.report = Some(report);
+                                    cleanup_prev_binary(&request.prefix);
                                     #[cfg(windows)]
                                     crate::win32::register_windows_uninstall_entry(
                                         &request.prefix,
@@ -3267,11 +3384,16 @@ fn install_gui(
                                         if let Ok(status) =
                                             install::run("status", &request, &self_bytes)
                                         {
-                                            s.steps[5].detail =
-                                                status.status.tray_autostart.state.clone();
                                             s.report = Some(status);
                                         }
+                                        s.steps[5].detail.clear();
                                         s.steps[5].state = "done".into();
+                                        if request.tray_autostart && !s.tray_launched {
+                                            if let Ok(child) = spawn_installed_tray(&request) {
+                                                *launched_tray.lock().unwrap() = Some(child);
+                                                s.tray_launched = true;
+                                            }
+                                        }
                                         s.phase = "done".into();
                                     } else {
                                         s.steps[5].state = "waiting".into();
@@ -3679,13 +3801,16 @@ fn open_dashboard(args: &[String]) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    #[cfg(windows)]
+    crate::win32::disable_std_handle_inheritance();
     let mut command = std::process::Command::new(exe);
     command
         .arg("dashboard")
         .arg("--handoff")
         .args(args)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     // The tray may have detached its console, or never had one, and
     // a console program started without one gets a window of its
     // own. Stdout is a pipe either way, which is where the JSON lines
@@ -3694,7 +3819,8 @@ fn open_dashboard(args: &[String]) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let Ok(mut child) = command.spawn() else {
         return;

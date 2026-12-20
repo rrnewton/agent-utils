@@ -53,6 +53,37 @@ unsafe extern "system" {
     fn FreeConsole() -> i32;
     fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetStdHandle(std_handle: u32) -> *mut c_void;
+    fn SetHandleInformation(object: *mut c_void, mask: u32, flags: u32) -> i32;
+    fn GetCurrentProcessId() -> u32;
+    fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+    fn QueryFullProcessImageNameW(
+        process: *mut c_void,
+        flags: u32,
+        exe_name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    fn CloseHandle(object: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
 }
 #[cfg(windows)]
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -155,6 +186,105 @@ pub(crate) fn launched_from_shell() -> bool {
     let mut pids = [0u32; 2];
     // SAFETY: `pids` has room for 2 entries, matching `count`.
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+/// Clear `HANDLE_FLAG_INHERIT` on this process's standard input, output,
+/// and error handles so detached children spawned via `std::process::Command`
+/// (which calls `CreateProcessW` with `bInheritHandles = TRUE` whenever any
+/// std handle is redirected) cannot inherit the parent shell's pipes and
+/// wedge callers waiting for EOF.
+#[cfg(windows)]
+pub(crate) fn disable_std_handle_inheritance() {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    let invalid = (-1isize) as *mut c_void;
+    for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: `GetStdHandle` returns either null, `INVALID_HANDLE_VALUE`,
+        // or a valid handle belonging to this process.
+        let h = unsafe { GetStdHandle(kind) };
+        if !h.is_null() && h != invalid {
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+/// Pure case-insensitive check that a running executable path sits inside
+/// the managed `prefix` directory and is a `farmd` binary (current or backup).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn image_is_under_prefix(image: &str, prefix: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    let img = norm(image);
+    let pref = norm(prefix);
+    if pref.is_empty() || !img.starts_with(&pref) {
+        return false;
+    }
+    let rest = &img[pref.len()..];
+    if !rest.starts_with('\\') {
+        return false;
+    }
+    let fname = rest.rsplit('\\').next().unwrap_or("");
+    fname == "farmd.exe" || fname == "farmd.exe.prev" || fname.starts_with(".farmd-backup-")
+}
+
+/// Terminate any other running `farmd.exe` processes launched from inside
+/// `prefix` (e.g. orphaned `dashboard --handoff` or tray processes) and wait
+/// briefly for the OS to release their image locks before upgrade or uninstall.
+#[cfg(windows)]
+pub(crate) fn terminate_processes_under(prefix: &Path) -> usize {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let invalid = (-1isize) as *mut c_void;
+    let canonical = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    let pref_str = canonical.to_string_lossy().into_owned();
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == invalid {
+        return 0;
+    }
+    let mut terminated = 0usize;
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    while ok {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != self_pid {
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if !h.is_null() {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0 {
+                    let img = String::from_utf16_lossy(&buf[..len as usize]);
+                    if image_is_under_prefix(&img, &pref_str)
+                        && unsafe { TerminateProcess(h, 0) } != 0
+                    {
+                        unsafe { WaitForSingleObject(h, 2000) };
+                        terminated += 1;
+                    }
+                }
+                unsafe { CloseHandle(h) };
+            }
+        }
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    terminated
 }
 
 /// Register a per-user Windows Apps & Features Uninstall entry under
@@ -734,5 +864,29 @@ mod tests {
             .unwrap_err()
             .contains("isn't self-relative"));
         assert_eq!(wide("aé"), vec![0x61, 0xe9, 0]);
+    }
+
+    #[test]
+    fn image_prefix_matching_only_selects_farmd_under_prefix() {
+        assert!(image_is_under_prefix(
+            r"C:\Users\alice\AppData\Local\farmd\bin\farmd.exe",
+            r"C:\Users\alice\AppData\Local\farmd"
+        ));
+        assert!(image_is_under_prefix(
+            r"\\?\C:\Users\alice\AppData\Local\farmd\bin\FARMD.EXE.PREV",
+            r"C:\Users\alice\AppData\Local\farmd\"
+        ));
+        assert!(!image_is_under_prefix(
+            r"C:\Users\alice\Downloads\farmd.exe",
+            r"C:\Users\alice\AppData\Local\farmd"
+        ));
+        assert!(!image_is_under_prefix(
+            r"C:\Users\alice\AppData\Local\farmd-other\bin\farmd.exe",
+            r"C:\Users\alice\AppData\Local\farmd"
+        ));
+        assert!(!image_is_under_prefix(
+            r"C:\Users\alice\AppData\Local\farmd\bin\notepad.exe",
+            r"C:\Users\alice\AppData\Local\farmd"
+        ));
     }
 }

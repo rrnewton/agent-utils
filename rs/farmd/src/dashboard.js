@@ -153,6 +153,17 @@ async function refresh() {
     // Server-rendered and escaped in Rust; no field reaches this
     // string unescaped, and tests prove a canary worker id stays text.
     main.innerHTML = html;
+    if (typeof main.querySelectorAll === "function") {
+      for (const el of main.querySelectorAll("time.local-time[data-ms]")) {
+        const ms = Number(el.dataset.ms);
+        if (Number.isFinite(ms) && ms > 0) {
+          el.textContent = new Date(ms).toLocaleTimeString([], {
+            hour: "numeric",
+            minute: "2-digit",
+          });
+        }
+      }
+    }
     const generated = /data-generated-ms="(\d+)"/.exec(html);
     const source = /data-source="([a-z]+)"/.exec(html);
     shown = {
