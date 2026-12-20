@@ -54,7 +54,8 @@ Usage:
 
   A commit or range is judged with no working tree in it, using that tree's
   manifest, lock and graph, so a dirty checkout can plan any commit honestly
-  and an old commit keeps its own steps. Running one needs it checked out
+  and an old commit keeps its own steps while its
+  components still match this planner; older trees refuse by name. Running one needs it checked out
   cleanly. `--list` prints the plan, `--json` prints it as JSON with nothing
   else on stdout, and `--keep-going` reports every independent failure. The
   older flag spellings still parse, because gate.py and the workflows read
@@ -2564,6 +2565,16 @@ def selected_graph(
                 raise SystemExit(f"validate: canonical DAG step {tag} has invalid labels")
             if labels.intersection(label for label in raw_labels if isinstance(label, str)):
                 chosen.add(tag)
+        matched = {
+            label for step in steps.values()
+            for label in (step.get("labels") or [])  # type: ignore[attr-defined]
+            if isinstance(label, str)
+        }
+        missing = sorted(labels - matched)
+        if missing:
+            raise SystemExit(
+                "validate: the graph has no step for selected label(s) "
+                f"{', '.join(missing)}; refusing a plan that would drop them silently")
         pending = list(chosen)
         while pending:
             tag = pending.pop()
@@ -2814,10 +2825,6 @@ def _structured_plan(
         raw = steps[tag].get("deps")
         return [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
 
-    def labels(tag: str) -> list[str]:
-        raw = steps[tag].get("labels")
-        return sorted(x for x in raw if isinstance(x, str)) if isinstance(raw, list) else []
-
     return {
         "schema": EVIDENCE_PLAN_SCHEMA,
         "mode": mode,
@@ -2842,19 +2849,7 @@ def _structured_plan(
                 "artifact_deps": steps[tag].get("artifact_deps") or [],
                 "write_domains": steps[tag].get("write_domains") or [],
                 "unchosen_after": sorted(dep for dep in deps(tag) if dep not in chosen),
-                "labels": labels(tag),
             } for tag in sorted(chosen)},
-        # Derived from chosen steps, not groups (#3242): a documentation
-        # change whose component steps include Rust tests mustn't skip the
-        # Rust compatibility lane, which is what grepping RUN lines did.
-        "needs": {
-            "rust": any(tag.startswith(("rust.", "rust-packages.", "cross."))
-                        or tag == "repository.check.rust-clippy" for tag in chosen),
-            "python": any(tag.startswith(("python.", "python-lifecycle.", "packages."))
-                          for tag in chosen),
-            "browser": any("browser" in _step_resources(steps[tag]) for tag in chosen),
-            "components": sorted(components),
-        },
         "dropped_steps": dropped,
         "expected_cross_nodes": expected_cross,
         "expected_timing_gates": expected_timing,
@@ -3937,7 +3932,7 @@ def _split_verb(argv: list[str] | None) -> tuple[str | None, str | None, list[st
 
 def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default="origin/main", help="compare against this ref (default: origin/main)")
+    parser.add_argument("--base", default=None, help="compare against this ref (default: origin/main)")
     parser.add_argument(
         "--all",
         action="store_true",
@@ -4012,11 +4007,18 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     if args.verb:
         parser.error(f"unexpected argument(s): {' '.join(args.verb)}")
     change = change_range(verb, verb_value) if verb and verb_value else None
-    if change is not None and (args.all or args.groups or args.self_test):
-        parser.error(f"{verb} can't combine with --all, --groups or --self-test")
+    if change is not None and (args.all or args.groups or args.self_test or args.base):
+        parser.error(f"{verb} can't combine with --all, --groups, --self-test or --base")
+    if args.json and args.self_test:
+        parser.error("--json and --self-test cannot be combined")
+    args.base = args.base or "origin/main"
     if args.json:
         args.list = True
-    os.environ["VALIDATE_BASE"] = args.base
+    # Hygiene judges the change that was named, not this checkout's main.
+    # A root commit has no before, so its own target makes those checks
+    # read an empty range rather than somebody else's commits.
+    os.environ["VALIDATE_BASE"] = (
+        (change.before or change.target) if change is not None else args.base)
     # The gate's allowance is for this process only; steps must not inherit it.
     allowed_by_gate = os.environ.pop("AGENT_UTILS_ALLOW_SLOT_ROOT", None) == "1"
 
@@ -4069,15 +4071,19 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         )
         print("validate: --all, running the entire portable, current-toolchain contract")
     graph_root = REPO_ROOT
+    active_manifest: Manifest | None = None
     if change is not None:
         paths = range_paths(change)
         plan_paths = paths
         diffs = range_file_diffs(change, paths)
+        active_manifest = target_manifest(change)
         selected, because, components, component_because = selection_for(
             paths,
-            manifest=target_manifest(change),
+            manifest=active_manifest,
             diffs=diffs,
-            lock_text=_blob_text(change.target, CARGO_LOCK, REPO_ROOT),
+            # "" rather than None: a missing target lock isn't "no lock
+            # supplied", and it mustn't fall back to this tree's.
+            lock_text=_blob_text(change.target, CARGO_LOCK, REPO_ROOT) or "",
         )
         graph_root = target_graph_dir(change)
         print(f"validate: {change.description}, {len(paths)} changed path(s), "
@@ -4119,7 +4125,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     # files aren't a shared trigger, so they still buy only that tool's
     # component steps. The addition happens before the disabled drop
     # below, so it can't resurrect a step that's off until it's robust.
-    cross_shared_trigger = _cross_shared_trigger(paths, selected, diffs=diffs)
+    cross_shared_trigger = _cross_shared_trigger(paths, selected, manifest=active_manifest, diffs=diffs)
     # What the plan displays, which can differ from what selection chose:
     # forcing cross mustn't make `selected` equal every group and turn a
     # selected plan into the all-contract one, but the plan also mustn't
@@ -4276,8 +4282,8 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     )
     if evidence is not None or args.json:
         plan = _structured_plan(
-                mode=mode,
-                base=args.base,
+                mode=verb or mode,
+                base=(change.before or change.target) if change else args.base,
                 changed=plan_paths,
                 options={
                     "all": bool(args.all),
@@ -4313,12 +4319,30 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                 expected_cross=expected,
                 expected_timing=expected_timing,
         )
-        plan["change"] = (
-            None if change is None else {
-                "before": change.before, "target": change.target,
-                "description": change.description,
+        if args.json:
+            # --json only: the evidence plan is a closed schema another
+            # tool parses strictly, so new fields don't ride into it.
+            plan["needs"] = {
+                "rs_workspace": any(
+                    tag.startswith(("rust.", "rust-packages.", "cross."))
+                    or tag in ("repository.check.rust-clippy", "repository.format.rust",
+                               "repository.build.rust-launchers",
+                               "repository.check.wrkslots-debug-test", "examples.run.rust")
+                    for tag in final_chosen),
+                "browser": any(_step_resources(graph_steps[tag]).get("browser", 0) > 0
+                               for tag in final_chosen),
+                "components": sorted(components),
             }
-        )
+            graph = plan.get("graph")
+            if isinstance(graph, dict):
+                for tag, step in graph.items():
+                    raw = graph_steps[str(tag)].get("labels")
+                    step["labels"] = sorted(
+                        x for x in raw if isinstance(x, str)) if isinstance(raw, list) else []
+        if args.json:
+            plan["change"] = (None if change is None else {
+                "before": change.before, "target": change.target,
+                "description": change.description})
         if args.json and json_stream is not None:
             print(json.dumps(plan, indent=2, sort_keys=True), file=json_stream)
         if evidence is None:
