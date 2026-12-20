@@ -341,8 +341,15 @@ def _doc_violations(crate: Crate, text: str, *, document_name: str | None = None
                 and document_name == "src/embedded_userguide.md"):
             continue
         errors.append(f"foreign-package term {foreign.group(0)!r}")
+    common_checked_text = text
+    if crate.name == "tick-hub":
+        # The git-hooks-drift default names a directory in the repository
+        # being checked; this source tree has no such path. Exempt that
+        # exact value, not other scripts/ references.
+        value = "`scripts/git-hooks`"
+        common_checked_text = common_checked_text.replace(value, " " * len(value))
     for description, pattern in _COMMON_DOC_TERMS:
-        match = pattern.search(text)
+        match = pattern.search(common_checked_text)
         if match is not None:
             errors.append(f"{description} {match.group(0)!r}")
     sibling_text = text

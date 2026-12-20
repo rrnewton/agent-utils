@@ -129,7 +129,9 @@ def _record(
         heartbeat_at="2026-12-20T00:00:00Z",
         heartbeat_ttl_seconds=60,
         owner=None,
-        coordinator_lease=None,
+        coordinator_lease=cli.ProcessIdentity(
+            pid=1, start_ticks=1, boot_id="b", host_id="h", cgroup_path="/"
+        ),
         coordinator_recovery_note=None,
         checkouts=(_checkout(tmp_path, checkout_name, "git"),),
         handoff=None,
