@@ -90,14 +90,26 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     import yaml
     jobs = yaml.safe_load((Path(__file__).resolve().parents[2]
                            / ".github" / "workflows" / "cross-dagrun.yml").read_text())["jobs"]
-    assert jobs["plan"]["outputs"]["full"] == "${{ steps.select.outputs.full }}"
+    for name in ("crates", "full", "rust", "python", "browser", "contract"):
+        assert jobs["plan"]["outputs"][name] == f"${{{{ steps.select.outputs.{name} }}}}"
+    assert jobs["rust-msrv"]["needs"] == "plan"
+    assert jobs["rust-msrv"]["if"] == "needs.plan.outputs.rust == 'true'"
     step = next(s for s in jobs["rust-msrv"]["steps"] if s.get("id") == "msrv-tests")
     assert step["env"] == {"CRATES": "${{ needs.plan.outputs.crates }}",
                             "FULL": "${{ needs.plan.outputs.full }}"}
-    run = step["run"]
-    assert run.index('"$FULL" == "true"') < run.index("--workspace")
-    assert run.index('-n "$CRATES"') < run.index("$CRATES --all-targets")
-    assert "no chosen step tests a crate" in run
+    # Exact, because ordering alone would let a full branch that also
+    # demands crates stay green while running nothing.
+    assert step["run"].strip() == (
+        'if [[ "$FULL" == "true" ]]; then\n'
+        "  cargo test --locked --no-fail-fast --workspace --all-targets "
+        "--manifest-path rs/Cargo.toml\n"
+        'elif [[ -n "$CRATES" ]]; then\n'
+        "  cargo test --locked --no-fail-fast $CRATES --all-targets "
+        "--manifest-path rs/Cargo.toml\n"
+        "else\n"
+        '  echo "no chosen step tests a crate; the workspace check above '
+        'is this lane\'s work"\n'
+        "fi")
 
 
 def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
@@ -124,3 +136,38 @@ def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
                    {**plan, "all_contract": "false"}):
         with pytest.raises(SystemExit):
             ci_plan.decide(broken)
+
+
+def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
+    """#3243 review: each invocation answers for itself, and cmdtype
+    covers the spellings text can't."""
+    cases = {
+        "cargo test -p farmd && cargo test --workspace": (["farmd"], True),
+        "cargo test -p farmd --workspace": (["farmd"], True),
+        "mkdir -p farmd && cargo test --workspace": ([], True),
+        "cargo  test -p farmd": (["farmd"], False),
+        "cargo +stable test -p farmd": (["farmd"], False),
+        "cargo --color=always test --workspace": ([], True),
+        "cargo -q test -p farmd | tee log": (["farmd"], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages("rust.new.test", cmd) == want, cmd
+    assert validate._cargo_test_packages(
+        "repository.check.new", "scripts/run-rust-tests.sh", "cargo-test") == ([], True)
+    # A step outside the rs_workspace allowlist still turns the lane on.
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": False, "browser": False}, "all_contract": False,
+        "phases": {"main": ["repository.check.new-rs-test"]}, "groups": [],
+        "graph": {"repository.check.new-rs-test": {
+            "packages": [], "unnamed_crates": True}}}
+    decision = ci_plan.decide(plan)
+    assert decision["rust"] == "true" and decision["full"] == "true"
+    named = {**plan, "graph": {"repository.check.new-rs-test": {
+        "packages": ["farmd"], "unnamed_crates": False}}}
+    assert ci_plan.decide(named)["rust"] == "true"
+    broken_graphs: list[dict[str, object]] = [
+        {}, {"repository.check.new-rs-test": {"packages": []}},
+        {"repository.check.new-rs-test": {"packages": [], "unnamed_crates": "true"}}]
+    for broken_graph in broken_graphs:
+        with pytest.raises(SystemExit):
+            ci_plan.decide({**plan, "graph": broken_graph})

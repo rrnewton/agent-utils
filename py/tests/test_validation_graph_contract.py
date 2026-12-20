@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -2106,58 +2107,88 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
     commands = {tag: str(step.get("cmd", "")) for tag, step in steps.items()}
 
-    def target(makefile: Path, name: str) -> str:
-        lines = makefile.read_text().splitlines()
-        first = next(i for i, line in enumerate(lines)
-                     if line.startswith(f"{name}:"))
-        body: list[str] = []
-        for line in lines[first:]:
-            if body and line and not line[0].isspace():
-                break
-            body.append(line)
-        return "\n".join(body)
+    def makefile(paths: list[Path]) -> dict[str, tuple[set[str], str]]:
+        """Targets with their prerequisites and bodies, continuations joined."""
+        found: dict[str, tuple[set[str], str]] = {}
+        for path in paths:
+            text = path.read_text().replace("\\\n", " ")
+            current: str | None = None
+            for line in text.splitlines():
+                match = re.match(r"^([A-Za-z0-9_.-]+):(.*)$", line)
+                if match and not line.startswith("."):
+                    current = match.group(1)
+                    deps = {w for w in match.group(2).split()
+                            if re.fullmatch(r"[A-Za-z0-9_.-]+", w)}
+                    found[current] = (deps, "")
+                elif current and line.startswith("\t"):
+                    deps, body = found[current]
+                    found[current] = (deps, body + line + "\n")
+                elif line and not line[0].isspace():
+                    current = None
+        return found
 
-    # The Makefile targets that reach each policy, read as targets rather
-    # than substrings, so moving the checker out of `mypy` fails here.
-    assert "check_no_any" in target(REPO_ROOT / "Makefile", "mypy")
-    assert "check_no_any" in target(REPO_ROOT / "vibe-talk/Makefile", "scripts-check")
-    assert "mypy" in target(REPO_ROOT / "Makefile", "check-workspace").splitlines()[0]
-    assert "check-workspace" in target(REPO_ROOT / "Makefile", "check").splitlines()[0]
-    assert "cargo fmt" in target(REPO_ROOT / "Makefile", "fmt")
+    books = {
+        "": makefile([REPO_ROOT / "Makefile"]),
+        "vibe-talk": makefile([REPO_ROOT / "vibe-talk/Makefile",
+                               *sorted((REPO_ROOT / "vibe-talk/tests/dag.d").glob("*.mk"))]),
+    }
 
-    def invokes(cmd: str, targets: set[str], needle: str) -> bool:
+    def reaching(book: dict[str, tuple[set[str], str]], needle: str) -> set[str]:
+        """Every target whose closure runs the policy, validate included."""
+        direct = {name for name, (_deps, body) in book.items() if needle in body}
+        changed = True
+        while changed:
+            grown = direct | {name for name, (deps, _b) in book.items()
+                              if deps & direct}
+            changed = grown != direct
+            direct = grown
+        return direct
+
+    def invokes(cmd: str, needle: str) -> bool:
         if needle in cmd:
             return True
-        # Every target a make invocation names, not only the first: the
-        # graph already carries `make contract-check typecheck`, and
-        # `make -C dir mypy` shouldn't slip past either.
-        for part in cmd.replace("&&", ";").split(";"):
-            words = part.split()
-            if "make" not in words:
-                continue
-            rest = words[words.index("make") + 1:]
-            named, skip = [], False
-            for word in rest:
-                if skip:
-                    skip = False
-                elif word in ("-C", "-f", "-j", "--directory", "--file", "--jobs"):
-                    skip = True
-                elif not word.startswith(("-", "$")) and "=" not in word:
-                    named.append(word)
-            if targets & set(named):
-                return True
+        # Every target a make invocation names, in the directory it names
+        # them in: `make contract-check typecheck`, `make -C vibe-talk
+        # check` and `$(MAKE) mypy` all have to answer honestly.
+        directory = ""
+        for part in re.split(r"&&|;|\|", cmd):
+            words = [w.strip("'\"") for w in part.split()]
+            if "cd" in words:
+                after = words[words.index("cd") + 1:]
+                directory = "vibe-talk" if after and after[0] == "vibe-talk" else ""
+            makers = [i for i, w in enumerate(words) if w in ("make", "$(MAKE)")]
+            for i in makers:
+                where, skip = directory, False
+                named: list[str] = []
+                rest = words[i + 1:]
+                for j, word in enumerate(rest):
+                    if skip:
+                        skip = False
+                        continue
+                    if word in ("-C", "--directory") and j + 1 < len(rest):
+                        where = "vibe-talk" if rest[j + 1] == "vibe-talk" else ""
+                        skip = True
+                    elif word.startswith("--directory="):
+                        where = "vibe-talk" if word.endswith("vibe-talk") else ""
+                    elif word in ("-f", "-j", "--file", "--jobs"):
+                        skip = True
+                    elif not word.startswith(("-", "$")) and "=" not in word:
+                        named.append(word)
+                if set(named) & reaching(books[where], needle):
+                    return True
         return False
 
     assert {tag for tag, cmd in commands.items()
-            if invokes(cmd, {"fmt"}, "cargo fmt")} == set(
-        validate.PATH_STEPS["rustfmt.toml"])
+            if invokes(cmd, "cargo fmt")} == set(validate.PATH_STEPS["rustfmt.toml"])
     assert {tag for tag, cmd in commands.items()
-            if invokes(cmd, {"mypy", "check", "check-workspace", "scripts-check"},
-                       "check_no_any")
-            # Vibe-talk's own `check` is clippy, not the root target.
-            and not ("cd vibe-talk" in cmd and "make check" in cmd
-                     and "scripts-check" not in cmd)} == set(
+            if invokes(cmd, "check_no_any")} == set(
         validate.PATH_STEPS["scripts/check_no_any.py"])
+    # The shapes a first-word parser missed, checked directly.
+    assert invokes("cd vibe-talk && make validate", "cargo fmt")
+    assert invokes("cd vibe-talk && make validate", "check_no_any")
+    assert invokes("$(MAKE) something mypy", "check_no_any")
+    assert invokes("make -C . check", "check_no_any")
+    assert not invokes("make -C vibe-talk check", "check_no_any")
     hygiene = {tag for tag, step in steps.items()
                if "validation-hygiene" in (step.get("labels") or [])}
     for path, extra in (("rustfmt.toml", 2), ("scripts/check_no_any.py", 20)):
