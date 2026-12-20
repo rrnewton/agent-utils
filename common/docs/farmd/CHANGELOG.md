@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.4] - 2026-12-20
+
+### Fixed
+
+- The Windows smoke sets its token's owner before its DACL, since an elevated runner creates files owned by Administrators and the client would rightly refuse a token the smoke meant to be private (#3105 farmd-tray-dashboard).
+
 ## [0.38.3] - 2026-12-20
 
 ### Fixed
