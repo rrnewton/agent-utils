@@ -1272,8 +1272,6 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     root = worktreesimage.eden_backing_root(mount_point)
     final = worktreesimage.eden_backing_path(mount_point, backing_entry)
     cachepath = worktreesimage.hgcache_path(mount_point)
-    if args.yes and not cachepath.exists() and not cachepath.is_symlink():
-        cachepath.mkdir(parents=True, exist_ok=True)
     staging_prefix = f".seeding-{name}-"
     staging_name = f"{staging_prefix}{secrets.token_hex(4)}"
     leftovers = (
@@ -1356,6 +1354,9 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
             if args.clean_staging:
                 for leftover in leftovers:
                     shutil.rmtree(root / leftover)
+            if cachepath.is_symlink() or (cachepath.exists() and not cachepath.is_dir()):
+                raise _refuse(f"Eden cache {cachepath} is linked or not a directory; refusing to seed through it")
+            cachepath.mkdir(exist_ok=True)
             staging = root / staging_name
             eden.seed_backing_repo(cli._eden_runner, source, staging, cachepath)
             os.rename(staging, final)
