@@ -68,14 +68,18 @@ instead of the largest ad winning. Both fixes are fake-schedd tested,
 not live re-proven on a pool, and gap 6 names what root-checking cannot
 see (a same-root inflated ad, a copied exact `Name`, a real startd
 impersonator). So farmd still claims no node authentication on this backend.
-Image readiness has since landed in code — the launcher sweeps its own
-store, the capacity cron publishes dated `FarmReadyProfiles`, and job
-Requirements ask for the profile there beside the static token — but it
+Image readiness has since landed in code — the launcher probes its own
+stores in parallel with a date per verdict, the capacity cron drops a
+stale profile beside its warm neighbours, job Requirements ask for the
+profile in `FarmReadyProfiles` beside the static token, and the launcher
+judges the latest verdict again before custody or reclaim, though a
+Condor refusal still spends the start — but it
 carries only fake-schedd, evaluator, and unit evidence, so a live pool
 still owes the proof that dynamic slots inherit the cron attributes;
 a legacy startd publishing no readiness at all keeps its old behavior,
 and the wrapper preflight remains the backstop for an image that
-leaves between probe and spawn. setup
+leaves between probe and spawn, with its error closing the digest in
+the launcher's record at once. Setup
 retries are product code in 0.8.0 but fake-schedd tested only (gap 4),
 and the intended network — link drops and a real NAT execute box —
 remains unproven either way, although direct two-host TCP isn't

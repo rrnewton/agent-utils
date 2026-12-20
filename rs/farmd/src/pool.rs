@@ -422,15 +422,28 @@ fn check(path: &Path) -> Result<Checked, String> {
     })
 }
 
-/// How old an image-readiness sweep may be before nobody trusts it:
-/// the launcher sleeps thirty seconds between sweeps and the cron
-/// republishes every thirty, so three minutes is several missed
-/// rounds rather than a busy host. The future allowance matches the
-/// capacity snapshot's. One pair of numbers, spelled here and read
-/// by the cron below, the job Requirements, and the ad reader, so
-/// the three can't drift into disagreeing about one ad.
+/// How old one profile's image-readiness verdict may be before
+/// nobody trusts it: the launcher sleeps thirty seconds between
+/// sweeps and the cron republishes every thirty, so three minutes is
+/// several missed rounds rather than a busy host. The future
+/// allowance matches the capacity snapshot's. One pair of numbers,
+/// spelled here and read by the cron below, the launcher's own gate,
+/// the job Requirements, and the ad reader, so they can't drift into
+/// disagreeing about one verdict.
 pub(crate) const READINESS_STALE_SECS: u64 = 180;
 pub(crate) const READINESS_FUTURE_SECS: u64 = 30;
+
+/// How many distinct image probes one sweep runs at once. A worker
+/// config refuses past sixty-four profiles, so this bound is every
+/// group a lawful config can name: no group queues behind another
+/// store's wedge, and a sweep costs about one probe's bound (fifteen
+/// seconds for `info` plus fifteen for `image inspect`) however many
+/// stores are slow. The cost is that many concurrent read-only
+/// runtime calls, which is the trade parallel verdicts make; a
+/// smaller bound would let enough wedged stores push the last wave,
+/// and then the first wave's age at the next sweep, toward the
+/// staleness window.
+const READINESS_PROBE_PARALLELISM: usize = 64;
 
 /// One readiness code the ad may carry: the closed shape, never the
 /// error it came from. A code rides the collector in a comma list
@@ -461,45 +474,75 @@ fn readiness_code(why: &str) -> String {
 /// `Executor::image_probe_key` for the runtime, store, and digest
 /// the probe judged -- absent where the profile pins no image a
 /// probe could judge -- and `reason` is absent exactly where the
-/// image was there.
+/// image was there. `observed_secs` dates this profile alone, by
+/// the start of the probe that judged it (or by the wrapper
+/// correction that overruled one): dating the whole file by a
+/// sweep's start let enough slow stores publish every verdict stale
+/// on arrival, and dating it by the end would have lent the last
+/// probe's freshness to the first.
 #[derive(Clone, Serialize)]
 struct ReadinessEntry {
     key: Option<String>,
     reason: Option<String>,
+    observed_secs: u64,
 }
 
-/// One sweep, dated by its start. Dating the end would let a sweep
-/// of slow probes publish its first answer as fresh as its last.
+/// The readiness file: one dated verdict per profile, no sweep date
+/// beside them, because no reader may judge a profile by its
+/// neighbours' clock.
 #[derive(Clone, Serialize)]
 struct Readiness {
-    observed_secs: u64,
     profiles: BTreeMap<String, ReadinessEntry>,
+}
+
+/// What the launcher's readiness writers share. The sweep thread
+/// publishes each probe group as it lands and an admission thread
+/// publishes a wrapper correction, so one lock serializes the
+/// read-merge-write of the file; without it, a sweep group that
+/// read the file just before a correction would write its older
+/// verdict back over the newer one. `first_sweep_done` tells the
+/// admission gate whether a profile with no verdict yet is still
+/// being probed or simply unprobed.
+#[derive(Default)]
+struct ReadinessShared {
+    writes: Mutex<()>,
+    first_sweep_done: std::sync::atomic::AtomicBool,
 }
 
 /// The readiness file judged whole, the way `declared.json` is:
 /// exactly the fields the launcher writes, bounded numbers, safe
 /// names, and codes in the closed shape. Anything else is no file
-/// at all, since a half-read sweep could vouch for a profile the
+/// at all, since a half-read file could vouch for a profile the
 /// launcher never probed. Duplicate keys take serde's last reading,
 /// as the snapshot's do; the file is the launcher's own, atomically
 /// written, so torn means somebody else's hand.
+///
+/// The one older shape still read is the sweep-dated file a launcher
+/// from before per-profile dates writes: every entry takes the
+/// sweep's date, which is what that launcher meant by it, so a cron
+/// upgraded ahead of its launcher keeps judging the old sweeps
+/// instead of closing the node until the restart. Nothing writes
+/// that shape any more, and a file mixing the two is no file.
 fn parse_readiness(text: &str) -> Option<Readiness> {
     if text.len() > 1 << 16 {
         return None;
     }
     let v: Value = serde_json::from_str(text).ok()?;
     let o = v.as_object()?;
-    if o.len() != 2 {
-        return None;
-    }
-    let observed_secs = o.get("observed_secs")?.as_u64().filter(|n| *n <= 1 << 55)?;
+    let legacy = match o.len() {
+        1 => None,
+        2 => Some(o.get("observed_secs")?.as_u64().filter(|n| *n <= 1 << 55)?),
+        _ => return None,
+    };
     let entries = o.get("profiles")?.as_object()?;
     if entries.len() > 64 {
         return None;
     }
     let mut profiles = BTreeMap::new();
     for (name, entry) in entries {
-        let entry = entry.as_object().filter(|e| e.len() == 2)?;
+        let entry = entry
+            .as_object()
+            .filter(|e| e.len() == if legacy.is_some() { 2 } else { 3 })?;
         if !safe_id(name) {
             return None;
         }
@@ -513,12 +556,64 @@ fn parse_readiness(text: &str) -> Option<Readiness> {
             Value::String(r) if readiness_code_ok(r) => Some(r.clone()),
             _ => return None,
         };
-        profiles.insert(name.clone(), ReadinessEntry { key, reason });
+        let observed_secs = match legacy {
+            Some(at) => at,
+            None => entry
+                .get("observed_secs")?
+                .as_u64()
+                .filter(|n| *n <= 1 << 55)?,
+        };
+        profiles.insert(
+            name.clone(),
+            ReadinessEntry {
+                key,
+                reason,
+                observed_secs,
+            },
+        );
     }
-    Some(Readiness {
-        observed_secs,
-        profiles,
-    })
+    Some(Readiness { profiles })
+}
+
+fn read_readiness(cfg: &WorkerConfig) -> Option<Readiness> {
+    std::fs::read_to_string(cfg.state_dir.join("capacity/readiness.json"))
+        .ok()
+        .and_then(|s| parse_readiness(&s))
+}
+
+/// One profile's verdict, judged on its own date alone: the moment
+/// its probe started where the image was there and the verdict is
+/// inside its window, or the closed code that says why not. The
+/// cron and the launcher's admission gate both read this, so the ad
+/// and the gate can't disagree about a file both can see. A key for
+/// another runtime, store, or digest is named before the date,
+/// since a config edit is the useful fact however old the probe of
+/// the old digest is.
+fn profile_readiness(
+    file: Option<&Readiness>,
+    name: &str,
+    profile: &worker::Profile,
+    now: u64,
+) -> Result<u64, String> {
+    let Some(file) = file else {
+        return Err("readiness-unavailable".into());
+    };
+    let Some(entry) = file.profiles.get(name) else {
+        return Err("readiness-missing".into());
+    };
+    if entry.key != profile.executor.image_probe_key() {
+        return Err("readiness-key-mismatch".into());
+    }
+    if entry.observed_secs > now.saturating_add(READINESS_FUTURE_SECS) {
+        return Err("readiness-future".into());
+    }
+    if now.saturating_sub(entry.observed_secs) > READINESS_STALE_SECS {
+        return Err("readiness-stale".into());
+    }
+    match &entry.reason {
+        None => Ok(entry.observed_secs),
+        Some(code) => Err(code.clone()),
+    }
 }
 
 /// What the cron publishes from one readiness file: every configured
@@ -526,67 +621,98 @@ fn parse_readiness(text: &str) -> Option<Readiness> {
 /// is the thing a digest belongs to and its classes don't change
 /// whether the store holds it. Unconfigured entries drop out -- a
 /// profile the operator removed isn't capacity -- while a configured
-/// one the sweep didn't name, or named for a different runtime,
-/// store, or digest, reads unready by that name rather than
-/// vanishing into a shorter ready list nobody can explain.
+/// one no probe named, named for a different runtime, store, or
+/// digest, or dated outside its own window reads unready by that
+/// name rather than vanishing into a shorter ready list nobody can
+/// explain. Each profile meets the window alone, which is the whole
+/// point: one store that wedged, or one verdict a correction left
+/// old beside fresh neighbours, drops out by itself instead of
+/// taking the warm profiles with it.
 ///
-/// No file, a torn one, and a sweep outside its window all publish
-/// no ready profile, with the sweep's own time where it has one and
-/// zero where it doesn't. None of them vetoes: the veto is the
-/// operator's and the capacity snapshot's word about the whole
-/// node, and cold images still leave the node advertising what it
-/// is, with matching closed by Requirements instead.
+/// No file or a torn one publishes no ready profile and no date.
+/// None of this vetoes: the veto is the operator's and the capacity
+/// snapshot's word about the whole node, and cold images still leave
+/// the node advertising what it is, with matching closed by
+/// Requirements instead.
+///
+/// `FarmReadyObserved` stays one number, because the job
+/// Requirements already in queues ask for one, and a ClassAd
+/// expression that parsed a date per profile out of a string would
+/// be a second, unproven language for the same fact. Where anything
+/// is ready, the number is the oldest ready verdict, chosen after
+/// the cron has dropped every stale or future profile, so it sits
+/// inside the window whenever the ready list isn't empty and no
+/// ready profile is ever lent a younger neighbour's date. Its limit
+/// is real but small: between cron runs the oldest ready verdict
+/// can cross the window while younger ones haven't, and matching
+/// then pauses for all of them until the next cron -- thirty
+/// seconds, plus the ad update -- drops the old one and re-dates
+/// the list. That pause needs verdicts spread across most of the
+/// window, where a parallel sweep dates a whole round within its
+/// own bound, so ordinary rounds never approach it. Where nothing
+/// is ready, the number is the newest verdict the cron can date
+/// (a future claim doesn't lend the others its clock), or the
+/// future claim itself, or zero: pool-check reads the cold codes
+/// only beside a date it can trust, and a wholly cold store probed
+/// a moment ago owes the operator `image-absent` rather than
+/// `stale-readiness`.
 fn readiness_ad(cfg: &WorkerConfig, observed: u64) -> (Vec<String>, Vec<String>, u64) {
-    let file = std::fs::read_to_string(cfg.state_dir.join("capacity/readiness.json"))
-        .ok()
-        .and_then(|s| parse_readiness(&s));
-    let unready_all = |code: &str| {
-        cfg.profiles
-            .keys()
-            .map(|name| format!("{name}:{code}"))
-            .collect::<Vec<_>>()
-    };
-    let Some(file) = file else {
-        return (Vec::new(), unready_all("readiness-unavailable"), 0);
-    };
-    let at = file.observed_secs;
-    if at > observed.saturating_add(READINESS_FUTURE_SECS) {
-        return (Vec::new(), unready_all("readiness-future"), at);
-    }
-    if observed.saturating_sub(at) > READINESS_STALE_SECS {
-        return (Vec::new(), unready_all("readiness-stale"), at);
-    }
+    let file = read_readiness(cfg);
     let (mut ready, mut unready) = (Vec::new(), Vec::new());
+    let mut oldest_ready: Option<u64> = None;
+    let mut present: Vec<u64> = Vec::new();
     for (name, profile) in &cfg.profiles {
-        match file.profiles.get(name) {
-            None => unready.push(format!("{name}:readiness-missing")),
-            Some(entry) if entry.key != profile.executor.image_probe_key() => {
-                unready.push(format!("{name}:readiness-key-mismatch"))
+        if let Some(entry) = file.as_ref().and_then(|f| f.profiles.get(name)) {
+            present.push(entry.observed_secs);
+        }
+        match profile_readiness(file.as_ref(), name, profile, observed) {
+            Ok(at) => {
+                ready.push(name.clone());
+                oldest_ready = Some(oldest_ready.map_or(at, |old| old.min(at)));
             }
-            Some(entry) => match &entry.reason {
-                None => ready.push(name.clone()),
-                Some(code) => unready.push(format!("{name}:{code}")),
-            },
+            Err(code) => unready.push(format!("{name}:{code}")),
         }
     }
+    let at = oldest_ready
+        .or_else(|| {
+            present
+                .iter()
+                .copied()
+                .filter(|at| *at <= observed.saturating_add(READINESS_FUTURE_SECS))
+                .max()
+        })
+        .or_else(|| present.iter().copied().min())
+        .unwrap_or(0);
     (ready, unready, at)
 }
 
-/// One image-readiness sweep on the host, plus the full errors for
-/// the launcher log. The launcher probes because it's the only
-/// farmd process that can: the capacity cron runs inside the startd
-/// container, where the node's state is mounted read-only and the
-/// image store doesn't exist at all, so a probe there would judge a
-/// store no job will use. Profiles sharing a probe key share one
-/// probe, and one profile's cold store says nothing about another's,
-/// so each distinct image settles on its own. Probes run one at a
-/// time -- concurrent Podman calls against one store contend on its
-/// locks -- which means enough distinct wedged images can make a
-/// sweep stale by its own start; that publishes no ready profile,
-/// the closed direction, rather than a fresh date on old answers.
-fn readiness_sweep(cfg: &WorkerConfig, observed_secs: u64) -> (Readiness, Vec<String>) {
-    let mut probes: BTreeMap<String, Result<(), String>> = BTreeMap::new();
-    let mut profiles = BTreeMap::new();
+/// One image-readiness sweep on the host, publishing each verdict as
+/// it lands and returning the full errors for the launcher log. The
+/// launcher probes because it's the only farmd process that can: the
+/// capacity cron runs inside the startd container, where the node's
+/// state is mounted read-only and the image store doesn't exist at
+/// all, so a probe there would judge a store no job will use.
+///
+/// Profiles sharing a probe key share one probe, and the distinct
+/// groups run in parallel up to [`READINESS_PROBE_PARALLELISM`],
+/// each dated by its own probe start. One wedged store therefore
+/// costs its own group the probe bound and nothing else: its
+/// neighbours publish while it's still out, keeping whatever verdict
+/// the slow profile already had until its own answer arrives, and
+/// no number of slow stores can make a round stale on arrival the
+/// way the sequential sweep could. Profiles no probe can judge
+/// publish first, since nothing has to run to know their answer.
+/// The errors come back sorted, because groups finish in whatever
+/// order their stores answer and the log shouldn't reprint the same
+/// cold store just because the order moved.
+fn readiness_sweep(
+    cfg: &WorkerConfig,
+    observed_secs: u64,
+    publish: &mut dyn FnMut(BTreeMap<String, ReadinessEntry>),
+) -> Vec<String> {
+    let started = Instant::now();
+    let mut groups: BTreeMap<String, (Vec<String>, executor::Executor)> = BTreeMap::new();
+    let mut settled = BTreeMap::new();
     let mut errors = Vec::new();
     for (name, profile) in &cfg.profiles {
         let executor = &profile.executor;
@@ -596,49 +722,215 @@ fn readiness_sweep(cfg: &WorkerConfig, observed_secs: u64) -> (Readiness, Vec<St
         // that reason instead of for an image nobody looked for.
         // A loaded Podman profile always pins a digest; the
         // keyless arm is defence for a config built by hand.
-        let outcome = if executor.kind != "podman" {
-            Err(format!(
+        let why = if executor.kind != "podman" {
+            Some(format!(
                 "launcher-container-required: profile {name} isn't Podman work"
             ))
-        } else if let Some(key) = &key {
-            probes
-                .entry(key.clone())
-                .or_insert_with(|| executor.probe_image().map(|_| ()))
-                .clone()
+        } else if let Some(key) = key.clone() {
+            groups
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), executor.clone()))
+                .0
+                .push(name.clone());
+            None
         } else {
-            Err(format!(
+            Some(format!(
                 "image-not-pinned: profile {name} pins no image to probe"
             ))
         };
-        let reason = match outcome {
-            Ok(()) => None,
-            Err(why) => {
-                errors.push(format!("profile {name}: {why}"));
-                Some(readiness_code(&why))
-            }
-        };
-        profiles.insert(name.clone(), ReadinessEntry { key, reason });
+        if let Some(why) = why {
+            errors.push(format!("profile {name}: {why}"));
+            settled.insert(
+                name.clone(),
+                ReadinessEntry {
+                    key,
+                    reason: Some(readiness_code(&why)),
+                    observed_secs,
+                },
+            );
+        }
     }
-    (
-        Readiness {
-            observed_secs,
-            profiles,
-        },
-        errors,
-    )
+    publish(settled);
+    let groups: Vec<_> = groups.into_iter().collect();
+    if !groups.is_empty() {
+        let groups = Arc::new(groups);
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..READINESS_PROBE_PARALLELISM.min(groups.len()) {
+            let (groups, next, tx) = (groups.clone(), next.clone(), tx.clone());
+            std::thread::spawn(move || loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some((key, (names, executor))) = groups.get(at) else {
+                    return;
+                };
+                // Dated before the probe runs, so a slow answer
+                // wears the age of the question rather than the
+                // freshness of its arrival.
+                let observed = observed_secs.saturating_add(started.elapsed().as_secs());
+                let outcome = executor.probe_image().map(|_| ());
+                if tx
+                    .send((key.clone(), names.clone(), observed, outcome))
+                    .is_err()
+                {
+                    return;
+                }
+            });
+        }
+        // The workers hold the remaining senders, so the channel
+        // closes exactly when the last group has answered.
+        drop(tx);
+        for (key, names, observed, outcome) in rx {
+            let reason = match &outcome {
+                Ok(()) => None,
+                Err(why) => Some(readiness_code(why)),
+            };
+            if let Err(why) = &outcome {
+                errors.extend(names.iter().map(|name| format!("profile {name}: {why}")));
+            }
+            publish(
+                names
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            name,
+                            ReadinessEntry {
+                                key: Some(key.clone()),
+                                reason: reason.clone(),
+                                observed_secs: observed,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+    errors.sort();
+    errors
 }
 
-/// Publish one sweep whole. A failure is said out loud and removes
-/// the old file where it can, as the declared snapshot does:
-/// absence reads unready now, where a leftover would keep vouching
-/// for images until the staleness bound caught it.
-fn publish_readiness(cfg: &WorkerConfig, readiness: &Readiness) {
+/// Merge verdicts into the readiness file under the writers' lock,
+/// keeping every profile's newest verdict. A sweep group only
+/// replaces a strictly older entry, which is what stops a probe
+/// that was already out when a wrapper correction landed -- dated
+/// before the correction, or in the very same second -- from
+/// writing its warm answer back over the cold fact the job just
+/// proved. The correction passes `replace_equal`, because it
+/// answers a probe of the same second with fresher evidence. The
+/// next sweep's probe starts later than either, so recovery needs
+/// no special case.
+///
+/// Entries the config no longer names drop out here rather than
+/// accumulating past the parser's cap, and so does a claim dated
+/// past the future allowance: a clock that jumped forward and came
+/// back would otherwise leave a verdict no honest probe could ever
+/// out-date, and the profile would read future forever. A failure
+/// is said out loud and removes the old file where it can, as the
+/// declared snapshot does: absence reads unready now, where a
+/// leftover would keep vouching for images until the staleness
+/// bound caught it.
+fn publish_readiness_updates(
+    cfg: &WorkerConfig,
+    shared: &ReadinessShared,
+    updates: BTreeMap<String, ReadinessEntry>,
+    now: u64,
+    replace_equal: bool,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let _guard = shared.writes.lock().unwrap_or_else(|why| why.into_inner());
+    let mut readiness = read_readiness(cfg).unwrap_or(Readiness {
+        profiles: BTreeMap::new(),
+    });
+    readiness.profiles.retain(|name, entry| {
+        cfg.profiles.contains_key(name)
+            && entry.observed_secs <= now.saturating_add(READINESS_FUTURE_SECS)
+    });
+    for (name, entry) in updates {
+        let keep = readiness.profiles.get(&name).is_some_and(|old| {
+            old.observed_secs > entry.observed_secs
+                || (!replace_equal && old.observed_secs == entry.observed_secs)
+        });
+        if !keep {
+            readiness.profiles.insert(name, entry);
+        }
+    }
     let path = cfg.state_dir.join("capacity/readiness.json");
-    let body = serde_json::to_string(readiness).unwrap_or_default();
+    let body = serde_json::to_string(&readiness).unwrap_or_default();
     if let Err(why) = atomic_write(&path, body.as_bytes()) {
         eprintln!("farmd launcher: image readiness didn't write: {why}");
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Correct the file from a wrapper's own preflight, where that
+/// preflight proved the sweep stale: the image left between the
+/// probe and the job, was replaced badly, or the runtime stopped
+/// answering, and without this the cron would keep matching work
+/// onto the digest until the next sweep noticed. The profile and
+/// every sibling sharing its probe key read cold at once, dated now
+/// rather than at the job's admission -- a bundle clone can sit
+/// between the two for minutes, and a correction dated then
+/// couldn't out-date the warm sweeps that ran meanwhile.
+///
+/// Only this attempt's `could_not_run` result counts, and only an
+/// error the probe itself could have returned, in
+/// `executor::image_probe_error`'s vocabulary: a rootful socket or
+/// a missing controller isn't a fact about the digest, and the next
+/// sweep would erase it with a warm verdict about the image alone.
+/// Result text a submitter can shape sits after the wrapper's own
+/// reason, never at its head, and a stale result from an earlier
+/// generation names that generation. Custody doesn't read this at
+/// all, and the caller only asks where custody wasn't held.
+fn correct_readiness_from_result(
+    cfg: &WorkerConfig,
+    shared: &ReadinessShared,
+    transfer: &crate::htcondor::Transfer,
+    profile: &worker::Profile,
+    scratch: &Path,
+    generation: u64,
+) {
+    let Some(bytes) = crate::htcondor::read_cap(&scratch.join("farmd-result.json"), 1 << 20)
+        .filter(|b| b.len() <= 1 << 20)
+    else {
+        return;
+    };
+    let Ok(result) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    if result["outcome"] != "could_not_run"
+        || result["job_id"] != transfer.job.id.as_str()
+        || result["generation"].as_u64() != Some(generation)
+    {
+        return;
+    }
+    let Some(why) = result["reason"].as_str() else {
+        return;
+    };
+    if !executor::image_probe_error(why) {
+        return;
+    }
+    let Some(key) = profile.executor.image_probe_key() else {
+        return;
+    };
+    let code = readiness_code(why);
+    let now = crate::now_ms() / 1000;
+    let updates = cfg
+        .profiles
+        .iter()
+        .filter(|(_, sibling)| sibling.executor.image_probe_key().as_deref() == Some(&key))
+        .map(|(name, _)| {
+            (
+                name.clone(),
+                ReadinessEntry {
+                    key: Some(key.clone()),
+                    reason: Some(code.clone()),
+                    observed_secs: now,
+                },
+            )
+        })
+        .collect();
+    publish_readiness_updates(cfg, shared, updates, now, true);
 }
 
 /// The startd-cron capacity ad: what this box promises right now, in
@@ -653,8 +945,8 @@ fn publish_readiness(cfg: &WorkerConfig, readiness: &Readiness) {
 /// Image readiness rides beside it on the same terms: the host
 /// launcher probes each profile's pinned digest and writes
 /// `capacity/readiness.json`, which both startds see through the
-/// read-only capacity mount, and the cron republishes the sweep's
-/// own date rather than its own.
+/// read-only capacity mount, and the cron republishes the probes'
+/// own dates rather than its own.
 pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
     let cfg = worker::load_config(worker_config)?;
     Ok(capacity_ad_from(&cfg, crate::now_ms() / 1000))
@@ -765,11 +1057,13 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
 /// the job ad carries no profile name, so `START` couldn't ask
 /// whether this job's digest is in the store without publishing
 /// one. The job's Requirements asks instead, which is also where
-/// the static profile token already lives. A cold image is
-/// liveness rather than a boundary -- the wrapper's full fresh
-/// preflight still refuses the attempt by name -- so one-sided
-/// matching costs an attempt where an old job or a hand-edited ad
-/// slips through, and it can't move work onto the wrong box.
+/// the static profile token already lives, and the launcher asks
+/// again on the host before it declares or displaces anything. A
+/// cold image is liveness rather than a boundary -- the wrapper's
+/// full fresh preflight still refuses the attempt by name -- so an
+/// old job, a hand-edited ad, or a stale race that slips past
+/// matching costs the start Condor already counted, and it can't
+/// move work onto the wrong box or evict background work first.
 pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool) -> String {
     // The launcher's `governor::accounted`, spelled in ClassAd:
     // benchmarks count whole, a factor at or below 1000 is raw (zero
@@ -1552,7 +1846,12 @@ fn launcher_bounds(cfg: &WorkerConfig, now_ms: u64) -> Result<governor::Admissio
 /// disk inside the worker's totals. A refusal answers `could_not_run`
 /// and the schedd retries it, which spends an attempt -- the same
 /// price any admission race pays, and why `START` carries the steady
-/// state before matching.
+/// state before matching. Image readiness gets the same second
+/// judgment here, before custody, reclaim, declaration, or a cgroup:
+/// Requirements can't bind an old job, a hand-edited ad, or a digest
+/// pruned since the ad, and a job this node can't run mustn't evict
+/// background work on its way to finding that out. The gate doesn't
+/// make the retry attempt-free, and nothing here claims it does.
 pub struct Launcher {
     config: PathBuf,
     node: String,
@@ -1561,6 +1860,7 @@ pub struct Launcher {
     log: Option<PathBuf>,
     program: PathBuf,
     governor: Option<Arc<governor::Runtime>>,
+    readiness: Arc<ReadinessShared>,
 }
 
 impl Launcher {
@@ -1580,6 +1880,7 @@ impl Launcher {
             log: log.map(PathBuf::from),
             program: std::env::current_exe().map_err(|e| e.to_string())?,
             governor: None,
+            readiness: Arc::new(ReadinessShared::default()),
         })
     }
 
@@ -1696,24 +1997,42 @@ impl Launcher {
         // Image readiness, beside the heartbeat and never under
         // the accounting lock: a wedged runtime costs its probe
         // bound here, where it can't hold an admission or a
-        // snapshot behind it. The first sweep runs at once, since
-        // startup just removed the inherited file, and later ones
-        // sleep thirty seconds after the sweep they follow rather
-        // than on a fixed clock a slow sweep would overrun. The
-        // config reloads each sweep, as the heartbeat's does, and
-        // a broken one writes nothing, so the last sweep stales
-        // closed instead of refreshing on profiles nobody
-        // configured any more. Full probe errors stay in this log;
-        // the file and the ad carry codes. A persistent cold store
-        // would otherwise print the same lines twice a minute, so
-        // only a changed set of errors prints.
+        // snapshot behind it. The socket is already bound and the
+        // accept loop doesn't wait for this thread, since a slow
+        // store at startup shouldn't delay a warm profile's first
+        // job; the admission gate waits, bounded, only where its
+        // own profile has no verdict yet and this first sweep is
+        // still out. The first sweep runs at once, since startup
+        // just removed the inherited file, and later ones sleep
+        // thirty seconds after the sweep they follow rather than on
+        // a fixed clock a slow sweep would overrun. The config
+        // reloads each sweep, as the heartbeat's does, and a broken
+        // one writes nothing, so the last verdicts stale closed
+        // instead of refreshing on profiles nobody configured any
+        // more. Each group merges into the file as it lands, under
+        // the lock a wrapper correction also takes. Full probe
+        // errors stay in this log; the file and the ad carry codes.
+        // A persistent cold store would otherwise print the same
+        // lines twice a minute, so only a changed set of errors
+        // prints.
         {
             let config = self.config.clone();
+            let readiness = self.readiness.clone();
             std::thread::spawn(move || {
                 let mut logged: Vec<String> = Vec::new();
+                let mut first = true;
                 loop {
                     if let Ok(cfg) = worker::load_config(&config) {
-                        let (readiness, errors) = readiness_sweep(&cfg, crate::now_ms() / 1000);
+                        let errors =
+                            readiness_sweep(&cfg, crate::now_ms() / 1000, &mut |updates| {
+                                publish_readiness_updates(
+                                    &cfg,
+                                    &readiness,
+                                    updates,
+                                    crate::now_ms() / 1000,
+                                    false,
+                                )
+                            });
                         if errors != logged {
                             for why in &errors {
                                 eprintln!(
@@ -1723,7 +2042,16 @@ impl Launcher {
                             }
                             logged = errors;
                         }
-                        publish_readiness(&cfg, &readiness);
+                    }
+                    if first {
+                        // Set even where the config broke between
+                        // startup and here: that sweep isn't coming,
+                        // and the gate should refuse by name rather
+                        // than wait out its bound on every job.
+                        readiness
+                            .first_sweep_done
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        first = false;
                     }
                     std::thread::sleep(Duration::from_secs(30));
                 }
@@ -1740,6 +2068,7 @@ impl Launcher {
                 log: self.log.clone(),
                 program: self.program.clone(),
                 governor: governor.clone(),
+                readiness: self.readiness.clone(),
             };
             std::thread::spawn(move || me.handle(stream, &root, &state));
         }
@@ -1943,6 +2272,67 @@ fn client_gone(stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 impl Launcher {
+    /// The launcher's own image-readiness gate, reading the latest
+    /// file on every call and judging this profile on its own date,
+    /// in the cron's vocabulary. Matching already asked, but it
+    /// can't bind every arrival: a job submitted before readiness
+    /// existed, a hand-edited ad, a legacy cron whose undefined
+    /// attributes Requirements lets through, a config edit after
+    /// the ad, and a digest pruned since the last cron all reach
+    /// this socket looking exactly like honest work. This is the
+    /// current binary and its sweep thread is running, so there's
+    /// no legacy shape to let through here -- cold, stale, future,
+    /// key-mismatched, and unprobed all refuse by name, before the
+    /// caller touches custody, reclaim, declaration, or a cgroup.
+    ///
+    /// The one wait is startup. Ownership removed the inherited
+    /// file and the first parallel sweep is still out, so a profile
+    /// with no verdict yet waits, bounded, for its own answer rather
+    /// than spending the start Condor counted on a race with the
+    /// launcher's own restart. A warm profile whose group already
+    /// landed doesn't wait for a wedged neighbour, a verdict that's
+    /// already cold or stale doesn't wait at all, and an evicted
+    /// candidate leaves at once. The bound sits well past one
+    /// probe's thirty seconds plus spawn overhead on a hot host; a
+    /// sweep thread that somehow never answers costs this wait once
+    /// per job, not a hang. Past the first sweep nothing waits: a
+    /// profile added by a config edit is unprobed until the next
+    /// round, and that's a refusal by name, not a queue inside the
+    /// launcher.
+    fn judge_readiness(
+        &self,
+        cfg: &WorkerConfig,
+        name: &str,
+        profile: &worker::Profile,
+        stream: &std::os::unix::net::UnixStream,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let file = read_readiness(cfg);
+            match profile_readiness(file.as_ref(), name, profile, crate::now_ms() / 1000) {
+                Ok(_) => return Ok(()),
+                Err(code)
+                    if matches!(code.as_str(), "readiness-unavailable" | "readiness-missing")
+                        && !self
+                            .readiness
+                            .first_sweep_done
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        && Instant::now() < deadline =>
+                {
+                    if client_gone(stream) {
+                        return Err("launcher-vacated: the wrapper client is gone".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(code) => {
+                    return Err(format!(
+                        "{code}: profile {name} isn't image-ready in the launcher's latest verdict, so nothing here declares, displaces, or runs it"
+                    ))
+                }
+            }
+        }
+    }
+
     fn launch(
         &self,
         stream: &mut std::os::unix::net::UnixStream,
@@ -2013,14 +2403,39 @@ impl Launcher {
         let generation = crate::htcondor::job_generation(&scratch);
         let judged = crate::htcondor::validate_transfer_start(&transfer, generation)
             .and_then(|()| crate::htcondor::wrapper_admission(&cfg, &transfer.job))
-            .and_then(|profile| declared(&transfer, profile));
-        let want = match judged {
-            Ok(w) => w,
+            .and_then(|profile| declared(&transfer, profile).map(|want| (profile, want)));
+        let (profile, want) = match judged {
+            Ok(judged) => judged,
             Err(why) => {
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
         };
+        // A scratch already in flight answers duplicate before
+        // any refusal that writes files: a correction can close
+        // its digest while it runs, and the gate mustn't write a
+        // could-not-run result into a live attempt's scratch. The
+        // declaration lock re-checks this, since two arrivals can
+        // pass here together.
+        if state.lock().unwrap().contains_key(&scratch) {
+            return (
+                97,
+                String::new(),
+                "launcher-duplicate: this scratch already has an attempt in flight".into(),
+                job,
+            );
+        }
+        // Image readiness on the same terms, and ahead of the risk
+        // file and the bundle hash beside custody and reclaim: a
+        // digest this store hasn't got shouldn't spend a bundle
+        // hash, let alone displace background work, on its way to
+        // the refusal the wrapper's preflight would have given it.
+        // The refusal still spends the Condor start. What it saves
+        // is everything the host would have done first.
+        if let Err(why) = self.judge_readiness(&cfg, &transfer.job.spec.profile, profile, stream) {
+            let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+            return (rc, String::new(), why, job);
+        }
         let timeout_secs = transfer.job.spec.timeout_secs;
         let risk = self.socket.with_file_name(format!(
             "risk-{}",
@@ -2063,9 +2478,30 @@ impl Launcher {
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
+            if state.lock().unwrap().contains_key(&scratch) {
+                return (
+                    97,
+                    String::new(),
+                    "launcher-duplicate: this scratch already has an attempt in flight".into(),
+                    job,
+                );
+            }
             // A veto created during the wait counts too.
             if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
                 let why = "vetoed: the local veto file exists".to_string();
+                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
+                return (rc, String::new(), why, job);
+            }
+            // Readiness again, from the latest file, before this
+            // pass can mark victims or declare: the wait can run
+            // past a verdict's window, and a correction from
+            // another job's preflight can close the digest while
+            // this candidate queues. A correction landing after a
+            // pass already marked victims can't unmark them, but
+            // it still stops the declaration they were marked for.
+            if let Err(why) =
+                self.judge_readiness(&cfg, &transfer.job.spec.profile, profile, stream)
+            {
                 let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
                 return (rc, String::new(), why, job);
             }
@@ -2245,6 +2681,19 @@ impl Launcher {
             job_cg.as_ref(),
         );
         if !out.3 {
+            // Before the envelope comes back, so the next admission
+            // and the next cron both see a digest this job's own
+            // preflight just proved cold. Custody held means the
+            // result may describe a container nobody proved gone,
+            // and readiness doesn't learn from that.
+            correct_readiness_from_result(
+                &cfg,
+                &self.readiness,
+                &transfer,
+                profile,
+                &scratch,
+                generation,
+            );
             if let Some(cg) = &job_cg {
                 let (gone, _) = cg.kill();
                 if !gone {
@@ -2553,6 +3002,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A fake Podman for launcher tests: every digest warm unless a
+    /// `cold-<digest>` file sits beside it, and an inspect waits
+    /// while a `hold-<digest>` file does, announcing itself as
+    /// `probed-<digest>` first. The markers let a test hold the
+    /// first sweep open and close a store without a clock.
+    fn fake_podman(d: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = d.join("podman");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                 info) printf '%s' '{{\"version\":{{\"Version\":\"0-fake\"}},\"host\":{{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[],\"security\":{{\"rootless\":true}}}},\"store\":{{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}}}' ;;\n\
+                 image) digest=${{3##*@sha256:}}; : > {d}/probed-$digest; \
+                 while [ -e {d}/hold-$digest ]; do sleep 0.05; done; \
+                 if [ -e {d}/cold-$digest ]; then echo 'no such image' >&2; exit 1; fi; \
+                 printf '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:%s\",\"Config\":{{}},\"Size\":123}}]' \"$digest\" ;;\n\
+                 esac\n",
+                d = d.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
     }
 
     fn worker_json(_dir: &Path, name: &str, tier: &str, veto: bool) -> Value {
@@ -3043,11 +3519,11 @@ mod tests {
         .unwrap();
         let path = capacity.join("readiness.json");
         let key = |name: &str| w.profiles[name].executor.image_probe_key().unwrap();
-        let entry = |name: &str, reason: Value| json!({"key": key(name), "reason": reason});
+        let entry = |name: &str, reason: Value, at: u64| json!({"key": key(name), "reason": reason, "observed_secs": at});
         let sweep = |at: u64| {
-            json!({"observed_secs": at, "profiles": {
-                "alpha": entry("alpha", Value::Null),
-                "beta": entry("beta", Value::Null)}})
+            json!({"profiles": {
+                "alpha": entry("alpha", Value::Null, at),
+                "beta": entry("beta", Value::Null, at)}})
         };
         let ad = |body: Option<String>| {
             let _ = std::fs::remove_file(&path);
@@ -3057,8 +3533,9 @@ mod tests {
             capacity_ad_from(&w, 1000)
         };
         // Absent, torn, extra at either level, a field missing, a
-        // code or key outside its closed shape, an unsafe name, and
-        // a date that isn't one: no sweep at all, with no time to be
+        // code or key outside its closed shape, an unsafe name, a
+        // date that isn't one, and the old sweep date mixed into
+        // per-profile entries: no file at all, with no time to be
         // fresh by and the node unvetoed.
         let mut extra_top = sweep(1000);
         extra_top["x"] = json!(1);
@@ -3074,9 +3551,11 @@ mod tests {
         let mut bad_key = sweep(1000);
         bad_key["profiles"]["alpha"]["key"] = json!("not-a-hash");
         let mut unsafe_name = sweep(1000);
-        unsafe_name["profiles"]["a,b"] = entry("alpha", Value::Null);
+        unsafe_name["profiles"]["a,b"] = entry("alpha", Value::Null, 1000);
         let mut bad_date = sweep(1000);
-        bad_date["observed_secs"] = json!(1000.5);
+        bad_date["profiles"]["alpha"]["observed_secs"] = json!(1000.5);
+        let mut mixed = sweep(1000);
+        mixed["observed_secs"] = json!(1000);
         for body in [
             None,
             Some(String::new()),
@@ -3089,6 +3568,7 @@ mod tests {
             Some(bad_key.to_string()),
             Some(unsafe_name.to_string()),
             Some(bad_date.to_string()),
+            Some(mixed.to_string()),
         ] {
             let a = ad(body.clone());
             assert!(
@@ -3101,9 +3581,9 @@ mod tests {
                 "{body:?}: {a}"
             );
         }
-        // The window's edges, each keeping the sweep's own date. A
-        // sweep outside it vouches for nothing and says which side
-        // it fell on, still without vetoing the node.
+        // The window's edges, with both verdicts dated together. A
+        // verdict outside it vouches for nothing and says which
+        // side it fell on, still without vetoing the node.
         for (at, ready, code) in [
             (1000, true, ""),
             (820, true, ""),
@@ -3138,7 +3618,7 @@ mod tests {
         // configured profile appears exactly once across the lists.
         let mut subset = sweep(1000);
         subset["profiles"]["beta"]["reason"] = json!("image-absent");
-        subset["profiles"]["gone"] = entry("alpha", Value::Null);
+        subset["profiles"]["gone"] = entry("alpha", Value::Null, 1000);
         let a = ad(Some(subset.to_string()));
         assert!(
             a.contains("FarmReadyProfiles = \"alpha\"\n")
@@ -3146,8 +3626,8 @@ mod tests {
                 && !a.contains("gone"),
             "{a}"
         );
-        // A config edit after the sweep: a key for another digest
-        // can't vouch for this one, and a profile the sweep never
+        // A config edit after the probe: a key for another digest
+        // can't vouch for this one, and a profile no probe ever
         // named is unready by that name rather than missing from
         // both lists.
         let mut drift = sweep(1000);
@@ -3160,6 +3640,84 @@ mod tests {
                     "FarmUnreadyProfiles = \"alpha:readiness-key-mismatch,beta:readiness-missing\"\n"
                 )
                 && a.contains("FarmVetoed = False"),
+            "{a}"
+        );
+        // Dates that disagree, which is what per-profile dating is
+        // for. A stale, future, or cold-and-old alpha drops out
+        // alone while beta keeps matching on beta's own date; dated
+        // whole, every one of these closed the placement or lent
+        // alpha beta's freshness.
+        for (alpha_at, alpha_reason, code) in [
+            (819, Value::Null, "readiness-stale"),
+            (100, Value::Null, "readiness-stale"),
+            (1031, Value::Null, "readiness-future"),
+            (819, json!("image-absent"), "readiness-stale"),
+        ] {
+            let body = json!({"profiles": {
+                "alpha": entry("alpha", alpha_reason, alpha_at),
+                "beta": entry("beta", Value::Null, 990)}});
+            let a = ad(Some(body.to_string()));
+            assert!(
+                a.contains("FarmVetoed = False")
+                    && a.contains("FarmReadyProfiles = \"beta\"\n")
+                    && a.contains(&format!("FarmUnreadyProfiles = \"alpha:{code}\"\n"))
+                    && a.contains("FarmReadyObserved = 990\n"),
+                "alpha_at={alpha_at}: {a}"
+            );
+        }
+        // Both ready at different ages: the one number Requirements
+        // asks for is the oldest ready verdict, so neither profile
+        // is lent the other's freshness. A cold profile's age, old
+        // or new, doesn't move it.
+        let body = json!({"profiles": {
+            "alpha": entry("alpha", Value::Null, 850),
+            "beta": entry("beta", Value::Null, 990)}});
+        let a = ad(Some(body.to_string()));
+        assert!(
+            a.contains("FarmReadyProfiles = \"alpha,beta\"\n")
+                && a.contains("FarmReadyObserved = 850\n"),
+            "{a}"
+        );
+        // Nothing ready still owes pool-check a date it can read
+        // the codes beside: the newest verdict the cron can date,
+        // where a future claim doesn't lend the others its clock.
+        for (alpha, beta, at) in [
+            (
+                entry("alpha", json!("image-absent"), 900),
+                entry("beta", json!("runtime-timeout"), 990),
+                990,
+            ),
+            (
+                entry("alpha", Value::Null, 1031),
+                entry("beta", json!("image-absent"), 990),
+                990,
+            ),
+            (
+                entry("alpha", Value::Null, 800),
+                entry("beta", Value::Null, 819),
+                819,
+            ),
+        ] {
+            let a = ad(Some(
+                json!({"profiles": {"alpha": alpha, "beta": beta}}).to_string(),
+            ));
+            assert!(
+                a.contains("FarmReadyProfiles = \"\"\n")
+                    && a.contains(&format!("FarmReadyObserved = {at}\n")),
+                "at={at}: {a}"
+            );
+        }
+        // The sweep-dated shape an older launcher still writes, read
+        // on its own terms so a cron upgraded first doesn't close
+        // the node until the launcher restarts.
+        let legacy = json!({"observed_secs": 990, "profiles": {
+            "alpha": {"key": key("alpha"), "reason": null},
+            "beta": {"key": key("beta"), "reason": "image-absent"}}});
+        let a = ad(Some(legacy.to_string()));
+        assert!(
+            a.contains("FarmReadyProfiles = \"alpha\"\n")
+                && a.contains("FarmUnreadyProfiles = \"beta:image-absent\"\n")
+                && a.contains("FarmReadyObserved = 990\n"),
             "{a}"
         );
     }
@@ -3209,8 +3767,23 @@ mod tests {
             "hosty": {"argv": ["/guest"], "classes": ["ci"],
                 "executor": {"kind": "host"}}});
         let w: WorkerConfig = serde_json::from_value(wv).unwrap();
-        let (readiness, errors) = readiness_sweep(&w, 1000);
-        assert_eq!(readiness.observed_secs, 1000);
+        let shared = ReadinessShared::default();
+        let errors = readiness_sweep(&w, 1000, &mut |updates| {
+            publish_readiness_updates(&w, &shared, updates, 1000, false)
+        });
+        let readiness = read_readiness(&w).unwrap();
+        // Each verdict wears its own probe start, which a hot host
+        // may space a second past the round's; the profiles no
+        // probe judged keep the round's moment exactly.
+        assert!(readiness
+            .profiles
+            .values()
+            .all(|e| (1000..=1030).contains(&e.observed_secs)));
+        assert_eq!(readiness.profiles["hosty"].observed_secs, 1000);
+        assert_eq!(
+            readiness.profiles["alpha"].observed_secs, readiness.profiles["beta"].observed_secs,
+            "siblings share one probe, so they share its date"
+        );
         // Two distinct digests, two probes: alpha and beta share a
         // key, and neither withheld profile reaches the runtime.
         let calls = std::fs::read_to_string(&calls).unwrap();
@@ -3241,16 +3814,164 @@ mod tests {
             errors.iter().any(|e| e.contains("/srv/secret-store")),
             "{errors:?}"
         );
-        publish_readiness(&w, &readiness);
         let body = std::fs::read_to_string(w.state_dir.join("capacity/readiness.json")).unwrap();
         assert!(!body.contains("secret-store"), "{body}");
         assert!(parse_readiness(&body).is_some(), "{body}");
-        let a = capacity_ad_from(&w, 1000);
+        let a = capacity_ad_from(&w, 1030);
         assert!(
             a.contains("FarmReadyProfiles = \"alpha,beta\"\n")
                 && a.contains("FarmUnreadyProfiles = \"cold:image-absent,dock:launcher-container-required,hosty:launcher-container-required\"\n")
-                && a.contains("FarmReadyObserved = 1000\n"),
+                && a.contains(&format!(
+                    "FarmReadyObserved = {}\n",
+                    readiness.profiles["alpha"].observed_secs
+                )),
             "{a}"
+        );
+    }
+
+    #[test]
+    fn a_wedged_store_holds_only_its_own_profiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("readiness-parallel");
+        // Event-chained rather than timed, so a hot host can't
+        // reorder it: the slow digest's inspect announces itself
+        // and then waits, the fast digest answers only once that
+        // announcement exists, and the publish callback releases
+        // the slow one. A sequential sweep deadlocks into the
+        // probe bound in either order, and a whole-file publish
+        // can't show the fast verdict beside the slow profile's
+        // older one.
+        let fake = d.join("podman");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                 info) printf '%s' '{{\"version\":{{\"Version\":\"0-fake\"}},\"host\":{{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[],\"security\":{{\"rootless\":true}}}},\"store\":{{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}}}' ;;\n\
+                 image) case \"$3\" in\n\
+                 *{a}*) while [ ! -e {d}/slow-started ]; do sleep 0.05; done; printf '%s' '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:{a}\",\"Config\":{{}},\"Size\":123}}]' ;;\n\
+                 *) : > {d}/slow-started; while [ ! -e {d}/release ]; do sleep 0.05; done; printf '%s' '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:{b}\",\"Config\":{{}},\"Size\":123}}]' ;;\n\
+                 esac ;;\n\
+                 esac\n",
+                d = d.display(),
+                a = "a".repeat(64),
+                b = "b".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let podman = |digest: &str| {
+            json!({"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman", "binary": fake.to_string_lossy(),
+                    "image": format!("localhost/x@sha256:{}", digest.repeat(64))}})
+        };
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["profiles"] = json!({"alpha": podman("a"), "slow": podman("b")});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        let key = |name: &str| w.profiles[name].executor.image_probe_key();
+        let entry = |name: &str, reason: Option<&str>, at: u64| ReadinessEntry {
+            key: key(name),
+            reason: reason.map(String::from),
+            observed_secs: at,
+        };
+        // An earlier round beside a profile the operator removed:
+        // the slow verdict has to survive its neighbour's publish,
+        // and the gone one has to leave rather than accumulate.
+        std::fs::create_dir_all(w.state_dir.join("capacity")).unwrap();
+        std::fs::write(
+            w.state_dir.join("capacity/readiness.json"),
+            json!({"profiles": {
+                "alpha": {"key": key("alpha"), "reason": "image-absent", "observed_secs": 900},
+                "slow": {"key": key("slow"), "reason": null, "observed_secs": 900},
+                "gone": {"key": key("alpha"), "reason": null, "observed_secs": 900}}})
+            .to_string(),
+        )
+        .unwrap();
+        let shared = ReadinessShared::default();
+        let mut snapshots: Vec<Readiness> = Vec::new();
+        let errors = readiness_sweep(&w, 1000, &mut |updates| {
+            if updates.is_empty() {
+                return;
+            }
+            let fast = updates.contains_key("alpha");
+            publish_readiness_updates(&w, &shared, updates, 1000, false);
+            snapshots.push(read_readiness(&w).unwrap());
+            if fast {
+                std::fs::write(d.join("release"), "").unwrap();
+            }
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(snapshots.len(), 2, "one publish per group");
+        let first = &snapshots[0];
+        assert!(d.join("slow-started").exists());
+        assert_eq!(first.profiles["alpha"].reason, None);
+        let alpha_at = first.profiles["alpha"].observed_secs;
+        assert!((1000..=1030).contains(&alpha_at), "{alpha_at}");
+        assert_eq!(
+            first.profiles["slow"].observed_secs, 900,
+            "the wedged profile kept its older verdict while its neighbour landed"
+        );
+        assert!(!first.profiles.contains_key("gone"));
+        let done = &snapshots[1];
+        assert_eq!(done.profiles["slow"].reason, None);
+        assert!((1000..=1030).contains(&done.profiles["slow"].observed_secs));
+
+        // The merge keeps each profile's newest verdict. A
+        // correction in the probe's own second wins, a sweep group
+        // that was already out can't write its warm answer back at
+        // that date or an older one, and the next round's later
+        // probe recovers the profile without a special case.
+        let publish = |updates, now, replace_equal| {
+            publish_readiness_updates(&w, &shared, updates, now, replace_equal)
+        };
+        publish(
+            [(
+                "alpha".into(),
+                entry("alpha", Some("image-absent"), alpha_at),
+            )]
+            .into(),
+            alpha_at,
+            true,
+        );
+        for at in [alpha_at, alpha_at - 1] {
+            publish(
+                [("alpha".into(), entry("alpha", None, at))].into(),
+                alpha_at,
+                false,
+            );
+            assert_eq!(
+                read_readiness(&w).unwrap().profiles["alpha"]
+                    .reason
+                    .as_deref(),
+                Some("image-absent"),
+                "an in-flight sweep at {at} overwrote the correction"
+            );
+        }
+        publish(
+            [("alpha".into(), entry("alpha", None, alpha_at + 1))].into(),
+            alpha_at + 1,
+            false,
+        );
+        assert_eq!(read_readiness(&w).unwrap().profiles["alpha"].reason, None);
+        // A clock that jumped forward and came back doesn't strand
+        // a profile in the future: no honest probe could out-date
+        // that claim, so the merge drops it.
+        std::fs::write(
+            w.state_dir.join("capacity/readiness.json"),
+            json!({"profiles": {
+                "slow": {"key": key("slow"), "reason": null, "observed_secs": 9000}}})
+            .to_string(),
+        )
+        .unwrap();
+        publish(
+            [("slow".into(), entry("slow", None, 1010))].into(),
+            1010,
+            false,
+        );
+        assert_eq!(
+            read_readiness(&w).unwrap().profiles["slow"].observed_secs,
+            1010
         );
     }
 
@@ -3358,6 +4079,21 @@ mod tests {
         .unwrap();
     }
 
+    fn envelope_profile(
+        scratch: &Path,
+        id: &str,
+        cpus: u64,
+        memory: u64,
+        class: &str,
+        profile: &str,
+    ) {
+        envelope_class(scratch, id, cpus, memory, class);
+        let path = scratch.join("farmd-job.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["job"]["spec"]["profile"] = json!(profile);
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+
     fn ask(socket: &Path, scratch: &Path) -> Value {
         let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
         s.write_all(format!("{}\n", json!({"cwd": scratch})).as_bytes())
@@ -3375,10 +4111,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut w = worker_json(&d, "ep1", "internal", false);
         w["slots"] = json!(2);
-        // Missing on purpose: the readiness sweep probes at
-        // startup, and this test's stub wrapper owes the host's
-        // real store no calls.
-        w["profiles"]["check"]["executor"]["binary"] = json!("/nonexistent/podman");
+        // A warm fake store in a state directory this test owns:
+        // the sweep probes at startup and the gate judges its
+        // verdict, and neither owes the host's real store a call.
+        w["state_dir"] = json!(d.join("state"));
+        w["profiles"]["check"]["executor"]["binary"] = json!(fake_podman(&d).to_string_lossy());
         let config = d.join("worker.json");
         std::fs::write(&config, w.to_string()).unwrap();
         // A stub wrapper: slow scratches hold their declaration by
@@ -3539,6 +4276,305 @@ mod tests {
         let r = ask(&socket, &squeezed);
         assert_eq!(r["rc"], 75, "{r}");
     }
+    #[test]
+    fn the_gate_judges_each_verdict_by_name_and_learns_only_probe_errors() {
+        let d = dir("readiness-gate");
+        let fake = fake_podman(&d);
+        let podman = |digest: &str| {
+            json!({"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman", "binary": fake.to_string_lossy(),
+                    "image": format!("localhost/x@sha256:{}", digest.repeat(64))}})
+        };
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["profiles"] =
+            json!({"check": podman("a"), "other": podman("b"), "sibling": podman("a")});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        let launcher = Launcher::new(
+            &d.join("worker.json"),
+            "ep1",
+            &d.join("l.sock"),
+            &d.join("execute"),
+            None,
+        )
+        .unwrap();
+        // No sweep is coming in this test, so an unprobed profile
+        // refuses at once instead of waiting out the startup bound.
+        launcher
+            .readiness
+            .first_sweep_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let judge = |name: &str| launcher.judge_readiness(&w, name, &w.profiles[name], &stream);
+        let now = crate::now_ms() / 1000;
+        let write = |profiles: Value| {
+            std::fs::create_dir_all(w.state_dir.join("capacity")).unwrap();
+            std::fs::write(
+                w.state_dir.join("capacity/readiness.json"),
+                json!({"profiles": profiles}).to_string(),
+            )
+            .unwrap();
+        };
+        let entry = |name: &str, reason: Value, at: u64| {
+            json!({"key": w.profiles[name].executor.image_probe_key(),
+                   "reason": reason, "observed_secs": at})
+        };
+        // Every refusal by its own name, from the latest file each
+        // time: nothing caches a verdict between admissions.
+        assert!(judge("check")
+            .unwrap_err()
+            .starts_with("readiness-unavailable:"));
+        for (profiles, code) in [
+            (json!({}), "readiness-missing"),
+            (
+                json!({"check": entry("check", Value::Null, now - 181)}),
+                "readiness-stale",
+            ),
+            (
+                json!({"check": entry("check", Value::Null, now + 3600)}),
+                "readiness-future",
+            ),
+            (
+                json!({"check": {"key": "c".repeat(64), "reason": null,
+                                 "observed_secs": now}}),
+                "readiness-key-mismatch",
+            ),
+            (
+                json!({"check": entry("check", json!("image-absent"), now)}),
+                "image-absent",
+            ),
+        ] {
+            write(profiles);
+            let why = judge("check").unwrap_err();
+            assert!(why.starts_with(&format!("{code}: profile check")), "{why}");
+        }
+        // A stale neighbour doesn't close a warm profile here
+        // either, which is the gate's half of per-profile dating.
+        write(json!({
+            "check": entry("check", Value::Null, now),
+            "other": entry("other", Value::Null, now - 9000),
+            "sibling": entry("sibling", Value::Null, now)}));
+        assert!(judge("check").is_ok());
+        assert!(judge("other").unwrap_err().starts_with("readiness-stale:"));
+
+        // Corrections learn only what a probe could have said,
+        // about this attempt. A rootful socket isn't a fact about
+        // the digest, and an earlier generation's result isn't
+        // this job's preflight.
+        let scratch = d.join("execute/a");
+        envelope(&scratch, "job-000001", 1, 1 << 30);
+        let transfer = crate::htcondor::read_transfer(&scratch).unwrap();
+        let correct = |outcome: &str, generation: u64, reason: &str| {
+            std::fs::write(
+                scratch.join("farmd-result.json"),
+                json!({"outcome": outcome, "job_id": "job-000001",
+                       "generation": generation, "reason": reason})
+                .to_string(),
+            )
+            .unwrap();
+            correct_readiness_from_result(
+                &w,
+                &launcher.readiness,
+                &transfer,
+                &w.profiles["check"],
+                &scratch,
+                1,
+            );
+        };
+        correct(
+            "could_not_run",
+            1,
+            "runtime-rootful: podman is not rootless",
+        );
+        correct("could_not_run", 2, "image-absent: an earlier start");
+        correct("succeeded", 1, "image-absent: shaped like one, wasn't one");
+        assert!(
+            judge("check").is_ok(),
+            "a non-probe result corrected the file"
+        );
+        correct("could_not_run", 1, "runtime-timeout: podman Some(\"info\")");
+        let file = read_readiness(&w).unwrap();
+        for name in ["check", "sibling"] {
+            assert_eq!(
+                file.profiles[name].reason.as_deref(),
+                Some("runtime-timeout")
+            );
+            assert!(file.profiles[name].observed_secs >= now);
+        }
+        assert_eq!(
+            file.profiles["other"].observed_secs,
+            now - 9000,
+            "a different digest kept its own verdict"
+        );
+        assert!(judge("sibling")
+            .unwrap_err()
+            .starts_with("runtime-timeout:"));
+    }
+
+    #[test]
+    fn a_cold_job_displaces_nothing_and_a_correction_closes_the_digest() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("launcher-readiness");
+        let root = d.join("execute");
+        std::fs::create_dir_all(&root).unwrap();
+        let fake = fake_podman(&d);
+        // The warm digest's first probe waits for this test, and
+        // the cold one is absent from the start.
+        std::fs::write(d.join(format!("hold-{}", "a".repeat(64))), "").unwrap();
+        std::fs::write(d.join(format!("cold-{}", "b".repeat(64))), "").unwrap();
+        let podman = |digest: &str, classes: Value| {
+            json!({"argv": ["/guest"], "classes": classes,
+                "executor": {"kind": "podman", "binary": fake.to_string_lossy(),
+                    "image": format!("localhost/x@sha256:{}", digest.repeat(64))}})
+        };
+        let mut w = worker_json(&d, "ep1", "internal", false);
+        w["slots"] = json!(2);
+        w["state_dir"] = json!(d.join("state"));
+        w["profiles"] = json!({
+            "check": podman("a", json!(["ci", "backfill"])),
+            "cold": podman("b", json!(["ci"])),
+            "sibling": podman("a", json!(["ci"]))});
+        let config = d.join("worker.json");
+        std::fs::write(&config, w.to_string()).unwrap();
+        // The stub marks every scratch it runs in, holds slow ones,
+        // and can answer one attempt the way a wrapper whose
+        // preflight found the digest gone does -- closing the fake
+        // store as it goes, so a sweep landing right after agrees
+        // with the correction instead of racing it warm.
+        let stub = d.join("stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n: > wrapper-ran\n\
+                 if [ -e slow ]; then : > started; while [ ! -e release ]; do sleep 0.05; done; fi\n\
+                 if [ -e cold-result ]; then : > {}/cold-{}; cat cold-result > farmd-result.json; : > farmd-upload.bin; echo cold > farmd-job.log; exit 75; fi\n\
+                 echo '{{\"reason\":\"stub ran\"}}' > farmd-result.json; : > farmd-upload.bin; echo ran > farmd-job.log\n",
+                d.display(),
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = d.join("launcher/launcher.sock");
+        let mut launcher = Launcher::new(&config, "ep1", &socket, &root, None).unwrap();
+        launcher.program = stub;
+        std::thread::spawn(move || launcher.serve().unwrap());
+        let wait = |path: &Path| {
+            for _ in 0..1000 {
+                if path.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{} never appeared", path.display());
+        };
+        wait(&socket);
+        wait(&d.join(format!("probed-{}", "a".repeat(64))));
+        // A warm job during the first sweep waits for its own
+        // profile's verdict instead of spending its start on the
+        // restart. The socket answered long before the sweep did.
+        let first = root.join("first");
+        envelope(&first, "job-000001", 2, 1 << 30);
+        let (sock, scratch) = (socket.clone(), first.clone());
+        let asking = std::thread::spawn(move || ask(&sock, &scratch));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!first.join("wrapper-ran").exists());
+        std::fs::remove_file(d.join(format!("hold-{}", "a".repeat(64)))).unwrap();
+        assert_eq!(asking.join().unwrap()["rc"], 0);
+        assert!(first.join("wrapper-ran").exists());
+
+        // Backfill holding six of eight CPUs, then cold primary
+        // work that would queue behind it -- and, on a governed
+        // box, mark soak victims -- if readiness weren't judged
+        // first. The gate refuses it by name with the backfill
+        // untouched, no declaration spent, no risk recorded, and
+        // no wrapper run.
+        let bg = root.join("bg");
+        envelope_class(&bg, "job-000002", 6, 1 << 30, "backfill");
+        std::fs::write(bg.join("slow"), "").unwrap();
+        let (sock, scratch) = (socket.clone(), bg.clone());
+        let running = std::thread::spawn(move || ask(&sock, &scratch));
+        wait(&bg.join("started"));
+        let declared = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(d.join("state/capacity/declared.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (declared()["cpu"].clone(), declared()["slots"].clone()),
+            (json!(6000), json!(1))
+        );
+        let cold = root.join("cold");
+        envelope_profile(&cold, "job-000003", 4, 1 << 30, "ci", "cold");
+        let r = ask(&socket, &cold);
+        assert_eq!(r["rc"], 75, "{r}");
+        assert!(
+            r["err"]
+                .as_str()
+                .unwrap()
+                .starts_with("image-absent: profile cold"),
+            "{r}"
+        );
+        assert!(!cold.join("wrapper-ran").exists());
+        assert_eq!(
+            (declared()["cpu"].clone(), declared()["slots"].clone()),
+            (json!(6000), json!(1))
+        );
+        assert!(
+            !std::fs::read_dir(d.join("launcher"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("risk-")),
+            "a cold job recorded spawn risk"
+        );
+        assert!(
+            !bg.join("farmd-result.json").exists(),
+            "the backfill was displaced"
+        );
+        std::fs::write(bg.join("release"), "").unwrap();
+        assert_eq!(running.join().unwrap()["rc"], 0);
+
+        // The digest leaves between the sweep and a job: its own
+        // preflight closes the profile and its sibling at once, so
+        // the next admissions refuse at the gate instead of running
+        // another wrapper into the same could-not-run while the
+        // cron still matches them.
+        let pruned = root.join("pruned");
+        envelope(&pruned, "job-000004", 2, 1 << 30);
+        std::fs::write(
+            pruned.join("cold-result"),
+            json!({"outcome": "could_not_run", "job_id": "job-000004",
+                   "generation": 1,
+                   "reason": "image-absent: the digest is not in the podman store"})
+            .to_string(),
+        )
+        .unwrap();
+        let r = ask(&socket, &pruned);
+        assert_eq!(r["rc"], 75, "{r}");
+        assert!(pruned.join("wrapper-ran").exists());
+        for (name, profile, id) in [
+            ("next", "check", "job-000005"),
+            ("sibling", "sibling", "job-000006"),
+        ] {
+            let scratch = root.join(name);
+            envelope_profile(&scratch, id, 2, 1 << 30, "ci", profile);
+            let r = ask(&socket, &scratch);
+            assert_eq!(r["rc"], 75, "{r}");
+            assert!(
+                r["err"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("image-absent: profile {profile}")),
+                "{r}"
+            );
+            assert!(
+                !scratch.join("wrapper-ran").exists(),
+                "{profile} ran a wrapper"
+            );
+        }
+    }
+
     #[test]
     fn custody_holds_without_a_poll() {
         let d = dir("custody");
@@ -4084,11 +5120,12 @@ mod tests {
         // window starting the container.
         std::fs::write(
             w.state_dir.join("capacity/readiness.json"),
-            json!({"observed_secs": now_ms / 1000, "profiles": {
+            json!({"profiles": {
                 "check": {"key": w.profiles["check"].executor.image_probe_key(),
-                          "reason": null},
+                          "reason": null, "observed_secs": now_ms / 1000},
                 "other": {"key": w.profiles["other"].executor.image_probe_key(),
-                          "reason": "image-absent"}}})
+                          "reason": "image-absent",
+                          "observed_secs": now_ms / 1000}}})
             .to_string(),
         )
         .unwrap();

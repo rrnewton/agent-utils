@@ -65,10 +65,14 @@ impl ImageCache {
 struct HostProbes {
     devices: DeviceProbes,
     identities: IdentityProbes,
-    /// The background image probes as they stood at the snapshot.
-    /// Cloned, never refreshed here: a runtime CLI can wedge for the
-    /// probe's whole bound per store, and neither the poll loop nor
-    /// the accounting lock may wait on that.
+    /// The background image probes as they stood at the snapshot,
+    /// which is what the advertisement publishes. Cloned, never
+    /// re-probed here: a runtime CLI can wedge for a call's whole
+    /// bound per store, and neither the poll loop nor the accounting
+    /// lock may wait on that. Admission doesn't trust this copy,
+    /// because a claim can take seconds and a correction may land
+    /// inside it; the poll loop refreshes the field from the cache
+    /// at grant time (`refresh_images`).
     images: ImageProbes,
     /// `CONTAINER_HOST` as the snapshot found it, carried along so
     /// the probes and the shape checks can't disagree about it.
@@ -191,6 +195,119 @@ fn correct_image_profiles(
     for (name, p) in &cfg.profiles {
         if p.executor.image_probe_key().as_deref() == Some(key.as_str()) {
             cache.correct(name, error.to_string());
+        }
+    }
+}
+
+/// The cache as it stands now, in place of the snapshot's copy.
+/// The advertisement has to publish a snapshot — it's built before
+/// the claim — but admission runs after the grant, and the claim
+/// between them can take seconds. A background round or a peer
+/// job's preflight correction that landed in that window is a fact
+/// this worker already holds, so judging the grant against the
+/// older copy would admit work over a correction it knows. A map
+/// clone is all freshness costs here; no runtime call is involved.
+fn refresh_images(probes: &mut HostProbes, cache: &Mutex<ImageCache>) {
+    probes.images = lock_recover(cache).results.clone();
+}
+
+/// Why the live cache refuses this profile's image right now, if it
+/// does. The execute thread asks at its start and again under the
+/// image gate, because admission's answer is already history by
+/// then: a bundle fetch alone can run for minutes, and a peer's
+/// correction may land anywhere inside it.
+fn fresh_image_refusal(cache: &Mutex<ImageCache>, name: &str, profile: &Profile) -> Option<String> {
+    image_refusal(name, profile, &lock_recover(cache).results)
+}
+
+/// One lock per probe key, created on first use and kept for the
+/// life of the process. The keys are the configured stores and
+/// digests, so the map can't grow past the config, and profiles
+/// that share a probe share its gate for the same reason.
+type ImageGates = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
+
+/// What planning under the image gate came to. `Refused` is the
+/// cache speaking before plan ran, which requeues the job without
+/// consuming an attempt, and `Failed` is plan's own error, which
+/// keeps the could-not-run it always had.
+enum GatedPlan<T> {
+    Planned(T),
+    Refused(String),
+    Failed(String),
+}
+
+/// Plan one job with its image's gate held, and only after the live
+/// cache has been asked again inside that gate.
+///
+/// A fresh recheck alone wouldn't bound what a flipped image
+/// costs, because jobs claimed while it was warm set up in
+/// parallel: bundle fetches stagger them, but nothing stops two
+/// from reading a warm cache together and both learning the truth
+/// in preflight, a could-not-run each. Serialising this stretch
+/// per probe key is what makes the first preflight the only one
+/// that can pay. The job that plans first corrects the cache
+/// before it releases the gate, so every job behind it — on this
+/// profile or a sibling sharing the store and digest — rechecks
+/// after that correction and refuses attempt-free, however many
+/// the poll loop claimed while the image still read warm. A
+/// background round that turns the cache cold during setup lands
+/// in the same place: the recheck sees it and nobody pays at all.
+///
+/// The gate covers the recheck, plan, and the correction, and
+/// nothing else. Setup stays outside it, since holding a store's
+/// gate through a bundle fetch would serialise the work that's
+/// actually long, and the report stays outside it too, so a slow
+/// server can't hold jobs behind a correction they could already
+/// read. Different images keep planning in parallel, and host or
+/// `oci-runner` work has no key and takes no lock. Warm jobs on
+/// one image do plan one at a time now; plan is runtime CLI calls
+/// and local files beside a job that then runs for as long as it
+/// runs, and that's the price of one job paying for a store that
+/// changed rather than every job that happened to be claimed.
+///
+/// Only the probe's own vocabulary corrects the cache, as before:
+/// a rootful socket or a missing controller isn't a fact about the
+/// digest, and the next background round would erase it.
+fn plan_under_image_gate<T>(
+    cfg: &WorkerConfig,
+    cache: &Mutex<ImageCache>,
+    gates: &ImageGates,
+    name: &str,
+    profile: &Profile,
+    plan: impl FnOnce() -> Result<T, String>,
+) -> GatedPlan<T> {
+    let Some(key) = profile.executor.image_probe_key() else {
+        return match plan() {
+            Ok(p) => GatedPlan::Planned(p),
+            Err(e) => GatedPlan::Failed(e),
+        };
+    };
+    // The map lock goes before the gate itself is taken, so a job
+    // waiting on one store can't stop another store's job from
+    // finding its own gate. The gate is then the only lock held
+    // across the cache, and nothing takes them the other way round.
+    let gate = lock_recover(gates)
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _gate = lock_recover(&gate);
+    if let Some(e) = fresh_image_refusal(cache, name, profile) {
+        return GatedPlan::Refused(e);
+    }
+    match plan() {
+        Ok(p) => GatedPlan::Planned(p),
+        Err(e) => {
+            if executor::image_probe_error(&e) {
+                // The full fresh preflight just judged the store the
+                // background probe called warm — the image left, was
+                // replaced badly, or the runtime itself stopped
+                // answering since that round. Recording it here,
+                // still inside the gate, is what the jobs behind
+                // this one recheck against; a probe already in
+                // flight can't overwrite it either.
+                correct_image_profiles(cfg, &mut lock_recover(cache), profile, &e);
+            }
+            GatedPlan::Failed(e)
         }
     }
 }
@@ -705,6 +822,9 @@ struct Ctx {
     /// Image probes from the background thread, corrected in place
     /// when a job's own preflight proves one stale.
     images: Arc<Mutex<ImageCache>>,
+    /// The per-image plan gates that keep a flipped store to one
+    /// job's could-not-run (see `plan_under_image_gate`).
+    image_gates: Arc<ImageGates>,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
 }
@@ -768,7 +888,7 @@ fn image_probe_groups(cfg: &WorkerConfig) -> Vec<(Vec<String>, executor::Executo
 /// then on a minute's cadence from each round's start. The thread is
 /// the point. A device open and an NSS lookup ride the poll loop's
 /// caches because they are local reads, but a runtime CLI can wedge
-/// for the probe's whole thirty seconds per store, and a claim poll
+/// for a call's whole bound twice over per store, and a claim poll
 /// that waited on that would stop renewing this worker's presence
 /// for work it could run. Each group lands in the cache as it
 /// finishes, so one wedged store doesn't hold another store's
@@ -1188,11 +1308,14 @@ fn admit(
     });
     // The second gate behind the advertisement. This worker's own
     // server won't grant a cold profile, but a relayed or buggy one
-    // might, and the snapshot that advertised is the same one read
-    // here, so refusing costs a map lookup and never a runtime call
-    // under the accounting lock. It speaks after the shape refusals,
-    // which name rules no image pull would fix, and the refusal
-    // report requeues the job without consuming an attempt.
+    // might, and the image may have flipped while the claim was in
+    // flight: the poll loop refreshed this field from the live
+    // cache at grant time, so what's read here is newer than the
+    // snapshot that advertised, and refusing still costs a map
+    // lookup and never a runtime call under the accounting lock. It
+    // speaks after the shape refusals, which name rules no image
+    // pull would fix, and the refusal report requeues the job
+    // without consuming an attempt.
     let image = profile.and_then(|p| image_refusal(&job.spec.profile, p, &probes.images));
     let refusal = if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref()) {
         // Classification first, before veto or capacity: fixing the
@@ -1347,8 +1470,10 @@ fn admit(
     }
 }
 
-/// One synchronous, lease-bounded refusal report: local admission ran
-/// nothing, so the server requeues it without consuming an attempt.
+/// One synchronous, lease-bounded refusal report: nothing ran, so
+/// the server requeues it without consuming an attempt. Admission
+/// uses it, and so does the execute thread's first image recheck,
+/// which runs before that thread has started anything of its own.
 /// No lease thread, no log push, no directory. If it is lost the server
 /// lease simply expires; the poll loop then sleeps, so a relay granting
 /// jobs to a vetoed or full worker gets at most one refusal per poll.
@@ -1410,6 +1535,7 @@ pub fn run(
         devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
         identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
         images: Arc::new(Mutex::new(ImageCache::default())),
+        image_gates: Arc::new(Mutex::new(BTreeMap::new())),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
@@ -1439,7 +1565,7 @@ pub fn run(
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
     loop {
-        let probes = host_snapshot(&ctx);
+        let mut probes = host_snapshot(&ctx);
         let ad = advertise_probed(
             &ctx.cfg,
             &running.lock().unwrap(),
@@ -1481,6 +1607,11 @@ pub fn run(
                         // Duplicates are dropped and refusals reported
                         // synchronously, then the loop sleeps its poll:
                         // refusal threads and claim rate stay bounded.
+                        // The images are read fresh first: the snapshot
+                        // advertised before a claim that may have taken
+                        // seconds, and a correction inside that window
+                        // is exactly the fact admission exists to use.
+                        refresh_images(&mut probes, &ctx.images);
                         match admit(
                             &ctx.cfg,
                             ctx.governor.as_ref(),
@@ -2967,6 +3098,19 @@ fn execute(
     // before any of them, and a reason that dropped the policy would
     // read exactly like a cgroup-limited attempt's.
     let named = |r: &str| profile.executor.named_reason(job.spec.timeout_secs, r);
+    // The cache again, before a lease thread, a directory, or a
+    // bundle: admission may already be seconds old, and this thread
+    // can sit unscheduled while a peer's preflight corrects the
+    // image or a background round turns it cold. Refusing here is
+    // admission's own refusal, in the probe's words and without
+    // the policy naming a terminal reason carries, since nothing
+    // ran and the job goes back to the queue. `unproven` is still
+    // false, so the wrapper that spawned this thread removes the
+    // accounting and releases the governor declaration as it does
+    // for any finished attempt.
+    if let Some(e) = fresh_image_refusal(&ctx.images, &job.spec.profile, profile) {
+        return report_refusal(ctx, job, grant, &e);
+    }
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
         return report(
@@ -3114,7 +3258,6 @@ fn execute(
         }
         Err(e) => return fail_setup(&mut log, format!("pre-spawn lease check: {e}")),
     }
-    *lease.phase.lock().unwrap() = "running".into();
     let (log_file, log_stop, drain) = match capped_log(&log_path, grant.log_cap) {
         Ok(v) => v,
         Err(e) => return fail_setup(&mut log, e),
@@ -3150,21 +3293,58 @@ fn execute(
         },
         _ => None,
     };
-    let plan = match executor::plan(
-        &profile.executor,
-        &profile.argv,
-        job,
-        &executor::AttemptDirs {
-            attempt: &attempt,
-            work: &work,
-            checkout: &checkout,
+    // Plan under the image's gate, with the live cache asked again
+    // inside it: setup took however long it took, and a job that
+    // planned ahead of this one may have corrected the image while
+    // a bundle was fetching. That job paid the could-not-run, and
+    // this one doesn't pay it again (see `plan_under_image_gate`).
+    // The phase turns running inside the gate for the same reason:
+    // a job waiting on another job's preflight is still setting
+    // up, and a refusal never ran at all.
+    let plan = match plan_under_image_gate(
+        &ctx.cfg,
+        &ctx.images,
+        &ctx.image_gates,
+        &job.spec.profile,
+        profile,
+        || {
+            *lease.phase.lock().unwrap() = "running".into();
+            executor::plan(
+                &profile.executor,
+                &profile.argv,
+                job,
+                &executor::AttemptDirs {
+                    attempt: &attempt,
+                    work: &work,
+                    checkout: &checkout,
+                },
+                &profile.network,
+                cpus.as_deref(),
+                governed.as_ref(),
+            )
         },
-        &profile.network,
-        cpus.as_deref(),
-        governed.as_ref(),
     ) {
-        Ok(p) => p,
-        Err(e) => {
+        GatedPlan::Planned(p) => p,
+        GatedPlan::Refused(e) => {
+            // Nothing spawned and plan recorded no custody, so this
+            // unwinds exactly like a plan failure and then reports
+            // the cheaper outcome. The guards do the rest on the way
+            // out: the disk image unmounts before the job cgroup
+            // goes, `report` stops the renewal thread, and the
+            // wrapper removes the accounting and releases the
+            // governor declaration once `unproven` is false. No log
+            // is pushed and no timings ride along, because the
+            // server keeps neither for a refusal; the attempt
+            // directory stays for retention to prune, as a
+            // could-not-run's does. A cancellation that arrived
+            // while this job waited needs no arm of its own, since
+            // the server's tombstone turns the refusal into aborted.
+            unproven.store(false, Ordering::SeqCst);
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            return report(ctx, &lease, "refused", &e, None, vec![], (None, None));
+        }
+        GatedPlan::Failed(e) => {
             if e.starts_with("device-") {
                 // The cached probe just proved stale; the next poll
                 // re-probes instead of advertising it for a minute.
@@ -3177,22 +3357,10 @@ fn execute(
                 // the same could-not-run.
                 lock_recover(&ctx.identities).0 = None;
             }
-            if executor::image_probe_error(&e) && profile.executor.probes_image() {
-                // The full fresh preflight just judged the store the
-                // background probe called warm — the image left, was
-                // replaced badly, or the runtime itself stopped
-                // answering since that round. Record its error
-                // against this profile and its probe siblings at
-                // once, so the next poll advertises them cold instead
-                // of claiming another job into the same
-                // could-not-run, and so a probe already in flight
-                // can't overwrite the newer fact. The predicate keeps
-                // this to the probe's own vocabulary, since a
-                // rootful socket or a missing controller isn't a fact
-                // about the digest and the next round would erase it.
-                correct_image_profiles(&ctx.cfg, &mut lock_recover(&ctx.images), profile, &e);
-            }
-            // Plan records custody only on its success path.
+            // An image error was already recorded against this
+            // profile and its probe siblings inside the gate, before
+            // any job behind this one could recheck. Plan records
+            // custody only on its success path.
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
@@ -4312,10 +4480,10 @@ mod tests {
     }
 
     #[test]
-    fn image_admission_refuses_from_the_snapshot_without_accounting() {
+    fn image_admission_refuses_without_accounting() {
         // The second gate behind the advertisement: this worker's own
-        // server won't grant a cold profile, but admission reads the
-        // same snapshot anyway, so a relayed grant can't burn an
+        // server won't grant a cold profile, but admission judges
+        // the cache again anyway, so a relayed grant can't burn an
         // attempt on an image the store doesn't hold. Only a warm
         // probe admits, the probe's error repeats verbatim, and the
         // profiles with no image question are never judged here.
@@ -4486,7 +4654,217 @@ mod tests {
             Some(&Err("image-absent: gone".to_string()))
         );
         assert!(!cache.results.contains_key("other"));
+        // Admission reads that correction even when the snapshot
+        // that advertised still says warm, because the poll loop
+        // refreshes the images at grant time. The correction can
+        // land while a claim is in flight — a peer's preflight, or
+        // a background round — and judging the grant against the
+        // older copy admitted work over a fact the worker held.
+        let mut snapshot = probed(Ok(()));
+        let mut running = vec![];
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &job("boxed"), 1, &snapshot),
+            Admission::Admitted(_, _)
+        ));
+        refresh_images(&mut snapshot, &Mutex::new(cache));
+        let mut running = vec![];
+        match admit(&cfg, None, &mut running, &job("boxed"), 1, &snapshot) {
+            Admission::Refused(e) => assert_eq!(e, "image-absent: gone"),
+            _ => panic!("admission trusted the advertisement's snapshot"),
+        }
+        assert!(running.is_empty(), "a refused grant inserted accounting");
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_flipped_image_costs_one_plan_and_refuses_the_jobs_behind_it() {
+        // Jobs claimed while an image read warm set up in parallel,
+        // so a fresh recheck before plan wouldn't bound anything on
+        // its own: two jobs can read a warm cache together and both
+        // learn the truth in preflight. The gate makes plan and its
+        // correction one stretch per probe key, which this drives
+        // with channels rather than sleeps — the first plan is held
+        // open while a sibling job arrives, and another store's job
+        // has to finish in that window.
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let cfg = Arc::new(
+            serde_json::from_value::<WorkerConfig>(json!({
+                "state_dir": "/tmp/farmd-image-gate-test", "slots": 4, "cpus": 4,
+                "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+                "profiles": {
+                    "boxed": {"argv": ["/guest"], "classes": ["ci"],
+                        "executor": {"kind": "podman", "image": image}},
+                    "twin": {"argv": ["/other"], "classes": ["ci"],
+                        "executor": {"kind": "podman", "image": image, "pids": 32}},
+                    "other": {"argv": ["/guest"], "classes": ["ci"],
+                        "executor": {"kind": "docker", "image": image}},
+                    "unseen": {"argv": ["/guest"], "classes": ["ci"],
+                        "executor": {"kind": "podman",
+                            "image": format!("localhost/y@sha256:{}", "b".repeat(64))}},
+                    "plain": {"argv": ["/bin/true"], "classes": ["ci"]}}}))
+            .unwrap(),
+        );
+        let mut settled = ImageCache::default();
+        settled.record(
+            &["boxed".into(), "twin".into(), "other".into()],
+            Instant::now(),
+            &Ok(()),
+        );
+        let cache = Arc::new(Mutex::new(settled));
+        let gates: Arc<ImageGates> = Arc::new(Mutex::new(BTreeMap::new()));
+        fn label(r: GatedPlan<()>) -> String {
+            match r {
+                GatedPlan::Planned(()) => "planned".into(),
+                GatedPlan::Refused(e) => format!("refused:{e}"),
+                GatedPlan::Failed(e) => format!("failed:{e}"),
+            }
+        }
+        let absent = "image-absent: the digest left since the probe".to_string();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let (cfg, cache, gates, absent) =
+                (cfg.clone(), cache.clone(), gates.clone(), absent.clone());
+            std::thread::spawn(move || {
+                label(plan_under_image_gate(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "boxed",
+                    &cfg.profiles["boxed"],
+                    || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Err(absent)
+                    },
+                ))
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first plan never started");
+        // The sibling arrives while that plan is still open. Its own
+        // plan must never run, whenever it reaches the gate.
+        let sibling_planned = Arc::new(AtomicBool::new(false));
+        let sibling = {
+            let (cfg, cache, gates, planned) = (
+                cfg.clone(),
+                cache.clone(),
+                gates.clone(),
+                sibling_planned.clone(),
+            );
+            std::thread::spawn(move || {
+                label(plan_under_image_gate(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "twin",
+                    &cfg.profiles["twin"],
+                    || {
+                        planned.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                ))
+            })
+        };
+        // A different store doesn't wait on this one's gate.
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        {
+            let (cfg, cache, gates) = (cfg.clone(), cache.clone(), gates.clone());
+            std::thread::spawn(move || {
+                let _ = other_tx.send(label(plan_under_image_gate(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "other",
+                    &cfg.profiles["other"],
+                    || Ok(()),
+                )));
+            });
+        }
+        assert_eq!(
+            other_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("another store waited on this image's gate"),
+            "planned"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), format!("failed:{absent}"));
+        assert_eq!(
+            sibling.join().unwrap(),
+            format!("refused:{absent}"),
+            "the sibling paid for a correction the worker already held"
+        );
+        assert!(
+            !sibling_planned.load(Ordering::SeqCst),
+            "a refused job still ran plan"
+        );
+        // And it stays refused for the next job on either profile,
+        // until a background round that started after the correction
+        // says otherwise.
+        for name in ["boxed", "twin"] {
+            assert_eq!(
+                label(plan_under_image_gate(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    name,
+                    &cfg.profiles[name],
+                    || -> Result<(), String> { panic!("{name} planned over a cold cache") },
+                )),
+                format!("refused:{absent}")
+            );
+        }
+        // Policy isn't a fact about a digest, so a rootful runtime
+        // fails the job that met it and leaves the cache warm for
+        // the next one.
+        assert_eq!(
+            label(plan_under_image_gate(
+                &cfg,
+                &cache,
+                &gates,
+                "other",
+                &cfg.profiles["other"],
+                || Err("runtime-rootful: docker is not rootless".into()),
+            )),
+            "failed:runtime-rootful: docker is not rootless"
+        );
+        assert_eq!(
+            label(plan_under_image_gate(
+                &cfg,
+                &cache,
+                &gates,
+                "other",
+                &cfg.profiles["other"],
+                || Ok(()),
+            )),
+            "planned"
+        );
+        // No probe yet refuses rather than guessing, and host work
+        // has no image question to take a gate for.
+        assert_eq!(
+            label(plan_under_image_gate(
+                &cfg,
+                &cache,
+                &gates,
+                "unseen",
+                &cfg.profiles["unseen"],
+                || -> Result<(), String> { panic!("an unprobed image planned") },
+            )),
+            "refused:image-unprobed: profile unseen has no cached image probe; \
+             refusing rather than guessing"
+        );
+        assert_eq!(
+            label(plan_under_image_gate(
+                &cfg,
+                &cache,
+                &gates,
+                "plain",
+                &cfg.profiles["plain"],
+                || Ok(()),
+            )),
+            "planned"
+        );
     }
 
     #[test]

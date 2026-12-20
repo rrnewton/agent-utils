@@ -1662,8 +1662,9 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
     if !amd64() {
         return;
     }
-    // One slot throughout, so work behind a cold job succeeding is
-    // the proof the worker polled and skipped it, not a sleep.
+    // One slot for the cold and stale farms, so work behind a cold
+    // job succeeding is the proof the worker polled and skipped it,
+    // not a sleep. The race at the end needs two.
     let image = format!("localhost/x@sha256:{}", "a".repeat(64));
     let profiles = |bin: &Path| {
         json!({
@@ -1701,6 +1702,21 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
         calls(log)
             .iter()
             .any(|c| c.first().map(String::as_str) == Some("image"))
+    };
+    // The phase turns running inside the image gate, just before
+    // plan, so progress is what proves a job is past its cache
+    // recheck and holding the gate. State alone wouldn't: a claimed
+    // job is running server-side from the grant, and a background
+    // round released at the same moment could turn the cache cold
+    // before the job rechecked it.
+    let planning = |farm: &Farm, ids: &[&str]| {
+        wait_until("a job planning", || {
+            ids.iter()
+                .any(|id| {
+                    farm.call("status", json!({ "job_id": id }))["job"]["progress"] == "running"
+                })
+                .then_some(())
+        })
     };
 
     // Cold from the first probe. The worker registers with the cold
@@ -1741,7 +1757,7 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
     // cache still says warm and the next job claims; its own
     // preflight is what finds out, and that correction is what
     // keeps the job after it queued. The fake holds its absent
-    // answer until the job is running, because a background round
+    // answer until the job is planning, because a background round
     // landing first would otherwise be a race on the minute's
     // cadence rather than the stale path this means to prove.
     let mut farm = Farm::new("stale-image");
@@ -1753,7 +1769,7 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
     let toggle = image_absent_toggle(&log);
     std::fs::write(&toggle, "hold").unwrap();
     let second = farm.submit("stale", "boxed", 60);
-    farm.wait_state(&second, &["running"]);
+    planning(&farm, &[&second]);
     std::fs::write(PathBuf::from(format!("{}.release", toggle.display())), "").unwrap();
     let s = farm.wait_state(&second, &["could_not_run", "succeeded", "failed"]);
     assert_eq!(s["job"]["state"], "could_not_run", "{s}");
@@ -1776,6 +1792,94 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
     assert!(
         calls(&log).iter().all(|c| c[0] != "pull"),
         "readiness pulled: {:?}",
+        calls(&log)
+    );
+    drop(farm);
+
+    // The race the stale farm can't show, on the config's two slots:
+    // both jobs claim while the cache still says warm, because the
+    // held inspect keeps the background probe from learning
+    // anything first. One of them plans and pays the could-not-run.
+    // The other was claimed too early for admission to save it, so
+    // it's the gate that has to: it rechecks the cache after the
+    // correction and goes back to the queue refused, with
+    // max_attempts still whole. Which job plans first doesn't
+    // matter and isn't asserted.
+    let mut farm = Farm::new("raced-image");
+    let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
+    farm.worker(profiles(&bin));
+    let id = farm.submit("warm", "boxed", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "warm first: {s}");
+    let toggle = image_absent_toggle(&log);
+    std::fs::write(&toggle, "hold").unwrap();
+    let raced = [
+        farm.submit("raced-a", "boxed", 60),
+        farm.submit("raced-b", "boxed", 60),
+    ];
+    for id in &raced {
+        farm.wait_state(id, &["running"]);
+    }
+    // Past the gate and into the held inspect, so releasing now
+    // can't let a background round refuse both jobs instead.
+    planning(&farm, &[&raced[0], &raced[1]]);
+    std::fs::write(PathBuf::from(format!("{}.release", toggle.display())), "").unwrap();
+    let settled = wait_until("both raced jobs settled", || {
+        let s: Vec<Value> = raced
+            .iter()
+            .map(|id| farm.call("status", json!({ "job_id": id })))
+            .collect();
+        s.iter()
+            .all(|s| s["job"]["state"] != "running")
+            .then_some(s)
+    });
+    // Host work claims a freed slot, and the advertisement then
+    // shows neither job's accounting left behind.
+    let behind = farm.submit("behind", "plain", 60);
+    let s = farm.wait_state(&behind, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "host work behind cold: {s}");
+    wait_until("no accounting left", || {
+        (farm.call("queue", json!({}))["workers"][0]["ad"]["running"] == 0).then_some(())
+    });
+    let mut states: Vec<&str> = settled
+        .iter()
+        .map(|s| s["job"]["state"].as_str().unwrap())
+        .collect();
+    states.sort_unstable();
+    assert_eq!(
+        states,
+        ["could_not_run", "queued"],
+        "one job should pay for the flipped image: {settled:?}"
+    );
+    for s in &settled {
+        let attempts = s["job"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "{s}");
+        assert!(
+            attempts[0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("image-absent"),
+            "{s}"
+        );
+        if s["job"]["state"] == "queued" {
+            assert_eq!(attempts[0]["outcome"], "refused", "{s}");
+            assert_eq!(s["job"]["exit_code"], Value::Null, "{s}");
+            assert_eq!(s["job"]["missing_outputs"], json!([]), "{s}");
+            assert!(
+                farm.call("status", json!({ "job_id": s["job"]["id"] }))["explain"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("image not ready for profile boxed"),
+                "{s}"
+            );
+        } else {
+            assert_eq!(attempts[0]["outcome"], "could_not_run", "{s}");
+        }
+    }
+    assert_eq!(
+        calls(&log).iter().filter(|c| c[0] == "run").count(),
+        1,
+        "only the warm job ran: {:?}",
         calls(&log)
     );
 }
