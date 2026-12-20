@@ -1,6 +1,6 @@
 [package]
 name = "agent-usage"
-version = "0.1.2"
+version = "0.2.0"
 description = "Cheap plan-usage, reset-time and burn-rate readings for the Claude Code, Codex and Antigravity CLIs"
 publish = false
 edition.workspace = true
@@ -14,6 +14,7 @@ build-stamp = { version = "0.1.0", path = "../build-stamp" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 
 [[bin]]
 name = "agent-usage"

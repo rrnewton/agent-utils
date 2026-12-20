@@ -542,3 +542,175 @@ fn rate_limit_evidence_from_transcripts_and_codex_logs() {
         "{line}"
     );
 }
+
+#[test]
+fn pace_subcommand_lines_and_json_on_pinned_fixture() {
+    let sb = Sandbox::new("pace");
+    // 2026-12-20T15:07:00Z = Dec 20 10:07am EST (UTC-5)
+    let now: i64 = 1_797_779_220;
+    // Exact resets from the reference fixture:
+    // agy-gemini: Dec 21 12:33pm EST (+26h26m), agy-3p: Dec 21 11:13pm EST (+37h06m),
+    // claude: Dec 26 12:00am EST (+133h53m), codex: Dec 26 11:07pm EST (+157h00m).
+    let r_gem = now + 26 * 3_600 + 26 * 60;
+    let r_3p = now + 37 * 3_600 + 6 * 60;
+    let r_cl = now + 133 * 3_600 + 53 * 60;
+    let r_cx = now + 157 * 3_600;
+
+    let hist_a = sb.path("host-a.jsonl");
+    let hist_b = sb.path("host-b.jsonl");
+    let lines_a = [
+        format!(
+            r#"{{"v":1,"ts":{},"provider":"agy","status":"ok","meters":[{{"id":"agy:weekly","label":"Weekly","used_pct":93.24,"resets_at":{r_gem}}},{{"id":"3p:weekly","label":"3p","used_pct":100.0,"resets_at":{r_3p}}}]}}"#,
+            now - 3 * 3_600
+        ),
+        format!(
+            r#"{{"v":1,"ts":{now},"provider":"agy","status":"ok","meters":[{{"id":"agy:weekly","label":"Weekly","used_pct":93.48,"resets_at":{r_gem}}},{{"id":"3p:weekly","label":"3p","used_pct":100.0,"resets_at":{r_3p}}}]}}"#
+        ),
+        format!(
+            r#"{{"v":1,"ts":{},"provider":"claude","status":"ok","meters":[{{"id":"weekly_all","label":"Weekly","used_pct":36.0,"resets_at":{r_cl}}}]}}"#,
+            now - 3 * 3_600
+        ),
+        format!(
+            r#"{{"v":1,"ts":{now},"provider":"claude","status":"ok","meters":[{{"id":"weekly_all","label":"Weekly","used_pct":38.0,"resets_at":{r_cl}}}]}}"#
+        ),
+        format!(
+            r#"{{"v":1,"ts":{},"provider":"codex","status":"ok","meters":[{{"id":"codex:weekly","label":"Weekly","used_pct":7.0,"resets_at":{r_cx}}}]}}"#,
+            now - 3 * 3_600
+        ),
+        format!(
+            r#"{{"v":1,"ts":{now},"provider":"codex","status":"ok","meters":[{{"id":"codex:weekly","label":"Weekly","used_pct":14.0,"resets_at":{r_cx}}}]}}"#
+        ),
+    ]
+    .join("\n");
+    std::fs::write(&hist_a, format!("{lines_a}\n")).unwrap();
+    // Stale duplicate host for claude: must merge into one bucket and not hide fresh host A.
+    std::fs::write(
+        &hist_b,
+        format!(
+            r#"{{"v":1,"ts":{},"provider":"claude","status":"ok","meters":[{{"id":"weekly_all","label":"Weekly","used_pct":12.0,"resets_at":{r_cl}}}]}}"#,
+            now - 200 * 3_600
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = sb.path("pace.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+margin_hours = 24.0
+burn_window_secs = 10800
+min_burn_covered_secs = 1800
+stale_limit_secs = 10800
+
+[[buckets]]
+name = "agy-gemini"
+provider = "agy"
+meter_id = "agy:weekly"
+lane_cap = 4.0
+default_lane_rate = 0.20
+work_classes = ["lane"]
+
+[[buckets]]
+name = "agy-3p"
+provider = "agy"
+meter_id = "3p:weekly"
+lane_cap = 4.0
+default_lane_rate = 0.50
+work_classes = ["lane"]
+
+[[buckets]]
+name = "claude"
+provider = "claude"
+meter_id = "weekly_all"
+lane_cap = 4.0
+default_lane_rate = 0.33
+work_classes = ["lane", "coord", "review"]
+
+[[buckets]]
+name = "codex"
+provider = "codex"
+meter_id = "codex:weekly"
+lane_cap = 6.0
+default_lane_rate = 0.47
+work_classes = ["lane", "review"]
+"#,
+    )
+    .unwrap();
+
+    let lanes_path = sb.path("lanes.json");
+    std::fs::write(
+        &lanes_path,
+        r#"{
+  "buckets": {
+    "claude": { "active_lanes": 2, "measured_lane_rate": 0.33, "measured_hours": 3, "measured_lanes": 2 },
+    "codex": { "active_lanes": 5, "measured_lane_rate": 0.47, "measured_hours": 3, "measured_lanes": 5 }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let (code, out, err) = sb.run(
+        &[
+            "pace",
+            "--lines",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lanes",
+            lanes_path.to_str().unwrap(),
+            "--now",
+            "2026-12-20T15:07:00Z",
+            "--history",
+            hist_a.to_str().unwrap(),
+            "--history",
+            hist_b.to_str().unwrap(),
+        ],
+        &[("TZ", "EST5")],
+    );
+    assert_eq!(code, 0, "stdout:{out}\nstderr:{err}");
+    let pace_lines: Vec<&str> = out.lines().filter(|l| l.starts_with("PACE:")).collect();
+    assert_eq!(pace_lines.len(), 8, "out:\n{out}");
+    assert!(
+        pace_lines[0].contains("PACE: pick lane=agy-gemini deficit=+3.6 lanes (needs 4.0 at cap, has 0.4) until Dec 20 12:33pm EST"),
+        "line0: {}",
+        pace_lines[0]
+    );
+    assert!(
+        pace_lines[1].contains("PACE: gap ratio=0.96 burn=7.4 lanes ceiling=7.7 (binding: claude reset Jan 2 12:00am EST)"),
+        "line1: {}",
+        pace_lines[1]
+    );
+    assert!(
+        pace_lines[2].contains("PACE: jog ratio=1.05 burn=7.4 lanes target=7.0 | band floor=3.0 ceiling=7.7 | next step: none in horizon"),
+        "line2: {}",
+        pace_lines[2]
+    );
+    assert!(pace_lines[3]
+        .contains("PACE: bucket agy-gemini LATE used=93.48% left=6.52% day6=Dec 20 12:33pm EST"));
+    assert!(pace_lines[4].contains("PACE: bucket agy-3p DONE used=100% reset=Dec 21 11:13pm EST"));
+    assert!(pace_lines[7].contains("agy-gemini=0.20 (ASSUMED)"));
+    assert!(pace_lines[7].contains("claude=0.33 (measured 3h, 2 lanes)"));
+
+    let (code, json_out, err) = sb.run(
+        &[
+            "pace",
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lanes",
+            lanes_path.to_str().unwrap(),
+            "--now",
+            "2026-12-20T15:07:00Z",
+            "--history",
+            hist_a.to_str().unwrap(),
+            "--history",
+            hist_b.to_str().unwrap(),
+        ],
+        &[("TZ", "EST5")],
+    );
+    assert_eq!(code, 0, "stdout:{json_out}\nstderr:{err}");
+    let v: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["partial"], false);
+    assert_eq!(v["pick"]["bucket"], "agy-gemini");
+    assert_eq!(v["buckets"].as_array().unwrap().len(), 4);
+    assert!((v["jog_target_now"].as_f64().unwrap() - 7.04).abs() < 0.02);
+}

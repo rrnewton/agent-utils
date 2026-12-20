@@ -179,6 +179,28 @@ pub fn human_local(at: i64, now: i64) -> String {
     }
 }
 
+/// A local timestamp that always includes month and day, e.g. `Dec 20 12:33pm EST`.
+/// Falls back to UTC RFC 3339 when the local zone cannot be read.
+pub fn human_local_date(at: i64) -> String {
+    let Some((month, day, hour, minute, zone)) = local_parts(at) else {
+        return rfc3339_utc(at);
+    };
+    let (h12, ampm) = match hour {
+        0 => (12, "am"),
+        1..=11 => (hour, "am"),
+        12 => (12, "pm"),
+        _ => (hour - 12, "pm"),
+    };
+    let clock = format!("{h12}:{minute:02}{ampm}");
+    let zone = if zone.is_empty() {
+        String::new()
+    } else {
+        format!(" {zone}")
+    };
+    let name = MONTHS.get(month as usize - 1).copied().unwrap_or("?");
+    format!("{name} {day} {clock}{zone}")
+}
+
 /// A duration as `45s`, `12m`, `3h05m` or `2d04h`. Negative durations are written as `0s`.
 pub fn human_duration(seconds: i64) -> String {
     let s = seconds.max(0);

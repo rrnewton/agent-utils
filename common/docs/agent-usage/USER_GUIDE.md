@@ -30,6 +30,7 @@ agent-usage poll [--json] [--provider P]
 agent-usage daemon [--interval DUR] [--once] [--detach]
 agent-usage daemon status [--json] | stop
 agent-usage history [--provider P] [--since DUR] [--json]
+agent-usage pace [--config FILE] [--lanes FILE] [--lines | --json] [--now TS] [--history FILE ...]
 agent-usage path
 agent-usage quickstart | userguide | help | --version
 ```
@@ -52,6 +53,12 @@ agent-usage quickstart | userguide | help | --version
   `daemon status` reports whether one runs and how fresh the history is; `daemon stop` sends it
   SIGTERM.
 - `history` prints stored samples from the last `--since` (default 24 h).
+- `pace` evaluates multi-bucket weekly quota pacing from sample history (one or more `--history`
+  files merged per bucket, or the default cache history when omitted), an optional TOML/JSON
+  `--config` file, and an optional `--lanes` JSON snapshot of active lanes and measured lane
+  rates. Prints the `PACE:` block and any triggered `ACTION:` lines (`--lines`, the default) or
+  structured JSON (`--json`). `--now TS` pins the clock to Unix seconds or an RFC 3339
+  timestamp.
 - `path` prints the cache directory.
 
 `--provider` takes `claude`, `codex`, `agy` (alias `gemini`) or `all` (default) and may be repeated. Durations are
@@ -191,6 +198,81 @@ rate, and whether that comes before the window's reset (`BEFORE the reset` in te
 
 With samples every 15 minutes, the 15 m window rests on a single interval. Poll more often
 (`--interval 5m`) when that matters.
+
+## Multi-bucket pacing (`pace`)
+
+`agent-usage pace` turns per-bucket weekly meters and staggered reset times into an actionable
+fleet pacing plan using **lane-hours** as the common unit across subscriptions (`lane_rate`
+`b_i` = percentage points burned per lane-hour).
+
+Each bucket targets a **day-6 deadline** (`reset - margin_hours`, default 24 h before reset),
+leaving day 7 as a fallback buffer:
+
+- **Deadline rate**: remaining work divided by hours until the day-6 mark. Buckets past day 6
+  or exceeding their `lane_cap` are marked `LATE`, with reachable day-6 work, day-7 spill and
+  any expected waste reported explicitly.
+- **Bucket pick**: selects the eligible bucket for the configured work class with the largest
+  positive deficit (`jog_share - actual_lanes`), breaking ties to the earlier day-6 mark.
+- **No-gap ceiling and finish floor**: computes the next-reset gap rate (`G_1`), the sustained
+  no-gap ceiling (`G*`, checked against a cap-aware earliest-reset-first burn simulation), any
+  darkness interval when current burn exceeds `G*`, and the finish floor (`F`).
+- **Ideal jog pace**: computes the lexicographically optimal (minimum peak, maximum trough,
+  minimum variance) piecewise-constant total rate `g*(t)` across the planning horizon (current
+  and next cycles) respecting every bucket's window and `lane_cap`, and splits `g*(now)`
+  proportionally across live buckets.
+
+### `PACE:` line format (`--lines`)
+
+```text
+PACE: pick lane=agy-gemini deficit=+3.6 lanes (needs 4.0 at cap, has 0.4) until Dec 20 12:33pm EST | full: claude, codex | empty: agy-3p
+PACE: gap ratio=0.96 burn=7.4 lanes ceiling=7.7 (binding: claude reset Jan 2 12:00am EST) | next-reset ratio=0.48 gap-rate=15.3 (agy-gemini reset Dec 21 12:33pm EST)
+PACE: jog ratio=1.05 burn=7.4 lanes target=7.0 | band floor=3.0 ceiling=7.7 | next step: none in horizon
+PACE: bucket agy-gemini LATE used=93.48% left=6.52% day6=Dec 20 12:33pm EST (2.4h) need=2.67%/h=13.4 lanes cap=4 jog=0.80%/h actual=0.08%/h ratio=0.1x spill=22.8 lane-h into day 7
+PACE: bucket agy-3p DONE used=100% reset=Dec 21 11:13pm EST
+PACE: bucket claude ON used=38% left=62% day6=Dec 25 12:00am EST (109.9h) need=0.56%/h=1.7 lanes jog=0.56%/h actual=0.67%/h ratio=1.2x
+PACE: bucket codex OVER used=14% left=86% day6=Dec 25 11:07pm EST (133.0h) need=0.65%/h=1.4 lanes jog=0.64%/h actual=2.33%/h ratio=3.7x empty-at=Dec 21 11:00pm EST
+PACE: basis lane-rate agy-gemini=0.20 (ASSUMED) agy-3p=0.50 (ASSUMED) claude=0.33 (measured 3h, 2 lanes) codex=0.47 (measured 3h, 5 lanes) | samples fresh
+```
+
+- Multiple `--history` files for hosts sharing the same login merge into one bucket line
+  (newest reading wins; a stale host never hides a fresh one).
+- Bucket states are `DONE`, `ON` (ratio inside `[0.8, 1.25]` by default), `OVER`, `UNDER`,
+  `LATE` and `STALE`. Any `STALE` bucket is excluded from totals and marks the first three lines
+  `partial`.
+- Burn uses the 3-hour window (configurable via `burn_window_secs`) and requires at least 30
+  minutes of covered time (`min_burn_covered_secs`) before reporting a ratio.
+- Any lane rate not backed by measured lane history is labelled `ASSUMED`.
+- Triggered `ACTION:` lines follow the `PACE:` block: `ACTION: quota_pick` (deficit >= 1.0
+  lane), `ACTION: quota_gap` (gap ratio > 1.0, naming darkness duration and binding reset), and
+  `ACTION: quota_late` (for each `LATE` bucket).
+
+### Configuration (`--config`) and lanes (`--lanes`)
+
+`--config` accepts TOML or JSON:
+
+```toml
+margin_hours = 24.0
+burn_window_secs = 10800
+min_burn_covered_secs = 1800
+stale_limit_secs = 10800
+on_ratio_min = 0.8
+on_ratio_max = 1.25
+pick_action_min_deficit = 1.0
+default_work_class = "lane"
+
+[[buckets]]
+name = "claude"
+provider = "claude"
+meter_id = "weekly_all"
+meter_aliases = ["seven_day"]
+lane_cap = 4.0
+default_lane_rate = 0.33
+work_classes = ["lane", "coord", "review"]
+```
+
+`--lanes` accepts a JSON object mapping bucket names to active lane counts, optional
+pre-measured `measured_lane_rate` (`measured_hours`, `measured_lanes`), and optional trailing
+`samples` (`[{"ts": ..., "lanes": {"claude": 2}}]`) from which `b_i` is derived directly.
 
 ## JSON output
 

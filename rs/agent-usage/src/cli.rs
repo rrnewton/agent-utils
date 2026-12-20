@@ -3,11 +3,14 @@
 use crate::daemon;
 use crate::history;
 use crate::model::{Status, PROVIDERS};
+use crate::pace_config::{LanesInput, PaceConfig};
+use crate::pace_report;
 use crate::paths::{cache_dir, process_env, CachePaths};
 use crate::poll::{step, PollOptions};
 use crate::report;
-use crate::timefmt::{human_duration, parse_duration, rfc3339_utc};
+use crate::timefmt::{human_duration, parse_duration, parse_iso8601, rfc3339_utc};
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// Exit status for bad arguments.
 pub const EXIT_USAGE: i32 = 64;
@@ -37,6 +40,7 @@ USAGE
   agent-usage daemon [--interval DUR] [--once] [--detach]
   agent-usage daemon status | stop
   agent-usage history [--provider P] [--since DUR] [--json]
+  agent-usage pace [--config FILE] [--lanes FILE] [--lines | --json] [--now TS] [--history FILE ...]
   agent-usage path
   agent-usage quickstart | userguide | help | --help | -h | --version
 
@@ -47,13 +51,16 @@ SUBCOMMANDS
   daemon      Poll every --interval in the foreground until SIGTERM/SIGINT; one daemon per
               cache directory. `daemon status` and `daemon stop` manage a running one.
   history     Print stored samples.
+  pace        Compute multi-bucket day-6 deadlines, next-agent bucket pick, no-gap ceiling,
+              finish floor and ideal jog pace from sample history.
   path        Print the cache directory.
   quickstart  One-screen introduction.   userguide  Full reference.
 
 OPTIONS
-  --json          Machine-readable output (status, poll, history, daemon status).
+  --json          Machine-readable output (status, poll, history, daemon status, pace).
   --line          status: one line (meters, burn per hour, reset, 1 h tokens), for status
                   lines and agents that want the gist in few tokens.
+  --lines         pace: print the PACE: block and triggered ACTION: lines (default for pace).
   --provider P    claude, codex, agy (alias: gemini) or all (default all). Repeatable.
   --max-age DUR   status: reuse a sample younger than DUR instead of polling. Default 120s.
                   0 always polls.
@@ -64,6 +71,15 @@ OPTIONS
   --detach        daemon: start in the background (new session, log in the cache
                   directory) and print its pid.
   --since DUR     history: how far back. Default 24h.
+  --config FILE   pace: TOML or JSON pacing configuration (bucket caps, margin hours, default
+                  lane rates, work classes, stale limit). Uses built-in 4-bucket defaults if
+                  omitted.
+  --lanes FILE    pace: JSON snapshot of active lanes, measured lane rates and optional lane
+                  history for deriving measured points per lane-hour.
+  --now TS        pace: override current time (Unix seconds or RFC 3339 timestamp). Default:
+                  system clock.
+  --history FILE  pace: read sample history from FILE instead of the default cache history.
+                  Repeatable to merge multiple hosts sampling the same logins.
   DUR is seconds, or a number with s, m, h or d (90s, 15m, 3h, 1d).
 
 FILES
@@ -82,6 +98,7 @@ EXAMPLES
   agent-usage --json --cached       # what the daemon last saw, for scripts
   agent-usage daemon --detach       # keep a 15-minute history for burn rates
   agent-usage status --provider claude --max-age 0
+  agent-usage pace --lines --config pace.toml --lanes lanes.json --history hostA.jsonl --history hostB.jsonl
 ";
 
 /// Parsed command line.
@@ -91,6 +108,7 @@ struct Args {
     sub: Option<String>,
     json: bool,
     line: bool,
+    lines: bool,
     providers: Vec<&'static str>,
     max_age: Option<i64>,
     tokens: bool,
@@ -98,6 +116,18 @@ struct Args {
     once: bool,
     detach: bool,
     since: i64,
+    config: Option<PathBuf>,
+    lanes: Option<PathBuf>,
+    now_override: Option<i64>,
+    histories: Vec<PathBuf>,
+}
+
+fn parse_timestamp(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if let Ok(secs) = t.parse::<i64>() {
+        return Some(secs);
+    }
+    parse_iso8601(t)
 }
 
 fn parse(args: Vec<String>) -> Result<Args, String> {
@@ -106,6 +136,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         sub: None,
         json: false,
         line: false,
+        lines: false,
         providers: Vec::new(),
         max_age: Some(DEFAULT_MAX_AGE),
         tokens: true,
@@ -113,6 +144,10 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         once: false,
         detach: false,
         since: 86_400,
+        config: None,
+        lanes: None,
+        now_override: None,
+        histories: Vec::new(),
     };
     let mut it = args.into_iter().peekable();
     let mut positional = Vec::new();
@@ -121,6 +156,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         match arg.as_str() {
             "--json" => out.json = true,
             "--line" => out.line = true,
+            "--lines" => out.lines = true,
             "--cached" => out.max_age = None,
             "--no-tokens" => out.tokens = false,
             "--once" => out.once = true,
@@ -158,6 +194,23 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 let v = value("--since")?;
                 out.since = parse_duration(&v).ok_or_else(|| format!("bad --since {v:?}"))?;
             }
+            "--config" => {
+                let v = value("--config")?;
+                out.config = Some(PathBuf::from(v));
+            }
+            "--lanes" => {
+                let v = value("--lanes")?;
+                out.lanes = Some(PathBuf::from(v));
+            }
+            "--now" => {
+                let v = value("--now")?;
+                out.now_override =
+                    Some(parse_timestamp(&v).ok_or_else(|| format!("bad --now {v:?}"))?);
+            }
+            "--history" => {
+                let v = value("--history")?;
+                out.histories.push(PathBuf::from(v));
+            }
             "-h" | "--help" => positional.push("help".to_string()),
             "--version" => positional.push("version".to_string()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -188,6 +241,9 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         out.providers = PROVIDERS.to_vec();
     }
     out.providers.dedup();
+    if out.json && out.lines {
+        return Err("--json and --lines cannot be combined".into());
+    }
     Ok(out)
 }
 
@@ -243,6 +299,7 @@ fn run(args: &Args) -> Result<i32, String> {
             print!("{}", crate::USER_GUIDE);
             return Ok(0);
         }
+        "pace" => return pace_command(args, &env),
         _ => {}
     }
     let paths = CachePaths::new(cache_dir(&env)?);
@@ -355,6 +412,41 @@ fn run(args: &Args) -> Result<i32, String> {
     }
 }
 
+fn pace_command(args: &Args, env: crate::paths::Env) -> Result<i32, String> {
+    let cfg = match &args.config {
+        Some(path) => PaceConfig::load(path)?,
+        None => PaceConfig::default_standard(),
+    };
+    let lanes = match &args.lanes {
+        Some(path) => Some(LanesInput::load(path)?),
+        None => None,
+    };
+    let streams = if args.histories.is_empty() {
+        let paths = CachePaths::new(cache_dir(&env)?);
+        vec![history::read(&paths.history())]
+    } else {
+        let mut out = Vec::with_capacity(args.histories.len());
+        for path in &args.histories {
+            if !path.exists() {
+                return Err(format!("history file not found: {}", path.display()));
+            }
+            out.push(history::read(path));
+        }
+        out
+    };
+    let t = args.now_override.unwrap_or_else(now);
+    let rep = pace_report::build(&streams, &cfg, lanes.as_ref(), t);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", pace_report::render_lines(&rep));
+    }
+    Ok(0)
+}
+
 fn daemon_command(args: &Args, paths: &CachePaths, env: crate::paths::Env) -> Result<i32, String> {
     match args.sub.as_deref() {
         None if args.detach => {
@@ -461,6 +553,33 @@ mod tests {
         assert_eq!(p(&["--help"]).unwrap().command, "help");
         assert_eq!(p(&["daemon", "--help"]).unwrap().command, "help");
         assert_eq!(p(&["help", "status"]).unwrap().command, "help");
+        let a = p(&[
+            "pace",
+            "--config",
+            "pace.toml",
+            "--lanes",
+            "lanes.json",
+            "--lines",
+            "--now",
+            "2026-12-20T15:07:00Z",
+            "--history",
+            "a.jsonl",
+            "--history",
+            "b.jsonl",
+        ])
+        .unwrap();
+        assert_eq!(a.command, "pace");
+        assert!(a.lines);
+        assert_eq!(a.config, Some(PathBuf::from("pace.toml")));
+        assert_eq!(a.lanes, Some(PathBuf::from("lanes.json")));
+        assert_eq!(a.now_override, parse_iso8601("2026-12-20T15:07:00Z"));
+        assert_eq!(
+            a.histories,
+            vec![PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")]
+        );
+        let a = p(&["pace", "--now", "1797779220", "--json"]).unwrap();
+        assert_eq!(a.now_override, Some(1_797_779_220));
+        assert!(a.json);
     }
 
     #[test]
@@ -471,5 +590,7 @@ mod tests {
         assert!(p(&["--frobnicate"]).is_err());
         assert!(p(&["status", "extra"]).is_err());
         assert!(p(&["daemon", "stop", "now"]).is_err());
+        assert!(p(&["pace", "--json", "--lines"]).is_err());
+        assert!(p(&["pace", "--now", "not-a-timestamp"]).is_err());
     }
 }
