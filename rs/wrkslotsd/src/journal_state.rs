@@ -73,6 +73,11 @@ pub(crate) fn journal_forward_compatible(raw: &Map<String, Value>, label: &str) 
 
 pub(crate) fn planned_from_obj(value: &Value, label: &str) -> Result<()> {
     let raw = as_mapping(value, label)?;
+    // attach_existing is the one optional field, as in Python's
+    // `_planned_from_obj`. Absent means the create makes the branch
+    // itself; an explicit false is accepted too, because 0.24.0's
+    // Python writer wrote it on every planned checkout before any
+    // reader understood it. Anything else unknown still refuses.
     exact_keys(
         raw,
         &[
@@ -85,9 +90,14 @@ pub(crate) fn planned_from_obj(value: &Value, label: &str) -> Result<()> {
             "remote_url_sha256",
             "landed_ref",
         ],
-        &[],
+        &["attach_existing"],
         label,
     )?;
+    if let Some(attach_existing) = raw.get("attach_existing") {
+        if !attach_existing.is_boolean() {
+            return Err(format!("{label}.attach_existing must be a boolean"));
+        }
+    }
     let name = as_str(&raw["name"], &format!("{label}.name"))?;
     as_str(&raw["destination"], &format!("{label}.destination"))?;
     as_str(&raw["repository"], &format!("{label}.repository"))?;
@@ -169,8 +179,12 @@ fn create_shape(raw: &Map<String, Value>) -> Result<()> {
         1,
     )?;
     let owner = identity_from_obj(&raw["owner"], "create journal.owner")?;
+    // Null means none was recorded: this edition's create writer
+    // wrote it for an unscoped create instead of omitting the key, so
+    // every interrupted journal it left was unreadable to both
+    // editions. Writers omit the key now; readers keep reading it.
     let task_scope = match raw.get("task_scope") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => Some(scope_from_obj(value, "create journal.task_scope")?),
     };
     if let Some(scope) = &task_scope {
@@ -3338,13 +3352,9 @@ fn completed_create_expected(cfg: &Cfg, config: &Value, raw: &Map<String, Value>
         raw.get("owner").unwrap_or(&Value::Null),
         "create journal.owner",
     )?;
-    let task_scope = if raw.contains_key("task_scope") {
-        Some(scope_from_obj(
-            raw.get("task_scope").unwrap_or(&Value::Null),
-            "create journal.task_scope",
-        )?)
-    } else {
-        None
+    let task_scope = match raw.get("task_scope") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(scope_from_obj(value, "create journal.task_scope")?),
     };
     if let Some(scope) = &task_scope {
         let Some(owner) = &owner else {
@@ -3655,4 +3665,45 @@ pub(crate) fn validated_journals(
         );
     }
     Ok(journals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::planned_from_obj;
+    use serde_json::{json, Value};
+
+    fn planned() -> Value {
+        json!({
+            "name": "repo",
+            "destination": "worktrees/slot-b/repo",
+            "repository": "../upstream-repo",
+            "branch": "suite/existing",
+            "start_point": "a".repeat(40),
+            "remote": "origin",
+            "remote_url_sha256": "b".repeat(64),
+            "landed_ref": "refs/remotes/origin/main",
+        })
+    }
+
+    #[test]
+    fn planned_attach_field_is_the_one_optional_boolean() {
+        // An old journal, 0.24.0's explicit false, and a recorded attach.
+        assert!(planned_from_obj(&planned(), "planned").is_ok());
+        for value in [Value::Bool(false), Value::Bool(true)] {
+            let mut item = planned();
+            item["attach_existing"] = value;
+            assert!(planned_from_obj(&item, "planned").is_ok());
+        }
+        // Exact keys stay exact, and the field itself must be a boolean.
+        for value in [json!("yes"), json!(1), Value::Null] {
+            let mut item = planned();
+            item["attach_existing"] = value;
+            let error = planned_from_obj(&item, "planned").expect_err("non-boolean");
+            assert!(error.contains("must be a boolean"), "{error}");
+        }
+        let mut item = planned();
+        item["future_field"] = Value::Bool(true);
+        let error = planned_from_obj(&item, "planned").expect_err("unknown field");
+        assert!(error.contains("unknown future_field"), "{error}");
+    }
 }

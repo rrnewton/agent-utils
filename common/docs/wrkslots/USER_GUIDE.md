@@ -798,6 +798,13 @@ local branch:
   `refs/remotes/<remote>/<branch>` if present (preventing a stale local branch from hiding newer
   remote commits), otherwise at the pushed local tip. `--attach-branch` cannot combine with `--eden`.
 
+The create journal records an attach, so an interrupted one recovers like any other create.
+Recovery proves the branch still isn't checked out elsewhere and still carries no unpushed
+commits before it resets the branch to the recorded start, and `--abort-create` removes the
+worktrees the create made while leaving the pre-existing branch standing. A journal that
+attaches a branch requires wrkslots 0.24.1 or later; older readers refuse it by version
+instead of misreading it, while ordinary create journals keep the shape they already had.
+
 ## Post-provision hooks
 
 `post_provision_hooks` lists shell commands that `create` runs, in order, in every new checkout,

@@ -523,6 +523,7 @@ fn live_journal_owner(raw: &Map<String, Value>) -> Option<crate::status_state::I
     let owner = owner?;
     let scope_raw = raw
         .get("task_scope")
+        .filter(|scope| !scope.is_null())
         .or_else(|| record.and_then(|r| r.get("task_scope")));
     if let Some(scope_value) = scope_raw {
         let scope = crate::active_state::scope_from_obj(scope_value, "journal task_scope").ok()?;
@@ -1741,7 +1742,12 @@ fn classify_one(
                     destination.display()
                 ));
             }
-            if branch_exists(&repository, &field(item, "branch"))? {
+            // An attach plan records the pre-existing branch itself, so
+            // its presence before the worktree exists is the journal's
+            // own state rather than something unrecorded.
+            if item.get("attach_existing").and_then(Value::as_bool) != Some(true)
+                && branch_exists(&repository, &field(item, "branch"))?
+            {
                 return Err(format!(
                     "create journal has an unrecorded branch {:?}",
                     field(item, "branch")

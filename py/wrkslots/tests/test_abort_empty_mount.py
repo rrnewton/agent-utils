@@ -63,7 +63,8 @@ def _world(
         tmp_path, layout="flat", worktrees_directory="worktrees/slots"
     )
 
-    def stopped(_self: object, *_args: object) -> str:
+    def stopped(_self: object, *_args: object, attach_existing: bool = False) -> str:
+        assert not attach_existing
         raise wrkslots.Refusal("fixture stopped create at git worktree add")
 
     with monkeypatch.context() as patch:

@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.1] - 2026-12-20
+
+### Fixed
+
+- Create journals are readable again in both editions, and an interrupted `create --attach-branch` can actually finish. **Persisted format:** a planned checkout that attaches a pre-existing local branch now records `attach_existing: true`, and a journal carrying one also carries `x.min_wrkslots_version: 0.24.1`, in the journal file and its event-log copies alike. Ordinary create journals gain neither the field nor the floor, so older readers keep reading them exactly as before, while an attach journal refuses an older reader by version instead of being misclassified. Readers still demand exact keys, with that one known boolean optional.
+- Journals the broken 0.24.0 writers left aren't stranded. Python wrote `attach_existing` on every planned checkout before any reader understood it, ordinary creates included, so an explicit false reads as an ordinary checkout and a recorded attach resumes. Rust recorded no attach state, wrote `task_scope: null` for an unscoped create, and journaled a failed hook's stderr beside its return code; the null now reads as none recorded, that stderr reads as the detail it is, and writers produce neither, while a stateless attach journal refuses resume fail-closed rather than guessing that resetting the branch is safe. Abort deletes only a branch it can prove the create made, from a reflog holding exactly that creation at the recorded start and no same-name remote-tracking branch, so an up-to-date stateless attach, one the worktree add already reset, and a merged branch contained only in the landed ref all keep their branch. Either the preflight or the deletion decision keeps a branch, so a prune during removal can't erase protection, and the abort names every branch it kept.
+- Classification treats a recorded attach branch as the journal's own state in both editions. Resume proves the branch still isn't checked out elsewhere and still carries no unpushed commits before resetting it to the recorded start, and `--abort-create` never deletes a pre-existing pushed branch, whether the crash came before or after the worktree add.
+
 ## [0.24.0] - 2026-12-20
 
 ### Added
