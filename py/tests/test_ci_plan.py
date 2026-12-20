@@ -63,6 +63,14 @@ def test_a_pull_request_names_its_own_range() -> None:
                 / ".github" / "workflows" / "cross-dagrun.yml").read_text()
     assert 'args="range $PULL_BASE...$PULL_HEAD"' in workflow
     assert 'args="range $PUSH_BASE..$GITHUB_SHA"' in workflow
-    assert "ref: ${{ github.event.pull_request.head.sha }}" in workflow
+    import yaml
+    jobs = yaml.safe_load(workflow)["jobs"]
+    for name, job in jobs.items():
+        checkouts = [x for x in job["steps"]
+                     if str(x.get("uses", "")).startswith("actions/checkout@")]
+        assert checkouts and all(
+            x["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+            for x in checkouts), name
+    assert "npm install --no-package-lock" in workflow
     assert "validate.py $VALIDATE_ARGS --keep-going" in workflow
     assert "--base $PULL_BASE" not in workflow
