@@ -4,6 +4,9 @@
 //! and not a client's manners. No farm, no credential, and no
 //! browser here; the screenshots are a separate script.
 
+// Not on Windows: the live case starts a queue server with a worker config; the Windows CI smoke drives the fixtures instead.
+#![cfg(not(windows))]
+
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-20 (Dec 20-26)
+
+**farmd**
+- farmd 0.38.0: Windows gets the client, and only the client — the job verbs, health, dashboard, tray, and installer speak the reference wire over numeric loopback TCP, usually through an SSH forward, while a worker, a server, HTCondor, worker configs, and Unix sockets refuse by name; the installer's v1 transaction writes a tray launcher and a Startup stub where Linux has a unit and its enabled link, tokens are judged by their DACL instead of a mode, status still can't see Task Manager's StartupApproved switch, and no interactive shell click is proven yet (#3105 farmd-tray-dashboard).
+
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**

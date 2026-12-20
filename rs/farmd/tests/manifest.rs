@@ -3,6 +3,9 @@
 //! doc's encoding, not by this code, so they pin the format rather than
 //! ratifying whatever the encoder happened to do.
 
+// Not on Windows: job manifests are the worker's contract, and the module isn't built here.
+#![cfg(not(windows))]
+
 use farmd::manifest::*;
 
 fn profile() -> ProfileManifest {
