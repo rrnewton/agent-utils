@@ -46,7 +46,7 @@ def test_rust_only_and_docs_only_do_not_buy_python_shards(
 
 
 def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _decide(["rs/farmd/src/lib.rs"], monkeypatch)["crates"] == "-p farmd -p wrkslotsd"  # the RUST group carries the wrkslots debug test
+    assert _decide(["rs/farmd/src/lib.rs"], monkeypatch)["crates"] == "-p farmd"  # wrkslots debug tests belong to wrkslots (#1253)
     broad = _decide(["rs/Cargo.toml"], monkeypatch)
     # Every package the graph tests, not 21 of 27.
     assert len(broad["crates"].split("-p ")) - 1 >= 27, broad
