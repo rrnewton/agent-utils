@@ -4390,8 +4390,6 @@ def in_scope_plan(
     """
 
     _check_in_scope_request(view, settings, command)
-    if slot_writable and view.eden_problem is not None:
-        raise SandboxError(view.eden_problem)
     verify_in_scope(view, unit, expected, deadline_ns=deadline_ns, cgroup_file=cgroup_file)
     home = Path(os.environ.get("HOME", str(Path.home())))
     spec = build_spec(
@@ -4519,6 +4517,8 @@ def enter_in_place(
                                    git_config_policy=git_config_policy)),
             expected_masks,
         )
+    if slot_writable and view.eden_problem is not None:
+        raise SandboxError(view.eden_problem)
     check_sudo(deadline_ns=deadline_ns)
     try:
         prepare_state(view, settings, home)
