@@ -172,3 +172,17 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
 
     assert report["populations"]["preflight_refused"]["payload"]["n"] == 0
     assert report["populations"]["preflight_refused"]["failed_preflight"]["n"] == 1
+
+
+def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
+    import gzip
+    with gzip.open(tmp_path / "run-1.jsonl.gz", "wt") as handle:
+        for event in ({"event": "step_end", "step": "a", "wall_elapsed_s": "10"},
+                      {"event": "step_end", "step": "a", "wall_elapsed_s": "30"},
+                      {"event": "step_end", "step": "b", "wall_elapsed_s": "NaN"},
+                      {"event": "step_start", "step": "c"}):
+            handle.write(json.dumps(event) + "\n")
+    result = gate_stats.journal_steps(tmp_path, {"run-1", "missing"})
+    assert result["runs_with_journals"] == 1
+    assert result["slowest_median"][0]["step"] == "a"
+    assert result["slowest_median"][0]["executions"] == 2
