@@ -341,6 +341,23 @@ def _text(row: dict[str, object], key: str) -> str:
     return cast("str", row[key])
 
 
+def _custody(receipt: dict[str, object]) -> list[dict[str, object]]:
+    return _rows(_obj(receipt, "unjudged_custody"), "candidates")
+
+
+def _sl_commands(fixture: _Fixture, name: str) -> list[tuple[str, ...]]:
+    return [
+        call for call in fixture.runner.calls
+        if call[0] == "sl" and name in call
+    ]
+
+
+def _exported(fixture: _Fixture) -> set[str]:
+    return {
+        call[call.index("-r") + 1] for call in _sl_commands(fixture, "export")
+    }
+
+
 def test_untracked_file_salvaged_and_slot_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
@@ -367,6 +384,10 @@ def test_untracked_file_salvaged_and_slot_removed(
         for item in _rows(receipt, "files")
     )
     assert receipt["result"] == "verified"
+    # Nothing needs proving in a clone here (#3187): the re-hash is
+    # the proof an untracked file has, and there's no draft patch
+    # or working-copy patch to import.
+    assert _sl_commands(fixture, "clone") == []
 
 
 def test_dirty_tracked_file_preserved_with_parent_hash_and_patch(
@@ -428,13 +449,19 @@ def test_unaccounted_draft_bundle_unbundles_exact_nodes(
                    "-T", "{p1node}") == fixture.base
 
 
-def test_abandoned_stack_between_captures_salvaged(
+def test_abandoned_stack_between_captures_takes_custody(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     # A draft stack built and abandoned between ledger captures,
     # with the working copy back at its recorded base and a clean
-    # tree, is in neither the ledger nor the current stack. The
-    # salvage census must still archive it (#2824 cold review).
+    # tree, is in neither the ledger nor the current stack. The old
+    # census archived it, along with every other unrecorded draft in
+    # the shared store, which is how a clean review slot came to
+    # export 701 foreign drafts and die on a November merge (#3187).
+    # Custody keeps the guarantee that matters instead: the receipt
+    # names the stack against the backing repository, and the stack
+    # itself stays readable there after the slot is gone, because
+    # `eden remove` never had the backing to destroy.
     fixture = _Fixture(tmp_path)
     _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
@@ -443,16 +470,231 @@ def test_abandoned_stack_between_captures_salvaged(
     fixture.sl("goto", fixture.base)
     assert fixture.sl("status") == ""
 
+    # Custody alone still needs the gated path, since the receipt is
+    # the point of the archive, so an unauthorized removal refuses
+    # and archives nothing rather than removing clean.
+    with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
+        fixture.remove_args().handler(fixture.remove_args())  # type: ignore[attr-defined]
+    assert fixture.receipts() == []
+    assert fixture.mount.is_dir()
+
     args = fixture.remove_args("--coordinator-authorized")
     assert args.handler(args) == 0  # type: ignore[attr-defined]
 
     assert wrkslots_cli._load_active(fixture.config).slots == ()
-    _path, receipt = _receipt(fixture)
-    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [abandoned]
-    bundle = _obj(receipt, "bundle")
-    assert cast("list[str]", bundle["nodes"]) == [abandoned]
-    assert cast("list[str]", bundle["bases"]) == [fixture.base]
+    receipt_path, receipt = _receipt(fixture)
+    assert _rows(receipt, "drafts") == []
+    assert receipt["bundle"] is None
+    assert _obj(receipt, "manifest")["drafts"] == []
+    assert _obj(receipt, "unjudged_custody")["backing_repo"] == str(
+        fixture.backing
+    )
+    custody = _custody(receipt)
+    assert [_text(item, "node") for item in custody] == [abandoned]
+    assert custody[0]["author"] == "Test <t@example.invalid>"
+    assert custody[0]["subject"] == "abandoned stack"
+    assert isinstance(custody[0]["date"], int) and custody[0]["date"]
     assert receipt["result"] == "verified"
+    # A receipt and nothing else, and no call that could have written
+    # more: the argv set is the evidence, since a bundle or a clone
+    # that happened to be cheap on a scratch store wouldn't be cheap
+    # on the host that found this.
+    assert [item.name for item in receipt_path.parent.iterdir()] == [
+        "receipt.json"
+    ]
+    for name in ("export", "bundle", "clone", "unbundle", "import"):
+        assert _sl_commands(fixture, name) == [], name
+    # The stack outlived the slot where it always was.
+    assert _run_sl(
+        fixture.env, "-R", str(fixture.backing), "log", "--hidden",
+        "-r", abandoned, "-T", "{desc}",
+    ) == "abandoned stack"
+    assert _run_sl(
+        fixture.env, "-R", str(fixture.backing), "cat", "-r", abandoned,
+        "--", "path:a.txt",
+    ) == "abandoned"
+
+
+def test_a_foreign_store_doesnt_enter_an_owned_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The archive that found #3187, in miniature: a sibling's amended
+    # stack with its hidden predecessor, a merge of two foreign
+    # branches, and a draft a sibling's ledger records, all in the
+    # store beside one draft this slot's ledger owns. Siblings only
+    # mark exact nodes, so every amended version arrives unrecorded,
+    # and the old census bundled the lot as this checkout's work. Now
+    # the ledger draft is the archive, the unrecorded drafts are
+    # custody rows, and the sibling's draft is neither, since that
+    # slot is still its judge.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "f.txt").write_text("foreign\n")
+    fixture.sl("add", "f.txt")
+    foreign_old = fixture.commit("foreign stack")
+    (fixture.mount / "f.txt").write_text("foreign amended\n")
+    fixture.sl("amend", "-m", "foreign stack amended")
+    foreign_new = fixture.sl("log", "-r", ".", "-T", "{node}")
+    assert foreign_new != foreign_old
+    sides = []
+    for name in ("m1.txt", "m2.txt"):
+        fixture.sl("goto", fixture.base)
+        (fixture.mount / name).write_text(f"{name}\n")
+        fixture.sl("add", name)
+        sides.append(fixture.commit(f"merge side {name}"))
+    fixture.sl("merge", "--noconflict", sides[0])
+    foreign_merge = fixture.sl("log", "-r", ".", "-T", "{node}")
+    fixture.sl("goto", fixture.base)
+    (fixture.mount / "s.txt").write_text("sibling\n")
+    fixture.sl("add", "s.txt")
+    sibling = fixture.commit("sibling recorded")
+    fixture.sl("goto", fixture.base)
+    (fixture.mount / "a.txt").write_text("own\n")
+    own = fixture.commit("own draft")
+    # The sibling ledger itself is read in test_eden.py; what's under
+    # test here is what the census does with the mark it returns.
+    monkeypatch.setattr(
+        wrkslots_cli, "_sibling_draft_nodes",
+        lambda *a, **k: ((sibling,), {sibling: "eden-b"}),
+    )
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    _path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [own]
+    bundle = _obj(receipt, "bundle")
+    assert cast("list[str]", bundle["nodes"]) == [own]
+    assert cast("list[str]", bundle["bases"]) == [fixture.base]
+    assert {_text(item, "node") for item in _custody(receipt)} == {
+        foreign_old, foreign_new, foreign_merge, *sides
+    }
+    subjects = {
+        _text(item, "node"): item["subject"] for item in _custody(receipt)
+    }
+    assert subjects[foreign_old] == "foreign stack"
+    assert subjects[foreign_new] == "foreign stack amended"
+    assert sibling not in subjects
+    # One export and one bundle rev, both of them this slot's, and
+    # the clone still runs because that draft's patch needs it.
+    assert _exported(fixture) == {own}
+    bundles = _sl_commands(fixture, "bundle")
+    assert bundles and all(call.count("-r") == 1 for call in bundles)
+    assert _sl_commands(fixture, "clone")
+    assert receipt["result"] == "verified"
+    # Every foreign draft is where it was, hidden predecessor
+    # included, which is what makes a custody row enough.
+    for node in (foreign_old, foreign_new, foreign_merge, sibling):
+        assert _run_sl(
+            fixture.env, "-R", str(fixture.backing), "log", "--hidden",
+            "-r", node, "-T", "{node}",
+        ) == node
+
+
+def test_a_failed_capture_recovers_on_its_custody_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A recorded capture failure doesn't refuse salvage (#3187): the
+    # candidate census is unfiltered, hidden drafts included, so it
+    # covers whatever the failed capture missed and the receipt
+    # names it, while a clean store with the same error still refuses
+    # in the handoff tail. The removal then dies after `eden remove`,
+    # so recovery has to finish from the receipt alone -- no working
+    # copy, no bundle, and still no clone of the backing.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("missed by the capture\n")
+    missed = fixture.commit("missed by the capture")
+    fixture.sl("goto", fixture.base)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        slot="eden-a", checkout=fixture.record.checkouts[0], generation=1,
+    )
+    assert ledger is not None
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        dataclasses.replace(
+            ledger, last_error="Sapling accounting failed: boom"
+        ),
+    )
+    real_update = wrkslots_cli._finish_state_update
+    interrupted = False
+
+    def interrupt_once(*a: object, **k: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise wrkslots_cli.Refusal("simulated interruption after eden remove")
+        return real_update(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_state_update", interrupt_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert not fixture.mount.exists()
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    _path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _custody(receipt)] == [missed]
+
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    for name in ("export", "bundle", "clone"):
+        assert _sl_commands(fixture, name) == [], name
+    assert _run_sl(
+        fixture.env, "-R", str(fixture.backing), "log", "--hidden",
+        "-r", missed, "-T", "{desc}",
+    ) == "missed by the capture"
+
+
+def test_an_orphan_appearing_after_a_clean_census_refuses_then_reruns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The other side of custody counting as needed (#3187). Once a
+    # proof stands, sibling activity can't invalidate it, because
+    # the digest doesn't carry the shared store. A census that saw
+    # no candidates holds no proof, though, and no salvage runs
+    # under the locks or in the unlocked finish, so an orphan
+    # appearing after it refuses rather than losing its context
+    # quietly. The rerun's pre-lock census records the custody.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    real_begin = wrkslots_cli._begin_finish
+    added: list[str] = []
+
+    def orphan_then_begin(*a: object, **k: object) -> object:
+        if not added:
+            (fixture.mount / "a.txt").write_text("meanwhile\n")
+            added.append(fixture.commit("meanwhile"))
+            fixture.sl("goto", fixture.base)
+        return real_begin(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", orphan_then_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage needed"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert added and fixture.mount.is_dir()
+    assert fixture.receipts() == []
+    assert not any(
+        call[0] == "eden" and "remove" in call for call in fixture.runner.calls
+    )
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", real_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    _path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _custody(receipt)] == added
+    assert _sl_commands(fixture, "clone") == []
 
 
 def test_foreign_parent_ancestry_bundled_and_patch_verified(
@@ -598,6 +840,160 @@ def test_hidden_and_merge_drafts_salvaged(
         item for item in _rows(receipt, "drafts") if item["node"] == merge
     )
     assert merge_row["proof"] == "bundle-only"
+    # The merge wasn't exported (#3187), because `sl export --git`
+    # diffs one against its first parent and verification only ever
+    # re-hashed the result. Its patch file is a header record naming
+    # the bundle as the carrier, in the merge's own place in the
+    # numbering, so the receipt keeps its shape for an older reader.
+    assert _exported(fixture) == {side, other, hidden}
+    record = (_path.parent / _text(merge_row, "patch")).read_text()
+    assert f"node: {merge}" in record
+    assert side in record and other in record
+    assert "carrier: drafts.bundle" in record
+    assert "diff --git" not in record
+    assert _sl_commands(fixture, "clone")  # the other patches need it
+
+
+def test_an_owned_merge_alone_needs_no_export_or_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The ledger owns the merge and nothing else, with the working
+    # copy back at its base, so the merge's parents are unjudged
+    # custody and intermediate bundle ancestors at once (#3187). The
+    # bundle proof is the whole proof a merge has, so neither the
+    # salvage nor the full read-back before `eden remove` exports
+    # anything or clones the backing graph to import a record nobody
+    # imports.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    sides = []
+    for name in ("x.txt", "y.txt"):
+        fixture.sl("goto", fixture.base)
+        (fixture.mount / name).write_text(f"{name}\n")
+        fixture.sl("add", name)
+        sides.append(fixture.commit(f"side {name}"))
+    fixture.sl("merge", "--noconflict", sides[0])
+    merge = fixture.sl("log", "-r", ".", "-T", "{node}")
+    fixture.sl("goto", fixture.base)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        slot="eden-a", checkout=fixture.record.checkouts[0], generation=1,
+    )
+    assert ledger is not None
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        dataclasses.replace(ledger, nodes=(merge,)),
+    )
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [merge]
+    assert set(cast("list[str]", _obj(receipt, "bundle")["nodes"])) == {
+        merge, *sides
+    }
+    assert {_text(item, "node") for item in _custody(receipt)} == set(sides)
+    assert receipt["result"] == "verified-downgraded"
+    verification = _obj(receipt, "verification")
+    assert verification["bundle"] == "verified"
+    assert _rows(verification, "patches") == [{
+        "node": merge, "result": "bundle-only",
+        "reason": "merge draft; covered by the bundle proof",
+    }]
+    assert _sl_commands(fixture, "export") == []
+    assert _sl_commands(fixture, "clone") == []
+    assert _sl_commands(fixture, "unbundle")
+    # The bundle really reconstructs the merge, which is the claim
+    # the header record makes in place of a patch.
+    scratch = tmp_path / "merge-scratch"
+    _run_sl(fixture.env, "init", str(scratch))
+    seed = tmp_path / "merge-seed.bundle"
+    _run_sl(fixture.env, "-R", str(fixture.backing), "bundle", "-r",
+            fixture.base, "--base", "null", str(seed))
+    _run_sl(fixture.env, "-R", str(scratch), "unbundle", str(seed))
+    _run_sl(fixture.env, "-R", str(scratch), "unbundle",
+            str(receipt_path.parent / "drafts.bundle"))
+    assert set(_run_sl(
+        fixture.env, "-R", str(scratch), "log", "-r", merge,
+        "-T", "{p1node} {p2node}",
+    ).split()) == set(sides)
+
+
+def test_custody_is_the_archive_snapshot_and_binds_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Custody sits outside the digest (#3187), and three readings
+    # follow from that one choice. A sibling committing after the
+    # archive stands doesn't invalidate the proof or make salvage
+    # rewrite this slot's own work, since reuse keeps the snapshot
+    # the archive was created with. An edited custody list still
+    # fails by name, because the re-check binds the receipt to the
+    # proof rather than to itself. And an archive with no key at all
+    # is an older archive, which still proves everything it
+    # archived, while a malformed list is no proof to a caller that
+    # can salvage again and a refusal to one that can't.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("first orphan\n")
+    first = fixture.commit("first orphan")
+    fixture.sl("goto", fixture.base)
+    proof = _salvage_direct(fixture)
+    assert proof.manifest.unjudged_custody is not None
+    assert [item.node for item in proof.manifest.unjudged_custody] == [first]
+
+    (fixture.mount / "b.txt").write_text("sibling meanwhile\n")
+    second = fixture.commit("sibling meanwhile")
+    fixture.sl("goto", fixture.base)
+    reused = _salvage_direct(fixture)
+    assert reused.archive_dir == proof.archive_dir
+    assert reused.manifest.unjudged_custody == proof.manifest.unjudged_custody
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert [_text(item, "node") for item in _custody(receipt)] == [first]
+    assert second != first
+    # The full re-check enumerates a store that has moved and still
+    # passes, with no clone for a receipt-only archive.
+    wrkslots_cli._assert_eden_salvage_current(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        reused, full_verify=True,
+    )
+    assert _sl_commands(fixture, "clone") == []
+
+    older = dict(receipt)
+    del older["unjudged_custody"]
+    assert wrkslots_cli._verify_eden_archive_files(
+        proof.archive_dir, older
+    ) is None
+    rebuilt = wrkslots_cli._manifest_from_receipt(older, proof.archive_dir)
+    assert rebuilt.unjudged_custody is None
+    assert rebuilt.digest == proof.digest
+
+    _custody(receipt)[0]["subject"] = "edited after salvage"
+    proof.receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(wrkslots_cli.Refusal, match="unjudged-custody"):
+        wrkslots_cli._assert_eden_salvage_current(
+            fixture.config, fixture.record, fixture.record.checkouts[0],
+            reused, full_verify=True,
+        )
+
+    _obj(receipt, "unjudged_custody")["backing_repo"] = "/somewhere/else"
+    proof.receipt_path.write_text(json.dumps(receipt))
+    assert wrkslots_cli._find_eden_salvage_proof(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        (fixture.config.control,), digest=proof.digest,
+        expected_parents=proof.manifest.parents,
+    ) is None
+    with pytest.raises(wrkslots_cli.Refusal, match="custody"):
+        wrkslots_cli._find_eden_salvage_proof(
+            fixture.config, fixture.record, fixture.record.checkouts[0],
+            (fixture.config.control,),
+        )
 
 
 def test_corrupted_bundle_refuses_and_keeps_everything(
@@ -1609,6 +2005,24 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "refused at the registered liveness command without ever spawning it",
         "phase names the Eden pass while it runs",
         "every Git command keep the item budget exactly as they had it",
+        # Custody (#3187): the census a real removal found, what a
+        # receipt-only archive doesn't pay for, and the backing
+        # teardown gate this slice didn't build. A guide that only
+        # promised the receipt would leave an operator free to
+        # delete the repository the drafts still live in.
+        "Only the ledger is work this slot provably owns",
+        "unjudged_custody",
+        "eden remove` doesn't destroy those drafts",
+        "859 drafts for a review slot at its recorded head",
+        "Custody alone still counts as needing salvage",
+        "a receipt and nothing else",
+        "only clones where a non-merge draft patch or a working-copy patch needs proving",
+        "A merge this slot does own isn't exported either",
+        "header record naming the node, its parents and the bundle as the carrier",
+        "can't invalidate a proof that already stands",
+        "An orphan appearing after a clean census",
+        "nothing yet refuses to delete or reseed a backing",
+        "a genuinely large stack this slot owns",
     ):
         assert phrase in flat, phrase
     # The census section carries the other half of the grouped
@@ -1654,6 +2068,9 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "aggregate pre-destructive, destructive and locked pools",
         "no flag to raise them",
         "wrkslots recover",
+        "unjudged_custody",
+        "a receipt and nothing else, with no export, bundle or clone",
+        "a merge takes a header record naming the bundle as its carrier",
     ):
         assert phrase in flat_help, phrase
 
@@ -1776,8 +2193,28 @@ def test_salvage_commands_are_scoped() -> None:
     bundle = next(argv for argv in flat if "bundle" in argv)
     assert "--base" in bundle and "c" * 40 in bundle
     assert bundle.count("-r") == 2
-    exports = [argv for argv in flat if "export" in argv]
+    exports = [argv for argv, _out in commands if "export" in argv]
     assert len(exports) == 2
+    # A merge keeps its bundle rev and its place in the patch
+    # numbering, and gets no export (#3187).
+    merged = eden.salvage_commands(
+        "/m/one", Path("/salvage/slot"),
+        draft_nodes=("a" * 40, "b" * 40, "d" * 40),
+        merge_nodes=("b" * 40,), bases=("c" * 40,),
+    )
+    exports = [argv for argv, _out in merged if "export" in argv]
+    assert [argv[-1].rsplit("/", 1)[-1] for argv in exports] == [
+        f"000-{'a' * 40}.patch", f"002-{'d' * 40}.patch"
+    ]
+    bundle = next(argv for argv, _out in merged if "bundle" in argv)
+    assert bundle.count("-r") == 3 and "b" * 40 in bundle
+    record = eden.merge_draft_record(eden.DraftInfo(
+        node="b" * 40, parents=("a" * 40, "d" * 40), phase="draft",
+        rev=3, subject="a merge",
+    )).decode()
+    assert f"node: {'b' * 40}" in record
+    assert f"parents: {'a' * 40} {'d' * 40}" in record
+    assert "carrier: drafts.bundle" in record
 
 
 def test_status_print0_parsing() -> None:
@@ -1934,6 +2371,8 @@ def test_older_reader_still_reads_a_new_receipt(
     assert _rows(receipt, "parent_files")
     manifest = _obj(receipt, "manifest")
     assert "parent_files" not in manifest
+    assert "unjudged_custody" in receipt
+    assert "unjudged_custody" not in manifest
     file_fields = (
         "path", "status", "kind", "sha256", "bytes", "executable",
         "copy_source", "parent_filenode", "target",

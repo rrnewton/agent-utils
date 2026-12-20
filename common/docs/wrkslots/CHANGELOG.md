@@ -5,6 +5,54 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.13] - 2026-12-20
+
+### Fixed
+
+- Dead-owner Eden salvage archives the ledger and takes custody
+  of the rest, so a clean checkout in a busy shared store can be
+  removed at all (#3187 wrkslots-eden-remove-aggregate-timeout;
+  Python edition, since the Rust edition refuses Eden removal).
+  The census used to union in every draft no slot's ledger
+  recorded, which is how a real review slot at its recorded head,
+  with seven ignored files, enumerated 859 drafts in 290
+  disconnected components, exported 701 of them and then spent
+  Sapling's whole 120-second cap writing an 885 MB partial patch
+  for a landing-scoreboard merge older than the slot. Siblings
+  mark exact nodes on purpose, so amended versions, hidden
+  predecessors, a removed slot's leftovers and anything committed
+  directly in the backing all arrive unrecorded, and no pool
+  number fixes a census that wide. Only the ledger capture now
+  feeds draft classification, the bundle and the exports, which
+  restores finish accounting's attribution rule to salvage. The
+  unrecorded candidates go into the receipt's `unjudged_custody`
+  list, named against the backing repository, because
+  `eden remove` never destroyed them: removal takes the mount,
+  the daemon and the slot's state, while the backing is shared
+  storage outside the slot, so the drafts stay readable there and
+  the context is what's worth keeping. A stack abandoned between
+  captures and whatever a failed capture missed are both in that
+  list, a sibling's recorded draft isn't, and a disowned one
+  stays disowned. Custody alone still takes the gated path and
+  archives a receipt and nothing else. A merge this slot owns
+  isn't exported either, since `sl export --git` diffs one against
+  its first parent and verification only ever re-hashed the
+  result; a header record naming the bundle as the carrier keeps
+  the receipt's shape and its `bundle-only` proof level for this
+  reader and an older one. The read-back clones only where a
+  non-merge draft patch or a working-copy patch needs proving, so
+  custody-only, untracked-only and merge-only archives don't pay
+  for a clone of the backing graph. Custody sits outside the
+  manifest digest, so a sibling committing during a removal can't
+  invalidate a proof that stands and reuse keeps the archive's
+  snapshot, while an edited list fails the re-check by name and an
+  orphan appearing after a clean census refuses for the rerun to
+  record. Nothing yet refuses to delete or reseed a backing while
+  custody receipts name unjudged drafts in it, and the guide says
+  so. A genuinely large stack this slot owns can still refuse on
+  the pool over its own work. The stack still hasn't regated,
+  landed or touched a real daemon.
+
 ## [0.21.12] - 2026-12-20
 
 ### Fixed

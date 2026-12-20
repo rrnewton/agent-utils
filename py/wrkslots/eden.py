@@ -698,11 +698,40 @@ def scratch_nodes(runner: Runner, mount: str) -> frozenset[str]:
     )
 
 
+def merge_draft_record(draft: DraftInfo) -> bytes:
+    """The header record that stands for a merge's patch (#3187).
+
+    Salvage doesn't export a merge, because ``sl export --git``
+    diffs one against its first parent, so the patch carries the
+    second branch plus however far the two bases drifted apart --
+    885 MB and the whole call cap on the healthy host that found
+    this. Verification never imported that patch either. It marks
+    a merge bundle-only and only re-hashes the file, so a truthful
+    record naming the node, its parents and the bundle as the
+    carrier keeps the receipt's shape and keeps an older reader
+    verifying at exactly the proof level it always had.
+    """
+
+    lines = [
+        "wrkslots Eden salvage merge record",
+        f"node: {draft.node}",
+        "parents: " + " ".join(draft.parents),
+        "carrier: drafts.bundle",
+        "",
+        "This draft is a merge, so salvage didn't export it. The",
+        "bundle beside this record carries the commit, and the",
+        "bundle proof is the proof this draft has.",
+        "",
+    ]
+    return "\n".join(lines).encode()
+
+
 def salvage_commands(
     mount: str,
     dest: Path,
     *,
     draft_nodes: Sequence[str] = (),
+    merge_nodes: Sequence[str] = (),
     bases: Sequence[str] = (),
 ) -> tuple[tuple[tuple[str, ...], str | None], ...]:
     """Commands preserving Sapling work for dead-owner salvage (#2824).
@@ -711,18 +740,26 @@ def salvage_commands(
     None the caller writes the command's stdout to that file (``sl
     diff`` has no ``-o`` option); the other commands write their own
     files. The working-copy patch holds tracked changes; each
-    salvaged (unaccounted) draft gets its own export patch; the
+    salvaged non-merge draft gets its own export patch, while a
+    merge keeps its place in the numbering and takes a header
+    record instead (``merge_draft_record``, #3187), so the patch
+    files still line up with the receipt's draft rows. The
     bundle carries the ancestors of the salvaged drafts down to
     their maximal public ancestors, exclusive -- the salvaged
     drafts plus any intermediate ancestors between them and those
     bases (``--base null`` when they have none) -- never the
-    shared store's whole draft set.
+    shared store's whole draft set. That last claim now holds for
+    the set it's handed as well, which it didn't while the census
+    adopted every unrecorded draft in the store.
     """
 
     commands: list[tuple[tuple[str, ...], str | None]] = [
         (("sl", "-R", mount, "diff", "--git"), str(dest / "working-copy.patch"))
     ]
+    merges = set(merge_nodes)
     for index, node in enumerate(draft_nodes):
+        if node in merges:
+            continue
         patch = dest / "patches" / f"{index:03d}-{node}.patch"
         commands.append(
             (("sl", "-R", mount, "export", "--git", "-r", node, "-o", str(patch)), None)

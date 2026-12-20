@@ -4092,15 +4092,16 @@ bytes under `parent/`, with parent sizes and kinds read in
 batches of changed paths and only the content staying one
 streamed call a path, never a listing of the revision, so a
 missing file is preserved and not merely named), a
-draft bundle of unaccounted and trailer-only open drafts
-(landed drafts get no bundle; a trailer does not prove the current
-node was pushed) against those
+draft bundle of the ledger's unaccounted and trailer-only open drafts
+(landed drafts get no bundle; a trailer does not prove the
+current node was pushed) against those
 drafts' maximal public ancestors with a per-commit patch for
-each salvaged draft, and a working-copy patch — then read-back
-verifies the archive (every working-copy and parent file re-hashed, the bundle
-unbundled into a store-isolated scratch repository seeded with
-its public bases and checked for the exact node set, patches
-imported exactly in a second store-isolated scratch where the
+each salvaged non-merge draft, and a working-copy patch — then
+read-back verifies the archive (every working-copy and parent
+file re-hashed, the bundle unbundled into a store-isolated
+scratch repository seeded with its public bases and checked for
+the exact node set, patches imported exactly in a second
+store-isolated scratch where there's a patch to import and the
 chain is importable; a draft or working-copy patch whose import
 proof is unavailable is recorded per item in the receipt and
 downgrades its result to `verified-downgraded`, never plain
@@ -4119,6 +4120,58 @@ anything while the checkout is still mounted, since salvage
 treats such an archive as no proof and rewrites it, but a gone
 or not-mounted checkout refuses on it rather than tearing down
 on a parent version neither shape proved.
+
+Only the ledger is work this slot provably owns, and only the
+ledger gets bundled and exported. Store drafts no slot's ledger
+records — a stack this slot abandoned between captures, but just
+as readily a sibling's amended versions and hidden predecessors,
+a removed slot's leftovers, or anything committed directly in
+the backing, since siblings mark exact nodes and dates never
+filter — go into the receipt's `unjudged_custody` list instead:
+the backing repository, then one row a candidate with its node,
+author, date and subject. That's a custody record rather than a
+copy, because `eden remove` doesn't destroy those drafts.
+Removal takes the mount, the per-slot daemon and the slot's
+state, while the backing is shared storage outside the slot, so
+the drafts stay readable from the backing or any sibling
+checkout and what's actually lost is the context the receipt now
+keeps. A draft a sibling's ledger records isn't custody, since
+that slot is still its judge, and a disowned draft stays
+disowned. A recorded capture failure doesn't refuse salvage
+either, because the candidate census is unfiltered and covers
+whatever the failed capture missed. This is what makes a clean
+checkout in a busy store removable at all: the removal that
+found it enumerated 859 drafts for a review slot at its recorded
+head and spent Sapling's whole call cap writing an 885 MB
+partial patch for a merge older than the slot, and no pool number
+fixes a census that wide.
+
+Custody alone still counts as needing salvage, since the receipt
+is the point, so that checkout takes the gated path and its
+archive is a receipt and nothing else — no export, no bundle, and
+no clone, because the read-back only clones where a non-merge
+draft patch or a working-copy patch needs proving in one. A
+merge this slot does own isn't exported either. `sl export --git`
+diffs a merge against its first parent, so its patch carries the
+second branch plus however far the two bases drifted, while
+verification only ever re-hashed that file; a header record
+naming the node, its parents and the bundle as the carrier keeps
+the receipt's shape and the same `bundle-only` proof level, for
+this reader and an older one alike. The custody list sits
+outside the manifest digest for a similar reason: the digest
+binds what this checkout holds, while custody reads the shared
+store at one moment, so a sibling committing during a removal
+can't invalidate a proof that already stands, and reuse keeps
+the archive's own snapshot instead of re-exporting this slot's
+work over a draft that isn't its. An orphan appearing after a
+clean census is the other side of that choice. No proof stands
+there and no salvage runs in the finish, so the removal refuses
+and the rerun records the custody before the locks. Whoever
+judges a custody draft later reads it from the backing the
+receipt names, which is also the limit to know about: nothing yet
+refuses to delete or reseed a backing while custody receipts
+name unjudged drafts in it, so don't tear one down on the
+assumption that wrkslots checked.
 
 Ordinary Eden removal then defers its finish, so the slow
 proof doesn't run under the registry's mutation locks. The
@@ -4388,9 +4441,12 @@ demand an explicit `capture-drafts` judgement before
 anything else proceeds. Make that judgement rather than
 editing the ledger; only it clears the error.
 
-The bounds don't promise that a very large changed tree
-fits them. Draft classification and parent sizes are read
-in batches now, but parent content is still one streamed
+The bounds don't promise that a very large changed tree,
+or a genuinely large stack this slot owns, fits them. An owned
+draft still costs an export, a `goto` and an import, so such a
+slot can refuse on the pool over its own work, which is at least
+a sizing question about real evidence. Draft classification
+and parent sizes are read in batches now, but parent content is still one streamed
 `sl cat` per changed tracked path in each enumeration,
 and a salvaged removal enumerates twice and re-reads
 every parent into the archive. A slot with a thousand
