@@ -3009,18 +3009,15 @@ def test_every_cargo_step_runs_locked() -> None:
     lock and verifies the subset before its locked re-run."""
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    resolving = {"test", "t", "nextest", "bench", "clippy", "build", "b",
-                 "check", "c", "run", "r", "doc", "metadata", "tree",
-                 "package", "fetch"}
+    # Fail closed: every subcommand needs --locked unless it's named
+    # here, so update, vendor or a plugin can't walk in unguarded.
+    exempt = {"fmt", "clean", "--version", "-V", "--help", "-h", "help",
+              "search", "version", "deny", "audit"}
 
-    def check_command(where: str, cmd: str) -> None:
-        spaced = re.sub(r"(&&|\|\||[;|&()])", r" \1 ",
-                        cmd.replace("\\\n", " ").replace("\n", " ; "))
-        try:
-            tokens = shlex.split(spaced, comments=True)
-        except ValueError:
-            tokens = spaced.split()
+    def unlocked_in(tokens: list[str]) -> list[str]:
+        """The subcommands in one token stream that resolve unlocked."""
         separators = {"&&", "||", ";", "|", "&", "(", ")"}
+        found = []
         for i, token in enumerate(tokens):
             if token.rsplit("/", 1)[-1] not in ("cargo", "cargo-nextest", "$CARGO"):
                 continue
@@ -3029,7 +3026,10 @@ def test_every_cargo_step_runs_locked() -> None:
                 if word in separators:
                     break
                 rest.append(word)
-            while rest and (rest[0].startswith(("+", "-"))):
+            global_locked = "--locked" in rest[:next(
+                (j for j, w in enumerate(rest) if not w.startswith(("+", "-"))),
+                len(rest))]
+            while rest and rest[0].startswith(("+", "-")):
                 rest = rest[2:] if rest[0] in ("--color", "--config", "-Z") else rest[1:]
             if token.rsplit("/", 1)[-1] == "cargo-nextest":
                 subcommand = "nextest"
@@ -3037,36 +3037,59 @@ def test_every_cargo_step_runs_locked() -> None:
                 subcommand, rest = rest[0], rest[1:]
             else:
                 continue
-            if subcommand not in resolving or "--no-deps" in rest:
+            if subcommand in exempt:
+                continue
+            if subcommand == "metadata" and "--no-deps" in rest:
                 continue
             before = rest[:rest.index("--")] if "--" in rest else rest
-            assert "--locked" in before, (where, cmd)
+            if not global_locked and "--locked" not in before \
+                    and "--frozen" not in before:
+                found.append(subcommand)
+        return found
+
+    def check_command(where: str, cmd: str) -> None:
+        spaced = re.sub(r"(&&|\|\||[;|&()])", r" \1 ",
+                        cmd.replace("\\\n", " ").replace("\n", " ; "))
+        try:
+            # No comments=True: newlines are already flattened, so shlex
+            # would treat everything after a # as one comment.
+            tokens = shlex.split(spaced)
+        except ValueError:
+            tokens = spaced.split()
+        assert not unlocked_in(tokens), (where, cmd)
 
     for tag, step in steps.items():
         check_command(tag, str(step.get("cmd", "")))
-    for path in [REPO_ROOT / "Makefile",
+    for path in [REPO_ROOT / "Makefile", REPO_ROOT / "vibe-talk/Makefile",
                  *sorted((REPO_ROOT / "vibe-talk/tests/dag.d").glob("*.mk"))]:
         for line in path.read_text().replace("\\\n", " ").splitlines():
             if line.startswith("\t"):
                 check_command(str(path), line.strip())
     assert "run_cargo build --quiet --locked" in \
         (REPO_ROOT / "rs/bin/cargo-runner").read_text()
-    # Scripts by their syntax tree, invocation by invocation: a substring
+    # Scripts by their syntax tree, through the same checker: a substring
     # check would let a second unlocked call sail through.
-    unlocked = []
+    unlocked: list[tuple[str, str]] = []
     for path in sorted((REPO_ROOT / "scripts").glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
             if not isinstance(node, ast.List) or not node.elts:
                 continue
-            words = [e.value if isinstance(e, ast.Constant) else None
+            words = [e.value if isinstance(e, ast.Constant) else "$X"
                      for e in node.elts]
-            first = words[0]
-            if first != "cargo" and not (
+            if words[0] != "cargo" and not (
                     isinstance(node.elts[0], ast.Call)
                     and "CARGO" in ast.unparse(node.elts[0])):
                 continue
-            if len(words) < 2 or words[1] not in resolving or "--no-deps" in words:
-                continue
-            if "--locked" not in words:
-                unlocked.append((path.name, words[1]))
+            words[0] = "cargo"
+            unlocked.extend((path.name, sub) for sub in unlocked_in(
+                [str(w) for w in words]))
     assert unlocked == [("check_rust_packages.py", "build")], unlocked
+    # The holes a resolving-set guard left, checked directly.
+    for cmd in ("cargo doc --no-deps", "cargo clippy --no-deps", "cargo update",
+                "cargo -q test", "cargo test -- --locked", "cargo vendor",
+                "echo hi # note\ncargo test"):
+        spaced = cmd.replace("\n", " ; ")
+        assert unlocked_in(shlex.split(spaced)), cmd
+    for cmd in ("cargo metadata --no-deps", "cargo fmt --all", "cargo --version",
+                "cargo --locked test", "cargo test --frozen"):
+        assert not unlocked_in(shlex.split(cmd)), cmd
