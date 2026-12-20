@@ -1,10 +1,11 @@
 # farmd
 
-A single-binary job farm prototype behind one scheduler trait: a
-pull-worker reference queue (workers only dial out, fenced leases, git
+A single-binary job farm prototype behind one scheduler trait, with
+the farm on Linux and a client-only Windows build (#3105
+farmd-tray-dashboard): a pull-worker reference queue (workers only dial out, fenced leases, git
 bundles by content hash, declared artifacts, optional digest-pinned
 rootless containers), or HTCondor answering the same client CLI
-(`--backend-config`; see `common/docs/farmd/HTCONDOR.md`).
+(Linux only, `--backend-config`; see `common/docs/farmd/HTCONDOR.md`).
 
 ```bash
 rs/farmd/install.sh
@@ -30,7 +31,11 @@ loopback job, beside scratch loopback runs on 26.1.0 of 3 simultaneous
 container jobs and two defects measured at 0.5.1 — the
 exiting-window wedge fixed in 0.5.2, the impersonator queue view
 filtered in 0.6.0, neither live re-proven, residuals in HTCONDOR.md. `farmd health` is a
-read-only JSON snapshot with test evidence only and no tray; the
+read-only JSON snapshot with test evidence only, and the dashboard,
+trays, and installer on top of it don't strengthen it — Windows runs
+the client alone over numeric loopback TCP, usually an SSH forward,
+with no worker, server, or HTCondor there and no interactive shell
+click proven yet; the
 opt-in bundle cache has wired eviction, no measured wall-clock A/B, and
 image GC stays unwired. That is WAN-shaped trusted transport, not
 public WAN safety, a fleet, or a speedup. No mTLS, enrollment

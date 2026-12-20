@@ -25,7 +25,30 @@ unowned boxes, which also need enrollment, revocation, and result
 validation. Design: `ai_docs/plans/2026-12-12-job-farm-containers-wan.md`.
 
 Dependencies: a Rust build of this tree, `git` on workers that run
-bundle jobs, and a rootless container runtime only for container profiles. No database, HTTP framework, async runtime, or system package.
+bundle jobs, and a rootless container runtime only for container profiles. No database, HTTP framework, async runtime, or system package. The
+trays keep that promise too: Linux speaks D-Bus over the session bus
+socket itself, and Windows declares its few Win32 calls in the tree,
+so neither adapter brought a dependency with it.
+
+Platforms, plainly. The farm is Linux, and Windows gets the client
+only (#3105 farmd-tray-dashboard): `ping`, `submit`, `status`,
+`queue`, `cancel`, `wait`, `collect`, `health`, `dashboard`, `tray`,
+`install`, and the embedded guides and help. There's no Windows
+worker and no Windows server, and those modules aren't built into
+that binary at all; `serve`, `worker`, `doctor`, `token`, `identity`,
+`governor`, `storage`, `accept-cache`, `htcondor`, `unit-templates`,
+and the hidden
+helpers refuse as `windows-client-only:`, as do an HTCondor
+`--backend-config`, a worker `--config`, and either config named in
+`client.json`. The client speaks only the reference wire over numeric
+loopback TCP, so a farm anywhere else is an SSH forward in practice,
+and a `unix:` server refuses as `unix-socket-unsupported:` — the
+prefix matters, since health maps it to a red tray rather than a
+generic error. This doesn't add TLS, and forwarded loopback carries
+every limit the `identity` bullet below names, without the
+Unix-socket answer a shared Linux machine has. Where the rest of this
+guide describes a server, a worker, HTCondor, or a local governor,
+it's describing Linux unless it says otherwise.
 
 ## Commands and defaults
 
@@ -33,8 +56,10 @@ Run `farmd help <command>` for each command's exact options.
 
 - `token mint --state DIR --id ID --role submitter|worker|admin` prints a
   256-bit token once and stores only its SHA-256 in `DIR/tokens/<id>.json`.
-  Clients read tokens from a mode-600 `--token-file`, never argv; a wider
-  mode refuses as `token-file-mode`. Identity and role come from the
+  Clients read tokens from a private `--token-file`, never argv. On
+  Linux private means mode 600, and a wider mode refuses as
+  `token-file-mode`; on Windows the file's DACL is judged instead
+  ("Dashboard and tray"), since a mode isn't a thing there to check. Identity and role come from the
   credential, never a payload. An existing ID refuses as `token-exists`;
   never redirect a mint straight at an existing token file, because the
   shell truncates it before that refusal and the token cannot be recovered
@@ -53,6 +78,9 @@ Run `farmd help <command>` for each command's exact options.
   `doctor` knows no token path, so it checks no credential custody
   (#3078 farmd-credential-location records why no warning was built).
   A synced or archived token is revoked and re-minted, never moved.
+  Those paths are the Linux layout; a Windows token wants the same
+  treatment somewhere local and unsynced under the profile, with its
+  DACL doing the work the mode does here.
   `token revoke --state DIR --id ID` revokes a token (records reload per
   transaction). Refusals name themselves: `missing-token`,
   `bad-token`, `wrong-role`, `not-your-job`.
@@ -226,13 +254,22 @@ Run `farmd help <command>` for each command's exact options.
   be a listing the wrapper writes down rather than a tree it ships.
 - `status`, `queue --explain`, `cancel`, `wait` (`--timeout-ms 600000`,
   exit 0 only on `succeeded`), `collect --out DIR` (writes `job.json`,
-  `job.log`, and artifacts at their declared paths, hash-checked).
+  `job.log`, and artifacts at their declared paths, hash-checked). On
+  Windows, collect refuses a declared path this machine can't hold
+  safely before it writes anything — a colon, a trailing dot or space,
+  a device name — as `output-path-unsupported:`, because `C:/elsewhere`
+  is an ordinary relative path on the farm and a drive here.
 - `dashboard [--listen 127.0.0.1:0] [--config FILE]` serves a read-only
   loopback page from one health snapshot, behind a per-process token in the
   printed URL; `--fixture FILE` replays a saved snapshot under a banner.
-  `tray --once` prints the typed tray state, red when the backend doesn't
-  answer, and a bare `tray` refuses because no adapter exists yet. See
-  Dashboard and tray.
+  A bare `tray` runs the tray — StatusNotifierItem on Linux, the
+  notification area on Windows — red when the backend doesn't answer,
+  while `--once` prints the typed state and `--stream` polls it as JSON
+  lines. `install plan|apply|status|gui --request FILE|-` installs the
+  binary, `client.json`, and tray autostart transactionally from one
+  typed request whose paths the caller supplies; health, dashboard, and
+  tray then read that config with `--client-config FILE`. See Dashboard
+  and tray, and The installer.
 - Client commands take `--server` (default `127.0.0.1:7411`),
   `--server-key`, and `--token-file`. A submitter sees and cancels only its own jobs; admin sees
   all; a worker acts only on its current fenced attempt.
@@ -1458,6 +1495,12 @@ on stderr with no JSON, so a tray treats it as its own bug. There is no
 separate `stats` and no text renderer: `queue` remains the human view and
 the JSON carries `tray.summary`. Health is diagnosis outside the six
 scheduler verbs, because uptime, storage, and freshness differ by backend.
+`--client-config FILE` names the same choice from the installer's
+`client.json` and takes no backend or `--config` options beside it. On
+Windows only the reference half exists: `--backend-config` and
+`--config` refuse as `windows-client-only:`, the local section is
+exactly `not-configured`, and no fake worker config is ever
+constructed to fill it.
 
 Every key is always present: `schema`, `generated_ms`, `status`
 (`ok|degraded|unavailable`), `problems`, `client`, `backend`, `jobs`,
@@ -1531,12 +1574,15 @@ is non-terminal, with no daemon version or uptime invented.
 ## Dashboard and tray
 
 `farmd dashboard` serves a read-only page from the binary itself, on
-numeric loopback, for the person donating the machine. It takes the options
-`health` takes — `--config WORKER.json` for this machine's own facts, plus
+numeric loopback, for the person donating the machine — or, on
+Windows, for the person whose client points at somebody's farm. It
+takes the options `health` takes, `--client-config` included:
+on Linux `--config WORKER.json` for this machine's own facts, plus
 either `--backend-config FILE` or the reference
-`--server/--server-key/--token-file` — along with `--listen` (default
-`127.0.0.1:0`, a free port; `[::1]:0` works too) and `--timeout-ms`
-(default 2000, 100..=10000), which bounds the backend health fetch.
+`--server/--server-key/--token-file`, while Windows takes the
+reference options alone. `--listen` defaults to `127.0.0.1:0`, a free
+port (`[::1]:0` works too), and `--timeout-ms` (default 2000,
+100..=10000) bounds the backend health fetch.
 
 ```
 farmd dashboard --config worker.json --server unix:/run/farmd.sock \
@@ -1569,9 +1615,15 @@ disconnected banner below. Config edits need a restart too, though the token
 file is re-read on every poll.
 
 The page shows what's running and queued by class, the health probe, this
-machine's configured capacity and governor caps, the workers and their fresh
+machine's configured capacity and governor caps where a worker config
+supplies them, the workers and their fresh
 capacity, the backend's storage buckets beside this machine's tiers and
-filesystems, the terminal job counts, and the virtual machine panel. Rust
+filesystems, the terminal job counts, and the virtual machine panel. A
+Windows client has no local caps, tiers, or KVM count to show, and
+its panels say that in words rather than advising a `--config` this
+build refuses; a saved snapshot can still carry a Linux worker's
+panels to either platform, which is why the wording talks about the
+snapshot. Rust
 renders all of it from `farmd/dashboard/v1`, a typed snapshot that wraps one
 `farmd/health/v1` whole and adds only what health lacks: the configured
 capacity, doctor's storage tiers as codes and numbers rather than lines with
@@ -1584,8 +1636,9 @@ on that panel is how many local profiles hold a KVM grant. CPU time is
 `retained-terminal-only`, because they sit inside a retention window and
 aren't a lifetime total however much they look like one.
 
-The storage panel carries doctor's caveats beside doctor's numbers, from the
-one derivation both use. The bounded worst case never appears without what
+Where a Linux worker config supplies tiers, the storage panel carries
+doctor's caveats beside doctor's numbers, from the one derivation both
+use. The bounded worst case never appears without what
 sits outside it — running checkout, setup and log, the image store, and an
 attempt whose custody was never proven removed — or without the finding
 doctor raises when available bytes fall under the need. Ungoverned, the panel
@@ -1642,22 +1695,224 @@ tray". Red means the backend didn't answer. Degraded is amber, because
 degraded work is still work and a red that means everything soon means
 nothing; green is busy and grey is idle. The menu carries ids only, never a
 URL or a token, and nothing in it mutates the farm — quitting the tray stops
-no worker. It takes health's options, `--config` included for the local
+no worker. It takes health's options, `--config` included on Linux for the local
 governor, and probes no storage tier, since a tray state shows none and a hung
 mount shouldn't delay a red tray. Exit is 0 whenever a state prints, red
-included; a script reads the colour from the JSON.
+included; a script reads the colour from the JSON. `tray --stream
+[--polls N]` prints one JSON line per real health poll — the snapshot
+and the state drawn from it, so a click can't open a story the icon
+didn't tell — with the five-second floor and backoff inside farmd
+rather than in each reader; a poll that couldn't be had is a red line,
+not a dead stream, and a fixture polls without waiting. A platform
+with neither adapter still refuses by name rather than starting and
+drawing nothing.
 
-Without `--once`, `farmd tray` refuses as `tray-platform-unimplemented`,
-because **neither tray adapter exists yet**. Linux wants
-`org.kde.StatusNotifierItem` over the session bus, which needs a dependency
-decision this workspace hasn't made, and vanilla GNOME wouldn't show it
-without an AppIndicator extension in any case. Windows is a port before it's
-a tray: this crate is Unix throughout and doesn't compile there at all.
-#3105 farmd-tray-dashboard holds the order of work, including the single-use
-handoff code "Open dashboard" needs so the bearer token never sits in another
-program's argv, where every user on the machine could read it.
+Without `--once` or `--stream`, `farmd tray` polls and draws the whole
+state every time rather than a diff, because a tray that missed a
+transition should still be right. Actions happen at click time while
+the floor governs fetches, which is why "Refresh" can't make a fetch
+early: the shared loop holds an action it doesn't act on until the
+poll is due, so neither a person leaning on the menu nor a spoofed
+activation can drive health requests faster than the dashboard may.
+A poll that couldn't be had at all is red with a closed code, never
+raw error text in a tooltip, because a tooltip is a public surface.
 
-PROOF_NOTE
+On Linux the adapter is `org.kde.StatusNotifierItem` with
+`com.canonical.dbusmenu`, and farmd speaks the session bus socket
+itself rather than loading libdbus or a toolkit. That's what lets a
+headless box run the server and worker untouched while this one verb
+refuses by name: `tray-no-session-bus:` where no session bus answers,
+`tray-no-watcher:` where nothing watches for items. Vanilla GNOME is
+the second case without an AppIndicator extension, and the guide says
+so because the alternative is a donor concluding farmd is broken.
+The icon is a generated pixmap, red also reports `NeedsAttention`,
+primary activation opens the dashboard, and only an exact menu
+"clicked" event counts. The bus going away ends the tray.
+
+On Windows the adapter is `Shell_NotifyIconW` behind a registered
+window class, with the Win32 bindings declared in the tree
+(`kind = "raw-dylib"`, so no import library has to exist on the
+machine that builds it). The window is a hidden top-level window
+rather than a message-only one, because a message-only window never
+sees the `TaskbarCreated` broadcast; the code retains the state and
+re-adds the icon when Explorer announces itself, and a failed modify
+gets one healing add before it fails. It asks for the legacy callback
+encoding on purpose. Version 4 repacks the callback and adds keyboard
+selection, which is exactly the part nobody can reason about without
+a real machine and a real keyboard, so moving there belongs with a
+run that can prove it. A left button-up opens the dashboard, a right
+button-up or context-menu message shows the menu, quitting deletes
+the icon first, and a callback naming another icon or a message farmd
+doesn't know opens nothing — another program can post that message,
+and while that can't be authenticated away entirely, a wrong id
+shouldn't count. The tooltip is capped at 127 UTF-16 units on a
+character boundary, the icon follows `SM_CXSMICON`, and a shell that
+refuses the first add refuses as `tray-no-shell:`.
+
+"Open dashboard" mustn't leak the token to do its job. The tray
+starts one dashboard child with `--handoff` and tracks it: another
+click within five seconds coalesces, a later click stops the old
+child and opens afresh, so a tab somebody closed doesn't leave the
+tray pointing at a page nobody can see. The child prints a URL whose
+fragment carries a single-use code that lives sixty seconds, the tray
+hands that URL to `xdg-open` on Linux or `ShellExecuteW` on Windows,
+and the page exchanges the code once for the bearer token over the
+same loopback connection. Argv is readable by every user on a Linux
+machine, and the code is worth one race against the browser that's
+already starting and nothing after it; the bearer token itself never
+leaves the dashboard process except to the browser that exchanged the
+code. A dashboard you start yourself still prints the token URL,
+because that line goes to a terminal you own.
+
+A Windows token file is judged by its DACL when a client reads it,
+which is the mode-600 check's counterpart rather than a weaker one.
+No DACL refuses, since Windows reads that as everyone may do
+everything; an owner that stands for whoever shows up refuses,
+because an owner may always rewrite the DACL; and no allow entry
+beyond the owner (Owner Rights counts as the owner), SYSTEM, and the
+built-in Administrators may carry a way to read the token, where
+"a way" includes rewriting the permissions to grant itself the read.
+SYSTEM and Administrators already own the machine, so refusing them
+would only teach people to strip the ACL Windows gives every file in
+a profile. A deny entry grants nothing and an inherit-only entry
+doesn't apply to the file, so neither counts, and the check doesn't
+lean on a deny to cancel an allow — effective access in full is the
+kernel's job, and a private token shouldn't need the answer. An entry
+kind the parser can't judge, or a descriptor it can't read, refuses
+by name instead of being skipped. The installer never reads the token
+at all, so this check belongs to the code that uses it.
+
+What's not proven, stated plainly. No interactive Windows shell
+click is proven yet: not the icon in a real notification area, the
+menu, keyboard selection, an Explorer restart, display scaling at
+more than one DPI, a console flash at logon, or a non-ASCII profile
+path. The pure parts — tooltip truncation, icon bits, callback
+classification, menu ids, FFI layouts, batch bytes, and DACL
+judgement over synthetic descriptors — run in the ordinary suite on
+any platform, and that isn't a click however good the tests are.
+Health likewise stays test-proven rather than live-pool-proven, and
+nothing here is a claim about a standing farm.
+
+## The installer
+
+`farmd install plan|apply|status|gui --request FILE|-` (#3105
+farmd-tray-dashboard) installs this binary, the client config, and
+tray autostart from one typed request (`farmd/install-request/v1`
+in, `farmd/install/v1` out, `farmd/client/v1` written). The schemas,
+the four file artifacts in their order, and the six walkthrough
+steps are the same on both platforms, because a second rollback and
+recovery implementation would only drift; what differs is what the
+tray pair is and what a mode means. `install.sh` stays the Linux
+from-checkout path. The installer self-copies the binary you ran it
+from and downloads nothing, so a Windows install starts from a
+Windows binary you already have, and it installs a client — there's
+no Windows worker or server for it to install.
+
+A request names `prefix`, `config_dir`, `units_dir`,
+`tray_autostart`, and a `client` holding either `server`,
+`server_key`, and `token_file` or, on Linux, a `backend_config`,
+never a mixture, with an optional `worker_config` on Linux. Every
+path is the caller's to supply. Farmd generates no home layout and
+expands nothing, so `~` and `%LOCALAPPDATA%` have to arrive already
+expanded as absolute paths with no `..`, and a path crossing a
+symlink — a junction or directory symlink included, since that's
+how Windows reports a reparse point — refuses rather than letting
+the transaction land somewhere the request never named. Examples,
+which are examples and not defaults farmd knows:
+
+- Linux: prefix `/home/you/.local`, config
+  `/home/you/.config/farmd`, `units_dir`
+  `/home/you/.config/systemd/user`.
+- Windows: prefix `C:\Users\you\AppData\Local\farmd` (that's
+  `%LOCALAPPDATA%\farmd`, expanded), config
+  `C:\Users\you\AppData\Local\farmd\config`, and `units_dir`
+  `C:\Users\you\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`,
+  the per-user Startup folder.
+
+Credentials stay out of all of it. The request names a token file
+you already hold, and farmd never mints, reads, or copies one, so
+where that file lives and who can read it stay your decision — on
+Windows the client will judge its DACL when it uses it, and the
+installer won't warn you first. A Windows request or a planted
+`client.json` naming `backend_config` or `worker_config` refuses as
+`windows-client-only:` and a `unix:` server as
+`unix-socket-unsupported:`, at validation time, so a plan can't
+promise an apply the tray couldn't use. Windows has no root refusal
+and asks for no elevation, since every path you supplied belongs to
+the one user; Linux refuses root, because farmd installs for one
+user.
+
+`install gui` is the visible form. It plans first, serves the
+walkthrough on numeric loopback under the dashboard's guards, and
+opens the browser with a single-use code that lives sixty seconds
+(`--no-open` prints that URL instead, and it's a credential while
+the code lives; `--yes` applies headlessly, and `--listen` picks the
+loopback address). Nothing changes until you click Install. The page
+then draws six steps as they happen — copy farmd, write the client config,
+write the tray unit (or launcher, on Windows), enable the tray, ask
+the farm how it is, read the finished setup — where the health step
+is real health through the config just written, not a rehearsal.
+"Done" means the farm answered. Files that landed beside a farm that
+didn't read `installed-health-failed`, with the files left standing
+for you to check the server and token against, and a failure in the
+transaction reads `rolled-back` or `recovery-owed` rather than
+something cheerful.
+
+Apply itself is transactional over the files it owns. It locks the
+config directory and the prefix, recovers a crashed install from its
+journal before it starts, stages every new file beside its
+destination, moves what stands aside, and only then renames anything
+into place, so a failure partway restores the exact previous set and
+a journal that couldn't be rolled back stands for the next apply. A
+repeat with the same request changes nothing and says so. The
+previous binary keeps its familiar name, `farmd.prev` or
+`farmd.exe.prev`. Self-copy rides that same rename sequence on
+Windows, which matters because Windows won't write over or delete a
+running image but will rename one; read-only bits on managed backups
+clear before removal, and renames and deletes get a short bounded
+retry on a sharing violation. Turning `tray_autostart` off removes
+the managed tray pair in the same transaction. That isn't an
+uninstall, since the binary and config stay and no uninstall command
+exists.
+
+Autostart on Linux is a `farmd-tray.service` user unit in
+`units_dir` plus its link under `graphical-session.target.wants`.
+The unit is `PartOf` the graphical session, restarts on failure with
+start limits where systemd reads them, and runs `tray
+--client-config` against the installed binary and config. Windows
+has two ordinary files standing where the unit and link stood: a
+managed `farmd-tray.cmd` launcher in the config directory, and a
+Startup stub of the same name in `units_dir` that does nothing but
+call it. Two files are the point, since a Run key wouldn't be part
+of the transaction at all and a lone shortcut would make one of the
+walkthrough steps lie. The batch files are UTF-8 starting with
+`chcp 65001`, the launcher starts the tray with `--detach-console`
+(both platforms accept the flag; Linux ignores it) so no console
+window lives as long as the tray does, and a path carrying `%`, `!`,
+a quote, or a control character refuses as `install-batch-path:`
+while autostart is on, because cmd expands `%NAME%` even inside
+quotes and there's no escape that covers all of those. With
+autostart off no batch file is written, so an awkward path isn't a
+reason to refuse the client itself.
+
+Installing doesn't start the tray on either platform. Enabling is a
+link or a stub, and the tray arrives with the next graphical session
+or logon, or when you start the unit or run the launcher yourself.
+Status is read-only, bounded, and executes nothing: it asks systemd
+nothing, so a service manager that isn't running can't hang a poll,
+and the enabled link is the fact it reports. The four autostart
+states keep their v1 names — `disabled`, `enabled`, `unit-only`,
+`link-only` — with `unit` naming the launcher on Windows. Enabled
+there means an ordinary stub holding exactly the bytes farmd would
+write, so an edit reads as not enabled rather than close enough.
+Status proves the managed files and nothing more, and in particular
+it can't see Task Manager's StartupApproved switch: a tray you
+disabled there still reads enabled here, and farmd won't fight you
+for that switch. One status combination is Windows-only and worth
+knowing before a script meets it: `token_file_mode` is null and the
+`token-file-mode` problem doesn't fire, because there's no mode to
+report and the installer never reads the token whose DACL would
+answer the real question.
 
 ## Warm caches and credit (contract, not yet wired)
 
@@ -1707,6 +1962,7 @@ ai_docs/plans/2026-12-16-farm-mesh-consolidation.md.
 
 ## HTCondor backend
 
+Linux only; a Windows client refuses `--backend-config` by name.
 `submit/status/queue/cancel/wait/collect` take either the reference
 options or `--backend-config FILE` (strict JSON: `backend` `"htcondor"`,
 `state_dir`, `submitter`, `condor_config`, `condor_bin_dir` null,
@@ -1852,7 +2108,9 @@ containers, IO/GPU caps, CI-service integration (one real
 `validate.py --self-test` step ran on 0.2.0, 4/4 loopback jobs in
 13.661 s for a step of about 0.85 s, setup dominant; that is not a CI
 service or a speedup), runner populations, step-level distribution,
-macOS or Windows, unowned boxes, high availability. A full bundle of a
+macOS, a Windows worker, server, or HTCondor backend (the client
+exists, and no interactive shell click is proven yet), unowned
+boxes, high availability. A full bundle of a
 large repository is knowingly wasteful — the opt-in bundle cache kills
 repeat transfer, not the per-attempt clone, and no wall-clock A/B for
 it was measured; origin fetch or warm clones are a prerequisite for

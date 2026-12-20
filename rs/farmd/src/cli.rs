@@ -7,6 +7,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(not(windows))]
 const USAGE: &str = "\
 farmd -- trusted-machine pull-worker job farm prototype
 
@@ -36,8 +37,8 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   ping         connectivity and identity for any role (claims nothing)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
   dashboard    loopback web page from one health snapshot (token in the URL)
-  tray         --once prints the tray state; --stream polls it as JSON lines
-  install      plan|apply|status from one typed JSON request (GUI backend)
+  tray         run the tray; --once prints its state, --stream polls it as JSON lines
+  install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
   governor     probe|status for a governed worker config
   storage      audit: bounded read-only present bytes by tier (no mount)
   accept-cache prove a custody journal against its slot and destination
@@ -54,14 +55,122 @@ or the reference server's (ping and worker take these only):
   --server-key HEX    pinned server public key (required; farmd identity)
 ";
 
+/// The Windows build is a client, so its usage lists a client. Listing
+/// the farm's own commands and letting each one refuse would read as a
+/// farm with some commands broken; the refusals are still there, and
+/// `farmd help <command>` still documents them, because documentation
+/// about the Linux farm is worth having on the machine that watches it.
+#[cfg(windows)]
+const USAGE: &str = "\
+farmd -- trusted-machine pull-worker job farm prototype, Windows client
+
+This is the tray, dashboard, and job client for a farm that runs on
+Linux. There's no Windows worker and no Windows server, and no HTCondor
+backend either, so this machine runs no jobs and holds no queue. The
+client speaks the reference wire over numeric loopback TCP only, which
+in practice means an SSH forward to the farm: there's no TLS, and a
+bearer token never rides plaintext to a remote or DNS-resolved address.
+Jobs name a worker-configured profile, never a command, and the Linux
+workers decide admission. The tray's icon, click, and menu haven't been
+proven on a real shell yet.
+
+Usage: farmd <command> [options]     (farmd help <command> for details)
+  quickstart   the demo and the Windows client, limits first
+  userguide    detailed rules, defaults, limits, and non-claims
+  submit       submit a whole run (optional git bundle at an exact commit)
+  status       one job plus why it waits
+  queue        all visible jobs and workers (reasons always included)
+  cancel       cancel a queued job or tombstone a running one
+  wait         poll until terminal (exit 0 only on succeeded)
+  collect      write job.json, the log, and hashed artifacts to a directory
+  ping         connectivity and identity for any role (claims nothing)
+  health       bounded read-only health JSON for a tray poll (exit 0/2/3)
+  dashboard    loopback web page from one health snapshot (token in the URL)
+  tray         run the tray; --once prints its state, --stream polls it as JSON lines
+  install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
+  --version    version, and the source commit when the build named one
+
+The farm's own commands -- serve, worker, doctor, token, identity,
+governor, storage, accept-cache, htcondor, unit-templates -- refuse by
+name as windows-client-only. Their help still works, with that refusal
+first, because it documents the farm this client watches.
+
+Client options on ping/submit/status/queue/cancel/wait/collect/health/dashboard/tray:
+  --server ADDR       default 127.0.0.1:7411; numeric loopback TCP only,
+                      usually an SSH forward (no unix: sockets here)
+  --token-file FILE   token file whose DACL lets nobody beyond its
+                      owner, SYSTEM, and Administrators read it
+                      (required, never argv)
+  --server-key HEX    pinned server public key (required; farmd identity
+                      on the Linux server prints it)
+health, dashboard, and tray also take --client-config FILE instead,
+which is the client.json the installer writes.
+";
+
 /// An executable file of this name on `PATH` (an empty entry is the
-/// current directory, as exec would have it).
+/// current directory, as exec would have it). Doctor is the one
+/// caller, and doctor isn't built for the client.
+#[cfg(not(windows))]
 fn on_path(name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| {
         std::fs::metadata(d.join(name))
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
+}
+
+/// The commands the Windows client doesn't carry, hidden helpers
+/// included. One list drives both the refusal and the note that
+/// stands in front of their help, so a command can't refuse in one
+/// place and read as available in the other. It compiles under
+/// `test` as well, which is what lets the Linux suite pin the
+/// refusal's wording.
+#[cfg(any(windows, test))]
+const CLIENT_ONLY: [&str; 12] = [
+    "serve",
+    "worker",
+    "doctor",
+    "token",
+    "identity",
+    "governor",
+    "storage",
+    "accept-cache",
+    "htcondor",
+    "unit-templates",
+    "__cgroup-hook",
+    "__exec",
+];
+
+/// The one refusal for a command this build hasn't got. It names the
+/// command and then the scope, under the prefix the installer uses
+/// for a `backend_config` or a `worker_config`, so a reader who
+/// meets one of them recognises the others.
+#[cfg(any(windows, test))]
+fn windows_client_only(cmd: &str) -> String {
+    format!(
+        "windows-client-only: farmd {cmd} isn't part of the Windows client, \
+         which is the tray, dashboard, installer, and job client for a Linux \
+         farm; there's no Windows worker, server, or HTCondor backend"
+    )
+}
+
+/// Print one command's help. Help stays reachable on Windows for the
+/// commands that refuse, since it's documentation about the farm
+/// this client watches and somebody setting up an SSH forward needs
+/// to read what `serve` prints. The refusal goes first, though, so
+/// nobody follows a Linux runbook on Windows for a page before
+/// finding out.
+fn print_help(cmd: &str, text: &str) {
+    #[cfg(windows)]
+    if CLIENT_ONLY.contains(&cmd) {
+        println!(
+            "{}\n\nWhat follows documents the Linux farm, not this build.\n",
+            windows_client_only(cmd)
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+    print!("{text}");
 }
 
 fn help(cmd: &str) -> Option<&'static str> {
@@ -83,12 +192,30 @@ fn help(cmd: &str) -> Option<&'static str> {
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
         "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
+        #[cfg(not(windows))]
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
+        #[cfg(windows)]
+        "collect" => "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success. Collect\n  that job on Linux, or declare the output under another name.\n",
+        #[cfg(not(windows))]
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
+        #[cfg(windows)]
+        "ping" => "farmd ping --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  --server is numeric loopback TCP only, usually an SSH forward to the farm,\n  and a unix: address refuses as unix-socket-unsupported: since there's no\n  socket here to reach.\n",
+        #[cfg(not(windows))]
         "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
+        #[cfg(windows)]
+        "health" => "farmd health [--format json] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: the farm's job and\n  worker counts, storage, and limits, named problems, and a tray\n  icon/summary/read-only action ids. The local section is always\n  not-configured, since there's no worker on this machine to describe, and\n  that isn't a problem. --format is json only (the default); --timeout-ms is\n  the overall bound in milliseconds, 100..=10000. Exit 0 ok, 2 degraded, 3\n  unavailable, JSON on stdout in all three; 1 is usage only, on stderr with\n  no JSON. --config and --backend-config are usage here, refusing by name as\n  windows-client-only: because a worker config and an HTCondor backend are\n  both things this client hasn't got, and a client.json naming either one\n  refuses the same way when it's read, as one naming a unix: server refuses\n  as unix-socket-unsupported. A unix: server on\n  argv is different on purpose: the fetch refuses it as\n  unix-socket-unsupported, so health comes back as a red unavailable\n  snapshot rather than a usage error, which is what a tray needs to show.\n  Read-only: no sweep, retention, reconcile, or probe. Poll no oftener than\n  every 5 s, never overlap polls, back off on backend-busy/backend-timeout.\n  It does not prove a job can run, image presence, or worker-process\n  liveness. Example:\n    farmd health --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
+        #[cfg(not(windows))]
         "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued, the\n  health probe, this machine's caps, workers, backend buckets and local\n  filesystem tiers, and the panels farmd can't fill yet, named (no GPU model,\n  no VM records, no CPU-time ledger; terminal counts are the retention\n  window's, never a lifetime total). Rust renders it from farmd/dashboard/v1,\n  which wraps one farmd/health/v1 snapshot whole; --config adds this machine's\n  configured capacity, governor caps, and doctor's storage tiers without paths,\n  with doctor's worst-case findings and caveats beside the sum and any relative\n  config path named, since the worker resolves it against its own directory.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000 (default\n  2000); the local storage probes then get their own two-second deadline on a\n  thread the snapshot can stop waiting for, and tiers a hung mount kept say\n  timeout rather than wedging the page. One probe runs at a time.\n  The server owns the poll contract, so any number of tabs fetch the backend\n  at most once every 5 s, backing off to 60 s while it's busy or failing; the\n  floor spaces fetch starts, timed after the cache lock rather than on a\n  request's arrival. A tab that stops hearing from farmd keeps its last\n  snapshot under a disconnected banner giving the age in words, and a live\n  snapshot past fifteen seconds says it's stale, hung fetch included.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment the\n  browser doesn't send (the page strips it from the address bar and the current\n  history entry once read), and the data endpoints refuse without it, because\n  loopback isn't a boundary on a shared machine. Don't run this under a unit\n  that logs stdout. A restart mints a new token and, on port 0, listens\n  elsewhere, so an old tab shows its disconnected banner; config edits need a\n  restart (the token file is re-read every poll). Another local user gets no\n  data, though they can deny the page by holding its connection slots with\n  trickled heads — the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and collections\n  and strings past what a snapshot can carry refuse) under a banner saying it\n  isn't live, and takes no config, backend, or --timeout-ms options beside it.\n  No job rows: counts only, and farmd queue is the job view. It serves until\n  stopped; exit 1 is usage or a refused listen. Example:\n    farmd dashboard --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
-        "tray" => "farmd tray --once [--timeout-ms 2000] [--config WORKER.json]\n           (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once --fixture SNAPSHOT.json\n  Prints the typed farmd/tray/v1 state one snapshot draws: the icon word, a\n  colour (red when the backend doesn't answer, amber degraded, green busy,\n  grey idle), health's own summary as the tooltip, and a menu whose default\n  entry is Open dashboard, beside Refresh and Quit tray. Ids only, never a URL\n  or a token, and nothing in the menu mutates the farm.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000);\n  --config adds this machine's local governor to that snapshot, as health has\n  it, and no storage tier is probed for a tray state that shows none. --fixture\n  replays a saved dashboard snapshot instead and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red included\n  — the colour is the verdict, and a script reads it from the JSON; exit 1 is\n  usage, or the bare-tray refusal below. Example:\n    farmd tray --once --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  Without --once or --stream it runs the Linux StatusNotifierItem\n  tray, refusing by name where no session bus or watcher answers;\n  Windows wants a client-core port first. See farmd userguide, Dashboard and tray.\n",
-        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  gui opens the embedded loopback walkthrough in the system browser\n  with a single-use code, then draws copy, config, unit, real health,\n  and the finished setup live from these same verbs; --yes applies\n  headlessly instead.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out): self-copy, client.json, and the tray user\n  unit with its enabled link. Apply is transactional -- a failure\n  partway restores the exact previous set -- and a repeat with the\n  same request changes nothing. Status is read-only and bounded: it\n  executes nothing and asks systemd nothing, and it names tray\n  autostart state. Credentials stay out: the request names a token\n  file the operator already holds, and farmd never mints, reads, or\n  copies one. install.sh stays the from-checkout path.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a\n  mixture. health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON\n  line per real health poll, five-second floor and backoff included.\n",
+        #[cfg(windows)]
+        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued,\n  the health probe, workers, backend buckets, and the panels farmd can't\n  fill yet, named (no GPU model, no VM records, no CPU-time ledger;\n  terminal counts are the retention window's, never a lifetime total).\n  Rust renders it from farmd/dashboard/v1, which wraps one\n  farmd/health/v1 snapshot whole. The local caps and storage panels say\n  there's no Windows worker rather than naming an option that would fill\n  them, since --config and --backend-config refuse here as\n  windows-client-only: and no local tier is probed at all. A saved snapshot\n  can still carry a Linux worker's caps and tiers to this machine, under\n  the fixture banner that says they aren't live.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract, so any number of tabs\n  fetch the backend at most once every 5 s, backing off to 60 s while it's\n  busy or failing; the floor spaces fetch starts, timed after the cache\n  lock rather than on a request's arrival. A tab that stops hearing from\n  farmd keeps its last snapshot under a disconnected banner giving the age\n  in words, and a live snapshot past fifteen seconds says it's stale, hung\n  fetch included. A unix: server makes the farm panels go red rather than\n  stopping the page, because there's no socket here to reach.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment\n  the browser doesn't send (the page strips it from the address bar and\n  the current history entry once read), and the data endpoints refuse\n  without it, because loopback isn't a boundary on a shared machine. Don't\n  run this under a scheduled task or a service that logs stdout. A restart\n  mints a new token and, on port 0, listens elsewhere, so an old tab shows\n  its disconnected banner; client config edits need a restart (the token\n  file is re-read every poll). Another local user gets no data, though they\n  can deny the page by holding its connection slots with trickled heads —\n  the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and\n  collections and strings past what a snapshot can carry refuse) under a\n  banner saying it isn't live, and takes no config, backend, or\n  --timeout-ms options beside it. No job rows: counts only, and farmd queue\n  is the job view. It serves until stopped; exit 1 is usage or a refused\n  listen. Example:\n    farmd dashboard --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        #[cfg(not(windows))]
+        "tray" => "farmd tray --once [--timeout-ms 2000] [--config WORKER.json]\n           (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once --fixture SNAPSHOT.json\n  Prints the typed farmd/tray/v1 state one snapshot draws: the icon word, a\n  colour (red when the backend doesn't answer, amber degraded, green busy,\n  grey idle), health's own summary as the tooltip, and a menu whose default\n  entry is Open dashboard, beside Refresh and Quit tray. Ids only, never a URL\n  or a token, and nothing in the menu mutates the farm.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000);\n  --config adds this machine's local governor to that snapshot, as health has\n  it, and no storage tier is probed for a tray state that shows none. --fixture\n  replays a saved dashboard snapshot instead and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red included\n  — the colour is the verdict, and a script reads it from the JSON; exit 1 is\n  usage, or the bare-tray refusal below. Example:\n    farmd tray --once --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  Without --once or --stream it runs the tray itself: the Linux\n  StatusNotifierItem on the session bus, refusing by name where no session\n  bus or watcher answers, with Open dashboard starting a fresh dashboard\n  and handing the browser a single-use code rather than the bearer token.\n  --stream [--polls N] prints one JSON line per real health poll instead,\n  five-second floor and backoff included. --detach-console is accepted and\n  ignored here, since it's the Windows launcher's flag and the tray takes\n  the same options on both platforms. See farmd userguide, Dashboard and tray.\n",
+        #[cfg(windows)]
+        "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once [--timeout-ms 2000] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, it runs the tray itself, a Shell_NotifyIconW icon in the\n  notification area that refuses as tray-no-shell where the shell won't\n  take one. A left click opens the dashboard, and a right click shows Open\n  dashboard beside Refresh and Quit tray; nothing in the menu mutates the\n  farm, and quitting the tray stops no worker, since there's no worker\n  here to stop. Open dashboard starts a fresh dashboard without a console\n  window and hands the browser a single-use code, so the bearer token\n  itself never leaves the dashboard process except to the browser that\n  exchanged the code. The icon comes back after Explorer restarts. Its\n  icon, click, and menu haven't been proven on a real shell yet, and\n  keyboard selection in particular owes a real machine.\n  --detach-console frees the console once the tray is ready to run, which\n  is what the installed launcher passes so no console window lives with\n  the tray; errors after that point have nowhere to print. It only applies\n  to the bare tray, since detaching before printing JSON would throw the\n  JSON away.\n  --once prints the typed farmd/tray/v1 state one snapshot draws instead:\n  the icon word, a colour (red when the backend doesn't answer, amber\n  degraded, green busy, grey idle), health's own summary as the tooltip,\n  and that same menu. Ids only, never a URL or a token. --stream\n  [--polls N] prints one JSON line per real health poll, five-second floor\n  and backoff included.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000),\n  and no storage tier is probed: this machine has no worker tiers, and a\n  tray state shows none anyway. --config and --backend-config refuse as\n  windows-client-only: rather than being quietly ignored, and a unix:\n  server paints the tray red instead of refusing to start it. --fixture\n  replays a saved dashboard snapshot and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red\n  included — the colour is the verdict, and a script reads it from the\n  JSON; exit 1 is usage, or a tray the shell wouldn't take. Example:\n    farmd tray --once --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        #[cfg(not(windows))]
+        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  gui opens the embedded loopback walkthrough in the system browser\n  with a single-use code, then draws copy, config, unit, real health,\n  and the finished setup live from these same verbs; --yes applies\n  headlessly instead. Where no browser takes the page, or --no-open says\n  not to try, it prints an installer_url line carrying the code, so the\n  walkthrough is never a server nobody can authenticate to.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out): self-copy, client.json, and the tray user\n  unit with its enabled link. Apply is transactional -- a failure\n  partway restores the exact previous set -- and a repeat with the\n  same request changes nothing. Status is read-only and bounded: it\n  executes nothing and asks systemd nothing, and it names tray\n  autostart state. Credentials stay out: the request names a token\n  file the operator already holds, and the backend never mints or copies\n  one (the walkthrough's health step reads it to authenticate, as\n  health does). install.sh stays the from-checkout path.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a\n  mixture. health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON\n  line per real health poll, five-second floor and backoff included.\n",
+        #[cfg(windows)]
+        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  This installs the tray and dashboard client for a Linux farm, and it\n  says so on the page: there's no Windows worker and no Windows server,\n  so nothing here sets one up, and no elevation is asked for.\n  gui opens the embedded loopback walkthrough in the system browser with\n  a single-use code, then draws copy, config, tray launcher, real\n  health, and the finished setup live from these same verbs; --yes\n  applies headlessly instead. Where no browser takes the page, or\n  --no-open says not to try, it prints an installer_url line carrying the\n  code, so the walkthrough is never a server nobody can authenticate to.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out) owns four file artifacts: prefix\\bin\\farmd.exe,\n  config_dir\\client.json, a managed launcher at\n  config_dir\\farmd-tray.cmd, and a stub in units_dir that calls it, where\n  units_dir is the per-user Startup folder the caller supplies. Two batch\n  files rather than a Run key or a lone shortcut, because ordinary files\n  are what keep the transaction and all four autostart states true. The\n  launcher passes --detach-console, so no console window lives with the\n  tray, and a path carrying %, !, a quote, or a control character refuses\n  as install-batch-path while autostart is on, since cmd expands the first\n  two even inside quotes and no escape covers that. Apply is transactional\n  -- a failure partway restores the exact previous set, a running farmd.exe\n  included, because renaming one aside is what Windows allows -- and a\n  repeat with the same request changes nothing.\n  Status is read-only and bounded, and it executes nothing. It proves the\n  managed files, which isn't the same as proving the tray will start:\n  Task Manager's own StartupApproved switch can still turn the stub off,\n  and status doesn't read it. token_file_mode is null here, the one status\n  combination Linux never produces, because Windows has no mode to report\n  and whether a DACL keeps the token private is a question for the code\n  that reads it.\n  Credentials stay out: the request names a token file the operator\n  already holds, and the backend never mints or copies one, though the\n  walkthrough's health step reads it to authenticate, as health does. The client\n  has to name a reference server, and the client only dials numeric\n  loopback TCP, usually an SSH forward; a backend_config or a\n  worker_config refuses as\n  windows-client-only: and a unix: server as unix-socket-unsupported, so\n  the installer can't write a config the tray couldn't use.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a mixture.\n  health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON line\n  per real health poll, five-second floor and backoff included.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
@@ -160,6 +287,11 @@ fn client(o: &Opts) -> Result<(String, String, String), String> {
 
 #[derive(Clone)]
 enum BackendChoice {
+    // No HTCondor variant on Windows, rather than a variant nothing
+    // can construct: `--backend-config` refuses by name before a
+    // choice exists, and a client.json naming one refuses when
+    // `install::load_client` reads it.
+    #[cfg(not(windows))]
     HtCondor(htcondor::CondorConfig),
     // The token file unread yet: health reports a bad one as an
     // unavailable snapshot, not a usage error.
@@ -190,16 +322,32 @@ fn client_config(o: &Opts) -> Result<Option<install::Client>, String> {
 }
 
 fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
+    // The option stays in the parser on Windows so it can refuse by
+    // name instead of reading as a typo, and the check comes first
+    // here, as `install::validate_client` has it: a backend config
+    // is named as what it is rather than as a mixture. A mixture
+    // with `--client-config` can still meet `worker_config` first on
+    // the health surfaces, which refuses it as `bad-backend` in the
+    // order Linux has.
+    #[cfg(windows)]
+    if o.get("backend-config").is_some() {
+        return Err("windows-client-only: --backend-config names the HTCondor backend, and there's no Windows backend; name a reference server over loopback TCP instead".into());
+    }
     if let Some(c) = client_config(o)? {
-        return Ok(match c.backend_config {
-            Some(f) => BackendChoice::HtCondor(htcondor::load_config(&f)?),
-            None => BackendChoice::Reference {
-                addr: c.server.unwrap(),
-                token_file: c.token_file.unwrap().to_string_lossy().into_owned(),
-                key: c.server_key.unwrap(),
-            },
+        // `load_client` already refused a `backend_config` on
+        // Windows, so the reference triple is the only thing that
+        // reaches here and there's no second check to write.
+        #[cfg(not(windows))]
+        if let Some(f) = c.backend_config {
+            return Ok(BackendChoice::HtCondor(htcondor::load_config(&f)?));
+        }
+        return Ok(BackendChoice::Reference {
+            addr: c.server.unwrap(),
+            token_file: c.token_file.unwrap().to_string_lossy().into_owned(),
+            key: c.server_key.unwrap(),
         });
     }
+    #[cfg(not(windows))]
     if let Some(f) = o.get("backend-config") {
         if o.get("server").is_some()
             || o.get("token-file").is_some()
@@ -214,6 +362,10 @@ fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
             f,
         ))?));
     }
+    // A `unix:` server isn't refused here on Windows. The fetch
+    // refuses it under the `unix-socket` prefix, which health maps to
+    // an unreachable backend, so a tray pointed at a socket goes red
+    // instead of failing to start over a usage error nobody sees.
     Ok(BackendChoice::Reference {
         addr: o.get("server").unwrap_or("127.0.0.1:7411").into(),
         token_file: o.req("token-file")?.into(),
@@ -222,10 +374,11 @@ fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
 }
 
 /// The scheduler backend the client verbs run against: the reference
-/// queue server, or HTCondor behind the same trait.
-/// Client commands see only `dyn Scheduler`, never a wire verb.
+/// queue server, or HTCondor behind the same trait where that backend
+/// exists. Client commands see only `dyn Scheduler`, never a wire verb.
 fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
     Ok(match backend_choice(o)? {
+        #[cfg(not(windows))]
         BackendChoice::HtCondor(cfg) => Box::new(htcondor::HtCondorScheduler::new(cfg)),
         BackendChoice::Reference {
             addr,
@@ -257,7 +410,9 @@ pub fn main(args: Vec<String>) -> i32 {
 /// `health` carries a verdict in its exit code (0/2/3, usage still
 /// an error) and the HTCondor wrapper its retry bit (75 for a
 /// written could-not-run, #3068 htcondor-setup-retry); every other
-/// command is success or an error.
+/// command is success or an error. Only health needs the special case
+/// on Windows, where htcondor falls through to the client-only
+/// refusal in `run_rest` and still answers `--help`.
 fn run(args: &[String]) -> Result<i32, String> {
     if !args
         .get(1..)
@@ -267,6 +422,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     {
         match args.first().map(|s| s.as_str()) {
             Some("health") => return health_cli(&args[1..]),
+            #[cfg(not(windows))]
             Some("htcondor") => return htcondor_cli(&args[1..]),
             _ => {}
         }
@@ -280,20 +436,42 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let rest = &args[1..];
-    if cmd == "__cgroup-hook" {
-        return crate::executor::cgroup_hook();
+    // The hidden helpers run before help is looked for, since their
+    // arguments belong to whoever spawned them. On Windows they refuse
+    // in that same place: they aren't documentation, and printing the
+    // usage at a container hook would say nothing it could use.
+    #[cfg(not(windows))]
+    {
+        if cmd == "__cgroup-hook" {
+            return crate::executor::cgroup_hook();
+        }
+        if cmd == "__exec" {
+            return governor::exec_helper(rest);
+        }
     }
-    if cmd == "__exec" {
-        return governor::exec_helper(rest);
+    #[cfg(windows)]
+    if matches!(cmd, "__cgroup-hook" | "__exec") {
+        return Err(windows_client_only(cmd));
     }
     if rest.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{}", help(cmd).unwrap_or(USAGE));
+        match help(cmd) {
+            Some(text) => print_help(cmd, text),
+            None => print!("{USAGE}"),
+        }
         return Ok(());
+    }
+    // Everything the farm runs, refused in one place rather than in
+    // an arm each. The arms below are gated too, because the modules
+    // they'd call aren't built here, but this is what gives the
+    // refusal its name; without it they'd read as unknown commands.
+    #[cfg(windows)]
+    if CLIENT_ONLY.contains(&cmd) {
+        return Err(windows_client_only(cmd));
     }
     match cmd {
         "--help" | "-h" | "help" => {
             match rest.first() {
-                Some(c) => print!("{}", help(c).ok_or(format!("no help for {c}"))?),
+                Some(c) => print_help(c, help(c).ok_or(format!("no help for {c}"))?),
                 None => print!("{USAGE}"),
             }
             Ok(())
@@ -306,11 +484,13 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             print!("{}", include_str!("embedded_userguide.md"));
             Ok(())
         }
+        #[cfg(not(windows))]
         "identity" => {
             let o = parse_opts(rest, &["state"], &[])?;
             println!("{}", server::identity(Path::new(o.req("state")?))?);
             Ok(())
         }
+        #[cfg(not(windows))]
         "token" => {
             match rest.first().map(|s| s.as_str()) {
                 Some("mint") => {
@@ -363,18 +543,21 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         "ping" => {
             // Provisioning, not a Scheduler verb: any role, claims and
             // reads nothing, and names the reference server itself
-            // (HTCondor has its own daemon identity). The six client
-            // job verbs go through `backend` instead.
+            // (HTCondor, where it exists, has its own daemon identity).
+            // The six client job verbs go through `backend` instead.
             let o = parse_opts(rest, &CLIENT[..3], &[])?;
             let (addr, token, key) = client(&o)?;
             print(&request(&addr, &key, Some(&token), "ping", json!({}), &[])?.0);
             Ok(())
         }
+        #[cfg(not(windows))]
         "governor" => governor_cli(rest),
         "dashboard" => dashboard_cli(rest),
         "tray" => tray_cli(rest),
         "install" => install_cli(rest),
+        #[cfg(not(windows))]
         "storage" => storage_cli(rest),
+        #[cfg(not(windows))]
         "accept-cache" => {
             let o = parse_opts(rest, &["journal", "slot", "store"], &[])?;
             print(&crate::cache_custody::accept(
@@ -384,8 +567,11 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             )?);
             Ok(())
         }
+        #[cfg(not(windows))]
         "htcondor" => htcondor_cli(rest).map(|_| ()),
+        #[cfg(not(windows))]
         "unit-templates" => unit_templates(rest),
+        #[cfg(not(windows))]
         "serve" => {
             let o = parse_opts(
                 rest,
@@ -435,6 +621,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             }
             server::serve(cfg, o.get("listen").unwrap_or("127.0.0.1:7411"))
         }
+        #[cfg(not(windows))]
         "worker" => {
             let o = parse_opts(rest, &["config", CLIENT[0], CLIENT[1], CLIENT[2]], &[])?;
             let cfg = worker::load_config(Path::new(o.req("config")?))?;
@@ -444,6 +631,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             let (addr, token, key) = client(&o)?;
             worker::run(addr, key, token, cfg)
         }
+        #[cfg(not(windows))]
         "doctor" => {
             let o = parse_opts(rest, &["config"], &[])?;
             let reports: Vec<(String, executor::Executor, String, bool, bool)> =
@@ -691,9 +879,9 @@ fn collect(rest: &[String]) -> Result<(), String> {
 
 /// `farmd health`: diagnosis outside the `Scheduler` trait. Usage
 /// (flags, format, timeout range, backend selection, an unreadable
-/// `--config`/`--backend-config`) is an error with no JSON; a failed
-/// backend fetch is an unavailable snapshot, never a propagated raw
-/// error.
+/// `--config`/`--backend-config`, or either of those on Windows) is an
+/// error with no JSON; a failed backend fetch is an unavailable
+/// snapshot, never a propagated raw error.
 fn health_cli(rest: &[String]) -> Result<i32, String> {
     let o = parse_opts(
         rest,
@@ -730,7 +918,8 @@ fn health_timeout(o: &Opts) -> Result<u64, String> {
     Ok(timeout)
 }
 
-fn worker_config(o: &Opts) -> Result<Option<worker::WorkerConfig>, String> {
+#[cfg(not(windows))]
+fn worker_config(o: &Opts) -> Result<Option<shared::WorkerConfig>, String> {
     if let Some(c) = client_config(o)? {
         return c
             .worker_config
@@ -743,6 +932,25 @@ fn worker_config(o: &Opts) -> Result<Option<worker::WorkerConfig>, String> {
         .transpose()
 }
 
+/// The same question where there's no worker to configure. A
+/// `--config` on argv refuses by its presence, since quietly ignoring
+/// one would leave a tray that looks configured and isn't. A
+/// `worker_config` in client.json doesn't need a check here:
+/// `install::validate_client` refuses it when `load_client` reads the
+/// file, so what reaches this function never names one. The client
+/// config is still read first all the same, which keeps a bad file or
+/// a mixture refusing in the order Linux has.
+#[cfg(windows)]
+fn worker_config(o: &Opts) -> Result<Option<shared::WorkerConfig>, String> {
+    if client_config(o)?.is_some() {
+        return Ok(None);
+    }
+    if o.get("config").is_some() {
+        return Err("windows-client-only: --config names this machine's worker, and there's no Windows worker".into());
+    }
+    Ok(None)
+}
+
 /// One health snapshot, shared by `health`, the dashboard's poll,
 /// and `tray --once`, so the three surfaces can't disagree about
 /// backend selection, deadlines, or what a failed fetch means. The
@@ -751,12 +959,13 @@ fn worker_config(o: &Opts) -> Result<Option<worker::WorkerConfig>, String> {
 /// an unreadable one is an unavailable snapshot rather than a crash.
 fn fetch_health(
     choice: &BackendChoice,
-    cfg: Option<&worker::WorkerConfig>,
+    cfg: Option<&shared::WorkerConfig>,
     timeout: u64,
 ) -> Result<(health::Health, i32), String> {
     let (now, deadline) = (now_ms(), Instant::now() + Duration::from_millis(timeout));
     let local = health::local_snapshot(cfg, now)?;
     let (kind, sections) = match choice {
+        #[cfg(not(windows))]
         BackendChoice::HtCondor(cfg) => (
             "htcondor",
             htcondor::HtCondorScheduler::new(cfg.clone()).health_snapshot(deadline, now),
@@ -817,10 +1026,14 @@ fn fixture_doc(o: &Opts) -> Result<Option<dashboard::Dashboard>, String> {
 
 /// The live options `health` takes, resolved once: a bad governor
 /// block is a usage error at startup rather than a page that fails
-/// every poll. Config edits need a restart, which the guide says.
-fn live_source(o: &Opts) -> Result<(u64, Option<worker::WorkerConfig>, BackendChoice), String> {
+/// every poll. Config edits need a restart, which the guide says. A
+/// Windows client resolves no governor, since `worker_config` has
+/// already refused the config one would live in and the config type
+/// holds no such field there.
+fn live_source(o: &Opts) -> Result<(u64, Option<shared::WorkerConfig>, BackendChoice), String> {
     let timeout = health_timeout(o)?;
     let cfg = worker_config(o)?;
+    #[cfg(not(windows))]
     if let Some(g) = cfg.as_ref().and_then(|c| c.governor.as_ref()) {
         g.resolve()?;
     }
@@ -829,22 +1042,26 @@ fn live_source(o: &Opts) -> Result<(u64, Option<worker::WorkerConfig>, BackendCh
 
 /// The dashboard's snapshot source. The storage prober lives as
 /// long as the server does, which is what lets it keep one stuck
-/// probe rather than starting another every poll.
+/// probe rather than starting another every poll. Windows builds no
+/// prober at all, since doctor makes those snapshots and this client
+/// runs no worker whose tiers it could read, so the page gets
+/// `storage_not_configured` directly.
 fn dashboard_provider(o: &Opts) -> Result<dashboard::Provider, String> {
     if let Some(doc) = fixture_doc(o)? {
         return Ok(dashboard::Provider::Fixture(Box::new(doc)));
     }
     let (timeout, cfg, choice) = live_source(o)?;
+    #[cfg(not(windows))]
     let storage = cfg.clone().map(dashboard::StorageProber::new);
     Ok(dashboard::Provider::Live(Box::new(move || {
         let (snapshot, _code) = fetch_health(&choice, cfg.as_ref(), timeout)?;
-        Ok(dashboard::build(
-            snapshot,
-            cfg.as_ref(),
-            storage
-                .as_ref()
-                .map_or_else(dashboard::storage_not_configured, |p| p.snapshot()),
-        ))
+        #[cfg(not(windows))]
+        let tiers = storage
+            .as_ref()
+            .map_or_else(dashboard::storage_not_configured, |p| p.snapshot());
+        #[cfg(windows)]
+        let tiers = dashboard::storage_not_configured();
+        Ok(dashboard::build(snapshot, cfg.as_ref(), tiers))
     })))
 }
 
@@ -854,7 +1071,7 @@ fn dashboard_provider(o: &Opts) -> Result<dashboard::Provider, String> {
 /// whose job is to print red promptly.
 enum TraySource {
     Fixture(Box<health::Health>),
-    Live(Box<(u64, Option<worker::WorkerConfig>, BackendChoice)>),
+    Live(Box<(u64, Option<shared::WorkerConfig>, BackendChoice)>),
 }
 
 fn tray_source(o: &Opts) -> Result<TraySource, String> {
@@ -886,10 +1103,78 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
     dashboard::serve(dashboard_provider(&o)?, &listen, o.flag("handoff"))
 }
 
+/// Hand a page to the reader's browser. One opener serves the tray's
+/// dashboard click and the installer's walkthrough, because two
+/// spellings would only drift about what a failure means. The URL
+/// isn't in any refusal here, since both pages carry a single-use
+/// handoff code in it.
+///
+/// Windows asks `ShellExecuteW`, which either finds a browser or says
+/// it couldn't, and there's no child to wait on. Elsewhere a
+/// successful `xdg-open` spawn is what can honestly be known: waiting
+/// for it could block a tray click, or the installer's own server,
+/// behind a browser that's still starting, so a thread reaps it and
+/// its exit status isn't a verdict about the page.
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::win32::open_url(url)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opener = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "open-url-failed: couldn't start xdg-open, so no browser took the page: {e}"
+                )
+            })?;
+        std::thread::spawn(move || {
+            let _ = opener.wait();
+        });
+        Ok(())
+    }
+}
+
+/// The tray's own options, minus the ones only a tray takes, for the
+/// dashboard a click starts. `--detach-console` is the one that
+/// matters in practice: the Windows launcher passes it, the dashboard
+/// doesn't take it, and passing it through would kill the child on an
+/// unknown option before it ever listened. Values ride along with
+/// their option even when they look like flags, since `--token-file
+/// --detach-console` names a file, however odd a name that is. The
+/// arguments have already been through `parse_opts`, so every option
+/// here is a known bool or carries a value.
+fn dashboard_args(rest: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--once" | "--stream" | "--detach-console" => i += 1,
+            "--polls" => i += 2,
+            _ => {
+                args.push(rest[i].clone());
+                if let Some(value) = rest.get(i + 1) {
+                    args.push(value.clone());
+                }
+                i += 2;
+            }
+        }
+    }
+    args
+}
+
 /// `farmd tray`: the typed state with `--once`, JSON lines with
-/// `--stream`, and the Linux StatusNotifierItem without either.
+/// `--stream`, and this platform's tray without either — the Linux
+/// StatusNotifierItem, or `Shell_NotifyIconW` on Windows.
 fn tray_cli(rest: &[String]) -> Result<(), String> {
-    let o = dashboard_opts(rest, &["polls"], &["once", "stream"])?;
+    // `--detach-console` parses on both platforms, so the tray takes
+    // the same options everywhere and the installed Windows launcher
+    // doesn't need a spelling of its own. Linux ignores it.
+    let o = dashboard_opts(rest, &["polls"], &["once", "stream", "detach-console"])?;
     if o.flag("stream") && !o.flag("once") {
         return tray_stream(&o);
     }
@@ -899,8 +1184,19 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
     if !o.flag("once") {
         let mut adapter = tray::platform()?;
         let source = tray_source(&o)?;
-        let args: Vec<String> = rest.iter().filter(|a| *a != "--once").cloned().collect();
+        let args = dashboard_args(rest);
         let mut open = move || open_dashboard(&args);
+        // Only the bare tray detaches, and only once the adapter
+        // exists and the source is resolved. Detaching earlier
+        // would take the console a refusal needs to print on, and
+        // detaching for `--once` or `--stream` would throw away the
+        // JSON somebody asked for. What's left after this point is
+        // the loop, whose errors the launcher redirects to nul
+        // anyway.
+        #[cfg(windows)]
+        if o.flag("detach-console") {
+            crate::win32::detach_console();
+        }
         return tray::run_loop_opening(
             adapter.as_mut(),
             move || match &source {
@@ -1045,6 +1341,25 @@ fn tray_stream(o: &Opts) -> Result<(), String> {
     }
 }
 
+/// What the walkthrough says it's installing, before it lists a
+/// single file. The page draws whatever the session carries rather
+/// than deciding for itself, since only the binary knows which
+/// platform it was built for. Neither reading claims a farm: on
+/// Linux the worker and the server are separate operator acts, and on
+/// Windows they don't exist at all.
+const INSTALL_SCOPE: &str = if cfg!(windows) {
+    "This installs the farmd tray and dashboard client for a Linux farm: \
+     farmd.exe, the client config that points it at an existing farm, and \
+     the tray autostart the request names. There's no Windows worker and no \
+     Windows server, so this machine submits and watches jobs while a Linux \
+     farm runs them. Nothing here mints or copies a token."
+} else {
+    "This installs farmd, the client config that points it at an existing \
+     farm, and the tray autostart the request names. It doesn't set up a \
+     worker or a server, and it doesn't mint or copy a token; those stay \
+     operator acts, and the request names a token file you already hold."
+};
+
 /// The visible walkthrough. It serves the same plan, apply, and
 /// status the CLI prints, over the dashboard's loopback server and
 /// guards, and it opens the system browser with a single-use code
@@ -1067,6 +1382,9 @@ fn install_gui(
     #[derive(Clone, Serialize)]
     struct Session {
         schema: String,
+        // Additive in v1: older readers ignore it, and the page
+        // this binary serves is the one reader that matters.
+        scope: String,
         phase: String,
         steps: Vec<Step>,
         report: Option<install::Report>,
@@ -1074,16 +1392,20 @@ fn install_gui(
         error: String,
     }
     let plan = install::run("plan", &request, &self_bytes)?;
+    // Ids, order, and states are the schema and stay identical on
+    // both platforms; only the tray step's wording follows the file
+    // it writes, which `install` owns.
     let labels = [
         ("binary", "Copy farmd"),
         ("client-config", "Write the client config"),
-        ("tray-unit", "Write the tray unit"),
+        ("tray-unit", install::TRAY_STEP_LABEL),
         ("tray-enabled-link", "Enable the tray"),
         ("health", "Ask the farm how it is"),
         ("setup", "Read the finished setup"),
     ];
     let session = Arc::new(Mutex::new(Session {
         schema: "farmd/install-session/v1".into(),
+        scope: INSTALL_SCOPE.into(),
         phase: "planned".into(),
         steps: labels
             .iter()
@@ -1120,15 +1442,24 @@ fn install_gui(
             json!({"installer": format!("http://{bound}/"), "phase": "planned"})
         );
         let _ = std::io::stdout().flush();
-        if open {
-            // The code rides argv, and it's worth one race against
-            // the browser that's already starting. The token isn't.
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+        // The code is what the opener sees, and it's worth one race
+        // against the browser that's already starting. The token
+        // isn't. A browser that won't take the page gets the same
+        // line `--no-open` prints, because the alternative is a
+        // walkthrough serving on loopback with nobody able to
+        // authenticate to it, and nothing on the terminal saying why.
+        let opened = if open {
+            match open_url(&url) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("farmd install: {e}; open the installer_url below instead");
+                    false
+                }
+            }
         } else {
+            false
+        };
+        if !opened {
             println!("{}", json!({"installer_url": url}));
             let _ = std::io::stdout().flush();
         }
@@ -1297,11 +1628,16 @@ fn install_gui(
     })
 }
 
+// The farm's own commands, gated whole rather than branch by
+// branch: the modules they call aren't built for the Windows
+// client, and `run_rest` has already refused their names.
+
 /// `storage audit`: a config loads through the real loader, so a
 /// config the worker would refuse is refused here by the same name
 /// before anything is walked. A missing `--state` is a finding in
 /// the report, not a usage error, because sizing a farm that does
 /// not exist yet is an ordinary question.
+#[cfg(not(windows))]
 fn storage_cli(rest: &[String]) -> Result<(), String> {
     if rest.first().map(|s| s.as_str()) != Some("audit") {
         return Err("usage: farmd storage audit [--state DIR] [--config FILE]".into());
@@ -1323,6 +1659,7 @@ fn storage_cli(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn governor_cli(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(rest.get(1..).unwrap_or(&[]), &["config"], &[])?;
     let cfg = worker::load_config(Path::new(o.req("config")?))?;
@@ -1358,6 +1695,7 @@ fn governor_cli(rest: &[String]) -> Result<(), String> {
 
 /// Print-only systemd user units. Installing, enabling, moving tokens,
 /// and editing authorized_keys stay operator acts.
+#[cfg(not(windows))]
 fn unit_templates(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(
         rest,
@@ -1455,6 +1793,7 @@ WantedBy=default.target");
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
     match rest.first().map(|s| s.as_str()) {
         Some("attrs") => {
@@ -1531,12 +1870,21 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Open the dashboard afresh (clicks within five seconds coalesce).
-/// page, then hand the system opener a private redirect file. The
-/// token never rides argv, where any local user could read it.
+/// Whether a click lands on the dashboard a click just started,
+/// rather than starting another. Five seconds is what bounds a
+/// double click, or a menu entry chosen twice, without making a
+/// later click do nothing at all.
 fn dashboard_coalesces(live: bool, age: Duration) -> bool {
     live && age < Duration::from_secs(5)
 }
+
+/// Open the dashboard afresh, as the tray's click does it. A click
+/// inside the coalescing window of a dashboard that's still running
+/// starts nothing; a later click stops that dashboard and starts a
+/// new one, so the tab somebody gets is always a live page with a
+/// fresh handoff code rather than a stale token. The opener sees the
+/// single-use code and never the bearer token, which doesn't leave
+/// the dashboard process except to the browser that exchanged it.
 fn open_dashboard(args: &[String]) {
     static OPEN: std::sync::Mutex<Option<(std::process::Child, Instant)>> =
         std::sync::Mutex::new(None);
@@ -1553,20 +1901,28 @@ fn open_dashboard(args: &[String]) {
         }
         *held = None;
     }
-    // One dashboard serves; a click while it lives spawns nothing.
-    // Each fresh spawn spawns the page and hands the opener its single-use
-    // code URL; the bearer token never leaves the dashboard process
-    // except to the browser that exchanged the code.
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let Ok(mut child) = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("dashboard")
         .arg("--handoff")
         .args(args)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-    else {
+        .stdout(std::process::Stdio::piped());
+    // The tray may have detached its console, or never had one, and
+    // a console program started without one gets a window of its
+    // own. That window wouldn't just flash: the dashboard serves
+    // until the next click stops it, so a click would leave an empty
+    // console standing beside the page. Stdout is a pipe either way,
+    // which is where the one JSON line below comes from.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
         return;
     };
     let Some(out) = child.stdout.take() else {
@@ -1596,29 +1952,243 @@ fn open_dashboard(args: &[String]) {
         let _ = child.wait();
         return;
     };
-    match std::process::Command::new("xdg-open").arg(url).spawn() {
-        Ok(mut opener) => {
-            std::thread::spawn(move || {
-                let _ = opener.wait();
-            });
-        }
-        Err(_) => {
-            eprintln!("farmd tray: couldn't open the dashboard");
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
+    // A page no browser took is a dashboard nobody can reach, since
+    // its only credential was in the URL that went nowhere. Stopping
+    // the child leaves the next click free to try again, rather than
+    // coalescing onto a server with no tab.
+    if let Err(e) = open_url(url) {
+        eprintln!("farmd tray: couldn't open the dashboard: {e}");
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
     }
     *OPEN.lock().unwrap() = Some((child, Instant::now()));
 }
 
 #[cfg(test)]
-mod dashboard_tests {
+mod tests {
     use super::*;
+
     #[test]
     fn a_later_click_reopens_rather_than_coalescing_forever() {
         assert!(dashboard_coalesces(true, Duration::from_secs(1)));
         assert!(!dashboard_coalesces(true, Duration::from_secs(61)));
         assert!(!dashboard_coalesces(false, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_click_carries_the_client_options_and_not_the_trays_own() {
+        let args =
+            |rest: &[&str]| dashboard_args(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // The launcher's spelling, which is the case that would
+        // otherwise kill the dashboard on an unknown option.
+        assert_eq!(
+            args(&["--client-config", "client.json", "--detach-console"]),
+            ["--client-config", "client.json"]
+        );
+        assert_eq!(
+            args(&[
+                "--stream",
+                "--polls",
+                "3",
+                "--once",
+                "--timeout-ms",
+                "500",
+                "--fixture",
+                "s.json"
+            ]),
+            ["--timeout-ms", "500", "--fixture", "s.json"]
+        );
+        // A value that looks like a flag is still a value.
+        assert_eq!(
+            args(&[
+                "--token-file",
+                "--detach-console",
+                "--server",
+                "127.0.0.1:7411"
+            ]),
+            [
+                "--token-file",
+                "--detach-console",
+                "--server",
+                "127.0.0.1:7411"
+            ]
+        );
+        assert!(args(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_client_only_refusal_names_every_command_it_covers() {
+        for cmd in CLIENT_ONLY {
+            let refusal = windows_client_only(cmd);
+            assert!(
+                refusal.starts_with(&format!("windows-client-only: farmd {cmd} ")),
+                "{refusal}"
+            );
+            assert!(refusal.contains("no Windows worker"), "{refusal}");
+            // Help stays reachable for the public ones, since it
+            // documents the farm the client watches. The hidden
+            // helpers never had any.
+            assert_eq!(help(cmd).is_some(), !cmd.starts_with("__"), "{cmd} help");
+        }
+        for cmd in [
+            "quickstart",
+            "userguide",
+            "help",
+            "--version",
+            "ping",
+            "submit",
+            "status",
+            "queue",
+            "cancel",
+            "wait",
+            "collect",
+            "health",
+            "dashboard",
+            "tray",
+            "install",
+        ] {
+            assert!(!CLIENT_ONLY.contains(&cmd), "{cmd} is a client command");
+        }
+    }
+
+    /// The command rows, read the way `scheduler_quarantine` reads
+    /// them: two spaces, then a word that isn't an option.
+    fn usage_rows() -> Vec<&'static str> {
+        USAGE
+            .lines()
+            .filter_map(|l| l.strip_prefix("  "))
+            .filter(|l| !l.starts_with(' ') && !l.starts_with('-'))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect()
+    }
+
+    #[test]
+    fn the_usage_lists_what_this_build_actually_runs() {
+        let rows = usage_rows();
+        for cmd in [
+            "quickstart",
+            "userguide",
+            "submit",
+            "status",
+            "queue",
+            "cancel",
+            "wait",
+            "collect",
+            "ping",
+            "health",
+            "dashboard",
+            "tray",
+            "install",
+        ] {
+            assert!(rows.contains(&cmd), "{cmd} not in {rows:?}");
+        }
+        // The bare tray is the tray, so the row has to say so rather
+        // than listing only the ways to print its state.
+        assert!(USAGE.contains("run the tray;"), "{USAGE}");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                rows,
+                [
+                    "quickstart",
+                    "userguide",
+                    "submit",
+                    "status",
+                    "queue",
+                    "cancel",
+                    "wait",
+                    "collect",
+                    "ping",
+                    "health",
+                    "dashboard",
+                    "tray",
+                    "install"
+                ]
+            );
+            assert!(USAGE.contains("no Windows worker and no Windows server"));
+            assert!(USAGE.contains("SSH forward") && USAGE.contains("DACL"));
+            assert!(!USAGE.contains("mode-600") && !USAGE.contains("unix:/"));
+        }
+        #[cfg(not(windows))]
+        for cmd in CLIENT_ONLY.iter().filter(|c| !c.starts_with("__")) {
+            assert!(rows.contains(cmd), "{cmd} not in {rows:?}");
+        }
+    }
+
+    #[test]
+    fn the_installer_scope_claims_no_farm() {
+        #[cfg(windows)]
+        {
+            assert!(INSTALL_SCOPE.contains("tray and dashboard client"));
+            assert!(INSTALL_SCOPE.contains("no Windows worker and no Windows server"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(INSTALL_SCOPE.contains("doesn't set up a"));
+            assert!(!INSTALL_SCOPE.contains("farmd.exe"));
+        }
+        assert!(INSTALL_SCOPE.contains("mint") && INSTALL_SCOPE.contains("token"));
+        // The step label follows the file the installer writes, and
+        // the browser walkthrough asserts the Linux spelling.
+        #[cfg(not(windows))]
+        assert_eq!(install::TRAY_STEP_LABEL, "Write the tray unit");
+        #[cfg(windows)]
+        assert_eq!(install::TRAY_STEP_LABEL, "Write the tray launcher");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_help_describes_the_client_it_ships_with() {
+        let tray = help("tray").unwrap();
+        for said in [
+            "Shell_NotifyIconW",
+            "tray-no-shell",
+            "--detach-console",
+            "Example:",
+        ] {
+            assert!(tray.contains(said), "tray help lacks {said}: {tray}");
+        }
+        let dashboard = help("dashboard").unwrap();
+        for said in [
+            "that\n  URL is a credential",
+            "100..=10000",
+            "disconnected banner",
+            "Example:",
+        ] {
+            assert!(dashboard.contains(said), "dashboard help lacks {said:?}");
+        }
+        assert!(help("health").unwrap().contains("not-configured"));
+        assert!(help("health").unwrap().contains("unix-socket-unsupported"));
+        assert!(help("collect")
+            .unwrap()
+            .contains("output-path-unsupported:"));
+        assert!(help("ping").unwrap().contains("SSH forward"));
+        let install = help("install").unwrap();
+        for said in [
+            "StartupApproved",
+            "token_file_mode is null",
+            "farmd-tray.cmd",
+            "installer_url",
+        ] {
+            assert!(
+                install.contains(said),
+                "install help lacks {said}: {install}"
+            );
+        }
+        // Nothing here sends the reader after a socket, a unit, or an
+        // opener this platform hasn't got.
+        for cmd in ["tray", "dashboard", "health", "install", "ping", "collect"] {
+            let text = help(cmd).unwrap();
+            for absent in [
+                "unix:/",
+                "systemd",
+                "xdg-open",
+                "StatusNotifierItem",
+                "--config WORKER",
+            ] {
+                assert!(!text.contains(absent), "{cmd} help names {absent}: {text}");
+            }
+        }
     }
 }

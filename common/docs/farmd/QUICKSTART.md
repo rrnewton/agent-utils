@@ -7,7 +7,12 @@ veto file, current accounting, and, for governed profiles, foreground
 presence. Jobs name a worker-configured profile, never a command. Fenced
 leases, capped durable logs, and declared artifacts bring the result back.
 
-This is an experimental trusted-machine prototype for Linux. Local queue,
+This is an experimental trusted-machine prototype. The farm itself —
+server, workers, governor, HTCondor — is Linux, while Windows gets
+the client only: the job verbs, health, dashboard, tray, and
+installer, talking to a reference server over numeric loopback TCP,
+which in practice means an SSH forward ("The tray, the dashboard,
+and Windows" below). Local queue,
 bundle, container, and governor paths have local proof; HTCondor's
 shipped demo is one loopback container job, beside a scratch loopback
 run of 3 simultaneous container jobs on HTCondor 26.1.0 (HTCONDOR.md). There is no TLS
@@ -38,8 +43,9 @@ wall-clock A/B for that cache was measured and the per-attempt clone
 remains, so it is not a speedup claim. The server connection deadline bounds each ordinary transfer
 phase; it defaults to 30 seconds.
 
-You need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
-newer. There is no crates.io package or static binary release yet, and
+To build and run the farm you need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
+newer; `install.sh` is that Linux from-checkout path, and it isn't a
+way to get a Windows binary. There is no crates.io package or static binary release yet, and
 no distribution has a clean-clone, clean-prefix install record yet —
 the steps here are the known requirements, not a tested clean install.
 Ubuntu 24.04's apt Rust is 1.75, below the floor, so take Rust from
@@ -157,7 +163,7 @@ If a token file is lost, the token cannot be recovered from its hash.
 Drain the worker, revoke that ID, mint a new token, and restart the client
 with the new file.
 
-The same six client verbs also run on HTCondor, picked by one config file
+On Linux, the same six client verbs also run on HTCondor, picked by one config file
 (`--backend-config FILE` instead of the reference options), with the
 execute box running only its own configured profiles through
 `farmd htcondor wrapper`. The shipped demo is one real container job on
@@ -182,6 +188,94 @@ common/docs/farmd/HTCONDOR.md has the wiring, data path, and gaps
 (the intended network first). Those loopback runs are wide-area-shaped,
 not wide-area proof.
 
+## The tray, the dashboard, and Windows
+
+A bare `farmd tray` runs a real tray on both platforms, from the one
+typed state `tray --once` prints and `tray --stream` polls as JSON
+lines. It keeps health's poll contract (five-second floor, backoff
+while the farm is sick), goes red when the backend doesn't answer,
+amber degraded, green busy, and grey idle, and its menu holds "Open
+dashboard", "Refresh", and "Quit tray" and nothing that mutates the
+farm. Refresh can't break the poll floor, since repeated clicks
+shouldn't drive health requests faster than the dashboard may, and
+quitting stops only the tray. On Linux the tray is
+`org.kde.StatusNotifierItem` with a D-Bus menu, spoken directly over
+the session bus socket, so a headless box loads no toolkit and the
+verb refuses by name where no session bus or no watcher answers;
+vanilla GNOME has no watcher without an AppIndicator extension. On
+Windows it's `Shell_NotifyIconW` in the legacy callback encoding,
+chosen on purpose: a left click opens the dashboard, a right click
+shows the menu, the code re-adds the icon when Explorer announces it
+restarted, and a shell that refuses the first icon is a named
+refusal rather than a process drawing nothing. Keyboard selection
+isn't claimed, because that's exactly what the newer encoding would
+need a real machine to prove.
+
+Opening the dashboard doesn't put its bearer token in another
+program's arguments. The tray starts one dashboard child — another
+click within five seconds coalesces into it, a later one replaces it afresh —
+and hands the system opener (`xdg-open` on Linux, `ShellExecuteW`
+on Windows) a URL whose fragment carries a single-use code that
+lives a minute. The page exchanges that code once, over loopback,
+for the token, so a code somebody reads in passing is worth one
+race against the browser that's already starting.
+
+`farmd install gui --request FILE` is the visible installer: a
+loopback walkthrough in the browser, reached by the same kind of
+single-use code, that draws the plan and then six steps as they happen —
+copy farmd, write the client config, write the tray file, enable
+the tray, ask the farm how it is through the config just written,
+and read the finished setup. It applies only when you click;
+`--yes` applies headlessly, and `install plan|apply|status` is the
+same transaction without the page. A failure partway restores the
+exact previous set, a repeat with the same request changes nothing,
+and credentials stay out, because the request names a token file
+you already hold and farmd never mints, reads, or copies one. The
+installer self-copies the binary you ran it from, so on Windows you
+start from a Windows binary you already have; nothing here
+downloads one.
+
+Every path in the request is yours to supply, absolute and already
+expanded — farmd generates no home layout and expands neither `~`
+nor `%LOCALAPPDATA%`. Typical Linux values are a prefix under
+`~/.local`, a config directory under `~/.config/farmd`, and
+`units_dir` at `~/.config/systemd/user`, where autostart is a
+`farmd-tray.service` user unit plus its enabled link under
+`graphical-session.target.wants`. Typical Windows values put the
+prefix and config under `%LOCALAPPDATA%\farmd`, with `units_dir`
+naming the per-user Startup folder
+(`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`), where
+autostart is a managed `farmd-tray.cmd` launcher beside
+`client.json` and a small Startup stub that calls it; the launcher
+passes `--detach-console`, which both platforms accept and Linux
+ignores. Status is read-only and executes nothing. On Linux it
+reads the enabled link rather than asking systemd whether anything
+runs, and on Windows it proves the managed files' exact bytes, not
+Task Manager's StartupApproved switch — a tray you disabled there
+still reads enabled here, and that switch stays yours.
+
+Windows scope, plainly: there's no Windows worker and no Windows
+server. The client verbs (`ping`, `submit`, `status`, `queue`,
+`cancel`, `wait`, `collect`), health, dashboard, tray, install,
+and the embedded guides speak only the reference wire over numeric
+loopback TCP, so reaching a farm means an SSH forward in practice,
+with the loopback limits below — no TLS, no channel binding, and a
+shared machine doesn't get the Unix-socket answer Linux has.
+Server and worker commands, doctor, governor and storage, token and
+identity, and HTCondor refuse as `windows-client-only:`, as do
+`--backend-config`, `--config`, and a `worker_config` or
+`backend_config` in `client.json`; a `unix:` server refuses as
+`unix-socket-unsupported:`. A token file is judged by its DACL
+instead of a mode: no null DACL, and no allow entry beyond the
+owner, SYSTEM, and Administrators may carry a way to read it.
+
+What isn't proven is the interactive Windows shell. No tray click,
+menu, keyboard selection, Explorer restart, display scaling,
+console flash at logon, or non-ASCII profile path has been proven
+on a real Windows desktop yet, and a cross-build or a CI smoke
+shouldn't be read as any of those. The user guide's "Dashboard and
+tray" and "The installer" have the exact rules.
+
 ## What to know next
 
 - Every farmd connection starts with the server signing a fresh client
@@ -192,7 +286,9 @@ not wide-area proof.
 - A non-loopback, non-Unix `--listen` or `--server` refuses by name. Use
   loopback TCP only on an effectively single-user machine. On a shared
   machine, use a Unix socket in an own mode-700 directory, carried by SSH
-  stream-local forwarding. The SSH host key, SSH key authority, token
+  stream-local forwarding; Windows hasn't got that option, which is a
+  reason to keep its forwarded loopback to machines you trust with
+  the token. The SSH host key, SSH key authority, token
   custody, and worker config are part of the boundary.
 - Tokens are 256-bit, hash-stored, and role-bound. They do not expire, bind
   capacity, encrypt traffic, or stop a running attempt when revoked.
@@ -225,18 +321,20 @@ not wide-area proof.
   mounts and creates nothing, so it's the safe way to size a live farm;
   doctor's governed probe isn't. `--state` covers the reference server
   only, not an HTCondor coordinator.
-- `farmd health`, with the reference options or `--backend-config FILE`,
+- `farmd health`, with the reference options (or, on Linux, `--backend-config FILE`),
   prints one bounded, read-only `farmd/health/v1` JSON snapshot (exit 0
   ok, 2 degraded, 3 unavailable, 1 usage). Poll it no oftener than every
   5 s and never overlap polls. Health is test-proven rather than
   live-pool-proven, and it does not prove a job can run.
 - `farmd dashboard`, with health's options, serves that snapshot as a
   read-only loopback page in the binary: running and queued, caps,
-  workers, storage with doctor's findings beside the worst case, and the
-  panels farmd can't fill yet, named rather than zeroed. The printed URL
+  workers, storage (a Windows client has no local worker tiers to
+  show, and says so), and the panels farmd can't fill yet, named
+  rather than zeroed. The printed URL
   is a credential, since its fragment carries a per-process token, and a
   tab that stops hearing from farmd says how old its last snapshot is
-  instead of staying green. `farmd tray --once` prints the tray state an
-  adapter would draw; no adapter exists yet, so a bare `tray` refuses.
+  instead of staying green. A bare `farmd tray` draws that state in the
+  Linux session bus tray or the Windows notification area, and
+  `--once`/`--stream` print it instead (above).
 - `farmd userguide` has the detailed rules, defaults, limits, and
   non-claims. `farmd help <command>` has the exact options for one command.

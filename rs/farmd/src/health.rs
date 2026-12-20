@@ -15,11 +15,13 @@
 
 use crate::shared::WorkerConfig;
 use crate::*;
+#[cfg(not(windows))]
 use std::collections::BTreeSet;
 
 pub(crate) const HEALTH_SCHEMA: &str = "farmd/health/v1";
 /// HTCondor tray freshness bound over `LastHeardFrom`, milliseconds.
 /// An operator-view bound only, explicitly not matchmaking's input.
+#[cfg(not(windows))]
 pub(crate) const HTCONDOR_WORKER_STALE_MS: u64 = 300_000;
 const WORKER_ITEMS_CAP: usize = 64;
 const STORAGE_SCAN_CAP: u64 = 50_000;
@@ -290,9 +292,15 @@ pub(crate) struct Tray {
     pub(crate) actions: Vec<String>,
 }
 
+// The rollups and scans below belong to the backends that hold
+// the records, the reference server and HTCondor. A Windows client
+// only ever receives their answers, so it builds the snapshot and
+// the closing rules and leaves the counting where the records are.
+
 /// Job counts at each job's effective state (the caller decides what
 /// effective means; the reference counts an expired lease where the
 /// sweep would put it, without writing it).
+#[cfg(not(windows))]
 pub(crate) fn jobs_rollup(
     rows: &[(&Job, &str)],
     now: u64,
@@ -441,6 +449,7 @@ fn close_level(g: &mut GovernorLevel) {
     }
 }
 
+#[cfg(not(windows))]
 fn level(g: &GovernorAd) -> GovernorLevel {
     let mut out = GovernorLevel {
         profile: g.profile.clone(),
@@ -464,6 +473,7 @@ fn level(g: &GovernorAd) -> GovernorLevel {
 
 /// Worker counts and capped items, shared by both backends so they
 /// cannot drift. Items are fresh first, then id.
+#[cfg(not(windows))]
 pub(crate) fn workers_rollup(
     records: &[WorkerRecord],
     now: u64,
@@ -529,6 +539,9 @@ pub(crate) fn workers_rollup(
     w
 }
 
+// Tests on either platform need an unavailable section to feed
+// the client's snapshot, so this one outlives the scans.
+#[cfg(any(not(windows), test))]
 fn storage_unavailable(kind: &str, cap: Option<u64>, gc: &str, reason: &str) -> Storage {
     Storage {
         status: "unavailable".into(),
@@ -546,6 +559,7 @@ fn storage_unavailable(kind: &str, cap: Option<u64>, gc: &str, reason: &str) -> 
 
 /// Storage a submitter may not see; expected, so `finish` names no
 /// problem for it.
+#[cfg(not(windows))]
 pub(crate) fn storage_admin_only() -> Storage {
     storage_unavailable(
         "reference-blobs",
@@ -560,6 +574,7 @@ pub(crate) fn storage_admin_only() -> Storage {
 /// after an uncapped scan only renames the overrun. `None` is an
 /// ordinary, non-health caller. One capped read or directory step
 /// can still block in the kernel; no loop here can.
+#[cfg(not(windows))]
 pub(crate) fn check_deadline(deadline: Option<Instant>, what: &str) -> Result<(), String> {
     match deadline {
         Some(d) if Instant::now() >= d => {
@@ -573,6 +588,7 @@ pub(crate) fn check_deadline(deadline: Option<Instant>, what: &str) -> Result<()
 /// section is unavailable by name, never a truncated count presented
 /// as whole. Regular files only (orphans and crash temps included —
 /// they hold quota until a transaction collects them).
+#[cfg(not(windows))]
 pub(crate) fn storage_scan(
     kind: &str,
     objects: &Path,
@@ -592,6 +608,7 @@ pub(crate) fn storage_scan(
     )
 }
 
+#[cfg(not(windows))]
 fn storage_scan_capped(
     kind: &str,
     objects: &Path,
@@ -645,6 +662,7 @@ fn storage_scan_capped(
 
 /// Governor publish staleness, one rule for `governor status` and
 /// health: three missed polls plus a second of slack.
+#[cfg(not(windows))]
 pub(crate) fn governor_stale(age_ms: u64, poll_ms: u64) -> bool {
     age_ms > poll_ms.saturating_mul(3).saturating_add(1000)
 }
@@ -652,6 +670,7 @@ pub(crate) fn governor_stale(age_ms: u64, poll_ms: u64) -> bool {
 /// `governor.json` as published. Unknown fields (cgroup paths, bases)
 /// are dropped here, never carried through.
 #[derive(Deserialize)]
+#[cfg(not(windows))]
 struct Published {
     profile: String,
     state: String,
@@ -669,6 +688,7 @@ struct Published {
     published_ms: u64,
 }
 
+#[cfg(not(windows))]
 fn local_governor(cfg: &WorkerConfig, now: u64) -> Result<Option<LocalGovernor>, String> {
     let Some(g) = &cfg.governor else {
         return Ok(None);
@@ -756,7 +776,8 @@ fn local_governor(cfg: &WorkerConfig, now: u64) -> Result<Option<LocalGovernor>,
 }
 
 /// The local half: two small file reads, no subprocess. Without a
-/// config, exactly `not-configured` and no problem.
+/// config, exactly `not-configured` and no problem, which is the
+/// only shape a Windows client ever sends here.
 pub(crate) fn local_snapshot(cfg: Option<&WorkerConfig>, now: u64) -> Result<Local, String> {
     let images = |pinned| Images {
         pinned_profiles: pinned,
@@ -774,28 +795,48 @@ pub(crate) fn local_snapshot(cfg: Option<&WorkerConfig>, now: u64) -> Result<Loc
             governor: None,
         });
     };
+    // A Windows client refuses a worker config before parsing
+    // one, so it arrives here with nothing and takes the branch
+    // above. The signature stays shared all the same, and a config
+    // that somehow reached this side would report no governor, no
+    // executor kinds, and an unknown pinned count rather than
+    // facts its type doesn't hold.
+    #[cfg(not(windows))]
     let governor = local_governor(cfg, now)?;
+    #[cfg(windows)]
+    let governor = {
+        let _ = now;
+        None
+    };
     let degraded = governor
         .as_ref()
         .is_some_and(|g| g.status != "ok" || g.memory_shedding == Some(true));
+    #[cfg(not(windows))]
+    let executor_kinds: Vec<String> = cfg
+        .profiles
+        .values()
+        .map(|p| p.executor.kind.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    #[cfg(windows)]
+    let executor_kinds: Vec<String> = Vec::new();
+    #[cfg(not(windows))]
+    let pinned = Some(
+        cfg.profiles
+            .values()
+            .filter(|p| p.executor.image.is_some())
+            .count() as u64,
+    );
+    #[cfg(windows)]
+    let pinned = None;
     Ok(Local {
         status: if degraded { "degraded" } else { "ok" }.into(),
         vetoed: Some(cfg.veto_file.as_ref().is_some_and(|p| p.exists())),
         worker_process: "unknown".into(),
         profiles: Some(cfg.profiles.len() as u64),
-        executor_kinds: cfg
-            .profiles
-            .values()
-            .map(|p| p.executor.kind.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-        images: images(Some(
-            cfg.profiles
-                .values()
-                .filter(|p| p.executor.image.is_some())
-                .count() as u64,
-        )),
+        executor_kinds,
+        images: images(pinned),
         governor,
     })
 }
@@ -1080,6 +1121,7 @@ fn finish(h: &mut Health) -> i32 {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     fn worker(id: &str, last_seen_ms: u64, can_claim: bool) -> WorkerRecord {
         WorkerRecord {
             id: id.into(),
@@ -1091,7 +1133,7 @@ mod tests {
                     classes: vec!["ci".into()],
                     placements: vec!["foreground".into()],
                     network: "none".into(),
-                    limits: executor::LIMITS_CGROUP.into(),
+                    limits: crate::shared::LIMITS_CGROUP.into(),
                     tokens: vec![],
                     manifest: None,
                 }],
@@ -1123,10 +1165,24 @@ mod tests {
             ("transaction-lock-timeout: x", "backend-busy"),
             ("wrong-role: w is worker", "backend-auth"),
             ("token-file-mode: /secret 644", "backend-auth"),
+            (
+                "token-file-permissions: C:\\secret grants S-1-1-0",
+                "backend-auth",
+            ),
+            (
+                "token-file-unreadable: C:\\secret: Windows error 5",
+                "backend-auth",
+            ),
             ("token file /secret: nope", "backend-auth"),
             ("server-auth: bad proof", "backend-auth"),
             ("corrupt-record: /state/x", "backend-corrupt"),
             ("connect 127.0.0.1:1: refused", "backend-unreachable"),
+            // A Windows client pointed at a socket goes red, which
+            // is why that refusal keeps this prefix.
+            (
+                "unix-socket-unsupported: unix:/run/farmd.sock",
+                "backend-unreachable",
+            ),
             ("read header: overall deadline", "backend-timeout"),
             ("connect x: Connection timed out", "backend-timeout"),
             ("scheduler-timeout: condor_status", "scheduler-timeout"),
@@ -1140,6 +1196,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn workers_cap_and_fresh_only_counts() {
         let mut records: Vec<_> = (0..65)
@@ -1154,6 +1211,7 @@ mod tests {
         assert_eq!(w.capacity_fresh.cpu_millicores, 64 * 2000);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn storage_scan_cap_is_named_not_truncated() {
         let dir = std::env::temp_dir().join(format!("farmd-health-scan-{}", std::process::id()));

@@ -1,6 +1,9 @@
 //! The host-store boundary: only authorised content, a content-only
 //! plugin protocol, and farmd's own hash check on both sides.
 
+// Not on Windows: the host store and quarantine modules aren't built for the client.
+#![cfg(not(windows))]
+
 use farmd::host_store::*;
 use farmd::manifest::OutputDecl;
 use farmd::quarantine::*;

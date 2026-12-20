@@ -3,6 +3,9 @@
 //! lease that restamps the checkout would still pass every
 //! cleanliness check here and earn none of the measured saving.
 
+// Not on Windows: leases over checkouts belong to the worker the client hasn't got.
+#![cfg(not(windows))]
+
 use farmd::checkout_target_lease::*;
 use farmd::manifest::*;
 use std::os::unix::fs::MetadataExt;

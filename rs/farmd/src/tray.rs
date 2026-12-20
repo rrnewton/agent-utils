@@ -1,17 +1,17 @@
-//! The typed tray state an adapter will draw (#3105
+//! The typed tray state the adapters draw (#3105
 //! farmd-tray-dashboard): colour, tooltip, menu, and a generated
 //! icon, all derived in one place so a Linux tray, a Windows tray,
 //! and the dashboard header cannot disagree about the same poll.
 //!
-//! No adapter lives here yet, and that absence is named rather than
-//! stubbed over. Linux wants `org.kde.StatusNotifierItem` over the
-//! session bus, which needs a dependency decision this workspace
-//! hasn't made; Windows wants a port first, because the crate is
-//! Unix throughout and a `cfg(windows)` stub would be code nobody
-//! could build. See
-//! `ai_docs/plans/2026-12-15-farmd-tray-dashboard.md`.
-//! `farmd tray --once` prints this state as JSON, which is what an
-//! adapter will consume.
+//! Linux draws it as `org.kde.StatusNotifierItem` over the session
+//! bus, and Windows draws it with `Shell_NotifyIconW`; neither
+//! adapter brings a dependency with it. Windows is client-only, so
+//! its tray reports on a farm it can reach over the wire and never
+//! on a worker or a server running there. A platform with neither
+//! adapter refuses by name rather than stubbing the absence over.
+//! See `ai_docs/plans/2026-12-15-farmd-tray-dashboard.md`.
+//! `farmd tray --once` prints this state as JSON, which is what
+//! the adapters consume.
 
 use crate::health::Health;
 use crate::*;
@@ -141,15 +141,19 @@ impl Adapter for Headless {
 /// This platform's adapter, or the reason there isn't one. Callers
 /// name this to the operator; nothing starts and draws nothing.
 pub(crate) fn platform() -> Result<Box<dyn Adapter>, String> {
-    #[cfg(unix)]
+    #[cfg(windows)]
+    {
+        Ok(Box::new(crate::tray_windows::WindowsTray::new()?))
+    }
+    #[cfg(all(unix, not(windows)))]
     {
         Ok(Box::new(crate::tray_linux::LinuxTray::new()?))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(windows, unix)))]
     Err("tray-platform-unimplemented: this build has no adapter".into())
 }
 /// A filled circle in the state's colour, `size` by `size` RGBA.
-/// StatusNotifierItem wants pixmaps and Windows will want an icon
+/// StatusNotifierItem wants pixmaps and Windows wants an icon
 /// handle, and a generated circle avoids shipping binary assets
 /// for four colours. Transparent outside the circle, opaque
 /// inside; no anti-aliasing, because a tray icon at this size is a
@@ -324,6 +328,10 @@ mod tests {
             ["grey", "red"]
         );
         // No session bus in tests: a named refusal, never a crash.
+        // Windows has no bus to be without, and creating a real
+        // tray isn't something a test should do to a runner that
+        // may not have a shell, so this half is Unix-only.
+        #[cfg(unix)]
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
             assert!(platform()
                 .err()

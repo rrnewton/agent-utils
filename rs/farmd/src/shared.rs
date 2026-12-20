@@ -23,6 +23,20 @@ fn network_default() -> String {
     "none".into()
 }
 
+/// Declared limits a cgroup enforces, and the default everywhere.
+/// The words live here rather than beside the executor because the
+/// wire and the client judge them too, and a Windows client has no
+/// executor at all; `executor` re-exports them.
+pub const LIMITS_CGROUP: &str = "cgroup";
+/// No cgroup limits at all, named by the operator (#3172
+/// farmd-controllers-missing). For a host whose administrator hasn't
+/// delegated the controllers to the user session, where an ordinary
+/// container profile rightly refuses every job: the worker still
+/// enforces the job's wall timeout, the declarations still decide
+/// admission, thread caps, and tmpfs sizes, and nothing bounds CPU,
+/// memory, or processes inside the attempt.
+pub const LIMITS_WALL_TIMEOUT_ONLY: &str = "wall-timeout-only";
+
 /// One worker-configured profile.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +48,11 @@ pub struct Profile {
     #[serde(default = "fg")]
     /// placements.
     pub placements: Vec<String>,
-    /// Host (default) or a digest-pinned per-job container.
+    /// Host (default) or a digest-pinned per-job container. The
+    /// field isn't there on Windows: the client refuses a worker
+    /// config before parsing one, so no Windows code ever holds a
+    /// profile whose executor it would have to invent.
+    #[cfg(not(windows))]
     #[serde(default)]
     pub executor: executor::Executor,
     /// Administrator-configured network: `none` (default), `egress`
@@ -97,6 +115,9 @@ pub struct WorkerConfig {
     /// Profiles by name.
     pub profiles: BTreeMap<String, Profile>,
     /// Foreground governor; absence preserves ungoverned behaviour.
+    /// Absent as a field on Windows for the executor's reason: the
+    /// client refuses a worker config before parsing one.
+    #[cfg(not(windows))]
     #[serde(default)]
     pub governor: Option<governor::GovernorConfig>,
     /// What this box may receive, one of [`DATA_TIERS`]. Absent keeps
@@ -170,7 +191,11 @@ pub(crate) struct StorageTier {
 /// The tiers, the bounded worst case, and every caveat doctor
 /// would state beside it. The findings ride along because a donor
 /// reading "bounded worst case" beside plenty of available bytes
-/// shouldn't get more reassurance than doctor gives.
+/// shouldn't get more reassurance than doctor gives. Doctor makes
+/// these, so the type goes with doctor; the tiers and findings
+/// above stay, because a saved dashboard snapshot carries them to
+/// a Windows client too.
+#[cfg(not(windows))]
 pub(crate) struct StorageSnapshot {
     pub(crate) tiers: Vec<StorageTier>,
     pub(crate) worst_case_bytes: Option<u64>,

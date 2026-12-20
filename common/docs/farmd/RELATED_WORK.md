@@ -23,7 +23,8 @@ disk, or exclusivity; negotiation is periodic; and it provides none of the
 exact-commit input, receipts, or could-not-run semantics, so the wrapper is
 most of the job record anyway. What it would save is claim, lease, reaper,
 and transport. Adoption needs the spike green and a need the pull farm
-cannot meet — a larger fleet, opportunistic or Windows capacity, flocking,
+cannot meet — a larger fleet, opportunistic or Windows capacity (the
+Windows build is a client, and a client isn't capacity), flocking,
 or thousands of jobs a day. The job, profile, bundle, and result contracts
 are kept backend-neutral so reversal replaces only that middle. If the
 spike runs, its decided shape is per-job hermetic sibling containers
