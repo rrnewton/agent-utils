@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.8] - 2026-12-20
+
+### Fixed
+
+- The phase test's other two errors drop their plans before asking, since a plan token doesn't implement Debug and shouldn't have to. My blanket lint fix reached further than the lints did.
+
 ## [0.39.7] - 2026-12-20
 
 ### Fixed
