@@ -316,6 +316,19 @@ fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
                     "install-journal: a staged file doesn't sit beside its artifact".into(),
                 );
             }
+        }
+    }
+    for entry in &journal.entries {
+        if let Some(staged) = &entry.staged {
+            if staged.parent() != entry.path.parent()
+                || !staged
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".farmd-install-"))
+            {
+                return Err(
+                    "install-journal: a staged file doesn't sit beside its artifact".into(),
+                );
+            }
             if staged.symlink_metadata().is_ok() {
                 std::fs::remove_file(staged)
                     .map_err(|e| format!("install recovery {}: {e}", staged.display()))?;

@@ -31,7 +31,15 @@ const TICK_MS = 1000;
 
 const main = document.getElementById("main");
 const stale = document.getElementById("stale");
-const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+const fragment = new URLSearchParams(location.hash.slice(1));
+let token = fragment.get("token") || "";
+async function handoff() {
+  const code = fragment.get("code");
+  if (!code) return;
+  const r = await fetch("/api/handoff", {method: "POST",
+    headers: {Authorization: "Bearer " + code}});
+  if (r.ok) token = (await r.json()).token;
+}
 if (location.hash) {
   history.replaceState(null, "", location.pathname + location.search);
 }
@@ -185,4 +193,4 @@ async function refresh() {
 }
 
 setInterval(paintBanner, TICK_MS);
-refresh();
+handoff().then(refresh);

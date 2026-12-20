@@ -1649,18 +1649,48 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
     let addr = loopback(listen)?;
     let source = provider.source();
     let token = mint_token()?;
+    let code = Arc::new(std::sync::Mutex::new(Some((
+        mint_token()?,
+        std::time::Instant::now() + Duration::from_secs(60),
+    ))));
     serve_loopback(addr, "dashboard", move |bound| {
         println!(
             "{}",
             serde_json::json!({
-                "dashboard": format!("http://{bound}/#token={token}"),
+                "dashboard": format!("http://{bound}/#code={}", code.lock().unwrap().as_ref().unwrap().0),
                 "source": source,
             })
         );
         let _ = std::io::stdout().flush();
         let cache = Arc::new(Cache::new(provider));
         let host = bound.to_string();
-        Arc::new(move |req: &Request| respond(&cache, &token, &host, req))
+        Arc::new(move |req: &Request| {
+            if req.path == "/api/handoff" && req.method == "POST" {
+                if let Err(r) = guard(req, &host, &["POST"]) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::to_string);
+                let mut held = code.lock().unwrap();
+                let ok = held.as_ref().is_some_and(|(c, until)| {
+                    std::time::Instant::now() < *until
+                        && given.as_deref().is_some_and(|g| token_matches(g, c))
+                });
+                if !ok {
+                    return error(401, "unauthorized");
+                }
+                *held = None;
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({"token": token}).to_string().into_bytes(),
+                };
+            }
+            respond(&cache, &token, &host, req)
+        })
     })
 }
 
