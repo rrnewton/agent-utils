@@ -3,13 +3,14 @@
 Groups overlap by design, so group shards run 534 step-runs for 409
 steps. Namespaces don't: every step belongs to exactly one, and only
 shared dependencies repeat, which takes the same contract to 418. The
-plan job generates this from validate's own --all --json, so a new step
-can't be forgotten by a hand-written matrix.
+plan job generates this from validate's own --all --cross-all --json, so
+a new step can't be forgotten by a hand-written matrix.
 
 A correct partition isn't a faster night on its own. Vibe-talk still
-holds 247 of the 409 steps in one shard, the cold Rust launcher build
-repeats in five shards, and every shard pays the full tooling setup.
-Balancing that shard against recorded evidence is the next slice.
+holds 247 of the 409 steps in one shard and the cold Rust launcher build
+repeats in five. Each shard does say whether its own closure needs a
+browser, though, so eight of the ten don't install Chromium and its
+system libraries for work that never opens one.
 """
 from __future__ import annotations
 
@@ -19,23 +20,64 @@ from pathlib import Path
 
 
 def partition(plan: dict[str, object]) -> list[dict[str, str]]:
-    phases = plan.get("phases")
+    phases, options, graph = plan.get("phases"), plan.get("options"), plan.get("graph")
     # Mode, not all_contract alone: --groups naming everything also sets
-    # that, and a night built from the wrong plan should fail loudly.
-    if not isinstance(phases, dict) or plan.get("mode") != "all" \
-            or plan.get("all_contract") is not True:
-        raise SystemExit("nightly_partition: want an --all --json plan")
-    steps: set[str] = set()
+    # that, and a night built from the wrong plan should fail loudly. An
+    # unknown phase refuses too, rather than dropping its steps in silence.
+    if not isinstance(phases, dict) or set(phases) != {"main", "gate_exclusive"} \
+            or plan.get("mode") != "all" or plan.get("all_contract") is not True \
+            or not isinstance(options, dict) or options.get("cross_all") is not True \
+            or options.get("cross_differentials") is not False \
+            or not isinstance(graph, dict):
+        raise SystemExit("nightly_partition: want an --all --cross-all --json plan")
+    named: list[str] = []
     for key in ("main", "gate_exclusive"):
-        named = phases.get(key)
-        if not isinstance(named, list) or not all(isinstance(x, str) for x in named):
+        phase = phases[key]
+        if not isinstance(phase, list) or not all(isinstance(x, str) for x in phase):
             raise SystemExit(f"nightly_partition: phases.{key} isn't a list of steps")
-        steps |= set(named)
-    if not steps:
-        raise SystemExit("nightly_partition: the plan names no steps")
-    return [{"name": name,
-             "steps": ",".join(sorted(s for s in steps if s.split(".")[0] == name))}
-            for name in sorted({s.split(".")[0] for s in steps})]
+        named += phase
+    steps = set(named)
+    if not steps or len(named) != len(steps) \
+            or any(not s or "," in s or s != s.strip() for s in steps) \
+            or set(graph) != steps:
+        raise SystemExit("nightly_partition: the phases and graph don't name one contract")
+
+    def closure(wanted: set[str]) -> set[str]:
+        """Named work plus the dependencies validate will add to it."""
+        chosen, pending = set(wanted), list(wanted)
+        while pending:
+            node = graph[pending.pop()]
+            if not isinstance(node, dict):
+                raise SystemExit("nightly_partition: a graph node isn't an object")
+            after, artifacts = node.get("after"), node.get("artifact_deps")
+            if not isinstance(after, list) or not isinstance(artifacts, list):
+                raise SystemExit("nightly_partition: a graph node lacks its edges")
+            for dep in [*after, *(d.get("step") for d in artifacts if isinstance(d, dict))]:
+                if isinstance(dep, str) and dep in steps and dep not in chosen:
+                    chosen.add(dep); pending.append(dep)
+        return chosen
+
+    def browser(final: set[str]) -> bool:
+        # The plan's own resources, as ci_plan reads them. Guessing from a
+        # namespace would break the first time a browser step moves, and a
+        # node without resources refuses instead of skipping Chromium.
+        for tag in final:
+            node = graph[tag]
+            resources = node.get("resources") if isinstance(node, dict) else None
+            if not isinstance(resources, dict):
+                raise SystemExit(f"nightly_partition: {tag} has no resources")
+            if isinstance(resources.get("browser"), (int, float)) \
+                    and not isinstance(resources.get("browser"), bool) \
+                    and resources["browser"] > 0:
+                return True
+        return False
+
+    rows = []
+    for name in sorted({s.split(".")[0] for s in steps}):
+        own = {s for s in steps if s.split(".")[0] == name}
+        rows.append({"name": name, "steps": ",".join(sorted(own)),
+                     "browser": str(browser(closure(own))).lower()})
+    return rows
 
 
 def main(argv: list[str]) -> int:
