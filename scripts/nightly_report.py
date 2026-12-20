@@ -5,7 +5,7 @@ Report-only on purpose. The scheduled workflow isn't everything and isn't
 green, and a super run built straight on top of it would inherit the red.
 This tool is the part that can land first: it says what "everything" means
 tonight, proves whether a run was cold from checks made before the first
-step, and reports failures from structured records rather than log scraping.
+step, and reports what structured records can prove. Clean passes\nmeasure today; failed lanes wait on validate recording their failures.
 Routing them to owners, with timing and classification, is later work. Nothing here runs a test.
 
     python3 scripts/nightly_report.py inventory
@@ -197,6 +197,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                        if isinstance(x, str)}) if well else []
         planned.update(tags)
         failed = records.get("failed_steps")
+        if failed is None and records.get("verdict") == "pass" and records.get("exit_code") == 0:
+            # A clean pass already proves no step failed. A failed lane
+            # without the field stays unmeasured until records carry it.
+            failed = []
         well = well and (not isinstance(failed, list)
                          or (all(isinstance(x, str) for x in failed)
                              and set(failed) <= set(tags)))
@@ -225,6 +229,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
     comparable = False
     reason = "no previous report"
     qualified_before: set[str] = set()
+    qualified_before_planned: set[str] = set()
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
@@ -244,6 +249,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                 f"{x['name']}/{t}" for x in parsed
                 for t in (x["failed"] if isinstance(x["failed"], list) else [])}
             before = {x for x in raw_red if isinstance(x, str)}
+            qualified_before_planned = {
+                f"{x['name']}/{t}" for x in parsed
+                for t in (x["planned"] if isinstance(x.get("planned"), list) else [])
+                if isinstance(t, str)}
             # The previous report has to agree with itself.
             well_formed = (
                 before == {t for x in parsed
@@ -270,9 +279,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
     return {
         "schema": SCHEMA,
         "kind": "report",
-        "commit": subprocess.run(("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
-                                 capture_output=True, text=True,
-                                 check=False).stdout.strip() or None,
+        # Evidence carries no commit yet, and this checkout's HEAD isn't it.
+        "commit": None,
         "lanes": lanes,
         "red_steps": sorted(red),
         "red_by_namespace": by_namespace,
@@ -283,7 +291,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
         # get fixed, it stopped being asked about.
-        "new_red": sorted(qualified_red - qualified_before) if comparable else None,
+        "new_red": sorted((qualified_red & qualified_before_planned) - qualified_before) if comparable else None,
+        "not_planned_last_night": sorted(qualified_red - qualified_before_planned) if comparable else None,
         "still_red": sorted(qualified_red & qualified_before) if comparable else None,
         # A failed lane skips dependents, so only a passing lane can show
         # a step isn't red any more.
