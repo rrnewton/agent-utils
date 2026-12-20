@@ -7,6 +7,10 @@ No `CHANGELOG-PROTOCOL.md` exists in this repository, and the root
 rule: one line per dated document, with its date and path. Replace this rule if a
 protocol is adopted.
 
+## 2026-12-20
+
+- [Runner self-upgrade: survey and dark core](plans/2026-12-20-runner-self-upgrade.md) — every farm, agentctl, chat-server, Python, timer and unrecognized runner judged for drain, handoff, restart, between-runs swap or refusal, plus the signed-manifest transaction the new dark `runner-upgrade` library implements: verify before any execution, immutable version directories, a floor that survives rollback, health before the old version goes, and the operator decisions (release key first) that block wiring it up (#3102 runner-self-upgrade).
+
 ## 2026-12-19
 
 - [A TTL driver that heartbeats living lanes](plans/2026-12-19-wrkslots-ttl-driver.md) — observed renewal on exact-process and registry proof, a watch duty beside the lane lifecycle, and a staged report timer that never removes anything; preserved commits still come first (#3134). Design only, no timer installed.

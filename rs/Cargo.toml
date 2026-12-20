@@ -28,6 +28,7 @@ members = [
     "local-ci-hub",
     "dirsize",
     "farmd",
+    "runner-upgrade",
 ]
 
 [workspace.package]
