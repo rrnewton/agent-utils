@@ -2108,6 +2108,107 @@ def test_failed_steps_reach_the_records(tmp_path: Path) -> None:
     assert validate._read_failed_steps(path) == []
 
 
+def test_runtime_skip_reasons_survive_and_a_malformed_report_does_not(
+    tmp_path: Path,
+) -> None:
+    validate = _validate_module()
+    path = tmp_path / "failed.json"
+    path.write_text(json.dumps({
+        "failed": [], "not_launched": ["g.x"], "aborted": [],
+        "runtime_skips": [{"tag": "setup.node22", "reason": "host node too old"}]}))
+    assert validate._read_failed_steps(path) == [{
+        "tag": "", "not_launched": ["g.x", "setup.node22"],
+        "runtime_skips": [{"tag": "setup.node22", "reason": "host node too old"}]}]
+    bad_reports: list[dict[str, object]] = [
+            {"failed": [], "not_launched": [], "aborted": [],
+             "runtime_skips": [{"reason": "no tag"}]},
+            {"failed": [{"reason": "no tag"}], "not_launched": [], "aborted": []},
+            {"failed": [], "not_launched": [None], "aborted": []},
+            {"failed": [], "not_launched": [], "aborted": [], "runtime_skips": {}}]
+    for bad in bad_reports:
+        path.write_text(json.dumps(bad))
+        assert validate._read_failed_steps(path) is None, bad
+
+
+def test_an_exclusive_phase_that_ran_is_not_reported_unrun(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3244: a failed exclusive step can't sit in both lists, and a phase
+    the main failure skipped still names every step it stranded."""
+    validate = _validate_module()
+    for main_code, exclusive_code, want_failed, want_unrun in (
+            (0, 1, ["x.a"], ["x.c"]),
+            (1, None, ["g.a"], ["x.a", "x.b", "x.c"])):
+        calls: list[list[str]] = []
+
+        def capture(command: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(command))
+            env = kw["env"]
+            assert isinstance(env, dict)
+            if any(arg.endswith("gate.py") for arg in command):
+                assert exclusive_code is not None, "the phase shouldn't have run"
+                Path(env[validate.DAGRUN_FAILED_FILE_ENV]).write_text(json.dumps({
+                    "failed": [{"tag": "x.a", "reason": "exit 1"}],
+                    "not_launched": ["x.c"], "aborted": [], "runtime_skips": []}))
+                return subprocess.CompletedProcess(command, exclusive_code)
+            Path(env[validate.DAGRUN_FAILED_FILE_ENV]).write_text(json.dumps({
+                "failed": [{"tag": "g.a", "reason": "exit 1"}] if main_code else [],
+                "not_launched": [], "aborted": [], "runtime_skips": []}))
+            return subprocess.CompletedProcess(command, main_code)
+
+        monkeypatch.setattr(validate.subprocess, "run", capture)
+        failed_out: list[object] = []
+        assert validate.run(
+            frozenset(), frozenset(), all_contract=False,
+            gate_exclusive_phases=(["g.a"], ["x.a", "x.b", "x.c"]),
+            failed_out=failed_out) == 1
+        entries = [x for phase in failed_out if isinstance(phase, list) for x in phase]
+        assert [x["tag"] for x in entries if x.get("tag")] == want_failed
+        assert sorted({t for x in entries for t in x.get("not_launched", [])}) == want_unrun
+        assert len(calls) == (2 if exclusive_code is not None else 1)
+
+
+def test_a_stranded_pass_prints_partial_and_records_no_local_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3244: gate ledgers the printed verdict, so records-only partial
+    still read as a pass everywhere a person or the ledger looked."""
+    validate = _validate_module()
+    _allow_any_checkout_shape(monkeypatch, validate)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(validate, "selected_cross_nodes", lambda *_a, **_k: [])
+    monkeypatch.setattr(validate, "selected_timing_gates", lambda *_a, **_k: [])
+    passes: list[object] = []
+    monkeypatch.setattr(validate, "record_local_validate_pass",
+                        lambda *a, **k: passes.append(a))
+
+    def fake_run(*_args: object, **kw: object) -> int:
+        failed_out = kw["failed_out"]
+        assert isinstance(failed_out, list)
+        failed_out.append([{
+            "tag": "", "not_launched": ["g.x", "setup.node22"],
+            "runtime_skips": [{"tag": "setup.node22",
+                               "reason": "host node too old"}]}])
+        return 0
+
+    monkeypatch.setattr(validate, "run", fake_run)
+    evidence = tmp_path / "evidence"
+    assert validate.main(["--all", "--evidence-dir", str(evidence)]) == 0
+    out = capsys.readouterr().out
+    assert "validate: OK" not in out
+    assert "  setup.node22: never ran (runtime-skip: host node too old)" in out
+    assert out.rstrip().endswith(
+        "validate: PARTIAL - nothing failed, but 2 selected step(s) never ran "
+        "(g.x, setup.node22)")
+    records = json.loads((evidence / "records.json").read_text(encoding="utf-8"))
+    assert records["verdict"] == "partial"
+    assert records["not_launched"] == ["g.x", "setup.node22"]
+    assert records["runtime_skips"] == [
+        {"tag": "setup.node22", "reason": "host node too old"}]
+    assert passes == []
+
+
 def test_the_keep_going_flag_reaches_the_graph_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
