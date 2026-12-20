@@ -2093,6 +2093,46 @@ def test_an_unrouted_fragment_still_buys_everything() -> None:
         "validation/editions.json",
     ):
         assert _selection([path])[0] == set(ALL_GROUPS), path
+
+
+def test_a_policy_path_names_the_steps_that_invoke_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1253: rustfmt planned 285 steps and the no-Any checker 306, because
+    their steps share labels with whole suites. The rules name the steps
+    themselves now, and this test derives completeness from the graph's
+    own commands rather than trusting the table."""
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    commands = {tag: str(step.get("cmd", "")) for tag, step in steps.items()}
+    assert {tag for tag, cmd in commands.items() if "cargo fmt" in cmd} == set(
+        validate.PATH_STEPS["rustfmt.toml"])
+    # Two callers go through a Makefile, so those files have to keep
+    # invoking the checker for the table to stay complete.
+    assert "scripts/check_no_any.py" in (REPO_ROOT / "Makefile").read_text()
+    assert "scripts/check_no_any.py" in (REPO_ROOT / "vibe-talk/Makefile").read_text()
+    assert {tag for tag, cmd in commands.items()
+            if "check_no_any" in cmd or cmd == "make mypy"
+            or "make scripts-check" in cmd} == set(
+        validate.PATH_STEPS["scripts/check_no_any.py"])
+    for path, want in (("rustfmt.toml", 31), ("scripts/check_no_any.py", 49)):
+        monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        listed = capsys.readouterr().out
+        chosen = {line.split()[-1] for line in listed.splitlines()
+                  if "  STEP  " in line}
+        assert len(chosen) == want, (path, sorted(chosen))
+        assert set(validate.PATH_STEPS[path]) <= chosen
+        assert not any("browser" in tag for tag in chosen), path
+        # The header can't call a group skipped beside its steps.
+        assert "skip  vibe-talk   " not in listed and "nothing selected" not in listed
+    # A renamed step fails closed to the whole graph.
+    smaller = {tag: step for tag, step in steps.items()
+               if tag != "vibe-talk.check.fmt"}
+    assert validate.path_steps(smaller, ["rustfmt.toml"], set()) == set(smaller)
+
+
 def test_failed_steps_reach_the_records(tmp_path: Path) -> None:
     """#3244: records.json carried no reds, so a nightly couldn't route them."""
     validate = _validate_module()
