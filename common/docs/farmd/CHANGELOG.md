@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.1] - 2026-12-20
+
+### Fixed
+
+- The absent local facts name their types, since a bare `None` for the governor a client hasn't got gives the compiler nothing to infer from (#3105 farmd-tray-dashboard).
+
 ## [0.38.0] - 2026-12-20
 
 ### Added
