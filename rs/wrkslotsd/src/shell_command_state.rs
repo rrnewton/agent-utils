@@ -268,6 +268,42 @@ fn shell_launch(
         )?),
         None => None,
     };
+    if let Some(held) = eden.first() {
+        let backing = eden_backing_repository(
+            held.get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
+        if isolation != "cgroup"
+            && crate::active_state::configured_eden_backing_root(cfg, &backing).is_some()
+        {
+            if cfg.worktrees_image_state != "mounted" {
+                return Err(format!(
+                    "worktrees image is {}; mount or repair it before launching an Eden lane",
+                    cfg.worktrees_image_state
+                ));
+            }
+            let root = cfg.eden_backing_root.clone().unwrap();
+            let mount = root.parent().unwrap().to_path_buf();
+            let cache = mount.join(".hgcache");
+            for path in [&mount, &root, &backing] {
+                if path.is_symlink()
+                    || !path.is_dir()
+                    || path.canonicalize().ok().as_deref() != Some(path.as_path())
+                {
+                    return Err(format!("Eden store {} is missing or linked; seed or repair the in-image backing first", path.display()));
+                }
+            }
+            std::fs::create_dir_all(&cache)
+                .map_err(|e| format!("Eden cache {} cannot be created: {e}", cache.display()))?;
+            if cache.is_symlink() || !cache.is_dir() {
+                return Err(format!(
+                    "Eden cache {} is linked; remove the link, then launch again",
+                    cache.display()
+                ));
+            }
+        }
+    }
     let mut bound = None;
     if let Some(alias) = alias {
         // The view carries exactly what `spec_masks` reads, derived
@@ -764,7 +800,7 @@ mod validate_root_tests {
                 &eden,
                 "userns",
                 Some(format!("/{}", backing.join("alias").display())),
-                "masked path",
+                "must not overlap",
             ),
             (
                 &eden,
@@ -799,7 +835,7 @@ mod validate_root_tests {
                         .to_string_lossy()
                         .into_owned(),
                 ),
-                "masked path",
+                "must not overlap",
             ),
             (
                 &eden,
@@ -839,7 +875,7 @@ mod validate_root_tests {
                 &eden,
                 "userns",
                 Some(path.to_string_lossy().into_owned()),
-                "masked path",
+                "must not overlap",
             ));
         }
         assert!(!Path::new("/wrkslots-alias-missing-3195").exists());

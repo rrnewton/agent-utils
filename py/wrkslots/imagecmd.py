@@ -1363,6 +1363,7 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
                 for entry in sorted(root.iterdir()):
                     if entry.name.startswith(staging_prefix):
                         shutil.rmtree(entry)
+            final.parent.mkdir(parents=True, exist_ok=True)
             cachepath.mkdir(exist_ok=True)
             if cachepath.is_symlink() or cachepath.resolve() != cachepath:
                 raise _refuse(f"Eden cache {cachepath} is linked; remove the link, then seed again")
