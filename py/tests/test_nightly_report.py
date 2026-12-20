@@ -1,0 +1,59 @@
+"""The nightly inventory, cold receipt and report (#3244)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import nightly_report  # noqa: E402
+
+
+def test_the_inventory_names_what_is_not_scheduled() -> None:
+    result = nightly_report.inventory()
+    assert result["enabled_steps"] < result["steps"]  # type: ignore[operator]
+    assert result["disabled_optin"]
+    assert "boxed-and-namespace" in result["unscheduled_lanes"]  # type: ignore[operator]
+    assert "rust-msrv" in result["unscheduled_lanes"]  # type: ignore[operator]
+    for lane in result["lanes"]:  # type: ignore[attr-defined]
+        assert lane["note"], lane
+
+
+def test_a_cache_with_anything_in_it_is_not_cold(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    learned = tmp_path / "learned"
+    learned.mkdir()
+    (learned / "profile.json").write_text("{}")
+    assert nightly_report.cold_receipt([str(empty), str(tmp_path / "absent")])["cold"]
+    receipt = nightly_report.cold_receipt([str(empty), str(learned)])
+    assert not receipt["cold"]
+    assert not nightly_report.cold_receipt([])["cold"]
+
+
+def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
+    evidence = tmp_path / "lane"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text(json.dumps(
+        {"mode": "groups", "phases": {"main": ["rust.a", "python.b"]}}))
+    (evidence / "records.json").write_text(json.dumps(
+        {"verdict": "FAILED", "exit_code": 1, "failed_steps": ["rust.a"]}))
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"red_steps": ["rust.a", "python.b"]}))
+    result = nightly_report.report([str(evidence)], str(previous))
+    assert result["red_steps"] == ["rust.a"]
+    assert result["still_red"] == ["rust.a"]
+    assert result["fixed"] == ["python.b"]
+    assert result["new_red"] == []
+
+
+def test_a_lane_without_failed_steps_is_unmeasured_not_clean(tmp_path: Path) -> None:
+    evidence = tmp_path / "lane"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
+    (evidence / "records.json").write_text(json.dumps({"verdict": "FAILED", "exit_code": 1}))
+    result = nightly_report.report([str(evidence)], None)
+    assert result["lanes"][0]["failed_steps_recorded"] is False  # type: ignore[index]
