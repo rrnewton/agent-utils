@@ -26,7 +26,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   only a file-system launch can't use. A seeding dry run reports the
   refusal `--yes` would give, the source's remote upstream included
   as the last blocker, so `--clean-staging` can't delete inspected
-  staging before a missing or local default refuses. Rust's image
+  staging before a missing or local default refuses. Whether a
+  default is remote comes from its spelling alone, never from what
+  stands in the caller's current directory, so a bare or `file:`
+  name refuses up front and a judged remote can't turn local while
+  the root is ensured; the report's source fields come from the
+  same re-read under the lock as the upstream. Rust's image
   status and doctor read a configuration that names a backing
   through a reader for the normalized pairs, and doctor reports the
   Eden backing and discovery findings Python does, which a

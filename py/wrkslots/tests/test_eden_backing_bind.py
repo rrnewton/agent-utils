@@ -1064,6 +1064,12 @@ def test_seed_dry_run_judges_the_source_upstream_last(tmp_path: Path) -> None:
     for name, default, fragment in (
         ("none", None, "records no [paths] default"),
         ("local", "/host/backing", "is a local path, not a remote"),
+        # A bare relative name is a local path in Sapling, however
+        # the caller's current directory happens to look (#1567
+        # delta 16): the dry run used to say "would seed" beside one
+        # that wasn't there.
+        ("bare", "remote-1567-xyz", "is a local path, not a remote"),
+        ("file", "file:///host/backing", "is a local path, not a remote"),
     ):
         held = _seed_case(tmp_path / name, yes=False, default=default)
         report = held.report()
@@ -1112,8 +1118,27 @@ def test_seed_dry_run_judges_the_source_upstream_last(tmp_path: Path) -> None:
     assert command[:4] == ["sl", "clone", "-U", "fb:source-repo"]
     assert Path(command[4]).parent == active.root
 
+    def shared_and_linked(
+        base: Path, mount: Path, root: Path, final: Path, cache: Path
+    ) -> None:
+        (base / "source/.hg/sharedpath").write_text("/elsewhere\n")
+        linked_cache(base, mount, root, final, cache)
 
-def test_seed_bad_upstream_deletes_and_creates_nothing(tmp_path: Path) -> None:
+    # The one source refusal that doesn't come last: a source that
+    # isn't a backing at all refuses before there's a report to put
+    # it in, dry run included, so nothing says "would seed" either
+    # way. The same shape found under the lock does come last.
+    for yes in (False, True):
+        held = _seed_case(
+            tmp_path / f"shared-{yes}", yes=yes, prep=shared_and_linked
+        )
+        assert "shared clone" in held.result, held.result
+        assert held.output == "" and held.events == []
+
+
+def test_seed_bad_upstream_deletes_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def leftover(_b: Path, _m: Path, root: Path, _f: Path, _c: Path) -> None:
         _leftover(root)
 
@@ -1166,10 +1191,21 @@ def test_seed_bad_upstream_deletes_and_creates_nothing(tmp_path: Path) -> None:
     assert (unseen.root / ".seeding-repo-bbbb2222/keep").is_file()
     assert unseen.events == ["lock"]
 
+    def moves_and_stops_being_lazy(
+        base: Path, mount: Path, root: Path, final: Path, cache: Path
+    ) -> None:
+        rewrite("fb:other-repo")(base, mount, root, final, cache)
+        (base / "source/.hg/requires").write_text("store\n")
+        (base / "source/.hg/store/requires").write_text("\n")
+        (base / "source/.hg/store/data.bin").write_bytes(b"x" * 7)
+
     # And a remote that changes under the lock is the one the report
-    # names, command included, exactly as the real clone ran it.
+    # names, command included, exactly as the real clone ran it. The
+    # rest of the source's facts travel with it: a store that stops
+    # being lazy in the same window isn't reported lazy beside the
+    # new upstream (#1567 delta 16).
     moved = _seed_case(
-        tmp_path / "moved", during_lock=rewrite("fb:other-repo")
+        tmp_path / "moved", during_lock=moves_and_stops_being_lazy
     )
     assert moved.result == "rc=0", moved.result
     assert moved.report()["upstream_default_path"] == "fb:other-repo"
@@ -1182,6 +1218,14 @@ def test_seed_bad_upstream_deletes_and_creates_nothing(tmp_path: Path) -> None:
          "last(public())", "-T", "{node}"],
     ]
     assert eden.backing_facts(moved.final)["default_path"] == "fb:other-repo"
+    assert moved.report()["lazy_store"] is False
+    assert moved.report()["requires"] == ["store"]
+    assert moved.report()["note"] == (
+        "store is not lazy by its requires markers"
+    )
+    measured = eden.measure_tree(tmp_path / "moved/source")
+    assert (moved.report()["source_bytes"],
+            moved.report()["source_files"]) == measured
     plain = _seed_case(tmp_path / "plain")
     assert plain.report()["seed_command"] == [
         "sl", "clone", "-U", "fb:source-repo", str(plain.cloned[0])
@@ -1219,6 +1263,56 @@ def test_seed_bad_upstream_deletes_and_creates_nothing(tmp_path: Path) -> None:
     assert raced.report()["seed_command"] == raced.argvs[0]
     assert eden.backing_facts(raced.final)["default_path"] == "fb:source-repo"
     assert not os.path.lexists(raced.root / ".seeding-repo-aaaa1111")
+
+    # The current directory can't change the outcome either (#1567
+    # delta 16). The remote predicate used to ask whether the
+    # default existed as a path, and the clone re-asked it as a
+    # backstop, so a directory of that name appearing beside the
+    # operator while the root was ensured deleted the inspected
+    # staging, created team and the cache, and only then refused as
+    # local. A judged remote now clones whatever stands there...
+    cwd = tmp_path / "raced-cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    def namesake_appears(base: Path, _m: Path, _r: Path, _f: Path,
+                         _c: Path) -> None:
+        (base / "fb:source-repo").mkdir()
+
+    raced_cwd = _seed_case(
+        cwd, suffix="team/repo", clean=True, prep=leftover,
+        during_ensure_root=namesake_appears,
+    )
+    assert raced_cwd.result == "rc=0", raced_cwd.result
+    assert raced_cwd.events[:2] == ["lock", "ensure_root"]
+    assert (cwd / "fb:source-repo").is_dir()
+    assert raced_cwd.argvs[0] == [
+        "sl", "clone", "-U", "fb:source-repo", str(raced_cwd.cloned[0])
+    ]
+    assert raced_cwd.report()["seed_command"] == raced_cwd.argvs[0]
+    assert not os.path.lexists(raced_cwd.root / ".seeding-repo-aaaa1111")
+
+    # ...and the probe's own bare name refuses before the lock, with
+    # nothing deleted or created, whether or not it stands in the
+    # current directory.
+    for name, present in (("bare-absent", False), ("bare-present", True)):
+        base = tmp_path / name
+        base.mkdir()
+        if present:
+            (base / "remote-1567-xyz").mkdir()
+        monkeypatch.chdir(base)
+        bare = _seed_case(
+            base, suffix="team/repo", clean=True, prep=leftover,
+            default="remote-1567-xyz",
+            during_ensure_root=lambda b, _m, _r, _f, _c: (
+                (b / "remote-1567-xyz").mkdir(exist_ok=True)
+            ),
+        )
+        assert "is a local path, not a remote" in bare.result, bare.result
+        assert bare.events == [] and bare.argvs == []
+        assert (bare.root / ".seeding-repo-aaaa1111/keep").is_file()
+        assert not os.path.lexists(bare.root / "team")
+        assert not os.path.lexists(bare.cache)
 
 
 def test_create_identifies_one_entry_before_judging_it(tmp_path: Path) -> None:

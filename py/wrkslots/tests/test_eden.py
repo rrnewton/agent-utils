@@ -4419,6 +4419,69 @@ def test_seed_refuses_when_clone_stays_pointed_at_source(tmp_path: Path) -> None
     assert calls == [] and not staging.exists()
 
 
+def test_seed_upstream_is_judged_from_its_spelling_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _fake_backing(tmp_path / "source")
+    # Sapling's own spellings (`sl help urls`, `sl help clone`): a
+    # scheme names a remote, an scp-like user@host:path converts to
+    # ssh, and everything else is a local path or a bundle, file
+    # schemes included.
+    remote = (
+        "fb:source-repo",
+        "mononoke://host.example/source-repo",
+        "https://host.example/source-repo",
+        "http://host.example/source-repo",
+        "ssh://user@host.example/source-repo",
+        "git://host.example/source-repo",
+        "git+https://host.example/source-repo",
+        "git+ssh://host.example/source-repo",
+        "user@host.example:source-repo",
+        "user@host.example:/srv/source-repo",
+        "FB:source-repo",
+    )
+    local = (
+        "remote-1567-xyz",
+        "team/source-repo",
+        "source-repo.bundle",
+        ".source-repo",
+        "./source-repo",
+        "../source-repo",
+        "~/source-repo",
+        "~user/source-repo",
+        "/host/backing",
+        "//host/backing",
+        "file:///host/backing",
+        "file:backing",
+        "FILE:///host/backing",
+        "git+file:///host/backing",
+        "team/repo:with-colon",
+        "./repo:with-colon",
+        "fb:",
+        "https://",
+        ":source-repo",
+        "",
+    )
+    monkeypatch.chdir(tmp_path)
+    for round_ in ("absent", "present"):
+        if round_ == "present":
+            # Directories wearing the defaults' own names, which is
+            # what used to flip a judged remote to local between
+            # cleaning and the clone (#1567 delta 16).
+            (tmp_path / "fb:source-repo").mkdir()
+            (tmp_path / "remote-1567-xyz").mkdir()
+            (tmp_path / "team").mkdir()
+        for value in remote:
+            assert eden.seed_upstream_problem(source, value) is None, (
+                round_, value,
+            )
+        for value in local:
+            problem = eden.seed_upstream_problem(source, value)
+            assert problem is not None and "is a local path" in problem, (
+                round_, value, problem,
+            )
+
+
 def test_seed_refuses_a_local_default_path(tmp_path: Path) -> None:
     source = _fake_backing(tmp_path / "source", default="/host/backing")
     staging = tmp_path / "staging"

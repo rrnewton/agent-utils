@@ -3985,7 +3985,10 @@ path `create` identifies refuses it, since the resolved path would
 record a host or neighbouring store nobody asked for. A configured
 store named by its own name or path is the exception: it wins over a
 neighbour's link pointing at it, while a store nobody configured
-still identifies the link and refuses. A linked or read-only lazy
+still identifies the link and refuses. An alias that lands on a
+configured store records that standing entry too, even when the
+alias passes through another entry's link, so name the entry itself
+when the name matters. A linked or read-only lazy
 cache only warns once, because a `cgroup` lane can still use that
 store. Boxed lanes bind a
 configured in-image backing and its lazy cache writable, so Sapling
@@ -3993,7 +3996,10 @@ works there; a host backing stays masked, and a configured store
 that's linked, missing, read-only or in an unmounted image refuses a
 writable view rather than binding something else. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
-upstream and fetches into an in-image cache. The list and map forms
+upstream and fetches into an in-image cache. That upstream has to
+be remote in its spelling, a scheme or `user@host:path`, because
+a bare, relative, absolute or `file:` default names this host and
+refuses before any staging is touched. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
 change: an older reader refuses a non-string `eden_backing_repo`
 value, so upgrade all readers before using them.

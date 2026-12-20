@@ -17,7 +17,7 @@ import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from wrkslots import privexec, reservations, sandbox, slotimage, worktreesimage
 
@@ -1374,7 +1374,11 @@ def _eden_seed_blocker(
     keeps the precedence it already had (#1567); it still lands
     before anything is created or cleaned, which is what stops a
     source with no remote upstream from deleting the staging the
-    operator was asked to inspect.
+    operator was asked to inspect. A source that isn't a backing at
+    all is the one refusal outside this order: the handler gives it
+    before there's a report, dry run included, while the same shape
+    found under the lock arrives here as ``source_problem`` and
+    does come last.
     """
 
     if in_use:
@@ -1416,11 +1420,37 @@ def _eden_seed_command(
     return ["sl", "clone", "-U", default_path, str(staging)]
 
 
+def _eden_seed_source_report(
+    facts: dict[str, object], source_bytes: int, source_files: int
+) -> dict[str, object]:
+    """The report fields that describe the source as it was read.
+
+    One builder for the pre-lock snapshot and the re-read under the
+    lock, so a report can't pair the upstream the clone ran with
+    laziness, markers or a size from an earlier source.
+    """
+
+    return {
+        "source_bytes": source_bytes,
+        "source_files": source_files,
+        "lazy_store": facts["lazy"],
+        "requires": [
+            str(item)
+            for item in cast("tuple[str, ...]", facts["requires"])
+        ],
+        "note": (
+            "a lazy store still fetches content from its upstream on demand, "
+            "exactly like the host backing"
+            if facts["lazy"]
+            else "store is not lazy by its requires markers"
+        ),
+    }
+
+
 def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     """Seed the in-image Eden backing repo; dry run unless --yes (#1567)."""
 
     import time
-    from typing import cast
 
     from wrkslots import cli, eden
 
@@ -1455,6 +1485,9 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     source = Path(args.source).expanduser()
     if not source.is_absolute():
         raise _refuse(f"--from must be an absolute path: {args.source!r}")
+    # Before the report, and so before the blocker's order: a source
+    # that isn't a backing has no facts to report. The re-read under
+    # the lock puts the same shape last, after the destination.
     problem = eden.backing_repo_problem(source)
     if problem is not None:
         raise _refuse(problem)
@@ -1484,16 +1517,14 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
         free_before = shutil.disk_usage(mount_point).free
     except OSError:
         free_before = 0
+    source_fields = _eden_seed_source_report(facts, source_bytes, source_files)
     report: dict[str, object] = {
         "dry_run": not args.yes,
         "source": str(source),
-        "source_bytes": source_bytes,
-        "source_files": source_files,
-        "lazy_store": facts["lazy"],
-        "requires": [
-            str(item)
-            for item in cast("tuple[str, ...]", facts["requires"])
-        ],
+        "source_bytes": source_fields["source_bytes"],
+        "source_files": source_fields["source_files"],
+        "lazy_store": source_fields["lazy_store"],
+        "requires": source_fields["requires"],
         "upstream_default_path": default_path,
         "destination": str(final),
         "already_seeded": _real_directory(final),
@@ -1504,12 +1535,7 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
             default_path, upstream_problem, root / staging_name
         ),
         "hgcache_path": str(cachepath),
-        "note": (
-            "a lazy store still fetches content from its upstream on demand, "
-            "exactly like the host backing"
-            if facts["lazy"]
-            else "store is not lazy by its requires markers"
-        ),
+        "note": source_fields["note"],
     }
     if not args.yes:
         if args.format == "json":
@@ -1565,10 +1591,18 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
         # says. This is the last read of the source: the clone takes
         # the default judged here, so nothing the source does while
         # the cache, the parents or the cleaning run can change it.
-        default_obj = eden.backing_facts(source)["default_path"]
+        # The report's descriptive fields come from this same read,
+        # size included, so they don't describe the earlier source
+        # beside the upstream the clone actually ran.
+        facts = eden.backing_facts(source)
+        default_obj = facts["default_path"]
         default_path = default_obj if isinstance(default_obj, str) else None
         upstream_problem = eden.seed_upstream_problem(source, default_path)
         source_problem = eden.backing_repo_problem(source) or upstream_problem
+        source_bytes, source_files = eden.measure_tree(source)
+        report.update(
+            _eden_seed_source_report(facts, source_bytes, source_files)
+        )
         report["upstream_default_path"] = default_path
         report["seed_command"] = _eden_seed_command(
             default_path, upstream_problem, root / staging_name

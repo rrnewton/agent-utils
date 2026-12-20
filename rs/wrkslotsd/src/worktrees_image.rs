@@ -1900,9 +1900,12 @@ pub(crate) fn wt_status(
 
 fn render_report_json(report: &Value) -> String {
     // Python `json.dumps(report, indent=2)`, with the report's own
-    // key order at every level this report builds. A renderer that
-    // only knew string arrays turned several Eden backings (and any
-    // doubled bind) into empty strings.
+    // key order at every level this report builds. The binds map
+    // isn't one of those levels: it arrives from a BTreeMap, so a
+    // hand-written record with unsorted keys prints sorted here and
+    // in file order in Python, though the record's own writer sorts
+    // them. A renderer that only knew string arrays turned several
+    // Eden backings (and any doubled bind) into empty strings.
     fn render(value: &Value, indent: usize, order: Option<&[&str]>) -> String {
         let pad = "  ".repeat(indent);
         let inner_pad = "  ".repeat(indent + 1);
