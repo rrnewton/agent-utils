@@ -15133,6 +15133,32 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "agentcloud settings apply only with harness agentcloud (--harness agentcloud)",
             ));
         }
+        // Strict disk invariants (#3333): creation, revive, and restore
+        // all reach this start, so the gate lives here rather than in
+        // each caller. Cloud returned above; coordinators are exempt by
+        // profile role, and ad-hoc launches count as lanes.
+        {
+            let proved = crate::strict_disk::gate_creation(
+                &self.registry,
+                &cwd,
+                agent_name,
+                "interactive",
+                options.slot.as_ref().map(|launch| launch.slot.as_str()),
+                options
+                    .slot
+                    .as_ref()
+                    .is_some_and(|launch| launch.project_box),
+            )?;
+            if let Some(slot) = proved {
+                if options.slot.is_none() {
+                    options.slot = Some(SlotLaunch {
+                        slot,
+                        write_sandbox: true,
+                        ..SlotLaunch::default()
+                    });
+                }
+            }
+        }
         if options.harness == "claude"
             && options
                 .harness_args

@@ -901,6 +901,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let cwd = fs::canonicalize(cwd)
             .map_err(|error| fail(format!("working directory {}: {error}", cwd.display())))?;
+        {
+            crate::strict_disk::gate_creation(
+                &self.registry,
+                &cwd,
+                agent_name,
+                "headless",
+                None,
+                false,
+            )?;
+        }
         // #3015: the cap preflight, unlocked, before any record or queue.
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
         {

@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-20
+
+### Added
+
+- Strict disk creation (#3333). A workspace declaring strict_disk gives every created agent, sub-coordinators included, a registered image slot plus its build-cache directory, while headless lanes refuse by name until #3328 lands. `strict-check` reports provable and inferred violations apart, with pausing default off.
+
 ## [0.42.0] - 2026-12-18
 
 ### Added
