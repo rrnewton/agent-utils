@@ -19,14 +19,18 @@ reference worker probes each distinct runtime, store, and digest on a
 background thread, advertises a cold profile as configured but not
 ready, and the server skips it for claiming, reservation, and soak
 reclaim while submit still queues the work. On the HTCondor side the
-host launcher sweeps its own store, writes a dated `capacity/readiness.json`
+host launcher probes its own stores in parallel, writes `capacity/readiness.json` with a date per verdict
 bound to a hash of what it judged, and the capacity cron republishes
 `FarmReadyProfiles` beside the static tokens that job Requirements
-already required. Stale, torn, missing, or key-drifted readiness
-publishes nothing ready without vetoing the node. In both backends the
+already required. A stale, missing, or key-drifted verdict drops its profile alone
+without vetoing the node, and the launcher judges the latest verdict
+again before custody or reclaim. In both backends the
 full fresh preflight still runs before a job, so an image deleted
-between probe and spawn still fails by name; steady-state absence is
-what stopped costing attempts, and a legacy startd whose cron
+between probe and spawn still fails by name. Steady-state absence
+stopped costing attempts in both backends, and the reference gate
+bounds a flip to one attempt, while HTCondor jobs already matched
+when a digest closes each spend their start until an attempt-free
+retry exists there. A legacy startd whose cron
 publishes no readiness attribute at all keeps its old behavior until
 it upgrades.
 

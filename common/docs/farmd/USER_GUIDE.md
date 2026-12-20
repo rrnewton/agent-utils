@@ -368,7 +368,8 @@ record. Ungoverned disk is not an enforced
 quota, advertisements do not yet carry runtime health, and one worker
 owns a state directory.
 
-A cold store doesn't cost attempts any more. The worker probes each
+On the reference backend, a cold store doesn't cost attempts any more.
+The worker probes each
 distinct pinned image on a background thread — at startup, then every
 minute, through the same runtime and store a job would use — and
 advertises a profile it can't prove as configured but not ready, so
@@ -385,8 +386,11 @@ instead of learning the same fact again.
 Upgrade the server before workers, since a cold profile carries a field
 an older server refuses at the claim parse; rollback needs workers
 first and any persisted worker record still carrying it rewritten or
-removed. The HTCondor pool does the same work through its launcher and
-capacity cron, described in HTCONDOR.md.
+removed. The HTCondor pool probes through its launcher and capacity
+cron, described in HTCONDOR.md, but it can't make the same promise
+yet: new matches skip a cold digest, while jobs already matched when
+an image leaves each spend their start at the launcher gate, since
+Condor has no attempt-free retry here.
 
 ### When the box never delegated the controllers
 
