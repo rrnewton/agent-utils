@@ -1953,9 +1953,10 @@ a tray you started from the new `farmd.exe` after a crash doesn't wedge
 every later apply, though it does keep running under its new name until
 you quit it. Read-only bits on managed backups clear before removal, and
 renames and deletes get a short bounded retry on a sharing violation. Turning `tray_autostart` off removes
-the managed tray pair in the same transaction. That isn't an
-uninstall, since the binary and config stay and no uninstall command
-exists.
+the managed tray pair in the same transaction. To remove the whole
+installation (binary, config, autostart, and Windows Apps & Features
+entry), run `farmd uninstall` or `farmd install gui --uninstall`
+(also reachable from the tray menu's **Uninstall farmd...** entry).
 
 Autostart on Linux is a `farmd-tray.service` user unit in
 `units_dir` plus its link under `graphical-session.target.wants`.

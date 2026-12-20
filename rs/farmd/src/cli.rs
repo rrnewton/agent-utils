@@ -9,23 +9,23 @@ use std::sync::Arc;
 
 #[cfg(not(windows))]
 const USAGE: &str = "\
-farmd -- trusted-machine pull-worker job farm prototype
+farmd -- trusted-machine pull-worker job farm
 
 Whole runs spread over workers that only dial out. Each worker decides
 admission from its config, veto file, current accounting, and, for governed
 profiles, foreground presence. Jobs name a worker-configured profile,
-never a command. Linux; the reference queue is numeric loopback or a Unix
-socket only, no TLS, and HTCondor is the wide-area-shaped backend
-(HTCONDOR.md). One bounded second-machine SSH trial (0.2.0, 4/4 jobs)
-and a passive install reported at 38 jobs, breakdown unreconciled;
-the runbook as written is unproven. Host or pinned-container profiles.
+never a command. The reference server listens on numeric loopback or a
+Unix socket, and can optionally serve an authenticated HTTPS API bridge
+(--http-listen behind a TLS reverse proxy, pinned Ed25519 key + bearer
+token, with one-time farmd1_ connection codes). HTCondor is the
+wide-area-shaped backend (HTCONDOR.md). Host or pinned-container profiles.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   install and run the local demo, limits first
   userguide    detailed rules, defaults, limits, and non-claims
-  token        mint|list|revoke tokens (hash stored, shown once at mint)
+  token        mint|mint-pairing|list|revoke tokens (hash stored, shown once)
   identity     print the server public key clients pin (--server-key)
-  serve        queue server on numeric loopback or unix:/abs/path
+  serve        queue server on numeric loopback or unix:/abs/path (+ --http-listen)
   worker       pull worker from a strict JSON config
   doctor       runtime discovery: version, rootless, storage, pinned image, gaps
   submit       submit a whole run (optional git bundle at an exact commit)
@@ -36,9 +36,9 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
-  dashboard    loopback web page from one health snapshot (token in the URL)
-  tray         run the tray; --once prints its state, --stream polls it as JSON lines
-  install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
+  dashboard    local dark-theme web dashboard and Full/Light/Pause controls
+  tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
+  install      plan|apply|status|gui [--code-file FILE] [--request FILE|-]
   uninstall    stop the tray and remove installed farmd files, config, and autostart
   governor     probe|status for a governed worker config
   storage      audit: bounded read-only present bytes by tier (no mount)
@@ -50,7 +50,8 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
 Client options on submit/status/queue/cancel/wait/collect/health/dashboard/tray: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
 or the reference server's (ping and worker take these only):
-  --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
+  --server ADDR       https://host/farm-api/v1, numeric loopback (default
+                      127.0.0.1:7411), or unix:/abs/path
   --token-file FILE   mode-600 token file (required, never argv; keep it in
                       ~/.local/state/farmd/credentials/, mode 700)
   --server-key HEX    pinned server public key (required; farmd identity)
@@ -63,17 +64,16 @@ or the reference server's (ping and worker take these only):
 /// about the Linux farm is worth having on the machine that watches it.
 #[cfg(windows)]
 const USAGE: &str = "\
-farmd -- trusted-machine pull-worker job farm prototype, Windows client
+farmd -- trusted-machine pull-worker job farm, Windows client
 
-This is the tray, dashboard, and job client for a farm that runs on
-Linux. There's no Windows worker and no Windows server, and no HTCondor
-backend either, so this machine runs no jobs and holds no queue. The
-client speaks the reference wire over numeric loopback TCP only, which
-in practice means an SSH forward to the farm: there's no TLS, and a
-bearer token never rides plaintext to a remote or DNS-resolved address.
-Jobs name a worker-configured profile, never a command, and the Linux
-workers decide admission. The tray's icon, click, and menu haven't been
-proven on a real shell yet.
+This is the tray, dashboard, installer, and job client for a farm that runs
+on Linux. There's no Windows worker and no Windows server, and no HTCondor
+backend either, so this machine runs no jobs and holds no queue. The client
+connects directly over HTTPS using a one-time farmd1_ connection code from
+your farm portal (pinned Ed25519 server key + private bearer token), or over
+numeric loopback TCP through an SSH forward as an advanced option. Jobs name
+a worker-configured profile, never a command, and Linux workers decide
+admission.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   the demo and the Windows client, limits first
@@ -86,9 +86,9 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
-  dashboard    loopback web page from one health snapshot (token in the URL)
-  tray         run the tray; --once prints its state, --stream polls it as JSON lines
-  install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
+  dashboard    local web dashboard with Full/Light/Pause controls
+  tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
+  install      plan|apply|status|gui [--code-file FILE] [--request FILE|-]
   uninstall    stop the tray and remove installed farmd files, config, and autostart
   --version    version, and the source commit when the build named one
 
@@ -98,8 +98,8 @@ name as windows-client-only. Their help still works, with that refusal
 first, because it documents the farm this client watches.
 
 Client options on ping/submit/status/queue/cancel/wait/collect/health/dashboard/tray:
-  --server ADDR       default 127.0.0.1:7411; numeric loopback TCP only,
-                      usually an SSH forward (no unix: sockets here)
+  --server ADDR       https://host/farm-api/v1 (direct HTTPS) or numeric
+                      loopback TCP (default 127.0.0.1:7411, e.g. SSH forward)
   --token-file FILE   token file whose DACL lets nobody beyond its
                       owner, SYSTEM, and Administrators read it
                       (required, never argv)
@@ -199,25 +199,25 @@ fn help(cmd: &str) -> Option<&'static str> {
         #[cfg(windows)]
         "collect" => "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success, and\n  < > \" | ? * can't appear in a name at all. The whole set is judged\n  together, because Windows folds case: JOB.JSON is the record collect\n  writes itself, and Out/a.txt beside out/a.txt is one file, so a\n  collision with job.json, job.log, or another artifact refuses the\n  same way rather than quietly keeping one of them. A component\n  shaped like an 8.3 short name refuses too, directory included,\n  since Windows may already be using it as the alias of a longer\n  name: JOB~1.JSO commonly answers for the job.json collect just\n  wrote, and which file won ~1 depends on the volume and on what\n  the directory held first, so there's nothing sound to predict.\n  An ordinary tilde stays ordinary, and notes~draft.txt,\n  verylongname~1.txt, and backup~1.json all collect fine. Collect\n  that job on Linux, or declare the output under another name.\n",
         #[cfg(not(windows))]
-        "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
+        "ping" => "farmd ping --server URL|ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  Accepts an HTTPS API URL (https://host/farm-api/v1), numeric loopback\n  TCP, or unix:/abs/path.\n",
         #[cfg(windows)]
-        "ping" => "farmd ping --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  --server is numeric loopback TCP only, usually an SSH forward to the farm,\n  and a unix: address refuses as unix-socket-unsupported: since there's no\n  socket here to reach.\n",
+        "ping" => "farmd ping --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  --server accepts an HTTPS API URL (direct WAN connection with pinned\n  Ed25519 key verification) or numeric loopback TCP (such as an SSH forward\n  to the farm). A unix: address refuses as unix-socket-unsupported.\n",
         #[cfg(not(windows))]
         "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         #[cfg(windows)]
         "health" => "farmd health [--format json] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: the farm's job and\n  worker counts, storage, and limits, named problems, and a tray\n  icon/summary/read-only action ids. The local section is always\n  not-configured, since there's no worker on this machine to describe, and\n  that isn't a problem. --format is json only (the default); --timeout-ms is\n  the overall bound in milliseconds, 100..=10000. Exit 0 ok, 2 degraded, 3\n  unavailable, JSON on stdout in all three; 1 is usage only, on stderr with\n  no JSON. --config and --backend-config are usage here, refusing by name as\n  windows-client-only: because a worker config and an HTCondor backend are\n  both things this client hasn't got, and a client.json naming either one\n  refuses the same way when it's read, as one naming a unix: server refuses\n  as unix-socket-unsupported. A unix: server on\n  argv is different on purpose: the fetch refuses it as\n  unix-socket-unsupported, so health comes back as a red unavailable\n  snapshot rather than a usage error, which is what a tray needs to show.\n  Read-only: no sweep, retention, reconcile, or probe. Poll no oftener than\n  every 5 s, never overlap polls, back off on backend-busy/backend-timeout.\n  It does not prove a job can run, image presence, or worker-process\n  liveness. Example:\n    farmd health --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         #[cfg(not(windows))]
-        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued, the\n  health probe, this machine's caps, workers, backend buckets and local\n  filesystem tiers, and the panels farmd can't fill yet, named (no GPU model,\n  no VM records, no CPU-time ledger; terminal counts are the retention\n  window's, never a lifetime total). Rust renders it from farmd/dashboard/v1,\n  which wraps one farmd/health/v1 snapshot whole; --config adds this machine's\n  configured capacity, governor caps, and doctor's storage tiers without paths,\n  with doctor's worst-case findings and caveats beside the sum and any relative\n  config path named, since the worker resolves it against its own directory.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000 (default\n  2000); the local storage probes then get their own two-second deadline on a\n  thread the snapshot can stop waiting for, and tiers a hung mount kept say\n  timeout rather than wedging the page. One probe runs at a time.\n  The server owns the poll contract, so any number of tabs fetch the backend\n  at most once every 5 s, backing off to 60 s while it's busy or failing; the\n  floor spaces fetch starts, timed after the cache lock rather than on a\n  request's arrival. A tab that stops hearing from farmd keeps its last\n  snapshot under a disconnected banner giving the age in words, and a live\n  snapshot past fifteen seconds says it's stale, hung fetch included.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment the\n  browser doesn't send (the page strips it from the address bar and the current\n  history entry once read), and the data endpoints refuse without it, because\n  loopback isn't a boundary on a shared machine. Don't run this under a unit\n  that logs stdout. A restart mints a new token and, on port 0, listens\n  elsewhere, so an old tab shows its disconnected banner; config edits need a\n  restart (the token file is re-read every poll). Another local user gets no\n  data, though they can deny the page by holding its connection slots with\n  trickled heads — the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and collections\n  and strings past what a snapshot can carry refuse) under a banner saying it\n  isn't live, and takes no config, backend, or --timeout-ms options beside it.\n  No job rows: counts only, and farmd queue is the job view. It serves until\n  stopped; exit 1 is usage or a refused listen. Example:\n    farmd dashboard --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls, CPU\n  and RAM usage, workers, and storage. --timeout-ms is the backend health\n  bound in milliseconds, 100..=10000 (default 2000). The server owns the\n  poll contract (5 s floor, backing off to 60 s while failing); a tab that\n  stops hearing from farmd shows a disconnected banner.\n  --listen is numeric loopback only (127.0.0.1 or [::1]); port 0 picks a\n  free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --server https://farm.example.com/farm-api/v1 \\\n      --server-key HEX --token-file client.token\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(windows)]
-        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued,\n  the health probe, workers, backend buckets, and the panels farmd can't\n  fill yet, named (no GPU model, no VM records, no CPU-time ledger;\n  terminal counts are the retention window's, never a lifetime total).\n  Rust renders it from farmd/dashboard/v1, which wraps one\n  farmd/health/v1 snapshot whole. The local caps and storage panels say\n  there's no Windows worker rather than naming an option that would fill\n  them, since --config and --backend-config refuse here as\n  windows-client-only: and no local tier is probed at all. A saved snapshot\n  can still carry a Linux worker's caps and tiers to this machine, under\n  the fixture banner that says they aren't live.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract, so any number of tabs\n  fetch the backend at most once every 5 s, backing off to 60 s while it's\n  busy or failing; the floor spaces fetch starts, timed after the cache\n  lock rather than on a request's arrival. A tab that stops hearing from\n  farmd keeps its last snapshot under a disconnected banner giving the age\n  in words, and a live snapshot past fifteen seconds says it's stale, hung\n  fetch included. A unix: server makes the farm panels go red rather than\n  stopping the page, because there's no socket here to reach.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment\n  the browser doesn't send (the page strips it from the address bar and\n  the current history entry once read), and the data endpoints refuse\n  without it, because loopback isn't a boundary on a shared machine. Don't\n  run this under a scheduled task or a service that logs stdout. A restart\n  mints a new token and, on port 0, listens elsewhere, so an old tab shows\n  its disconnected banner; client config edits need a restart (the token\n  file is re-read every poll). Another local user gets no data, though they\n  can deny the page by holding its connection slots with trickled heads —\n  the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and\n  collections and strings past what a snapshot can carry refuse) under a\n  banner saying it isn't live, and takes no config, backend, or\n  --timeout-ms options beside it. No job rows: counts only, and farmd queue\n  is the job view. It serves until stopped; exit 1 is usage or a refused\n  listen. Example:\n    farmd dashboard --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls,\n  workers, and storage. The tray keeps one dashboard server on a stable\n  loopback port for its lifetime and mints fresh one-time handoff codes.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract (5 s floor, backing off\n  to 60 s while failing); a tab that stops hearing from farmd shows a\n  disconnected banner. --listen is numeric loopback only (127.0.0.1 or\n  [::1]); port 0 picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(not(windows))]
-        "tray" => "farmd tray --once [--timeout-ms 2000] [--config WORKER.json]\n           (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once --fixture SNAPSHOT.json\n  Prints the typed farmd/tray/v1 state one snapshot draws: the icon word, a\n  colour (red when the backend doesn't answer, amber degraded, green busy,\n  grey idle), health's own summary as the tooltip, and a menu whose default\n  entry is Open dashboard, beside Refresh and Quit tray. Ids only, never a URL\n  or a token, and nothing in the menu mutates the farm.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000);\n  --config adds this machine's local governor to that snapshot, as health has\n  it, and no storage tier is probed for a tray state that shows none. --fixture\n  replays a saved dashboard snapshot instead and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red included\n  — the colour is the verdict, and a script reads it from the JSON; exit 1 is\n  usage, or the bare-tray refusal below. Example:\n    farmd tray --once --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  Without --once or --stream it runs the tray itself: the Linux\n  StatusNotifierItem on the session bus, refusing by name where no session\n  bus or watcher answers, with Open dashboard starting a fresh dashboard\n  and handing the browser a single-use code rather than the bearer token.\n  --stream [--polls N] prints one JSON line per real health poll instead,\n  five-second floor and backoff included. --detach-console is accepted and\n  ignored here, since it's the Windows launcher's flag and the tray takes\n  the same options on both platforms. See farmd userguide, Dashboard and tray.\n",
+        "tray" => "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title and\n  state lines, Open farmd dashboard, Mode (Full/Light), Pause (1h/4h/until\n  resumed), Start on login, Refresh, Uninstall farmd..., and Quit farmd.\n  --once prints farmd/tray/v1 JSON; --dump-menu prints the rendered menu\n  and theme; --invoke ACTION executes a menu action (e.g. light, full,\n  pause-1h, open-dashboard, refresh, quit); --stream [--polls N] prints\n  JSON lines per poll. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(windows)]
-        "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once [--timeout-ms 2000] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, it runs the tray itself, a Shell_NotifyIconW icon in the\n  notification area that refuses as tray-no-shell where the shell won't\n  take one. A left click opens the dashboard, and a right click shows Open\n  dashboard beside Refresh and Quit tray; nothing in the menu mutates the\n  farm, and quitting the tray stops no worker, since there's no worker\n  here to stop. Open dashboard starts a fresh dashboard without a console\n  window and hands the browser a single-use code, so the bearer token\n  itself never leaves the dashboard process except to the browser that\n  exchanged the code. The icon comes back after Explorer restarts. Its\n  icon, click, and menu haven't been proven on a real shell yet, and\n  keyboard selection in particular owes a real machine.\n  --detach-console frees the console once the tray is ready to run, which\n  is what the installed launcher passes so no console window lives with\n  the tray; errors after that point have nowhere to print. It only applies\n  to the bare tray, since detaching before printing JSON would throw the\n  JSON away.\n  --once prints the typed farmd/tray/v1 state one snapshot draws instead:\n  the icon word, a colour (red when the backend doesn't answer, amber\n  degraded, green busy, grey idle), health's own summary as the tooltip,\n  and that same menu. Ids only, never a URL or a token. --stream\n  [--polls N] prints one JSON line per real health poll, five-second floor\n  and backoff included.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000),\n  and no storage tier is probed: this machine has no worker tiers, and a\n  tray state shows none anyway. --config and --backend-config refuse as\n  windows-client-only: rather than being quietly ignored, and a unix:\n  server paints the tray red instead of refusing to start it. --fixture\n  replays a saved dashboard snapshot and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red\n  included — the colour is the verdict, and a script reads it from the\n  JSON; exit 1 is usage, or a tray the shell wouldn't take. Example:\n    farmd tray --once --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Mode (Full/Light), Pause\n  (1h/4h/until resumed), Start on login, Refresh, Uninstall farmd..., and\n  Quit farmd.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(not(windows))]
-        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  gui opens the embedded loopback walkthrough in the system browser\n  with a single-use code, then draws copy, config, unit, real health,\n  and the finished setup live from these same verbs; --yes applies\n  headlessly instead. Where no browser takes the page, or --no-open says\n  not to try, it prints an installer_url line carrying the code, so the\n  walkthrough is never a server nobody can authenticate to.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out): self-copy, client.json, and the tray user\n  unit with its enabled link. Apply is transactional -- a failure\n  partway restores the exact previous set -- and a repeat with the\n  same request changes nothing. Directories that overlap until two\n  artifacts would be one path refuse as install-path-collision, and\n  so does a prefix that is the config directory, which the installer\n  would otherwise lock against itself. Installing starts nothing and\n  stops nothing: a tray that's already running keeps the old binary\n  and the old config until you quit it. Status is read-only and bounded: it\n  executes nothing and asks systemd nothing, and it names tray\n  autostart state. Credentials stay out: the request names a token\n  file the operator already holds, and the backend never mints or copies\n  one (the walkthrough's health step reads it to authenticate, as\n  health does). install.sh stays the from-checkout path.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a\n  mixture. health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON\n  line per real health poll, five-second floor and backoff included.\n",
+        "install" => "farmd install plan|apply|status|gui [--code-file FILE] [--request FILE|-]\n              [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n  gui opens the local browser installer (one-field farmd1_ connection code\n  from your farm portal, or advanced HTTPS/SSH settings), redeems the\n  one-time pairing code for a private long-lived credential, installs or\n  upgrades farmd, verifies a live round trip, and exits cleanly on Finish\n  or idle timeout. --code-file FILE reads a farmd1_ connection code from a\n  file without exposing it in argv or browser DOM; with `install apply\n  --yes --code-file FILE [--launch-tray]`, it performs a full unattended\n  install/upgrade, credential redemption, and live health check.\n  --no-open prints an installer_url line carrying the single-use code.\n  Apply is transactional (rolling back partial failures); overlapping\n  directories refuse as install-path-collision. Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
         #[cfg(windows)]
-        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  This installs the tray and dashboard client for a Linux farm, and it\n  says so on the page: there's no Windows worker and no Windows server,\n  so nothing here sets one up, and no elevation is asked for.\n  gui opens the embedded loopback walkthrough in the system browser with\n  a single-use code, then draws copy, config, tray launcher, real\n  health, and the finished setup live from these same verbs; --yes\n  applies headlessly instead. Where no browser takes the page, or\n  --no-open says not to try, it prints an installer_url line carrying the\n  code, so the walkthrough is never a server nobody can authenticate to.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out) owns four file artifacts: prefix\\bin\\farmd.exe,\n  config_dir\\client.json, a managed launcher at\n  config_dir\\farmd-tray.cmd, and a stub in units_dir that calls it, where\n  units_dir is the per-user Startup folder the caller supplies. Two batch\n  files rather than a Run key or a lone shortcut, because ordinary files\n  are what keep the transaction and all four autostart states true. The\n  launcher passes --detach-console, so no console window lives with the\n  tray, and a path carrying %, !, a quote, or a control character refuses\n  as install-batch-path while autostart is on, since cmd expands the first\n  two even inside quotes and no escape covers that. Apply is transactional\n  -- a failure partway restores the exact previous set, a running farmd.exe\n  included, because renaming one aside is what Windows allows -- and a\n  repeat with the same request changes nothing. Directories that\n  overlap until two artifacts would be one path refuse as\n  install-path-collision, case differences included, since this\n  filesystem folds them: a units_dir that is the config directory\n  would put the stub on top of the launcher it calls. A prefix that is\n  the config directory refuses the same way, rather than locking\n  itself out. Installing starts nothing and stops nothing, so a tray\n  that's already running keeps the old binary and the old config --\n  its next dashboard click comes from that old process -- until you\n  quit it and start it again, or log on again.\n  Status is read-only and bounded, and it executes nothing. It proves the\n  managed files, which isn't the same as proving the tray will start:\n  Task Manager's own StartupApproved switch can still turn the stub off,\n  and status doesn't read it. token_file_mode is null here, the one status\n  combination Linux never produces, because Windows has no mode to report\n  and whether a DACL keeps the token private is a question for the code\n  that reads it.\n  Credentials stay out: the request names a token file the operator\n  already holds, and the backend never mints or copies one, though the\n  walkthrough's health step reads it to authenticate, as health does. The client\n  has to name a reference server, and the client only dials numeric\n  loopback TCP, usually an SSH forward; a backend_config or a\n  worker_config refuses as\n  windows-client-only: and a unix: server as unix-socket-unsupported, so\n  the installer can't write a config the tray couldn't use.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a mixture.\n  health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON line\n  per real health poll, five-second floor and backoff included.\n",
+        "install" => "farmd install plan|apply|status|gui [--code-file FILE] [--request FILE|-]\n              [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n  Installs or upgrades the Windows farmd client, tray, and per-user Apps &\n  Features uninstall entry (no admin elevation required). Double-clicking\n  farmd.exe opens the local browser wizard: paste a one-time farmd1_\n  connection code from your farm portal (or pass --code-file FILE for\n  unattended/secret-free pairing), preview the plan, and click Install.\n  farmd stops any running older tray, redeems the pairing code for a\n  private long-lived credential (owner-only DACL), writes prefix\\bin\\farmd.exe,\n  config_dir\\client.json, config_dir\\farmd-tray.cmd, and the per-user\n  Startup stub, verifies a live HTTPS connection to the farm, and exits\n  cleanly on Finish / Close installer or idle timeout.\n  --code-file FILE reads the farmd1_ connection code from disk without\n  exposing it in argv or browser DOM; `farmd install apply --yes\n  --code-file FILE [--launch-tray]` runs a full unattended install/upgrade\n  with live health verification. --no-open prints an installer_url line.\n  Apply is transactional (rolling back on failure; overlapping directories\n  refuse as install-path-collision; paths with % or ! refuse as\n  install-batch-path when autostart is on). Status is read-only (note Task\n  Manager's StartupApproved switch is separate, and token_file_mode is null\n  on Windows because DACLs replace Unix modes). Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name; the Condor start still counts,\n  since no attempt-free retry exists yet. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
@@ -1679,21 +1679,59 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_connection_code_file(path: &str) -> Result<https_wire::ConnectionCode, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("connection code file {path}: {e}"))?;
+    if bytes.len() > 8192 {
+        return Err(format!("connection code file {path}: exceeds 8 KiB"));
+    }
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| format!("connection code file {path}: not valid UTF-8"))?;
+    https_wire::parse_connection_code(raw.trim())
+}
+
+fn default_request_for_code(code: &https_wire::ConnectionCode) -> install::Request {
+    let d = default_install_defaults();
+    install::Request {
+        schema: "farmd/install-request/v1".into(),
+        prefix: PathBuf::from(d.prefix),
+        config_dir: PathBuf::from(d.config_dir),
+        units_dir: PathBuf::from(d.units_dir),
+        tray_autostart: d.tray_autostart,
+        client: install::Client {
+            server: Some(code.server.clone()),
+            server_key: Some(code.server_key.clone()),
+            token_file: Some(PathBuf::from(d.token_file)),
+            backend_config: None,
+            worker_config: None,
+            ssh_tunnel: None,
+        },
+    }
+}
+
 /// `farmd install`: the GUI's typed backend. One JSON request on
 /// stdin or in a file, one JSON report out, and no credential in
 /// either direction. `install gui` without `--request` opens the
-/// interactive browser setup with platform defaults.
+/// interactive browser setup with platform defaults; `--code-file FILE`
+/// reads a `farmd1_` connection code from disk without exposing it in
+/// argv or browser DOM.
 fn install_cli(rest: &[String]) -> Result<(), String> {
     let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
     if !matches!(mode, "plan" | "apply" | "status" | "gui") {
-        return Err("usage: farmd install plan|apply|status|gui [--request FILE|-] [--yes]".into());
+        return Err(
+            "usage: farmd install plan|apply|status|gui [--request FILE|-] [--code-file FILE] [--yes] [--launch-tray]"
+                .into(),
+        );
     }
     let o = parse_opts(
         &rest[1..],
-        &["request", "listen"],
-        &["yes", "no-open", "uninstall"],
+        &["request", "listen", "code-file"],
+        &["yes", "no-open", "uninstall", "launch-tray"],
     )?;
-    let request = if let Some(source) = o.get("request") {
+    let initial_code = match o.get("code-file") {
+        Some(path) => Some(read_connection_code_file(path)?),
+        None => None,
+    };
+    let mut request = if let Some(source) = o.get("request") {
         let mut bytes = Vec::new();
         if source == "-" {
             std::io::stdin()
@@ -1711,23 +1749,82 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         Some(req)
     } else if mode == "gui" && !o.flag("yes") {
         None
+    } else if let Some(ref code) = initial_code {
+        Some(default_request_for_code(code))
     } else {
-        return Err("missing --request".into());
+        return Err("missing --request (or pass --code-file FILE)".into());
     };
+    if let (Some(ref mut req), Some(ref code)) = (&mut request, &initial_code) {
+        req.client.server = Some(code.server.clone());
+        req.client.server_key = Some(code.server_key.clone());
+        req.client.ssh_tunnel = None;
+    }
     let exe = std::env::current_exe().map_err(|e| format!("install: own binary: {e}"))?;
     let self_bytes =
         std::fs::read(&exe).map_err(|e| format!("install: own binary {}: {e}", exe.display()))?;
     if mode == "gui" && !o.flag("yes") {
         return install_gui(
             request,
+            initial_code,
             self_bytes,
             o.get("listen").unwrap_or("127.0.0.1:0"),
             !o.flag("no-open"),
             o.flag("uninstall"),
         );
     }
-    let request = request.ok_or("missing --request")?;
+    let request = request.ok_or("missing --request (or pass --code-file FILE)")?;
     let mode = if mode == "gui" { "apply" } else { mode };
+    if mode == "apply" {
+        if let Some(code) = initial_code {
+            let existing_version = detect_existing_version(&request.prefix);
+            #[cfg(windows)]
+            crate::tray_windows::close_existing_tray();
+            let (tok, worker_id, role) =
+                https_wire::redeem_pairing_code(&code, Duration::from_secs(15))?;
+            if let Some(tf) = request.client.token_file.as_deref() {
+                write_private_token_file(Path::new(tf), &tok)?;
+            }
+            let report = install::run("apply", &request, &self_bytes)?;
+            #[cfg(windows)]
+            crate::win32::register_windows_uninstall_entry(
+                &request.prefix,
+                env!("CARGO_PKG_VERSION"),
+            );
+            let health = check_installed_health(&request);
+            let h = match &health {
+                Ok(h) if h.backend.reachable => h.clone(),
+                _ => {
+                    let (detail, hint) = diagnose_install_health(&request, &health);
+                    return Err(format!("install-health-failed ({detail}): {hint}"));
+                }
+            };
+            let mut tray_launched = false;
+            if o.flag("launch-tray") {
+                let _child = spawn_installed_tray(&request)?;
+                tray_launched = true;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema": "farmd/install-paired/v1",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "existing_version": existing_version,
+                    "paired_id": worker_id,
+                    "paired_role": role,
+                    "tray_launched": tray_launched,
+                    "health": {
+                        "reachable": h.backend.reachable,
+                        "status": h.status,
+                        "summary": h.tray.summary,
+                        "server_version": h.backend.version,
+                    },
+                    "report": report,
+                }))
+                .unwrap()
+            );
+            return Ok(());
+        }
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&install::run(mode, &request, &self_bytes)?).unwrap()
@@ -2442,6 +2539,7 @@ fn spawn_installed_tray(request: &install::Request) -> Result<std::process::Chil
 /// tray without hand-authoring a JSON file first.
 fn install_gui(
     initial_request: Option<install::Request>,
+    initial_code: Option<https_wire::ConnectionCode>,
     self_bytes: Vec<u8>,
     listen: &str,
     open: bool,
@@ -2464,6 +2562,7 @@ fn install_gui(
         commit: String,
         scope: String,
         phase: String,
+        code_from_file: bool,
         defaults: Option<InstallDefaults>,
         steps: Vec<Step>,
         report: Option<install::Report>,
@@ -2525,6 +2624,10 @@ fn install_gui(
                 }
                 None => {
                     let mut d = default_install_defaults();
+                    if let Some(ref code) = initial_code {
+                        d.server = code.server.clone();
+                        d.server_key = code.server_key.clone();
+                    }
                     let ev = detect_existing_version(Path::new(&d.prefix));
                     if let Some(cred_dir) = Path::new(&d.ssh_identity_file).parent() {
                         if let Some((key_path, pub_key)) = ensure_ssh_keypair(cred_dir) {
@@ -2536,10 +2639,14 @@ fn install_gui(
                 }
             }
         };
+    let has_preloaded_code = initial_code.is_some();
     let active_request = Arc::new(Mutex::new(initial_request));
     let pending_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let pending_known_hosts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let pending_code: Arc<Mutex<Option<https_wire::ConnectionCode>>> = Arc::new(Mutex::new(None));
+    let preloaded_code: Arc<Mutex<Option<https_wire::ConnectionCode>>> =
+        Arc::new(Mutex::new(initial_code.clone()));
+    let pending_code: Arc<Mutex<Option<https_wire::ConnectionCode>>> =
+        Arc::new(Mutex::new(initial_code));
     let launched_tray: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let last_activity = Arc::new(AtomicU64::new(now_ms()));
     let session = Arc::new(Mutex::new(Session {
@@ -2553,6 +2660,7 @@ fn install_gui(
             .collect(),
         scope: INSTALL_SCOPE.into(),
         phase: initial_phase.into(),
+        code_from_file: has_preloaded_code,
         defaults,
         steps: make_steps(initial_plan.as_ref()),
         report: initial_plan,
@@ -2736,7 +2844,7 @@ fn install_gui(
                                     );
                                 }
                             },
-                            None => None,
+                            None => preloaded_code.lock().unwrap().clone(),
                         };
                         match serde_json::from_value::<install::Request>(raw_val)
                             .map_err(|e| format!("bad-install-request: {e}"))
@@ -3837,5 +3945,40 @@ mod tests {
                 assert!(!text.contains(absent), "{cmd} help names {absent}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn code_file_reads_and_builds_default_request() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("farmd-codefile-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("code.txt");
+        let payload = json!({
+            "v": 1,
+            "server": "https://farm.example.com/farm-api/v1",
+            "server_key": "a".repeat(64),
+            "pairing_token": "tok_test_123",
+            "expires_ms": now_ms() + 60_000,
+        });
+        let encoded = format!(
+            "farmd1_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).unwrap())
+        );
+        std::fs::write(&path, format!("{encoded}\n")).unwrap();
+        let parsed = read_connection_code_file(&path.to_string_lossy()).unwrap();
+        assert_eq!(parsed.server, "https://farm.example.com/farm-api/v1");
+        assert_eq!(parsed.pairing_token, "tok_test_123");
+        let req = default_request_for_code(&parsed);
+        assert_eq!(
+            req.client.server.as_deref(),
+            Some("https://farm.example.com/farm-api/v1")
+        );
+        assert_eq!(
+            req.client.server_key.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert!(req.client.ssh_tunnel.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

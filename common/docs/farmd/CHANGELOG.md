@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.3] - 2026-12-20
+
+### Changed
+
+- Added `--code-file FILE` (and `--launch-tray` on `apply`) to `farmd install plan|apply|gui` so a `farmd1_` connection code can be read from disk without exposing the secret in argv or browser DOM, supporting both unattended CLI install/upgrade (`farmd install apply --yes --code-file FILE`) and browser GUI walkthroughs (`farmd install gui --code-file FILE`), and refreshed `farmd --help`, per-command help, quickstart, and userguide to document HTTPS WAN transport, connection codes, the redesigned tray/dashboard, and `farmd uninstall` (#3105 farmd-tray-dashboard).
+
 ## [0.44.2] - 2026-12-20
 
 ### Changed

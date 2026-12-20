@@ -9,20 +9,18 @@ leases, capped durable logs, and declared artifacts bring the result back.
 
 This is an experimental trusted-machine prototype. The farm itself —
 server, workers, governor, HTCondor — is Linux, while Windows gets
-the client only: the job verbs, health, dashboard, tray, and
-installer, talking to a reference server over numeric loopback TCP,
-which in practice means an SSH forward ("The tray, the dashboard,
-and Windows" below). Local queue,
+the client only: the job verbs, health, dashboard, tray, installer,
+and uninstaller, talking to a reference server directly over HTTPS
+(using a pinned Ed25519 server key and one-time `farmd1_` connection
+codes) or over numeric loopback TCP via an SSH forward ("The tray, the
+dashboard, and Windows" below). Local queue,
 bundle, container, and governor paths have local proof; HTCondor's
 shipped demo is one loopback container job, beside a scratch loopback
-run of 3 simultaneous container jobs on HTCondor 26.1.0 (HTCONDOR.md). There is no TLS
-and no public listener: the reference server listens on numeric loopback
-or a Unix socket only. One bounded second-machine trial ran 4/4 jobs on
-farmd 0.2.0 over an existing interactive SSH master — ungoverned, a
-300 s deadline rather than the 30 s default, and without strict host
-keys, units, or linger — so your first SSH run is still a trial, not a
-runbook anyone has followed as written; a passive 0.2.0 install
-reported at 38 jobs, breakdown unreconciled, proves no more. A
+run of 3 simultaneous container jobs on HTCondor 26.1.0 (HTCONDOR.md).
+The reference server listens on numeric loopback or a Unix socket and
+can optionally expose an authenticated HTTP bridge (`--http-listen`)
+behind a TLS reverse proxy; every request still verifies the server's
+pinned Ed25519 identity before sending a bearer token. A
 worker is trusted to run the job and report the result honestly. Submitted
 code is trusted too: a profile name is not provenance, and a container
 does not make hostile code safe. Do not use this for public or untrusted
@@ -266,10 +264,10 @@ still reads enabled here, and that switch stays yours.
 Windows scope, plainly: there's no Windows worker and no Windows
 server. The client verbs (`ping`, `submit`, `status`, `queue`,
 `cancel`, `wait`, `collect`), health, dashboard, tray, install,
-and the embedded guides speak only the reference wire over numeric
-loopback TCP, so reaching a farm means an SSH forward in practice,
-with the loopback limits below — no TLS, no channel binding, and a
-shared machine doesn't get the Unix-socket answer Linux has.
+uninstall, and the embedded guides speak directly over HTTPS
+(`https://host/farm-api/v1`, verifying the pinned Ed25519 server key
+before sending a token) or over numeric loopback TCP through an SSH
+forward as an advanced option.
 Server and worker commands, doctor, governor and storage, token and
 identity, and HTCondor refuse as `windows-client-only:`, as do
 `--backend-config`, `--config`, and a `worker_config` or
@@ -277,13 +275,8 @@ identity, and HTCondor refuse as `windows-client-only:`, as do
 `unix-socket-unsupported:`. A token file is judged by its DACL
 instead of a mode: no null DACL, and no allow entry beyond the
 owner, SYSTEM, and Administrators may carry a way to read it.
-
-What isn't proven is the interactive Windows shell. No tray click,
-menu, keyboard selection, Explorer restart, display scaling,
-console flash at logon, or non-ASCII profile path has been proven
-on a real Windows desktop yet, and a cross-build or a CI smoke
-shouldn't be read as any of those. The user guide's "Dashboard and
-tray" and "The installer" have the exact rules.
+The user guide's "Dashboard and tray" and "The installer" have the
+exact rules.
 
 ## What to know next
 

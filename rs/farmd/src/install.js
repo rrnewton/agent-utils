@@ -82,7 +82,9 @@ function headingFor(state) {
 function summaryFor(state) {
   switch (state.phase) {
     case "setup":
-      return "Enter your server details below and click Preview plan. No files have been changed yet.";
+      return state.code_from_file
+        ? "Connection code loaded from file. Click Preview plan to continue. No files have been changed yet."
+        : "Paste your connection code below and click Preview plan. No files have been changed yet.";
     case "planned":
       return "Review the files below, then click Install. No files have been changed yet.";
     case "running":
@@ -118,6 +120,13 @@ function draw(state) {
   if (state.defaults) {
     seedForm(state.defaults);
     setupForm.hidden = !(state.phase === "setup" || state.phase === "planned");
+    if (state.code_from_file && connBox && !connBox.value) {
+      connBox.placeholder = "(loaded from --code-file — leave blank to use it, or paste a different code)";
+      const st = document.getElementById("pairing-status");
+      if (st) {
+        st.textContent = "Connection code loaded from file — ready to connect to " + (state.defaults.server || "your farm") + ".";
+      }
+    }
   } else {
     setupForm.hidden = true;
   }
