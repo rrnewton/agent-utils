@@ -30,6 +30,7 @@ jobs:
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
       contract: ${{ steps.select.outputs.contract }}
+      crates: ${{ steps.select.outputs.crates }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -54,22 +55,13 @@ jobs:
             args="--all"
           fi
           echo "validate_args=$args" >> "$GITHUB_OUTPUT"
-          python3 scripts/validate.py $args --list > /tmp/validation-plan.txt
-          cat /tmp/validation-plan.txt
-          for group in browser python rust contract; do
-            selected=false
-            case "$group" in
-              browser) pattern='NEED +resource:browser' ;;
-              python) pattern='RUN +(python|workspace)' ;;
-              rust) pattern='RUN +(rust|workspace)' ;;
-              contract) pattern='STEP +vibe-talk\.check\.contract$' ;;
-            esac
-            if [[ "$args" == --all ]] || grep -Eq "$pattern" /tmp/validation-plan.txt; then
-              selected=true
-            fi
-            echo "$group=$selected" >> "$GITHUB_OUTPUT"
-          done
-
+          # The structured plan, not group names grepped from prose (#3243).
+          # Groups aren't the question: a documentation change whose
+          # component steps include Rust tests used to report rust=false,
+          # while one crate earned a whole-workspace MSRV run.
+          python3 scripts/validate.py $args --json > /tmp/validation-plan.json
+          python3 scripts/ci_plan.py /tmp/validation-plan.json | tee /tmp/ci-plan.txt
+          cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"
   rust-msrv:
     needs: plan
     if: needs.plan.outputs.rust == 'true'
@@ -95,7 +87,17 @@ jobs:
       # the first failing test binary does not hide the others.
       - name: test all targets on the declared MSRV
         id: msrv-tests
-        run: cargo test --locked --no-fail-fast --workspace --all-targets --manifest-path rs/Cargo.toml
+        # The check above stays workspace-wide, since it's cheap beside
+        # testing and catches cross-crate breakage. Tests run for the
+        # crates the plan names; an empty scope means the whole workspace.
+        env:
+          CRATES: ${{ needs.plan.outputs.crates }}
+        run: |
+          if [[ -n "$CRATES" ]]; then
+            cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
+          else
+            cargo test --locked --no-fail-fast --workspace --all-targets --manifest-path rs/Cargo.toml
+          fi
       - name: verify registry artifacts on the declared MSRV
         # Also runs when only the test step failed, so a test failure does not hide this result.
         if: ${{ !cancelled() && (success() || steps.msrv-tests.outcome == 'failure') }}
