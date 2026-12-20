@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.10] - 2026-12-20
+
+### Fixed
+
+- The Windows smoke passes strict mypy on Linux, where `ctypes` hasn't got `WinDLL` or `get_last_error` at all: both are named dynamically behind typed helpers, health narrows its snapshot instead of trusting it, and the variables the smoke reused for an HTTP status, a text run, and a dashboard line get names of their own (#3105 farmd-tray-dashboard).
+
 ## [0.38.9] - 2026-12-20
 
 ### Fixed
