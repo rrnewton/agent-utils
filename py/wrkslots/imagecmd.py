@@ -2585,6 +2585,8 @@ def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Pa
     if backing is None or settings is None or not settings.eden_backing_repos:
         return False, None, None
     mount = settings.mount_point(config.control, config.worktrees)
+    if getattr(config, "worktrees_image_state", worktreesimage.MOUNTED) != worktreesimage.MOUNTED:
+        return False, worktreesimage.hgcache_path(mount), "worktrees image is not mounted; mount it before launching an Eden lane"
     root = worktreesimage.eden_backing_root(mount)
     cache = worktreesimage.hgcache_path(mount)
     entry = next((e for e in settings.eden_backing_repos

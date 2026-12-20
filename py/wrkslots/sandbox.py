@@ -1363,6 +1363,8 @@ def preflight_checkout_alias(
     ``shell-command`` refuses before a record or a pane stands.
     """
 
+    if view.checkout_alias is not None and view.eden_problem is not None:
+        raise SandboxError(view.eden_problem)
     if view.checkout_alias is None:
         return None
     _check_home(home)
@@ -4220,6 +4222,8 @@ def run(
     # builds no spec, so build_spec alone would let a cgroup run ignore
     # an alias altogether.
     preflight_checkout_alias(view, settings, home)
+    if isolation != "cgroup" and view.eden_problem is not None:
+        raise SandboxError(view.eden_problem)
     if shutil.which("systemd-run") is None:
         raise SandboxError("systemd-run is not available; the sandbox needs a systemd user manager")
     kind = "box" if view.coordinator else "run"
@@ -4227,7 +4231,7 @@ def run(
     slot_slice = slice_name(view.slot_type, view.slot)
     workdir = cwd or view.slot_path
     if print_only:
-        spec = build_spec(view, settings, home, workdir)
+        spec = build_spec(view, settings, home, workdir) if isolation != "cgroup" else {}
         print(f"# isolation {isolation}; scope {unit_name} in {slot_slice}")
         for line in slice_limit_properties(settings.limits):
             print(f"# slice {slot_slice}: {line}")
