@@ -122,7 +122,7 @@ def test_timing_range_carries_denominators_and_missing_data() -> None:
         row.setdefault("wait_s", 12.0)
     report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "host-a")
     assert report["host"] == "host-a" and report["gates"] > 0
-    assert sum(b["gates"] for b in report["by_size"]) == report["gates"]
+    assert sum(b["runs"] for b in report["by_size"]) == report["gates"]
     assert report["local_preflight_waivers"]["of"] == report["gates"]
     assert any("farm" in item for item in report["missing"])
     text = gate_stats.render_timing(report)
@@ -136,3 +136,36 @@ def test_a_zero_page_beside_ledger_rows_refuses(tmp_path: Path) -> None:
         gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
                          "--ledger", str(ledger)])
     assert caught.value.code == 1
+
+
+def test_timing_populations_and_refusals(tmp_path: Path) -> None:
+    def row(kind: str, **kw: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "kind": kind, "verdict": "fail", "steps": 0, "wait_s": 5.0,
+            "queued_utc": "2026-11-09T15:00:00Z",
+            "started_utc": "2026-11-09T15:00:00Z",
+            "finished_utc": "2026-11-09T15:01:00Z",
+            "failed_steps": ["a", "a"], "passed_steps": ["b"],
+            "preflight": "passed", "local_preflight": "not-required"}
+        base.update(kw)
+        return base
+
+    ledger = [row("gate"), row("gate", steps=409, verdict="aborted",
+                                 local_preflight="skipped: --no-local-preflight x"),
+              row("exclusive-rerun", rerun=False), row("exclusive-rerun", rerun=True),
+              row("preflight-refused", queued_utc=None, failed_steps=["pkg"])]
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    assert report["populations"]["exclusive"]["runs"] == 2
+    assert report["reruns"] == 1 and report["exclusive_not_reruns"] == 1
+    assert report["local_preflight_waivers"] == {"gates": 1, "of": 1, "rate": 1.0}
+    assert report["failed_steps_executions"][0] == {"step": "a", "failed": 2, "of": 2}
+    assert report["failed_steps_refusals"][0]["step"] == "pkg"
+    assert report["by_size"][0]["reported_completed_steps"] == "0"
+    with pytest.raises(SystemExit):
+        gate_stats.main(["--range", "2026-11-09", "2026-11-09",
+                         "--ledger", str(tmp_path / "none")])
+    # A refusals-only day publishes fine.
+    only = tmp_path / "ledger.jsonl"
+    only.write_text(json.dumps(ledger[-1]) + "\n")
+    assert gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
+                            "--ledger", str(only), "--output", str(tmp_path / "o.md")]) == 0
