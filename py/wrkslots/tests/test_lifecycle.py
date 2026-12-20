@@ -34016,7 +34016,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.21.14\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.22.0\ncommit ")
 
     repaired = _repair(project)
 
@@ -37594,6 +37594,94 @@ def test_clean_caches_reports_then_cleans_only_explicit_or_all_slots(
     }
     assert empty_rows["slot01"]["cache_bytes"] == 0
     assert empty_rows["slot02"]["cache_bytes"] == 0
+
+
+def test_clean_caches_exclude_keeps_named_slots_and_refuses_bad_combinations(
+    tmp_path: Path,
+) -> None:
+    project, _repository, _remote = make_project(
+        tmp_path,
+        cache_globs=("target",),
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    assert create(project, slot="slot02", agent="codex-2", branch="codex/two").returncode == 0
+    assert create(project, slot="slot03", agent="codex-3", branch="codex/three").returncode == 0
+    for name in ("slot01", "slot02", "slot03"):
+        tree = checkout(project, name)
+        (tree / "target" / "debug").mkdir(parents=True)
+        (tree / "target" / "debug" / "artifact").write_bytes(b"x" * 1024)
+
+    # --only and --exclude cannot be combined.
+    combined = command(
+        project,
+        "clean-caches",
+        "--only",
+        "slot01",
+        "--exclude",
+        "slot02",
+    )
+    assert combined.returncode == 3
+    assert "--exclude cannot be combined with --only" in combined.stderr
+
+    # An unknown --exclude name refuses before deleting anything.
+    unknown = command(
+        project,
+        "clean-caches",
+        "--yes",
+        "--exclude",
+        "no-such-slot",
+    )
+    assert unknown.returncode == 3
+    assert "unknown slot(s) for --exclude: no-such-slot" in unknown.stderr
+    for name in ("slot01", "slot02", "slot03"):
+        assert (checkout(project, name) / "target").is_dir()
+
+    # Report-only marks excluded slots as EXCLUDED without deleting anything.
+    report = command(
+        project,
+        "clean-caches",
+        "--exclude",
+        "slot01",
+        "--format",
+        "json",
+    )
+    assert report.returncode == 0, report.stderr
+    report_payload = json.loads(report.stdout)
+    assert report_payload["excluded"] == ["slot01"]
+    report_rows = {row["slot"]: row for row in report_payload["slots"]}
+    assert report_rows["slot01"]["action"] == "EXCLUDED"
+    assert report_rows["slot01"]["exclude_reason"] == "excluded with --exclude"
+    assert report_rows["slot02"]["action"] == "REPORT"
+    assert report_rows["slot03"]["action"] == "REPORT"
+
+    # Repeatable --exclude with --yes keeps excluded slots untouched and cleans the rest.
+    sweep = command(
+        project,
+        "clean-caches",
+        "--yes",
+        "--exclude",
+        "slot01",
+        "--exclude",
+        "slot03",
+        "--format",
+        "json",
+    )
+    assert sweep.returncode == 0, sweep.stderr
+    sweep_payload = json.loads(sweep.stdout)
+    assert sweep_payload["excluded"] == ["slot01", "slot03"]
+    sweep_rows = {row["slot"]: row for row in sweep_payload["slots"]}
+    assert sweep_rows["slot01"]["action"] == "EXCLUDED"
+    assert sweep_rows["slot02"]["action"] == "REMOVED"
+    assert sweep_rows["slot03"]["action"] == "EXCLUDED"
+    assert (checkout(project, "slot01") / "target").is_dir()
+    assert not (checkout(project, "slot02") / "target").exists()
+    assert (checkout(project, "slot03") / "target").is_dir()
+
+    # Human output names excluded slots and their reason.
+    human = command(project, "clean-caches", "--exclude", "slot01")
+    assert human.returncode == 0, human.stderr
+    assert "EXCLUDED: slot01" in human.stdout
+    assert "reason=excluded with --exclude" in human.stdout
 
 
 def test_clean_caches_report_does_not_retire_proof_mirrors(tmp_path: Path) -> None:

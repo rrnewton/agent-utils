@@ -1337,7 +1337,10 @@ report.
 With neither selector, the command is a read-only report over all visible registered, journaled, and
 unregistered slots. `--only SLOT` is a destructive selector even though it does not use `--yes`; it
 may be repeated, emits rows only for the named slots, and refuses if any name cannot be attributed.
-`--yes` instead selects every unheld slot. The two selectors are mutually exclusive. Human output is
+`--yes` instead selects every unheld slot. The two selectors are mutually exclusive. `--exclude SLOT`
+may be repeated with `--yes` or the read-only report to keep named slots untouched (reported as
+`EXCLUDED` with `exclude_reason`); it cannot combine with `--only` and refuses if any named slot is
+unknown. Human output is
 the default; `--format json` emits the same typed actions, paths, allocated-byte counts, and total
 removed bytes for automation.
 
@@ -1352,6 +1355,7 @@ and `--yes` keep the locks through measurement and removal.
 wrkslots clean-caches --format json
 wrkslots clean-caches --only slot01 --only slot02 --format json
 wrkslots clean-caches --yes --format json
+wrkslots clean-caches --yes --exclude slot01 --format json
 ```
 
 Targeting is narrow at the storage layer, but authority checking remains global. Before mutation,

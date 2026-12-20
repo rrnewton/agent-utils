@@ -80721,6 +80721,12 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
     only = tuple(args.only or ())
     for slot in only:
         _validate_name(slot, "slot")
+    excluded = tuple(getattr(args, "exclude", None) or ())
+    for slot in excluded:
+        _validate_name(slot, "slot")
+    if only and excluded:
+        raise Refusal("--exclude cannot be combined with --only")
+    excluded_set = set(excluded)
     with contextlib.ExitStack() as locks:
         # Queues without the configuration locks (#2833); the SHA gate pins the
         # values judged below: the deletions are selected by the
@@ -80837,6 +80843,17 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
         unknown = sorted(set(only) - set(cache_slots))
         if unknown:
             raise Refusal(f"unknown slot(s) for cache cleanup: {', '.join(unknown)}")
+        known_for_exclude = (
+            set(cache_slots)
+            | {slot for _machine, slot in foreign_cache_rows}
+            | set(absent_slots)
+            | set(malformed_slots)
+        )
+        unknown_excluded = sorted(excluded_set - known_for_exclude)
+        if unknown_excluded:
+            raise Refusal(
+                f"unknown slot(s) for --exclude: {', '.join(unknown_excluded)}"
+            )
         # A slot whose gate is running (or queued: it will build into
         # the slot's caches soon) is never cleaned (#1029): deleting a
         # running gate's build output fails its steps or makes them
@@ -80852,6 +80869,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 {
                     gate_slot: _cache_slot_root(config, cache_slots[gate_slot])
                     for gate_slot in sorted(cache_slots)
+                    if gate_slot not in excluded_set
                 }
             )
         dry_run = bool(getattr(args, "dry_run", False))
@@ -80864,7 +80882,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                     "into them. remedy: wait for the gate to finish, or "
                     "rerun with --force-running to clean it anyway"
                 )
-        planned_selected = set(cache_slots) if args.yes else set(only)
+        planned_selected = (set(cache_slots) - excluded_set) if args.yes else set(only)
         selected = planned_selected
         if dry_run:
             # Report exactly what the selected run would remove, deleting
@@ -80881,6 +80899,9 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 "skipped": [],
                 "hold_reason": None,
                 "gate_reason": None,
+                "exclude_reason": (
+                    "excluded with --exclude" if slot in excluded_set else None
+                ),
                 "registered": False,
                 "state": "unregistered",
                 "cache_error": error,
@@ -80908,7 +80929,11 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 else None
             )
             skipped: list[dict[str, object]] = []
-            if hold is not None:
+            if slot in excluded_set:
+                directories = ()
+                cache_bytes = 0
+                action = "EXCLUDED"
+            elif hold is not None:
                 directories = ()
                 cache_bytes = 0
                 action = "HELD"
@@ -80991,7 +81016,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             build_bytes = 0
             cargo_bytes = 0
             buck_out_bytes = 0
-            if build_root is not None and hold is None:
+            if build_root is not None and hold is None and slot not in excluded_set:
                 cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
                 buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
                 build_bytes = cargo_bytes + buck_out_bytes
@@ -81013,6 +81038,9 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         None
                         if gate is None
                         else f"gate {gate[1]} (pid {gate[0]})"
+                    ),
+                    "exclude_reason": (
+                        "excluded with --exclude" if slot in excluded_set else None
                     ),
                     "build_cache_root": (
                         None if build_root is None else str(build_root)
@@ -81047,6 +81075,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             name: list(patterns) for name, patterns in config.repo_cache_globs
         },
         "removed_bytes": removed_bytes,
+        "excluded": sorted(excluded_set),
         "force_running": force_running,
         "would_retire_proof_mirrors": would_retire_mirrors,
         "slots": rows,
@@ -81072,6 +81101,11 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 + (
                     f" reason={row['gate_reason']}"
                     if row.get("gate_reason") is not None
+                    else ""
+                )
+                + (
+                    f" reason={row['exclude_reason']}"
+                    if row.get("exclude_reason") is not None
                     else ""
                 )
                 + (
@@ -132605,6 +132639,15 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "remove configured caches from every unheld active or unregistered slot; "
             "a slot with a gate running or queued in it is skipped with a reason "
             "(see --force-running)"
+        ),
+    )
+    clean_caches.add_argument(
+        "--exclude",
+        action="append",
+        metavar="SLOT",
+        help=(
+            "skip this slot during cache cleanup (repeatable); cannot be combined "
+            "with --only, and refuses if any named slot is unknown"
         ),
     )
     clean_caches.add_argument(

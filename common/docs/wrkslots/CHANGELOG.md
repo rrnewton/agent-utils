@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.22.0] - 2026-12-20
+
+### Added
+
+- `clean-caches` now accepts repeatable `--exclude SLOT` to keep named slots untouched during `--yes` or report-only sweeps, reporting them as `EXCLUDED` with `exclude_reason` (and `"excluded"` in JSON output). `--exclude` cannot be combined with `--only` and refuses unknown slot names before deleting anything.
+
 ## [0.21.14] - 2026-12-20
 
 ### Fixed
