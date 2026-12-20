@@ -96,6 +96,6 @@ expand in both loaders with byte-identical canonical JSON: btrfs-metadata,
 eden-checkouts, bridge-health, agent-watch, slot-orphans, vibe-talk-ready,
 and disk-nested-images as a reporter. Agent queues and services-current
 wait because the watcher already owns those rows, and file freshness waits
-because `health_checks:` already says it. A live tick on devbig030 fired
+because `health_checks:` already says it. A live tick on the storage host fired
 metadata at 53.8% against a 50% test threshold, stayed quiet on four Eden
 checkouts, and reported two disk gaps as a note.
