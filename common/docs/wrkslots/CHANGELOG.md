@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.22.0] - 2026-12-20
+
+### Added
+
+- `shell-command` and `run` take the slot type from the record
+  (#3132 slot-type-launch). Slot names are unique across types, so
+  an omitted `--slot-type` doesn't leave a guess behind, while the
+  old agent default refused every validate slot a launcher asked
+  about — and agentctl never named the option at all. A type the
+  record doesn't hold still refuses in either direction, the JSON
+  reply gains `slot_type` and the printed `run` line carries the
+  held type, so a launcher judges what it may bind from evidence.
+  A coordinator box carries no type and refuses the option, and
+  the image verbs keep their agent default because they address
+  storage by type and name rather than asking a record. Both
+  editions answer `shell-command` identically, which the
+  differential proves for agent and validate slots, Git and Eden,
+  an alias included; `run` stays Python in both editions, since
+  the printed line names the Python entry and the Rust CLI refuses
+  `run` by name.
+
 ## [0.21.14] - 2026-12-20
 
 ### Fixed
