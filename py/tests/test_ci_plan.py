@@ -90,11 +90,34 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     import yaml
     jobs = yaml.safe_load((Path(__file__).resolve().parents[2]
                            / ".github" / "workflows" / "cross-dagrun.yml").read_text())["jobs"]
-    for name in ("crates", "full", "rust", "python", "browser", "contract"):
+    for name in ("validate_args", "crates", "full", "rust", "python", "browser",
+                 "contract"):
         assert jobs["plan"]["outputs"][name] == f"${{{{ steps.select.outputs.{name} }}}}"
     assert jobs["rust-msrv"]["needs"] == "plan"
     assert jobs["rust-msrv"]["if"] == "needs.plan.outputs.rust == 'true'"
+    select = next(s for s in jobs["plan"]["steps"] if s.get("id") == "select")
+    assert "scripts/ci_plan.py /tmp/validation-plan.json" in select["run"]
+    assert 'cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"' in select["run"]
+    assert 'echo "validate_args=$args" >> "$GITHUB_OUTPUT"' in select["run"]
+    for job in ("python-minimum", "python-minimum-tests"):
+        assert jobs[job]["needs"] == "plan"
+        assert jobs[job]["if"] == "needs.plan.outputs.python == 'true'"
+    validate_steps = jobs["validate"]["steps"]
+    assert jobs["validate"]["needs"] == "plan"
+    conditions = {s.get("name"): s.get("if") for s in validate_steps}
+    assert conditions["install the vibe-talk contract tools"] == \
+        "needs.plan.outputs.contract == 'true'"
+    assert conditions["install Chromium only when the selected graph needs it"] == \
+        "needs.plan.outputs.browser == 'true'"
+    run_step = next(s for s in validate_steps
+                    if s.get("name") == "run the selected flattened validation graph")
+    assert run_step["env"]["VALIDATE_ARGS"] == "${{ needs.plan.outputs.validate_args }}"
+    assert run_step["run"] == "python3 scripts/validate.py $VALIDATE_ARGS --keep-going"
+    msrv_names = [s.get("name") for s in jobs["rust-msrv"]["steps"]]
+    assert msrv_names.index("check the declared Rust 1.85 MSRV") < \
+        msrv_names.index("test all targets on the declared MSRV")
     step = next(s for s in jobs["rust-msrv"]["steps"] if s.get("id") == "msrv-tests")
+    assert "if" not in step and "continue-on-error" not in step
     assert step["env"] == {"CRATES": "${{ needs.plan.outputs.crates }}",
                             "FULL": "${{ needs.plan.outputs.full }}"}
     # Exact, because ordering alone would let a full branch that also
@@ -128,7 +151,7 @@ def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
         "vibe-talk.test.unit", "cd vibe-talk && cargo test --release") == ([], False)
     plan: dict[str, object] = {
         "needs": {"rs_workspace": True, "browser": False}, "all_contract": False,
-        "phases": {"main": ["rust.farmd.test", "rust.new.test"]}, "groups": [],
+        "phases": {"main": ["rust.farmd.test", "rust.new.test"], "gate_exclusive": []}, "groups": [],
         "graph": {"rust.farmd.test": {"packages": ["farmd"], "unnamed_crates": False},
                   "rust.new.test": {"packages": [], "unnamed_crates": True}}}
     assert ci_plan.decide(plan)["full"] == "true"
@@ -157,7 +180,7 @@ def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
     # A step outside the rs_workspace allowlist still turns the lane on.
     plan: dict[str, object] = {
         "needs": {"rs_workspace": False, "browser": False}, "all_contract": False,
-        "phases": {"main": ["repository.check.new-rs-test"]}, "groups": [],
+        "phases": {"main": ["repository.check.new-rs-test"], "gate_exclusive": []}, "groups": [],
         "graph": {"repository.check.new-rs-test": {
             "packages": [], "unnamed_crates": True}}}
     decision = ci_plan.decide(plan)
@@ -171,3 +194,49 @@ def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
     for broken_graph in broken_graphs:
         with pytest.raises(SystemExit):
             ci_plan.decide({**plan, "graph": broken_graph})
+
+
+def test_the_cargo_class_fails_closed_by_construction() -> None:
+    """#3243: a tokenizer, not another spelling. Only a plain name on
+    every invocation narrows anything."""
+    cases = {
+        "cargo test -p farmd --all-targets --all-features": (["farmd"], False),
+        "cargo test -p $P -p farmd": (["farmd"], True),
+        "cargo test -p 'chat*' -p farmd": (["farmd"], True),
+        'cargo test -p "wrkslotsd" -p farmd': (["farmd", "wrkslotsd"], False),
+        "cargo test -pwrkslotsd -p farmd": (["farmd", "wrkslotsd"], False),
+        "cargo test -p farmd & cargo test --workspace": (["farmd"], True),
+        "cargo test -p farmd \\\n -p wrkslotsd": (["farmd", "wrkslotsd"], False),
+        "cargo test -p farmd -- --workspace": (["farmd"], False),
+        "cargo t -p farmd": (["farmd"], False),
+        "cargo --color always test -p farmd": (["farmd"], False),
+        "cargo --config x=1 test -p farmd": (["farmd"], False),
+        "cargo nextest run -p farmd": (["farmd"], False),
+        "cargo bench -p farmd": (["farmd"], False),
+        "cargo miri test": ([], True),
+        "cargo fmt --all -- --check": ([], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages("rust.new.test", cmd) == want, cmd
+    assert validate._cargo_test_packages(
+        "rust.new.test", "cargo test -p farmd && scripts/run-more.sh",
+        "cargo-test") == (["farmd"], True)
+    assert validate._cargo_test_packages(
+        "rust.new.test", "scripts/run.sh", "cargo-nextest") == ([], True)
+    assert validate._cargo_test_packages(
+        "vibe-talk.test.unit", "cd vibe-talk && cargo test -p vibe-talk") == ([], False)
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": False, "browser": False}, "all_contract": True,
+        "phases": {"main": [], "gate_exclusive": []}, "groups": [], "graph": {}}
+    assert ci_plan.decide(plan)["rust"] == "true"
+    broken: list[dict[str, object]] = [
+        {**plan, "phases": {"main": []}},
+        {**plan, "phases": {"main": [], "gate_exclusive": "x"}},
+        {**plan, "phases": {"main": [1], "gate_exclusive": []}},
+        {**plan, "needs": {"rs_workspace": False}},
+        {**plan, "groups": [{"state": "run"}]},
+        {**plan, "groups": ["python"]},
+    ]
+    for bad in broken:
+        with pytest.raises(SystemExit):
+            ci_plan.decide(bad)
