@@ -637,8 +637,9 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
     loads = [x for x in _nums(gates, "load1_median") if math.isfinite(x)]
     refusal_pop = population(refused, payload=False)
     refusal_pop["queue_wait"] = dist([])
-    refusal_pop["defer_wait_mixed"] = dist([])
-    refusal_pop["memory_wait_mixed"] = dist([])
+    measured = [r for r in refused if r.get("waits_measured") is True]
+    refusal_pop["defer_wait_mixed"] = dist(_nums(measured, "defer_wait_s"))
+    refusal_pop["memory_wait_mixed"] = dist(_nums(measured, "memory_wait_s"))
     refusal_pop["preflight_phase"] = dist(
         [d for r in refused if r.get("preflight") == "failed"
          and (d := duration(r)) is not None])
@@ -682,8 +683,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "gates_without_toolchain": sum(
             not isinstance(r.get("toolchain"), dict) or not r.get("toolchain")
             for r in gates),
-        "concurrency": _concurrency(gates + exclusive),
-        "queue_depth": _concurrency(gates + exclusive, queued=True),
+        "concurrency": _concurrency(gates + exclusive, window=(start, end)),
+        "queue_depth": _concurrency(gates + exclusive, queued=True, window=(start, end)),
         "flakes": _flakes(ledger, lambda ts: ts is not None and start <= ts < end),
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
@@ -710,7 +711,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
 
 
 
-def _concurrency(chosen: list[Row], *, queued: bool = False) -> dict[str, object]:
+def _concurrency(chosen: list[Row], *, queued: bool = False,
+                 window: tuple[float, float] | None = None) -> dict[str, object]:
     """How many payloads overlapped, from ledger intervals (#3246).
 
     Refusals never admitted, so they aren't here. Nested phases run
@@ -723,7 +725,10 @@ def _concurrency(chosen: list[Row], *, queued: bool = False) -> dict[str, object
     intervals = 0
     for row in chosen:
         begin = parse_iso(row.get("queued_utc")) if queued else parse_iso(row.get("started_utc"))
-        finish = parse_iso(row.get("finished_utc"))
+        finish = parse_iso(row.get("started_utc")) if queued \
+            else parse_iso(row.get("finished_utc"))
+        if window is not None and begin is not None and finish is not None:
+            begin, finish = max(begin, window[0]), min(finish, window[1])
         if begin is None or finish is None or finish < begin:
             continue
         intervals += 1
@@ -782,7 +787,7 @@ def render_timing(report: dict[str, object]) -> str:
     if isinstance(gate_pop, dict):
         lines += [f"Defer wait p50 {_fmt(gate_pop['defer_wait_mixed']['p50_s'], 's')} and "
                   f"memory wait p50 {_fmt(gate_pop['memory_wait_mixed']['p50_s'], 's')}; "
-                  f"(n={gate_pop['defer_wait_mixed']['n']}/{gate_pop['memory_wait_mixed']['n']}); "
+                  f"(defer n={gate_pop['defer_wait_mixed']['n']}, memory n={gate_pop['memory_wait_mixed']['n']}); "
                   "both mix pre-queue and in-queue time. Local-preflight unknown: "
                   f"{report['local_preflight_unknown']} gates.", ""]
     refused_pop = pops["preflight_refused"]
@@ -823,7 +828,7 @@ def render_timing(report: dict[str, object]) -> str:
     conc, queue = report.get("concurrency"), report.get("queue_depth")
     if isinstance(conc, dict) and isinstance(queue, dict):
         lines += [f"Payloads in flight peaked at {conc['peak']} across "
-                  f"{conc['intervals']} intervals (mean {conc['mean_when_busy']} when busy); "
+                  f"{conc['intervals']} intervals (mean {_fmt(conc['mean_when_busy'])} when busy); "
                   f"queue depth peaked at {queue['peak']}. Nested phases count "
                   "inside their parent, so this isn't independent lanes.", ""]
     chains = report.get("toolchains")
@@ -833,7 +838,8 @@ def render_timing(report: dict[str, object]) -> str:
     if isinstance(journals, dict) and journals.get("by_namespace"):
         lines += ["## Work by step namespace", "",
                   "Namespaces aren't components: a cross step can test two tools, "
-                  "and the journal doesn't carry component labels.", "",
+                  "the journal doesn't carry component labels, and total wall "
+                  "sums parallel steps so it exceeds elapsed time.", "",
                   "| Namespace | Steps | Executions | Total wall |",
                   "|---|---:|---:|---:|"]
         rows_ns = journals["by_namespace"]
