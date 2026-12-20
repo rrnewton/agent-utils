@@ -846,6 +846,21 @@ mod tests {
             .collect();
             std::process::exit(run_pid_namespace_init(&args));
         }
+        let probe = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+                "/bin/true",
+            ])
+            .output();
+        if !matches!(probe, Ok(ref o) if o.status.success()) {
+            eprintln!("SKIP bus_init_identity_refusal: pid namespaces unavailable here");
+            return;
+        }
         let channel = StepEnvChannel::new().unwrap();
         let mut cmd = Command::new("unshare");
         cmd.args([
