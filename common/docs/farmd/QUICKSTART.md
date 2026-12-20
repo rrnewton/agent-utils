@@ -207,7 +207,9 @@ Windows it's `Shell_NotifyIconW` in the legacy callback encoding,
 chosen on purpose: a left click opens the dashboard, a right click
 shows the menu, the code re-adds the icon when Explorer announces it
 restarted, and a shell that refuses the first icon is a named
-refusal rather than a process drawing nothing. Keyboard selection
+refusal rather than a process drawing nothing, while a refusal after
+the icon has landed once keeps the tray running and trying again,
+since a Startup stub restarts nothing. Keyboard selection
 isn't claimed, because that's exactly what the newer encoding would
 need a real machine to prove.
 
@@ -229,11 +231,18 @@ and read the finished setup. It applies only when you click;
 `--yes` applies headlessly, and `install plan|apply|status` is the
 same transaction without the page. A failure partway restores the
 exact previous set, a repeat with the same request changes nothing,
-and credentials stay out, because the request names a token file
-you already hold and farmd never mints, reads, or copies one. The
+and credentials stay out: the request names a token file you already
+hold, the backend never mints or copies one, and plan, apply, and
+status don't read it, though the walkthrough's health step does,
+because that's real health and health has to authenticate. The
 installer self-copies the binary you ran it from, so on Windows you
 start from a Windows binary you already have; nothing here
-downloads one.
+downloads one. Directories that overlap until two of the four files
+would be one path refuse by name — on Windows that includes a Startup
+folder that's really the config directory, however you spell its case
+— and installing starts and stops nothing, so a tray that's already
+running keeps the old binary and the old config, dashboard clicks
+included, until you quit it and start it again.
 
 Every path in the request is yours to supply, absolute and already
 expanded — farmd generates no home layout and expands neither `~`

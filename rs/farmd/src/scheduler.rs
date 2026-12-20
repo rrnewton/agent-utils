@@ -264,10 +264,13 @@ impl Scheduler for ReferenceScheduler {
             ));
         }
         #[cfg(windows)]
-        for a in &job.artifacts {
-            if let Some(why) = windows_output_refusal(&a.path) {
-                return Err(why);
-            }
+        if let Some(why) = windows_collect_refusal(
+            &job.artifacts
+                .iter()
+                .map(|a| a.path.as_str())
+                .collect::<Vec<_>>(),
+        ) {
+            return Err(why);
         }
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::write(
@@ -306,11 +309,13 @@ impl Scheduler for ReferenceScheduler {
 /// `C:/elsewhere` — and joining that onto the output directory
 /// there doesn't nest it, it replaces the directory altogether. A
 /// trailing dot or space is stripped by Windows, which turns
-/// `job.json.` into the record collect just wrote, and a device
-/// name like `NUL` would swallow an artifact while the summary
-/// still called the collect a success. The wire keeps its Unix
-/// vocabulary; this client refuses the names it can't honour,
-/// before it writes anything.
+/// `job.json.` into the record collect just wrote, a device name
+/// like `NUL` would swallow an artifact while the summary still
+/// called the collect a success, and `< > " | ? *` can't appear in
+/// a name at all, so meeting one partway through a collect would
+/// leave the earlier artifacts standing beside a refusal. The wire
+/// keeps its Unix vocabulary; this client refuses the names it
+/// can't honour, before it writes anything.
 #[cfg(any(windows, test))]
 fn windows_output_refusal(path: &str) -> Option<String> {
     for part in path.split('/') {
@@ -319,7 +324,10 @@ fn windows_output_refusal(path: &str) -> Option<String> {
             || (stem.len() == 4
                 && matches!(&stem.as_bytes()[..3], b"COM" | b"LPT")
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-        if part.contains(':') || part.ends_with(['.', ' ']) || device {
+        if part.contains([':', '<', '>', '"', '|', '?', '*'])
+            || part.ends_with(['.', ' '])
+            || device
+        {
             return Some(format!(
                 "output-path-unsupported: {path:?} isn't a name Windows can \
                  hold inside the output directory; collect this job on Linux, \
@@ -330,9 +338,56 @@ fn windows_output_refusal(path: &str) -> Option<String> {
     None
 }
 
+/// Why a whole collect can't be written on Windows, when it can't.
+/// The per-name check above isn't enough on its own, because Windows
+/// folds case: `safe_output` rejects the exact strings `job.json`
+/// and `job.log`, so an artifact declared as `JOB.JSON` passed every
+/// check and landed on top of the record collect had just written,
+/// with the summary still calling it a success. The same hole let
+/// `Out/a.txt` beside `out/a.txt`, or two artifacts differing only in
+/// case, quietly become one file. This is the one place where a
+/// server-supplied path drives a client write, so the whole set is
+/// judged together — the two names collect writes itself included,
+/// ancestors included — and a collision refuses before the output
+/// directory is even created. Nothing on the wire changes; this
+/// stays a client refusal, as the per-name one already was.
+#[cfg(any(windows, test))]
+fn windows_collect_refusal(paths: &[&str]) -> Option<String> {
+    for path in paths {
+        if let Some(why) = windows_output_refusal(path) {
+            return Some(why);
+        }
+    }
+    // Collect's own two names first, so a collision with one of them
+    // is the one the refusal names.
+    let names: Vec<&str> = ["job.json", "job.log"]
+        .into_iter()
+        .chain(paths.iter().copied())
+        .collect();
+    let keys: Vec<Vec<String>> = names
+        .iter()
+        .map(|p| p.split('/').map(windows_case_key).collect())
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for (j, b) in keys.iter().enumerate().skip(i + 1) {
+            if path_keys_collide(a, b) {
+                return Some(format!(
+                    "output-path-unsupported: {:?} and {:?} are one path on \
+                     Windows, which folds case, so collecting both would \
+                     quietly keep only one of them; collect this job on \
+                     Linux, or declare the outputs under names that differ \
+                     by more than case",
+                    names[i], names[j]
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::windows_output_refusal;
+    use super::{windows_collect_refusal, windows_output_refusal};
 
     #[test]
     fn a_windows_collect_cant_be_sent_outside_its_directory() {
@@ -346,6 +401,12 @@ mod tests {
             "out/con.txt",
             "COM1",
             "lpt9.log",
+            "out/a<b",
+            "out/a>b",
+            "out/a\"b",
+            "out/a|b",
+            "out/a?b",
+            "out/a*b",
         ] {
             let err = windows_output_refusal(path).expect(path);
             assert!(err.starts_with("output-path-unsupported:"), "{err}");
@@ -358,5 +419,59 @@ mod tests {
         ] {
             assert_eq!(windows_output_refusal(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_windows_collect_wont_let_case_aliases_overwrite_each_other() {
+        // The record and the log collect writes itself, in every
+        // spelling Windows treats as the same name, and a path that
+        // needs one of them to be a directory.
+        for paths in [
+            vec!["JOB.JSON"],
+            vec!["Job.Log"],
+            vec!["job.JSON/x"],
+            vec!["out/ok.txt", "JOB.log"],
+        ] {
+            let err = windows_collect_refusal(&paths).expect(&format!("{paths:?}"));
+            assert!(err.starts_with("output-path-unsupported:"), "{err}");
+            assert!(
+                err.contains("job."),
+                "the refusal names collect's own file: {err}"
+            );
+        }
+        // Artifacts against each other: one file in two spellings, a
+        // directory in two spellings, a file where another needs a
+        // directory, and case beyond ASCII.
+        for paths in [
+            vec!["Out/a.txt", "out/a.txt"],
+            vec!["out/Result.json", "out/result.JSON"],
+            vec!["out", "Out/a.txt"],
+            vec!["Out/a.txt", "out"],
+            vec!["ä.txt", "Ä.txt"],
+            vec!["ſ.txt", "S.txt"],
+            vec!["a/b/c", "A/B"],
+        ] {
+            let err = windows_collect_refusal(&paths).expect(&format!("{paths:?}"));
+            assert!(err.starts_with("output-path-unsupported:"), "{err}");
+            assert!(err.contains(paths[0]) && err.contains(paths[1]), "{err}");
+        }
+        // Names that differ by more than case collect fine, a shared
+        // directory spelled two ways included: Windows merges the
+        // directory, which keeps both files, so refusing it would
+        // turn away a collect that would have worked.
+        for paths in [
+            vec![],
+            vec!["out/result.json", "out/build.log"],
+            vec!["Out/a.txt", "out/b.txt"],
+            vec!["job.json.bak", "jobs/job.log", "JOB/x"],
+            vec!["a", "ab/c"],
+        ] {
+            assert_eq!(windows_collect_refusal(&paths), None, "{paths:?}");
+        }
+        // A name Windows can't hold still refuses through the set
+        // check, so collect has one gate rather than two to keep.
+        assert!(windows_collect_refusal(&["out/ok", "NUL"])
+            .unwrap()
+            .contains("NUL"));
     }
 }
