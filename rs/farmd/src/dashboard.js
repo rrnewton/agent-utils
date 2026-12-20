@@ -31,7 +31,14 @@ const TICK_MS = 1000;
 
 const main = document.getElementById("main");
 const stale = document.getElementById("stale");
-const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+const fragment = new URLSearchParams(location.hash.slice(1));
+let token = fragment.get("token") || "";
+const code = fragment.get("code");
+async function handoff() {
+  const r = await fetch("/api/handoff", {method: "POST",
+    headers: {Authorization: "Bearer " + code}});
+  if (r.ok) token = (await r.json()).token;
+}
 if (location.hash) {
   history.replaceState(null, "", location.pathname + location.search);
 }
@@ -185,4 +192,7 @@ async function refresh() {
 }
 
 setInterval(paintBanner, TICK_MS);
-refresh();
+// Only a code URL waits for the exchange. A token URL starts
+// its first fetch at once, so the waiting message measures
+// farmd, not an async step this page never needed.
+if (code) handoff().then(refresh); else refresh();

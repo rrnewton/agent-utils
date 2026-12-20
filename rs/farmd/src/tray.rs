@@ -188,6 +188,7 @@ pub(crate) use crate::dashboard::POLL_FLOOR;
 /// One tray process: poll, draw the whole state, sleep. Actions
 /// arrive from the adapter between polls; quitting stops only this
 /// process. `polls` bounds tests, `None` runs until quit.
+#[cfg(test)]
 pub(crate) fn run_loop(
     adapter: &mut dyn Adapter,
     mut poll: impl FnMut() -> Result<(TrayState, bool), String>,
@@ -232,10 +233,21 @@ pub(crate) fn run_loop_opening(
                 d
             }
         };
-        match adapter.wait(delay).as_deref() {
-            Some("quit-tray") => return Ok(()),
-            Some("open-dashboard") => open(),
-            _ => {}
+        // Actions happen at click time; the floor governs fetches.
+        let until = std::time::Instant::now() + delay;
+        loop {
+            let left = until
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_default();
+            if left.is_zero() {
+                break;
+            }
+            match adapter.wait(left).as_deref() {
+                Some("quit-tray") => return Ok(()),
+                Some("open-dashboard") => open(),
+                Some(_) => continue,
+                None => break,
+            }
         }
     }
 }

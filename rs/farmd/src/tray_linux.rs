@@ -124,11 +124,7 @@ impl LinuxTray {
                 return Err("tray-bus: reply timed out".into());
             }
             for m in self.pump()? {
-                if m.reply_serial == Some(want)
-                    && m.sender
-                        .as_deref()
-                        .is_none_or(|s| s == "org.freedesktop.DBus")
-                {
+                if m.reply_serial == Some(want) {
                     if m.kind == 3 {
                         return Err("tray-bus: call refused".into());
                     }
@@ -303,8 +299,12 @@ impl LinuxTray {
                 self.reply(m, "u(ia{sv}av)", &b)
             }
             (Some("com.canonical.dbusmenu"), Some("Event")) => {
-                if m.body.len() >= 4 {
+                if m.body.len() >= 8 {
                     let id = i32::from_le_bytes(m.body[..4].try_into().unwrap());
+                    let n = u32::from_le_bytes(m.body[4..8].try_into().unwrap()) as usize;
+                    if m.body.get(8..8 + n) != Some(b"clicked".as_slice()) {
+                        return self.reply(m, "", &[]);
+                    }
                     if id >= 1 {
                         if let Some(item) = self.state.menu.get((id - 1) as usize) {
                             self.action = Some(item.id.clone());
@@ -324,13 +324,12 @@ impl LinuxTray {
         // actions queue here, so a spoofed Activate loop can't drive
         // health fetches faster than the dashboard would.
         let end = std::time::Instant::now() + delay;
-        let mut action = None;
         loop {
-            if action.is_none() {
-                action = self.take_action();
+            if let Some(a) = self.take_action() {
+                return Some(a);
             }
             if std::time::Instant::now() >= end {
-                return action;
+                return None;
             }
             let left = end
                 .checked_duration_since(std::time::Instant::now())
@@ -338,8 +337,12 @@ impl LinuxTray {
             self.stream
                 .set_read_timeout(Some(left.min(std::time::Duration::from_millis(200))))
                 .ok();
-            if self.pump().is_err() {
-                return Some("quit-tray".into());
+            match self.pump() {
+                Ok(_) => {}
+                Err(e) if e.contains("closed") => return Some("quit-tray".into()),
+                Err(_) => {
+                    self.incoming.clear();
+                }
             }
         }
     }
@@ -437,6 +440,17 @@ mod tests {
                                 fields.push(5);
                                 put_sig(&mut fields, "u");
                                 put_u32(&mut fields, m.serial);
+                                align(&mut fields, 8);
+                                fields.push(7);
+                                put_sig(&mut fields, "s");
+                                put_str(
+                                    &mut fields,
+                                    if replied < 2 {
+                                        "org.freedesktop.DBus"
+                                    } else {
+                                        ":1.42"
+                                    },
+                                );
                                 let mut out = vec![b'l', 2, 0, 1];
                                 out.extend(0u32.to_le_bytes());
                                 out.extend((100 + replied as u32).to_le_bytes());

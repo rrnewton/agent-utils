@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.12] - 2026-12-19
+
+### Fixed
+
+- Tray replies match by serial as the daemon stamps them, actions happen at click time under a fetch floor, only clicked menu events count, and the dashboard exchanges a single-use code while a token URL still starts its first fetch at once (#3105 farmd-tray-dashboard).
+
 ## [0.37.11] - 2026-12-19
 
 ### Fixed

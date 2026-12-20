@@ -21,6 +21,7 @@ function draw(state) {
     state.phase === "running" ? "Installing…" :
     state.phase === "done" ? "Installed, and the farm answered." :
     state.phase === "installed-health-failed" ? "Installed, but the farm didn't answer. The files stand; check the server and token." :
+    state.phase === "recovery-owed" ? "That didn't finish and rollback didn't either. The journal stands, and the next install recovers first." :
     state.phase === "rolled-back" ? "That didn't finish, so the previous install stands unchanged." :
     state.phase;
   steps.replaceChildren(...state.steps.map(s => {
