@@ -43,14 +43,15 @@ def test_alias_cannot_overlap_backing_or_cache(tmp_path: Path, rel: str) -> None
 
 def test_writable_eden_direct(tmp_path: Path) -> None:
     from types import SimpleNamespace
-    from typing import Any, cast
+    from typing import cast
+    from wrkslots import cli
     from wrkslots import imagecmd, worktreesimage
     mount = tmp_path/"image"
     (mount/".eden-backing/repo").mkdir(parents=True)
     settings = worktreesimage.WorktreesImageSettings(
         relative_path="image.img", size_bytes=1, mount_at="worktrees_dir",
         eden_backing_repos=(worktreesimage.EdenBacking("repo", "repo"),))
-    config = cast(Any, SimpleNamespace(worktrees_image=settings,
+    config = cast(cli.Config, SimpleNamespace(worktrees_image=settings,
         control=tmp_path/"control", worktrees=mount))
     backing = mount/".eden-backing/repo"
     # Missing cache is created, normal store writable.
