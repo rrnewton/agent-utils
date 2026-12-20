@@ -191,10 +191,11 @@ def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
              {"run_id": "live", "log_path": str(live), "passed_steps": ["a"]},
              {"run_id": "old"}]
     result = gate_stats.journal_steps(tmp_path, gates)
-    assert result["runs_with_journals"] == 2 and result["of_gates"] == 4
+    assert result["runs_with_journals"] == 2 and result["of_gates"] == 3
     assert result["damaged_journals"] == 1
     assert {x["step"] for x in result["slowest_median"]} == {"a", "z"}
-    assert result["latest_ending"][0]["step"] in ("a", "z")
+    assert {x["step"]: x["solo"]["sum_s"] for x in result["solo_time"]} == {
+        "a": 30.0, "z": 5.0}
 
 
 def test_concurrency_counts_overlapping_payloads() -> None:
@@ -204,3 +205,13 @@ def test_concurrency_counts_overlapping_payloads() -> None:
     result = gate_stats._concurrency(rows)
     assert result["intervals"] == 2 and result["peak"] == 2
     assert result["seconds_at_depth"] == {"1": 120.0, "2": 60.0}
+
+
+def test_toolchains_group_by_versions() -> None:
+    ledger = _ledger()
+    for row in ledger:
+        row["toolchain"] = {"python": "3.12.0", "mypy": "1.18.2", "cargo": None}
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    assert report["gates_without_toolchain"] == 0
+    assert report["toolchains"][0]["versions"] == {
+        "cargo": None, "mypy": "1.18.2", "python": "3.12.0"}
