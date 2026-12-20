@@ -904,7 +904,11 @@ and a no-result occur, the failure wins and the exit is `1`. An OOM-killed step 
 did deliver a failure verdict counts as FAILED (exit `1`, named `OOM-KILLED`), never as
 `NO_RESULT`. Setting `DAGRUN_NO_RESULT_FILE` to a path makes the run overwrite that file with
 the no-result step tags, one per line, so a caller that only sees the exit status can still
-name the unmeasured steps.
+name the unmeasured steps. `DAGRUN_FAILED_FILE` is its sibling: the run
+overwrites that path with the failed steps as JSON, each with its reason,
+return code and timing, so a caller can route reds without scraping the
+transcript. Aborted and no-result steps stay out of it. Both files are
+written even when their list is empty.
 
 When all prerequisite outputs are already present and must not be rebuilt,
 `--ignore-selected-deps` runs only the named tags and drops dependency edges to steps outside the
