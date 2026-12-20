@@ -51,8 +51,18 @@ def _systemctl_program() -> str:
 def _run(argv: list[str]) -> tuple[int | None, str, str]:
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None, "", ""
+    except subprocess.TimeoutExpired:
+        # The other edition's captured-run wording, so a probe that
+        # can't run names the same reason in both (#3165): a missing
+        # systemctl used to read "systemctl could not run" here and
+        # "cannot run systemctl: ..." there, which no differential
+        # on a systemd host could ever see.
+        return None, "", f"{argv[0]} did not finish within 30s"
+    except OSError as error:
+        reason = error.strerror or str(error)
+        if error.errno is not None:
+            reason = f"{reason} (os error {error.errno})"
+        return None, "", f"cannot run {argv[0]}: {reason}"
     return done.returncode, done.stdout, done.stderr
 
 

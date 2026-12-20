@@ -1050,6 +1050,62 @@ def with_case_git(environment: dict[str, str], root: Path) -> dict[str, str]:
     return environment
 
 
+# The service manager both editions probe for tab hygiene (#3165). Every unit
+# reads the way a real manager answers for one it has never heard of, so a
+# case that names no runner sees "no keeper or timer is active" on any host.
+_FAKE_SYSTEMCTL = r'''
+import sys
+args = sys.argv[1:]
+if args[:1] == ["--user"]:
+    args = args[1:]
+command = args[0] if args else ""
+if command == "is-active":
+    print("inactive")
+    raise SystemExit(4)
+if command == "is-enabled":
+    print("not-found")
+    raise SystemExit(4)
+if command == "show":
+    known = {"LoadState": "not-found", "ActiveState": "inactive",
+             "SubState": "dead", "Result": "success", "ExecMainStatus": "0"}
+    requested = []
+    for index, arg in enumerate(args):
+        if arg == "-p" and index + 1 < len(args):
+            requested.extend(args[index + 1].split(","))
+        elif arg.startswith("--property="):
+            requested.extend(arg.partition("=")[2].split(","))
+    for name in requested or sorted(known):
+        print(f"{name}={known.get(name, '')}")
+    raise SystemExit(0)
+print(f"fake-systemctl: {command or '(no command)'} is not part of the fixture", file=sys.stderr)
+raise SystemExit(1)
+'''
+
+
+def with_case_systemctl(environment: dict[str, str], root: Path) -> dict[str, str]:
+    """Give an edition the case's service manager and watch state, not the host's.
+
+    `status` and `list` carry a `tab_hygiene` object judged from
+    `systemctl --user` probes and the watch health file, and the harness
+    runs the editions one after the other, so ambient answers can change
+    between the two invokes and split a pair that agrees on the code
+    (#3165): the live keeper restarting flips the detail between "serves
+    another registry" and "no keeper or timer is active", a probe that
+    times out under load reads unknown for one edition only, and a watch
+    pass landing mid-pair moves `last_pass.checked_at`, which the
+    both-runners phase read from the host's health file because it set
+    the systemctl seam but not the state home. A host without systemctl
+    diverged on every status instead. So the case owns both inputs by
+    default; a phase that sets either variable itself (the tab-hygiene
+    states, which share one fake manager and health file across the
+    roots) keeps its own, because `Harness` scrubbed the caller's at
+    construction and only a case can put one back.
+    """
+    environment.setdefault("AGENTCTL_SYSTEMCTL", str(root / "fake-systemctl"))
+    environment.setdefault("XDG_STATE_HOME", str(root / "xdg-state"))
+    return environment
+
+
 def init_case_repository(root: Path) -> None:
     """Create the repository that a case's editions run Git in, from Git's built-in template.
 
@@ -1442,6 +1498,11 @@ class Harness:
     """Create paired fixtures and invoke both implementations."""
 
     def __init__(self, root: Path, python: Sequence[str], rust: Sequence[str]) -> None:
+        # The caller's service manager and watch state are ambient inputs
+        # a pair can't agree on (with_case_systemctl); drop them here so
+        # only a case that sets its own can put either back.
+        os.environ.pop("AGENTCTL_SYSTEMCTL", None)
+        os.environ.pop("XDG_STATE_HOME", None)
         self.root = root
         self.python = tuple(python)
         self.rust = tuple(rust)
@@ -1518,6 +1579,11 @@ class Harness:
             fixture = root / "fake-herdr"
             fixture.write_text(f"#!{sys.executable}\n{_FAKE_HERDR}", encoding="utf-8")
             fixture.chmod(0o700)
+            fake_systemctl = root / "fake-systemctl"
+            fake_systemctl.write_text(
+                f"#!{sys.executable}\n{_FAKE_SYSTEMCTL}", encoding="utf-8"
+            )
+            fake_systemctl.chmod(0o700)
             fake_muse = root / "fake-muse-skills"
             fake_muse.write_text(
                 f"#!{sys.executable}\n{_FAKE_MUSE_SKILLS}", encoding="utf-8"
@@ -1607,7 +1673,8 @@ class Harness:
             return _normalize(Outcome(
                 127, "", f"cross harness host CLI guard: refused to run the editions: {refusal}\n",
             ), root)
-        environment = with_case_git(without_ambient_executables(dict(os.environ)), root)
+        environment = with_case_systemctl(
+            with_case_git(without_ambient_executables(dict(os.environ)), root), root)
         existing = environment.get("PYTHONPATH", "")
         local = str(REPO_ROOT / "py")
         environment["PYTHONPATH"] = local if not existing else local + os.pathsep + existing
@@ -2644,7 +2711,8 @@ def _cross_process_serialization(harness: Harness, report: Report) -> None:
         refusal = Harness.refuse_host_cli(root, expanded)
         if refusal is not None:
             raise RuntimeError(f"cross harness host CLI guard: {refusal}")
-        environment = with_case_git(without_ambient_executables(dict(os.environ)), root)
+        environment = with_case_systemctl(
+            with_case_git(without_ambient_executables(dict(os.environ)), root), root)
         existing = environment.get("PYTHONPATH", "")
         local = str(REPO_ROOT / "py")
         environment["PYTHONPATH"] = local if not existing else local + os.pathsep + existing

@@ -450,13 +450,19 @@ fn splitlines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// One of Muse's horizontal rules: at least three rule characters and nothing else.
+/// One of Muse's horizontal rules: at least three rule characters, or Muse's
+/// exact collapsed-output label followed by at least three.
 fn is_divider(line: &str) -> bool {
     let stripped = strip(line);
-    stripped.chars().count() >= 3
-        && stripped
-            .chars()
-            .all(|value| matches!(value, '─' | '━' | '═'))
+    // Collapsed output decorates the top rule with Muse's exact
+    // label (#3165); quoted, indented and other labels refuse, because the
+    // label must start at column 0. Trailing whitespace is harmless.
+    let plain = stripped
+        .strip_prefix("── ctrl+o to expand ")
+        .unwrap_or(stripped);
+    plain.chars().count() >= 3
+        && plain.chars().all(|value| matches!(value, '─' | '━' | '═'))
+        && (plain == stripped || line.starts_with("── ctrl+o to expand "))
 }
 
 /// Whether `line` is exactly `Muse Code X.Y.Z`, with ASCII digits in each version part.
@@ -2608,5 +2614,30 @@ mod tests {
         let staged = format!("{header}{divider}❯ first\u{2028}second\n{divider}{footer}");
         assert!(muse_prompt_is_exact_composer(&staged, "first second"));
         assert!(muse_prompt_is_exact_composer(&staged, "first\u{1f}second"));
+    }
+    #[test]
+    fn collapsed_rule_is_idle_and_lookalikes_refuse() {
+        let screen = include_str!("../../testdata/muse-busy/muse-idle-collapsed-rule.txt");
+        assert_eq!(muse_verified_pane_status("done", screen), "idle");
+        assert!(is_divider("── ctrl+o to expand ─── "));
+        // A progress row above it still reads working, and a draft staged.
+        let working = screen.replace(
+            "◆ Worked",
+            "◈ Run sleep — running (8s · esc to interrupt)\n◆ Worked",
+        );
+        assert_eq!(muse_verified_pane_status("done", &working), "working");
+        let staged = screen.replace(
+            "❯ Type @ to search and insert workspace file paths",
+            "❯ owner draft",
+        );
+        assert_eq!(muse_verified_pane_status("done", &staged), "staged");
+        for bad in [
+            "  ── ctrl+o to expand ───",
+            "── ctrl+o to expand more ───",
+            "└ ── ctrl+o to expand ───",
+            "── other label ───",
+        ] {
+            assert!(!is_divider(bad), "{bad}");
+        }
     }
 }
