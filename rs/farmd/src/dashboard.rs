@@ -455,7 +455,11 @@ impl Provider {
 /// answers that way, up to a minute, because the dashboard is the
 /// thing that mustn't make a sick backend sicker.
 fn backend_busy(d: &Dashboard) -> bool {
-    d.health.problems.iter().any(|p| {
+    health_busy(&d.health)
+}
+
+pub(crate) fn health_busy(h: &crate::health::Health) -> bool {
+    h.problems.iter().any(|p| {
         matches!(
             p.code.as_str(),
             "backend-busy" | "backend-timeout" | "scheduler-timeout"
@@ -484,7 +488,7 @@ fn failure_floor(sick_before: u32) -> Duration {
     scaled_floor(sick_before)
 }
 
-fn scaled_floor(exponent: u32) -> Duration {
+pub(crate) fn scaled_floor(exponent: u32) -> Duration {
     POLL_FLOOR
         .saturating_mul(2u32.saturating_pow(exponent.min(4)))
         .min(POLL_CEILING)
