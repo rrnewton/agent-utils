@@ -27,3 +27,10 @@ gives the caller registry or sibling writes. A confused lane can ask for a
 child it doesn't need; it can't name paths, widen isolation, or spawn past
 its cap. This bead also owns a real agentctl pause that preserves queue and
 session, since today's pause only holds automation input.
+
+First slice built 2026-12-20: socket protocol, host validator, dry-run and
+live start paths, and a disposable proof. A boxed sub-coordinator spawned a
+provisioned sibling in dry run, while unknown profile and direct-report cap
+refused and every request landed in the audit log. Service installation and
+real suspension remain separate. Agentctl pause only holds automation input,
+and no harness has a proved cgroup-freeze pause in this slice.
