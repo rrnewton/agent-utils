@@ -99,6 +99,14 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     assert "scripts/ci_plan.py /tmp/validation-plan.json" in select["run"]
     assert 'cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"' in select["run"]
     assert 'echo "validate_args=$args" >> "$GITHUB_OUTPUT"' in select["run"]
+    for line in ('args="range $PULL_BASE...$PULL_HEAD"',
+                 'args="range $PUSH_BASE..$GITHUB_SHA"', 'args="--all"',
+                 "python3 scripts/validate.py $args --json > /tmp/validation-plan.json"):
+        assert line in select["run"], line
+    assert select["env"] == {
+        "PULL_BASE": "${{ github.event.pull_request.base.sha }}",
+        "PULL_HEAD": "${{ github.event.pull_request.head.sha }}",
+        "PUSH_BASE": "${{ github.event.before }}"}
     for job in ("python-minimum", "python-minimum-tests"):
         assert jobs[job]["needs"] == "plan"
         assert jobs[job]["if"] == "needs.plan.outputs.python == 'true'"
@@ -116,6 +124,11 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     msrv_names = [s.get("name") for s in jobs["rust-msrv"]["steps"]]
     assert msrv_names.index("check the declared Rust 1.85 MSRV") < \
         msrv_names.index("test all targets on the declared MSRV")
+    check = next(s for s in jobs["rust-msrv"]["steps"]
+                 if s.get("name") == "check the declared Rust 1.85 MSRV")
+    assert "if" not in check and "continue-on-error" not in check
+    assert check["run"] == \
+        "cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml"
     step = next(s for s in jobs["rust-msrv"]["steps"] if s.get("id") == "msrv-tests")
     assert "if" not in step and "continue-on-error" not in step
     assert step["env"] == {"CRATES": "${{ needs.plan.outputs.crates }}",
@@ -240,3 +253,24 @@ def test_the_cargo_class_fails_closed_by_construction() -> None:
     for bad in broken:
         with pytest.raises(SystemExit):
             ci_plan.decide(bad)
+
+
+def test_cheap_cargo_shapes_stay_honest() -> None:
+    cases = {
+        "cargo test -qp wrkslotsd -p farmd": (["farmd"], True),
+        "cargo test -p farmd\nmkdir -p build/out": (["farmd"], False),
+        "cargo test -p farmd\ncargo clippy -p wrkslotsd": (["farmd"], False),
+        "cargo --version": ([], False),
+        "cargo deny check": ([], False),
+        "cd vibe-talk && cargo test -p vibe-talk": ([], False),
+        "cd vibe-talk && cargo test -p vibe-talk && cd .. && cargo test -p farmd":
+            (["farmd"], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages("repository.check.new", cmd) == want, cmd
+    assert validate._cargo_test_packages(
+        "rust.x.test", "scripts/with-private-tmp cargo test -p farmd",
+        "cargo-test") == (["farmd"], False)
+    assert validate._cargo_test_packages(
+        "rust.x.test", "cargo test -p farmd && scripts/run-more",
+        "cargo-test") == (["farmd"], True)
