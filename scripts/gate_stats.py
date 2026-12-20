@@ -599,13 +599,19 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             journals, {str(r["run_id"]) for r in gates if r.get("run_id")})
         if journals is not None else {"runs_with_journals": 0,
                                       "slowest_median": [], "most_total_time": []},
+        "toolchains": [
+            {"versions": dict(v), "gates": n} for v, n in Counter(
+                tuple(sorted((k, str(x)) for k, x in chain.items()))
+                for r in gates if isinstance((chain := r.get("toolchain")), dict)).most_common()],
+        "gates_without_toolchain": sum(
+            not isinstance(r.get("toolchain"), dict) for r in gates),
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
             "GitHub CI isn't in this ledger",
             "local validate records passes only, without duration",
-            "cache warmth, toolchain versions, pip itself and the "
-            "interpreter patch aren't recorded",
+            "cache warmth and pip itself aren't recorded, and older rows "
+            "haven't got toolchain versions",
             "per-step duration covers only gates that kept a journal",
             "hold wait and passing preflight aren't recorded; defer and "
             "memory waits mix time before enqueue with in-queue rechecks, "
