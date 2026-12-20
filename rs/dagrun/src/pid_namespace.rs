@@ -967,10 +967,10 @@ mod tests {
         let mut masked = wrapper().argv("echo hi", 7, false);
         masked[2] = "--map-root-user".to_string();
         assert_eq!(wrapper().argv("echo hi", 7, true), masked);
-        assert!(wrapper()
-            .wrap("echo hi", 7, true)
-            .contains("'--map-root-user'"));
-        assert_ne!(wrapper().wrap("echo hi", 7, true), "echo hi");
+        assert_eq!(
+            wrapper().wrap("echo hi", 7, true),
+            "exec '/usr/bin/unshare' '--user' '--map-root-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '7' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
+        );
         let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7, false);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
