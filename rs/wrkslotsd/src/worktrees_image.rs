@@ -1640,16 +1640,9 @@ pub(crate) fn status_report_with_quota(
 ) -> serde_json::Value {
     use std::os::unix::fs::MetadataExt as _;
     let image_file = settings.image_file(ctx.root);
-    // Python status_report: beside the slots directory for binds,
-    // the slots directory itself when direct.
-    let mount_dir = if settings.direct() {
-        ctx.worktrees.to_path_buf()
-    } else {
-        ctx.worktrees
-            .parent()
-            .map(|parent| parent.join(IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    // Python status_report, through the settings' own mount point:
+    // under control for binds, the slots directory itself when direct.
+    let mount_dir = settings.mount_point(ctx.control, ctx.worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let state = classify_mount(&mount_dir, ctx.entries, exists, empty);
     let mut report = serde_json::Map::new();
@@ -1672,7 +1665,7 @@ pub(crate) fn status_report_with_quota(
     let binds: serde_json::Map<String, Value> = if settings.direct() {
         serde_json::Map::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         load_bind_records(binds_root)
             .unwrap_or_default()
             .into_iter()
@@ -1685,7 +1678,7 @@ pub(crate) fn status_report_with_quota(
     let doubled: Vec<Value> = if settings.direct() {
         Vec::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         let records = load_bind_records(binds_root).unwrap_or_default();
         records
             .iter()
@@ -1730,7 +1723,7 @@ pub(crate) fn status_report_with_quota(
     let markers: serde_json::Map<String, Value> = if settings.direct() {
         serde_json::Map::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         reclaim_markers(binds_root)
             .into_iter()
             .map(|(slot, state)| (slot, json!(state)))
@@ -2848,7 +2841,7 @@ mod tests {
         assert_eq!(wt_status(&ctx, None, "human").exit, 3);
 
         // Status on a sparse temp image, unmounted (empty mount dir).
-        std::fs::create_dir_all(root.join(IMAGE_MOUNT_NAME)).expect("mount dir");
+        std::fs::create_dir_all(control.join(IMAGE_MOUNT_NAME)).expect("mount dir");
         std::fs::File::create(settings.image_file(&root))
             .expect("img")
             .set_len(2 * 1_073_741_824)

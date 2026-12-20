@@ -552,15 +552,17 @@ def classify_mount(
     return MOUNTED
 
 
-def current_state(root: Path, worktrees: Path, settings: WorktreesImageSettings) -> str:
+def current_state(root: Path, control: Path, worktrees: Path, settings: WorktreesImageSettings) -> str:
     """Classify the live image mount (reads the real mount table).
 
-    The mount classified is the configured one: beside the control
-    directory in the bind layout, the slots directory itself when
-    ``settings.direct``. ``root`` is kept for call-site stability.
+    The mount classified is the configured one, from
+    ``settings.mount_point`` rather than a second derivation: the
+    nested layout's control directory is the slots directory itself,
+    so ``worktrees.parent`` named a different path there and a mounted
+    image read as missing. ``root`` is kept for call-site stability.
     """
 
-    mount_dir = worktrees if settings.direct else worktrees.parent / IMAGE_MOUNT_NAME
+    mount_dir = settings.mount_point(control, worktrees)
     exists = mount_dir.is_dir()
     empty = True
     if exists:
@@ -4094,11 +4096,11 @@ def ensure_binds(
     return actions
 
 
-def status_report(root: Path, worktrees: Path, settings: WorktreesImageSettings) -> dict[str, object]:
+def status_report(root: Path, control: Path, worktrees: Path, settings: WorktreesImageSettings) -> dict[str, object]:
     """Mount state, quota mode, apparent and host-allocated bytes of the image."""
     image_file = settings.image_file(root)
-    mount_point = worktrees if settings.direct else worktrees.parent / IMAGE_MOUNT_NAME
-    state = current_state(root, worktrees, settings)
+    mount_point = settings.mount_point(control, worktrees)
+    state = current_state(root, control, worktrees, settings)
     report: dict[str, object] = {
         "image_file": str(image_file),
         "mount_point": str(mount_point),
@@ -4110,13 +4112,13 @@ def status_report(root: Path, worktrees: Path, settings: WorktreesImageSettings)
             quota_mode_at(mount_point, image_file) if state == MOUNTED else "unknown"
         ),
         "configured_quota_mode": settings.quota_mode,
-        "binds": {} if settings.direct else load_binds(worktrees.parent),
+        "binds": {} if settings.direct else load_binds(control),
         "doubled_binds": (
             []
             if settings.direct
-            else doubled_bind_targets(worktrees.parent, worktrees)
+            else doubled_bind_targets(control, worktrees)
         ),
-        "reclaim_markers": {} if settings.direct else reclaim_markers(worktrees.parent),
+        "reclaim_markers": {} if settings.direct else reclaim_markers(control),
         "validate_dir": str(validate_external_dir(worktrees)),
         "validate_bind": (
             "mounted"

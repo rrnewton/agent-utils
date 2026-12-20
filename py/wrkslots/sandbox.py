@@ -1307,6 +1307,7 @@ def spec_masks(
     settings: SandboxSettings,
     aliases: Sequence[Path],
     git_config_policy: str = "inherit",
+    slot_writable: bool = True,
 ) -> tuple[list[str], dict[str, object]]:
     """The masks the view applies, in order, plus any policy members of the spec.
 
@@ -1333,7 +1334,11 @@ def spec_masks(
         for relative in EDEN_SHARED_CONFIG_DIRS:
             masks += [str(base / relative) for base in aliases]
         masks += [str(path) for path in view.eden_hidden]
-        if view.eden_backing is not None and not view.eden_backing_writable:
+        # A closed set binds neither Eden path, so it masks even a
+        # healthy configured store.
+        if view.eden_backing is not None and not (
+            view.eden_backing_writable and slot_writable
+        ):
             masks.append(str(view.eden_backing))
     policy: dict[str, object] = {}
     if git_config_policy == "isolated":
@@ -1352,26 +1357,48 @@ def _check_home(home: Path) -> None:
         raise SandboxError(f"refusing to box a command with HOME={home}")
 
 
-def preflight_checkout_alias(
-    view: SlotView, settings: SandboxSettings, home: Path, git_config_policy: str = "inherit"
+def preflight_eden_launch(
+    view: SlotView,
+    settings: SandboxSettings,
+    home: Path,
+    git_config_policy: str = "inherit",
+    *,
+    slot_writable: bool = True,
 ) -> tuple[Path, Path] | None:
-    """Refuse a bad alias before state is prepared or a command is printed.
+    """Judge the store and alias for one whole launch request.
 
-    :func:`build_spec` judges the alias again against the list it puts in
-    the spec; this is the same check moved early enough that a direct
-    ``run`` refuses in every isolation (cgroup builds no spec at all) and
-    ``shell-command`` refuses before a record or a pane stands.
+    This is the one early check ``run``, ``shell-command``,
+    ``enter_in_place`` and :func:`build_spec` share, so they can't
+    disagree about which problem comes first. A cgroup alias needs a
+    file-system view whatever the store looks like, and a closed set
+    masks the store rather than binding it, so neither route reports
+    the store; a writable view in a file-system isolation does. Only
+    then does an alias go through the home check, the masks the view
+    itself will apply and the closed-set refusal, in the order
+    :func:`build_spec` has always used. The return is the alias bind,
+    or None when no alias was asked for.
     """
 
-    if view.checkout_alias is not None and view.eden_problem is not None:
+    if (
+        view.checkout_alias is not None
+        and view.eden_checkout is not None
+        and settings.isolation == "cgroup"
+    ):
+        raise SandboxError(
+            "--checkout-alias needs a file-system view; isolation cgroup has none"
+        )
+    if slot_writable and settings.isolation != "cgroup" and view.eden_problem is not None:
         raise SandboxError(view.eden_problem)
     if view.checkout_alias is None:
         return None
     _check_home(home)
-    masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy)
-    return checkout_alias_bind(
+    masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy, slot_writable)
+    bound = checkout_alias_bind(
         view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks, view.eden_backing, view.eden_cache
     )
+    if bound is not None and not slot_writable:
+        raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
+    return bound
 
 
 def build_spec(
@@ -1395,14 +1422,15 @@ def build_spec(
     (:func:`_mask_git_config`); the default ``inherit`` leaves the spec as it was.
     """
 
-    if view.eden_problem is not None and slot_writable:
-        raise SandboxError(view.eden_problem)
+    alias = preflight_eden_launch(
+        view, settings, home, git_config_policy, slot_writable=slot_writable
+    )
     _check_home(home)
     user = os.environ.get("USER") or home.name
     aliases = path_aliases(home)
     # Before the binds, because the alias is judged against this very list:
     # build_view masks last, so it decides what an alias may name.
-    masks, policy = spec_masks(view, settings, aliases, git_config_policy)
+    masks, policy = spec_masks(view, settings, aliases, git_config_policy, slot_writable)
     binds: list[list[str]] = []
 
     def add(source: Path, target: Path) -> None:
@@ -1428,16 +1456,13 @@ def build_spec(
             add(view.eden_checkout, view.eden_checkout)
         if view.eden_backing_writable and view.eden_backing is not None:
             add(view.eden_backing, view.eden_backing)
-            if view.eden_cache is not None and view.eden_cache.is_dir():
+            if view.eden_cache is not None:
+                # A print doesn't repair the cache, but its spec still
+                # names the bind the real entry will make.
                 add(view.eden_cache, view.eden_cache)
         for directory in (*view.git_directories, *view.writable):
             add(directory, directory)
-    alias = checkout_alias_bind(
-        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks, view.eden_backing, view.eden_cache
-    )
     if alias is not None:
-        if not slot_writable:
-            raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
         add(alias[0], alias[1])
     # A slot's box never writes the wrkslots control directory (registry,
     # journals, other slots, slot images, private HOME layers): registry commands
@@ -4221,9 +4246,7 @@ def run(
     # Before the host probes, the state, the slices and the spec: cgroup
     # builds no spec, so build_spec alone would let a cgroup run ignore
     # an alias altogether.
-    preflight_checkout_alias(view, settings, home)
-    if isolation != "cgroup" and view.eden_problem is not None:
-        raise SandboxError(view.eden_problem)
+    preflight_eden_launch(view, settings, home)
     if shutil.which("systemd-run") is None:
         raise SandboxError("systemd-run is not available; the sandbox needs a systemd user manager")
     kind = "box" if view.coordinator else "run"
@@ -4499,8 +4522,13 @@ def enter_in_place(
         )
     verify_in_scope(view, unit, expected, deadline_ns=deadline_ns, cgroup_file=cgroup_file)
     home = Path(os.environ.get("HOME", str(Path.home())))
-    # As in run: a masked alias refuses before the private state is prepared.
-    preflight_checkout_alias(view, settings, home, git_config_policy)
+    # As in run, and with the whole request in hand: the store, a
+    # closed alias and a bad home all refuse before sudo or any
+    # private state, in the order the printed plan reports them.
+    preflight_eden_launch(
+        view, settings, home, git_config_policy, slot_writable=slot_writable
+    )
+    _check_home(home)
     workdir = cwd or view.slot_path
     planned = planned_private_sources(view, settings)
     if expected_writable is not None:
@@ -4517,8 +4545,6 @@ def enter_in_place(
                                    git_config_policy=git_config_policy)),
             expected_masks,
         )
-    if slot_writable and view.eden_problem is not None:
-        raise SandboxError(view.eden_problem)
     check_sudo(deadline_ns=deadline_ns)
     try:
         prepare_state(view, settings, home)

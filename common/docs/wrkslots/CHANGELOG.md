@@ -11,8 +11,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 - A boxed Eden lane binds its configured in-image backing and lazy
   cache writable (#1567), so Sapling reads the store it's adopted
-  against. A host backing and a symlink escape stay masked, and a
-  checkout alias can't overlap either path.
+  against. One helper in each edition judges the configured lexical
+  path, so a linked, missing, read-only or unmounted store refuses a
+  writable view in the same words whether Python or Rust is asked,
+  while cgroup and a closed set keep their own answers. A host
+  backing stays masked, a checkout alias can't overlap either path,
+  and only a real entry creates a missing cache.
 
 ## [0.22.0] - 2026-12-20
 

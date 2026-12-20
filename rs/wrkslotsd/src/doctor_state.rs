@@ -956,17 +956,13 @@ fn doctor_cli_once(
     } else if let Some(raw_settings) = config.get("worktrees_image").filter(|v| v.is_object()) {
         crate::worktrees_image::settings_from_obj(raw_settings)
             .ok()
-            .map(|_settings| {
+            .map(|settings| {
                 // Python doctor's state comes from current_state,
-                // classifying the mount beside the slots directory.
+                // classifying the settings' own mount point.
                 let entries = std::fs::read_to_string("/proc/self/mountinfo")
                     .map(|text| crate::image_mounts::parse_mountinfo(&text))
                     .unwrap_or_default();
-                let mount_dir = cfg
-                    .worktrees
-                    .parent()
-                    .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                    .unwrap_or_default();
+                let mount_dir = settings.mount_point(&cfg.control, &cfg.worktrees);
                 let exists = mount_dir.is_dir();
                 let empty = if exists {
                     std::fs::read_dir(&mount_dir)

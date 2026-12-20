@@ -1366,6 +1366,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
                 eden_backing: None,
                 eden_backing_writable: false,
                 eden_cache: None,
+                eden_problem: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -1560,6 +1561,7 @@ sys.stdout.write(render(rc))
                 eden_backing: None,
                 eden_backing_writable: false,
                 eden_cache: None,
+                eden_problem: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };

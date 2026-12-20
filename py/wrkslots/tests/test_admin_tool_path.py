@@ -97,7 +97,7 @@ def test_the_image_status_quota_probe_finds_btrfs_outside_path(
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: True)
     # The privileged half (``sudo -n btrfs qgroup show``) is not under test and must not run.
     monkeypatch.setattr(worktreesimage, "_quotas_enabled", lambda _mount_point: True)
-    report = worktreesimage.status_report(config.root, config.worktrees, config.worktrees_image)
+    report = worktreesimage.status_report(config.root, config.control, config.worktrees, config.worktrees_image)
     assert report["state"] == worktreesimage.MOUNTED
     assert report["quota_mode"] == "simple"
     image_file = config.worktrees_image.image_file(config.root)

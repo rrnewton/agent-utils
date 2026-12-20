@@ -3978,7 +3978,11 @@ from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
 --eden NAME=<name>` selects one by its configured name (or resolved
 in-image path); anything else refuses and lists the configured
-entries. Boxed lanes bind a configured in-image backing and its lazy cache writable, so Sapling works there; a host backing stays masked. Seed each with `wrkslots worktrees-image seed-eden-backing
+entries. Boxed lanes bind a configured in-image backing and its lazy
+cache writable, so Sapling works there; a host backing stays masked,
+and a configured store that's linked, missing, read-only or in an
+unmounted image refuses a writable view rather than binding
+something else. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
 upstream and fetches into an in-image cache. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
@@ -5187,7 +5191,12 @@ other slot's
 `.eden-state`, and the checkout's host backing store are masked, so the lane sees only its own
 checkout and its own `.eden-state`; the backing store's mask leaves a bare shared-directory
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
-`sl root` still works, while no host store file can be read; A configured in-image backing and its lazy cache bind writable instead, so Sapling works there; a host backing stays masked, and `cgroup` is still the answer for it. The namespace is also re-rooted on a
+`sl root` still works, while no host store file can be read. A
+configured in-image backing and its lazy cache bind writable
+instead, so Sapling works there; a host backing stays masked, a
+closed set masks even a healthy store and binds neither Eden path,
+and `cgroup` is still the answer for a host backing. The namespace
+is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same
 way: Sapling walks those ancestors checking that each is owned by the user or by root, a check a

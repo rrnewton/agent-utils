@@ -6976,7 +6976,7 @@ def _config_from_raw(
         object.__setattr__(
             config,
             "worktrees_image_state",
-            worktreesimage.current_state(config.root, config.worktrees, config.worktrees_image),
+            worktreesimage.current_state(config.root, config.control, config.worktrees, config.worktrees_image),
         )
         if config.worktrees_image_state != worktreesimage.MOUNTED:
             if config.root not in _WARNED_UNMOUNTED_WORKTREES_IMAGE:

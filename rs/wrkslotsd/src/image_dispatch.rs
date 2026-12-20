@@ -435,14 +435,7 @@ fn wt_report(
         skipped,
     };
     // The same mount directory `status_report_with_quota` reports.
-    let mount_dir = if settings.direct() {
-        worktrees.clone()
-    } else {
-        worktrees
-            .parent()
-            .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    let mount_dir = settings.mount_point(&control, &worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let quota = if classify_mount(&mount_dir, entries, exists, empty) == MOUNTED {
         Some(quota_mode_at(
@@ -1126,14 +1119,7 @@ fn wt_lock_missing(
         let project_root = config_path(config, "root");
         let control = config_path(config, "control");
         let worktrees = config_path(config, "worktrees");
-        let mount_dir = if settings.direct() {
-            worktrees.clone()
-        } else {
-            worktrees
-                .parent()
-                .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                .unwrap_or_default()
-        };
+        let mount_dir = settings.mount_point(&control, &worktrees);
         let (exists, empty) = dir_facts(&mount_dir);
         if classify_mount(&mount_dir, entries, exists, empty) != MOUNTED {
             return Ok(Vec::new());
@@ -1634,14 +1620,7 @@ pub(crate) fn wt_status_cli(
         entries: &entries,
         skipped,
     };
-    let mount_dir = if settings.direct() {
-        worktrees.clone()
-    } else {
-        worktrees
-            .parent()
-            .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    let mount_dir = settings.mount_point(&control, &worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let quota = if classify_mount(&mount_dir, &entries, exists, empty) == MOUNTED {
         Some(quota_mode_at(

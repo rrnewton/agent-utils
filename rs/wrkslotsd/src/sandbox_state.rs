@@ -1166,6 +1166,9 @@ pub(crate) struct SlotView {
     pub(crate) eden_backing: Option<PathBuf>,
     pub(crate) eden_backing_writable: bool,
     pub(crate) eden_cache: Option<PathBuf>,
+    /// Why a configured store can't bind, from `writable_eden`;
+    /// the launch preflight decides which routes report it.
+    pub(crate) eden_problem: Option<String>,
     pub(crate) eden_hidden: Vec<PathBuf>,
     pub(crate) checkout_alias: Option<PathBuf>,
 }
@@ -1571,6 +1574,7 @@ pub(crate) fn spec_masks(
     settings: &SandboxSettings,
     aliases: &[PathBuf],
     git_config_policy: &str,
+    slot_writable: bool,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let mut masks: Vec<String> = Vec::new();
     for base in aliases {
@@ -1603,7 +1607,9 @@ pub(crate) fn spec_masks(
             masks.push(path.to_string_lossy().into_owned());
         }
         if let Some(backing) = &view.eden_backing {
-            if !view.eden_backing_writable {
+            // A closed set binds neither Eden path, so it masks even
+            // a healthy configured store.
+            if !(view.eden_backing_writable && slot_writable) {
                 masks.push(backing.to_string_lossy().into_owned());
             }
         }
@@ -1634,17 +1640,34 @@ fn check_home(home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a bad alias before a command is printed, mirroring Python
-/// `preflight_checkout_alias`: the same `checkout_alias_bind` the
-/// spec uses, judged against `spec_masks` for this view, settings
-/// and $HOME (with the injected mount table naming its aliases).
-pub(crate) fn preflight_checkout_alias(
+/// Judge the store and alias for one whole launch request, mirroring
+/// Python `preflight_eden_launch`. A cgroup alias needs a file-system
+/// view whatever the store looks like, and a closed set masks the
+/// store rather than binding it, so neither route reports the store;
+/// a writable view in a file-system isolation does. Only then does an
+/// alias go through the home check, `spec_masks` for this view,
+/// settings and $HOME (with the injected mount table naming its
+/// aliases), and `checkout_alias_bind`, whose closed-set refusal
+/// sits last exactly as Python's does.
+pub(crate) fn preflight_eden_launch(
     view: &SlotView,
     settings: &SandboxSettings,
     home: &Path,
     mountinfo: Option<&str>,
     git_config_policy: &str,
+    slot_writable: bool,
 ) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if view.checkout_alias.is_some()
+        && view.eden_checkout.is_some()
+        && settings.isolation == "cgroup"
+    {
+        return Err(
+            "--checkout-alias needs a file-system view; isolation cgroup has none".to_string(),
+        );
+    }
+    if slot_writable && settings.isolation != "cgroup" && view.eden_problem.is_some() {
+        return Err(view.eden_problem.clone().unwrap_or_default());
+    }
     if view.checkout_alias.is_none() {
         return Ok(None);
     }
@@ -1654,8 +1677,9 @@ pub(crate) fn preflight_checkout_alias(
         settings,
         &path_aliases(home, mountinfo),
         git_config_policy,
+        slot_writable,
     )?;
-    checkout_alias_bind(view, settings, true, &masks)
+    checkout_alias_bind(view, settings, slot_writable, &masks)
 }
 
 /// Describe the view the helper must build, as plain JSON,
@@ -1673,6 +1697,14 @@ pub(crate) fn build_spec(
     git_config_policy: &str,
     facts: &SpecFacts,
 ) -> Result<Value, String> {
+    let alias = preflight_eden_launch(
+        view,
+        settings,
+        home,
+        facts.mountinfo.as_deref(),
+        git_config_policy,
+        slot_writable,
+    )?;
     check_home(home)?;
     let user = if facts.user.is_empty() {
         home.file_name()
@@ -1685,7 +1717,8 @@ pub(crate) fn build_spec(
     // Before the binds, because the alias is judged against this
     // very list: the view masks last, so it decides what an alias
     // may name.
-    let (masks, git_masks) = spec_masks(view, settings, &aliases, git_config_policy)?;
+    let (masks, git_masks) =
+        spec_masks(view, settings, &aliases, git_config_policy, slot_writable)?;
     let mut binds: Vec<[String; 2]> = Vec::new();
     let mut add = |source: &Path, target: &Path| {
         let pair = [
@@ -1722,17 +1755,17 @@ pub(crate) fn build_spec(
                 add(b, b);
             }
             if let Some(c) = &view.eden_cache {
-                if c.is_dir() {
-                    add(c, c);
-                }
+                // A print doesn't repair the cache, but its spec still
+                // names the bind the real entry will make.
+                add(c, c);
             }
         }
         for directory in view.git_directories.iter().chain(view.writable.iter()) {
             add(directory, directory);
         }
     }
-    if let Some((checkout, target)) = checkout_alias_bind(view, settings, slot_writable, &masks)? {
-        add(&checkout, &target);
+    if let Some((checkout, target)) = &alias {
+        add(checkout, target);
     }
     if let Some(root) = &view.project_root {
         for relative in &settings.outputs {
@@ -2756,6 +2789,7 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 eden_backing: None,
                 eden_backing_writable: false,
                 eden_cache: None,
+                eden_problem: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -2894,9 +2928,12 @@ view = sandbox.SlotView(
     writable=(root / "project",) if coordinator else (),
     propagate=(root / "control",) if coordinator else (),
     eden_checkout=root / "mounts/lane-a" if eden else None,
-    eden_backing=root / "host-backing/eden-backing" if eden else None,
+    eden_backing=(root / "image/.eden-backing/repo" if case.startswith(("eden-in-image", "eden-problem", "eden-closed")) else root / "host-backing/eden-backing") if eden else None,
+    eden_backing_writable=case == "eden-in-image",
+    eden_cache=root / "image/.hgcache" if case.startswith(("eden-in-image", "eden-problem", "eden-closed")) else None,
+    eden_problem="Eden cache is linked; seed or repair the in-image backing first" if case.startswith(("eden-problem", "eden-closed")) else None,
     eden_hidden=(root / "other/.eden-state",) if eden else (),
-    checkout_alias=(root / "host-backing/eden-backing/alias" if case == "eden-masked" else root / "checkout") if eden else None,
+    checkout_alias=None if case == "eden-problem-closed" else (root / "host-backing/eden-backing/alias" if case == "eden-masked" else root / "checkout") if eden else None,
 )
 raw = {"home": "hidden"} if case == "agent-hidden" else {"home_hidden": [".ssh", "private-thing"]} if eden else {}
 settings = sandbox.settings_from_obj(raw)
@@ -2904,7 +2941,7 @@ policy = "isolated" if case == "agent-isolated" else "inherit"
 if case == "bad-policy":
     policy = "bogus"
 try:
-    spec = sandbox.build_spec(view, settings, home, view.slot_path, slot_writable=(case != "agent-closed"), git_config_policy=policy)
+    spec = sandbox.build_spec(view, settings, home, view.slot_path, slot_writable=(case not in ("agent-closed", "eden-problem-closed", "eden-closed-alias")), git_config_policy=policy)
 except sandbox.SandboxError as exc:
     sys.stdout.write(f"ERR\n{exc}\n")
     sys.exit(0)
@@ -2976,6 +3013,7 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             eden_backing: None,
             eden_backing_writable: false,
             eden_cache: None,
+            eden_problem: None,
             eden_hidden: Vec::new(),
             checkout_alias: None,
         }
@@ -2998,6 +3036,7 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             root.join("other/.eden-state"),
             root.join("checkout"),
             root.join("home/private-thing"),
+            root.join("image/.eden-backing/repo"),
         ] {
             std::fs::create_dir_all(&dir).expect("eden fixture dir");
         }
@@ -3022,6 +3061,14 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             // agree exactly, not merely both refuse.
             ("eden-alias", false, false, false, "inherit"),
             ("eden-masked", false, false, false, "inherit"),
+            // #1567: a configured store binds with its cache, named
+            // even when a print hasn't created the cache; a problem
+            // refuses a writable spec, a closed set masks it, and a
+            // closed alias reports the closed set, not the store.
+            ("eden-in-image", false, false, false, "inherit"),
+            ("eden-problem", false, false, false, "inherit"),
+            ("eden-problem-closed", false, false, true, "inherit"),
+            ("eden-closed-alias", false, false, true, "inherit"),
         ] {
             if case == "bad-runtime" {
                 use std::os::unix::fs::PermissionsExt;
@@ -3044,13 +3091,29 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             let mut view = spec_view(&root, coordinator);
             if case.starts_with("eden") {
                 view.eden_checkout = Some(root.join("mounts/lane-a"));
-                view.eden_backing = Some(root.join("host-backing/eden-backing"));
-                view.eden_hidden = vec![root.join("other/.eden-state")];
-                view.checkout_alias = Some(if case == "eden-masked" {
-                    root.join("host-backing/eden-backing/alias")
+                let in_image = case.starts_with("eden-in-image")
+                    || case.starts_with("eden-problem")
+                    || case.starts_with("eden-closed");
+                view.eden_backing = Some(if in_image {
+                    root.join("image/.eden-backing/repo")
                 } else {
-                    root.join("checkout")
+                    root.join("host-backing/eden-backing")
                 });
+                view.eden_backing_writable = case == "eden-in-image";
+                view.eden_cache = in_image.then(|| root.join("image/.hgcache"));
+                view.eden_problem = (case.starts_with("eden-problem")
+                    || case.starts_with("eden-closed"))
+                .then(|| {
+                    "Eden cache is linked; seed or repair the in-image backing first".to_string()
+                });
+                view.eden_hidden = vec![root.join("other/.eden-state")];
+                view.checkout_alias = if case == "eden-problem-closed" {
+                    None
+                } else if case == "eden-masked" {
+                    Some(root.join("host-backing/eden-backing/alias"))
+                } else {
+                    Some(root.join("checkout"))
+                };
             }
             let settings = if hidden {
                 settings_from_obj(&json!({"home": "hidden"})).expect("settings")

@@ -3139,10 +3139,7 @@ pub(crate) fn load_config_with_sha(
         let mount_dir = if direct {
             worktrees.clone()
         } else {
-            worktrees
-                .parent()
-                .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                .unwrap_or_default()
+            crate::worktrees_image::image_mount_dir(&control)
         };
         let entries = std::fs::read_to_string("/proc/self/mountinfo")
             .map(|text| crate::image_mounts::parse_mountinfo(&text))

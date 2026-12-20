@@ -1158,7 +1158,7 @@ def _cmd_wt_image_status(args: argparse.Namespace) -> int:
     from wrkslots import cli
 
     config, settings = _wt_settings(args)
-    report = worktreesimage.status_report(config.root, config.worktrees, settings)
+    report = worktreesimage.status_report(config.root, config.control, config.worktrees, settings)
     lock_missing: list[str] = []
     try:
         lock_missing = cli._image_slots_missing_lock(config, [cli._load_active(config)])
@@ -1225,6 +1225,117 @@ def _cmd_wt_image_trim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eden_staging_leftovers(root: Path, name: str) -> list[str]:
+    """This backing's leftover staging, by its exact generated shape.
+
+    A seed names its staging ``.seeding-<name>-<8 hex>``, so the
+    suffix has to be exactly that token: a prefix match also claimed
+    ``repo-2``'s staging for ``repo`` and cleaned a store nobody
+    asked about. A root that isn't a real directory holds nothing
+    this command may list, let alone delete.
+    """
+
+    if not _real_directory(root):
+        return []
+    prefix = f".seeding-{name}-"
+    return sorted(
+        entry.name
+        for entry in root.iterdir()
+        if entry.name.startswith(prefix)
+        and len(entry.name) == len(prefix) + 8
+        and all(char in "0123456789abcdef" for char in entry.name[len(prefix):])
+    )
+
+
+def _eden_seed_problem(mount: Path, root: Path, final: Path, cache: Path) -> str | None:
+    """Why seeding ``final`` would refuse, judged from the lexical paths.
+
+    The dry run and the locked seed read this one answer, so the dry
+    run can't promise a host destination ``--yes`` would never write.
+    Every component between the mount and the destination is judged,
+    not just the ends: an internal link in a nested suffix used to
+    seed the neighbouring directory and report success for a store
+    the launch check then refuses. Missing pieces are fine, since
+    seeding creates them, but the directory that would receive one
+    has to be writable now, before anything is deleted.
+    """
+
+    if not _real_directory(mount):
+        return f"image mount {mount} is linked or not a directory; repair it before seeding"
+    parents: list[Path] = []
+    current = root
+    for part in final.parent.relative_to(root).parts:
+        current = current / part
+        parents.append(current)
+    for path, what in (
+        (root, "Eden backing root"),
+        *((path, "Eden backing parent") for path in parents),
+        (final, "Eden backing"),
+        (cache, "Eden cache"),
+    ):
+        if os.path.lexists(path) and not _real_directory(path):
+            return f"{what} {path} is linked or not a directory; repair it before seeding"
+    for path, what in (
+        (mount, "image mount"),
+        (root, "Eden backing root"),
+        *((path, "Eden backing parent") for path in parents),
+        (cache, "Eden cache"),
+    ):
+        needed = (
+            path != mount
+            or not os.path.lexists(root)
+            or not os.path.lexists(cache)
+        )
+        if needed and os.path.lexists(path) and not _directory_writable(path):
+            return f"{what} {path} is not writable; repair its permissions before seeding"
+    return None
+
+
+def _eden_seed_created_problem(
+    mount: Path, root: Path, final: Path, cache: Path
+) -> str | None:
+    """The seed problem once creation should have happened.
+
+    ``_eden_seed_problem`` allows a missing cache or parent, since
+    seeding creates them; after that point a cache that's a file or
+    gone outright is a refusal, not a clone into nothing.
+    """
+
+    problem = _eden_seed_problem(mount, root, final, cache)
+    if problem is not None:
+        return problem
+    parents: list[Path] = []
+    current = root
+    for part in final.parent.relative_to(root).parts:
+        current = current / part
+        parents.append(current)
+    for path, what in (
+        (root, "Eden backing root"),
+        *((path, "Eden backing parent") for path in parents),
+        (cache, "Eden cache"),
+    ):
+        if not _real_directory(path):
+            return f"{what} {path} is linked or not a directory; repair it before seeding"
+    return None
+
+
+def _ensure_seed_directory(path: Path, what: str) -> None:
+    """Create ``path`` if it's missing, then prove it's a real directory."""
+
+    if not os.path.lexists(path):
+        path.mkdir(exist_ok=True)
+    if not _real_directory(path):
+        raise _refuse(f"{what} {path} is linked or not a directory; repair it before seeding")
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     """Seed the in-image Eden backing repo; dry run unless --yes (#1567)."""
 
@@ -1270,22 +1381,20 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     name = backing_entry.name
     mount_point = settings.mount_point(config.control, config.worktrees)
     root = worktreesimage.eden_backing_root(mount_point)
-    final = worktreesimage.eden_backing_path(mount_point, backing_entry)
+    # Lexical, never resolved: a link in the suffix is a problem to
+    # report, not a destination to follow.
+    final = root / backing_entry.path
     cachepath = worktreesimage.hgcache_path(mount_point)
     staging_prefix = f".seeding-{name}-"
     staging_name = f"{staging_prefix}{secrets.token_hex(4)}"
-    leftovers = (
-        sorted(
-            entry.name
-            for entry in root.iterdir()
-            if entry.name.startswith(staging_prefix)
-        )
-        if root.is_dir()
-        else []
-    )
+    leftovers = _eden_staging_leftovers(root, name)
+    seed_problem = _eden_seed_problem(mount_point, root, final, cachepath)
     source_bytes, source_files = eden.measure_tree(source)
     facts = eden.backing_facts(source)
-    free_before = shutil.disk_usage(mount_point).free
+    try:
+        free_before = shutil.disk_usage(mount_point).free
+    except OSError:
+        free_before = 0
     report: dict[str, object] = {
         "dry_run": not args.yes,
         "source": str(source),
@@ -1298,7 +1407,8 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
         ],
         "upstream_default_path": facts["default_path"],
         "destination": str(final),
-        "already_seeded": final.exists(),
+        "already_seeded": _real_directory(final),
+        "problem": seed_problem,
         "staging_leftovers": leftovers,
         "image_free_bytes_before": free_before,
         "seed_command": [
@@ -1316,16 +1426,20 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
         if args.format == "json":
             print(json.dumps(report, indent=2))
         else:
-            print(f"dry run: would seed {final} from {source}")
+            if seed_problem is not None:
+                print(f"dry run: --yes would refuse to seed {final} from {source}")
+                print(f"problem: {seed_problem}")
+            else:
+                print(f"dry run: would seed {final} from {source}")
             print(f"source_bytes={source_bytes} source_files={source_files}")
             print(f"lazy_store={facts['lazy']} upstream={facts['default_path']}")
             print(f"image_free_bytes={free_before}")
             print(f"command: {' '.join(report['seed_command'])}")  # type: ignore[arg-type]
             print(f"note: {report['note']}")
-            if final.exists():
+            if _real_directory(final):
                 print("already seeded: destination exists; --yes would refuse")
         return 0
-    if final.exists():
+    if _real_directory(final) and seed_problem is None:
         raise _refuse(f"eden backing already seeded at {final}; refusing to overwrite")
     if leftovers and not args.clean_staging:
         raise _refuse(
@@ -1349,32 +1463,92 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
                 f"active Eden slots already name {final}: {', '.join(in_use)}; "
                 "seeding under a live checkout is refused"
             )
-        # Re-read under the lock, validate before mutating.
-        if final.exists():
+        # Everything the pre-lock snapshot promised is re-read here,
+        # and all of it is judged before the first mutation. The
+        # mounted state is reclassified rather than re-read, since an
+        # unmount during the wait doesn't update the config's field
+        # and stale plain directories would otherwise take the seed.
+        mounted = worktreesimage.current_state(
+            config.root, config.control, config.worktrees, settings
+        )
+        if mounted != worktreesimage.MOUNTED:
+            raise _refuse(
+                f"worktrees image is {mounted}; run "
+                "'wrkslots worktrees-image mount' first"
+            )
+        seed_problem = _eden_seed_problem(mount_point, root, final, cachepath)
+        if seed_problem is not None:
+            raise _refuse(seed_problem)
+        if _real_directory(final):
             raise _refuse(f"eden backing already seeded at {final}; refusing to overwrite")
-        for path, what in ((mount_point, "image mount"), (root, "Eden backing root")):
-            if path.is_symlink():
-                raise _refuse(f"{what} {path} is linked; repair it before seeding")
-        if cachepath.is_symlink() or (cachepath.exists() and not cachepath.is_dir()):
-            raise _refuse(f"Eden cache {cachepath} is linked or not a directory; remove the link, then seed again")
+        held_leftovers = _eden_staging_leftovers(root, name)
+        unseen = [item for item in held_leftovers if item not in leftovers]
+        if unseen:
+            raise _refuse(
+                f"leftover seed staging appeared in {root} while this seed "
+                f"waited for the lock: {', '.join(unseen)}; inspect it, then "
+                "rerun with --clean-staging to remove only what you've seen"
+            )
+        if held_leftovers and not args.clean_staging:
+            raise _refuse(
+                f"leftover seed staging in {root}: {', '.join(held_leftovers)}; "
+                "inspect it, then rerun with --clean-staging to remove only those"
+            )
+        for item in held_leftovers:
+            if not _real_directory(root / item):
+                raise _refuse(
+                    f"leftover seed staging {root / item} is linked or not a "
+                    "directory; remove it by hand before seeding"
+                )
+        report["staging_leftovers"] = held_leftovers
+        report["problem"] = None
         try:
             worktreesimage.ensure_eden_backing_root(mount_point)
+            if not _real_directory(root):
+                raise _refuse(
+                    f"Eden backing root {root} is linked or not a directory; "
+                    "repair it before seeding"
+                )
+            # The cache and the nested parent are created and proved
+            # before --clean-staging deletes anything, so a permission
+            # failure or a link planted in the race can't cost the
+            # operator the staging they were asked to inspect.
+            _ensure_seed_directory(cachepath, "Eden cache")
+            current = root
+            for part in final.parent.relative_to(root).parts:
+                current = current / part
+                _ensure_seed_directory(current, "Eden backing parent")
+            seed_problem = _eden_seed_created_problem(mount_point, root, final, cachepath)
+            if seed_problem is not None:
+                raise _refuse(seed_problem)
+            if os.path.lexists(final):
+                raise _refuse(
+                    f"eden backing already seeded at {final}; refusing to overwrite"
+                )
             if args.clean_staging:
-                for entry in sorted(root.iterdir()):
-                    if entry.name.startswith(staging_prefix):
-                        shutil.rmtree(entry)
-            final.parent.mkdir(parents=True, exist_ok=True)
-            cachepath.mkdir(exist_ok=True)
-            if cachepath.is_symlink() or cachepath.resolve() != cachepath:
-                raise _refuse(f"Eden cache {cachepath} is linked; remove the link, then seed again")
+                for item in held_leftovers:
+                    shutil.rmtree(root / item)
             staging = root / staging_name
             eden.seed_backing_repo(cli._eden_runner, source, staging, cachepath)
+            # A writer the mutation lock doesn't exclude gets one last
+            # check: the rename never lands through a swapped suffix
+            # or over a destination that appeared during the clone.
+            seed_problem = _eden_seed_created_problem(mount_point, root, final, cachepath)
+            if seed_problem is not None:
+                raise _refuse(seed_problem)
+            if os.path.lexists(final):
+                raise _refuse(
+                    f"eden backing already seeded at {final}; refusing to overwrite"
+                )
             os.rename(staging, final)
-            descriptor = os.open(root, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            # The destination entry lives in final.parent, which this
+            # seed may have just created, and the staging removal lives
+            # in root; fsync the whole chain between them.
+            chain = [final.parent]
+            while chain[-1] != root:
+                chain.append(chain[-1].parent)
+            for directory in chain:
+                _fsync_directory(directory)
         except (eden.EdenError, worktreesimage.WorktreesImageError, OSError) as exc:
             raise _refuse(str(exc)) from exc
     dest_bytes, dest_files = eden.measure_tree(final)
@@ -2035,7 +2209,7 @@ def _cmd_image_status(args: argparse.Namespace) -> int:
     except slotimage.ImageError as exc:
         raise _refuse(str(exc)) from exc
     wt_report = (
-        worktreesimage.status_report(config.root, config.worktrees, config.worktrees_image)
+        worktreesimage.status_report(config.root, config.control, config.worktrees, config.worktrees_image)
         if config.worktrees_image is not None
         else None
     )
@@ -2588,38 +2762,105 @@ def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | 
     return held
 
 
-def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None, str | None]:
-    """One answer from the lexical mount, refusing a bad configured store."""
-    from wrkslots import cli, worktreesimage
+def _real_directory(path: Path) -> bool:
+    """A directory at exactly this spelling: no link at or above it."""
+
+    return not path.is_symlink() and path.is_dir() and path.resolve() == path
+
+
+def _directory_writable(path: Path) -> bool:
+    return os.access(path, os.W_OK | os.X_OK)
+
+
+def _eden_cache_problem(cache: Path) -> str | None:
+    """Why an existing lazy cache can't bind, in the launch's words."""
+
+    if not cache.is_dir():
+        # The message Python's mkdir(exist_ok=True) gave for a plain
+        # file or a broken link, kept byte for byte: Rust renders the
+        # same string, and the differential holds them together.
+        return (
+            f"Eden cache {cache} cannot be created: "
+            f"[Errno 17] File exists: '{cache}'"
+        )
+    if not _real_directory(cache):
+        return f"Eden cache {cache} is missing or linked; seed or repair the in-image backing first"
+    if not _directory_writable(cache):
+        return f"Eden cache {cache} is not writable; repair its permissions before launching an Eden lane"
+    return None
+
+
+def _writable_eden(
+    config: "cli.Config", backing: Path | None, *, repair: bool = True
+) -> tuple[bool, Path | None, str | None]:
+    """One answer about a configured store: (writable, cache, problem).
+
+    Rust's ``writable_eden`` is this function, and every launch route
+    in either edition reads its answer rather than deriving a flag of
+    its own (#1567). Identification comes first and stays lexical: an
+    exact configured spelling wins, then a spelling that resolves to
+    a configured one, where ``resolve()`` follows the prefix that
+    exists so a missing store behind a linked root is still the
+    configured store. The walk then judges the configured path, never
+    the recorded one -- a link recorded by its resolved name has real
+    directories at every leaf, which is exactly how it used to pass.
+
+    ``repair`` separates validation from the one write. A view that's
+    about to bind the cache creates a missing one and re-checks it; a
+    print, a placement, a cgroup run and ``shell-command`` only judge
+    whether it could be created, because describing a store shouldn't
+    quietly change it. Read-only backing and cache directories are a
+    problem either way, since the bind would not work.
+    """
+
     settings = config.worktrees_image
     if backing is None or settings is None or not settings.eden_backing_repos:
         return False, None, None
     mount = settings.mount_point(config.control, config.worktrees)
     root = worktreesimage.eden_backing_root(mount)
     cache = worktreesimage.hgcache_path(mount)
-    entry = next((e for e in settings.eden_backing_repos
-                  if backing == root / e.path or backing.resolve() == (root / e.path).resolve()), None)
-    if entry is None:
+    paths = [root / entry.path for entry in settings.eden_backing_repos]
+    lexical = next((path for path in paths if backing == path), None)
+    if lexical is None:
+        lexical = next(
+            (path for path in paths if backing.resolve() == path.resolve()), None
+        )
+    if lexical is None:
         return False, cache, None
     if config.worktrees_image_state != worktreesimage.MOUNTED:
         return False, cache, f"worktrees image is {config.worktrees_image_state}; mount or repair it before launching an Eden lane"
-    lexical = root / entry.path
-    for path, what in ((mount, "image mount"), (root, "Eden backing root"),
-                       (lexical, "Eden backing")):
-        if path.is_symlink() or not path.is_dir() or path.resolve() != path:
+    for path, what in (
+        (mount, "image mount"),
+        (root, "Eden backing root"),
+        (lexical, "Eden backing"),
+    ):
+        if not _real_directory(path):
             return False, cache, f"{what} {path} is missing or linked; seed or repair the in-image backing first"
-    try:
-        cache.mkdir(exist_ok=True)
-    except OSError as exc:
-        return False, cache, f"Eden cache {cache} cannot be created: {exc}"
-    if cache.is_symlink() or not cache.is_dir() or cache.resolve() != cache:
-        return False, cache, f"Eden cache {cache} is missing or linked; seed or repair the in-image backing first"
-    cli._ensure_no_symlink_components(mount, lexical, "Eden backing")
-    cli._ensure_no_symlink_components(mount, cache, "Eden cache")
+    if not _directory_writable(lexical):
+        return False, cache, f"Eden backing {lexical} is not writable; repair its permissions before launching an Eden lane"
+    if not os.path.lexists(cache):
+        if not _directory_writable(mount):
+            return False, cache, (
+                f"Eden cache {cache} cannot be created: "
+                f"[Errno 13] Permission denied: '{cache}'"
+            )
+        if not repair:
+            return True, cache, None
+        try:
+            cache.mkdir(exist_ok=True)
+        except OSError as exc:
+            return False, cache, f"Eden cache {cache} cannot be created: {exc}"
+        if not os.path.lexists(cache):
+            return False, cache, f"Eden cache {cache} is missing or linked; seed or repair the in-image backing first"
+    problem = _eden_cache_problem(cache)
+    if problem is not None:
+        return False, cache, problem
     return True, cache, None
 
+
 def slot_view(
-    config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False
+    config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False,
+    repair_eden_cache: bool = True,
 ) -> sandbox.SlotView:
     """Describe a registered slot for the sandbox, whatever its representation.
 
@@ -2671,7 +2912,7 @@ def slot_view(
         cli._assert_kache_mode(config, slot)
         (build_cache_root / "cargo").mkdir(parents=True, exist_ok=True)
         kache_store = cli._active_kache_store(config)
-    backing_writable, eden_cache, eden_problem = _writable_eden(config, eden_backing)
+    backing_writable, eden_cache, eden_problem = _writable_eden(config, eden_backing, repair=repair_eden_cache)
     return sandbox.SlotView(
         slot=slot,
         slot_type=slot_type,
@@ -2904,7 +3145,20 @@ def _assert_reservation_box_cwd(config: object, cwd: Path) -> None:
 def _cmd_run(args: argparse.Namespace) -> int:
     config = _config(args)
     git_config_policy: str | None = getattr(args, "git_config_policy", None)
-    view = slot_view(config, args.slot, args.slot_type, isolated_git=git_config_policy == "isolated")
+    # Only a real entry that will bind the store repairs a missing
+    # cache; a print, a placement, a cgroup run and a closed set
+    # describe or mask it, so none of them writes to the image.
+    isolation = getattr(args, "isolation", None) or config.sandbox_settings.isolation
+    view = slot_view(
+        config, args.slot, args.slot_type,
+        isolated_git=git_config_policy == "isolated",
+        repair_eden_cache=not (
+            getattr(args, "print_only", False)
+            or getattr(args, "place_only", False)
+            or getattr(args, "closed_set", False)
+            or isolation == "cgroup"
+        ),
+    )
     if getattr(args, "checkout_alias", None) is not None:
         view = dataclasses.replace(view, checkout_alias=Path(args.checkout_alias))
     deadline_ns: int | None = getattr(args, "deadline_monotonic_ns", None)
@@ -3159,41 +3413,42 @@ def _shell_launch(config: object, record: object, isolation: str, alias: str | N
     _assert_one_eden_checkout(record)
     eden = [c for c in record.checkouts if c.vcs == "eden"]  # type: ignore[attr-defined]
     checkout = None
+    backing = None
     if eden:
         checkout = cli._stored_path(config, eden[0].path, "checkout path")  # type: ignore[arg-type]
-    bound = None
-    if eden and isolation != "cgroup":
-        _w, _c, problem = _writable_eden(config, cli._eden_backing_repository(eden[0].repository))  # type: ignore[arg-type]
-        if problem is not None:
-            raise _refuse(problem)
-    if alias is not None:
-        # The alias is judged against the masks the printed run will
-        # apply, so the view here carries exactly what spec_masks reads,
-        # derived the way slot_view derives it: the control directory,
-        # the checkout, its backing store and other slots' Eden state.
-        # The whole view stays the printed run's job (build cache, Git
-        # directories, image state); none of it reaches a mask.
-        view = sandbox.SlotView(
-            slot=record.slot,  # type: ignore[attr-defined]
-            slot_type=record.slot_type,  # type: ignore[attr-defined]
-            slot_path=slot_path,
-            state_directory=config.control / "slot-state" / record.slot_type / record.slot,  # type: ignore[attr-defined]
-            git_directories=(),
-            control_directory=config.control,  # type: ignore[attr-defined]
-            representation="shell-command",
-            eden_checkout=checkout,
-            eden_backing=(b := cli._eden_backing_repository(eden[0].repository) if eden else None),
-            eden_backing_writable=(w := _writable_eden(config, b))[0],  # type: ignore[arg-type]
-            eden_cache=w[1], eden_problem=w[2],
-            eden_hidden=_other_eden_state_dirs(config, slot_path) if eden else (),  # type: ignore[arg-type]
-            checkout_alias=Path(alias),
-        )
-        settings = dataclasses.replace(config.sandbox_settings, isolation=isolation)  # type: ignore[attr-defined]
-        home = Path(os.environ.get("HOME", str(Path.home())))
-        try:
-            bound = sandbox.preflight_checkout_alias(view, settings, home)
-        except sandbox.SandboxError as exc:
-            raise _refuse(str(exc)) from exc
+        # Parsed in every isolation: a cgroup launch binds nothing,
+        # but the printed run still reads this repository, so a
+        # relative one refuses here rather than inside the pane.
+        backing = cli._eden_backing_repository(eden[0].repository)
+    # One helper call, and it only validates: printing a command
+    # doesn't create the cache the printed run will repair. The view
+    # carries exactly what spec_masks reads, derived the way slot_view
+    # derives it; the whole view stays the printed run's job (build
+    # cache, Git directories, image state), since none of it reaches
+    # a mask.
+    writable, cache, problem = _writable_eden(config, backing, repair=False)  # type: ignore[arg-type]
+    view = sandbox.SlotView(
+        slot=record.slot,  # type: ignore[attr-defined]
+        slot_type=record.slot_type,  # type: ignore[attr-defined]
+        slot_path=slot_path,
+        state_directory=config.control / "slot-state" / record.slot_type / record.slot,  # type: ignore[attr-defined]
+        git_directories=(),
+        control_directory=config.control,  # type: ignore[attr-defined]
+        representation="shell-command",
+        eden_checkout=checkout,
+        eden_backing=backing,
+        eden_backing_writable=writable,
+        eden_cache=cache,
+        eden_problem=problem,
+        eden_hidden=_other_eden_state_dirs(config, slot_path) if eden and alias is not None else (),  # type: ignore[arg-type]
+        checkout_alias=Path(alias) if alias is not None else None,
+    )
+    settings = dataclasses.replace(config.sandbox_settings, isolation=isolation)  # type: ignore[attr-defined]
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    try:
+        bound = sandbox.preflight_eden_launch(view, settings, home)
+    except sandbox.SandboxError as exc:
+        raise _refuse(str(exc)) from exc
     cwd = bound[1] if bound is not None else (checkout if checkout is not None else slot_path)
     return slot_path, checkout, cwd
 

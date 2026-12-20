@@ -2693,13 +2693,13 @@ def test_direct_state_and_status_classify_the_slots_directory(
         slotimage, "mount_table", lambda mountinfo=None: [_entry(config.worktrees, "btrfs")]
     )
     assert (
-        worktreesimage.current_state(config.root, config.worktrees, config.worktrees_image)
+        worktreesimage.current_state(config.root, config.control, config.worktrees, config.worktrees_image)
         == worktreesimage.MOUNTED
     )
     fake = _FakeQuotaHost(enabled=True, simple=True)
     fake.install(monkeypatch)
     report = worktreesimage.status_report(
-        config.root, config.worktrees, config.worktrees_image
+        config.root, config.control, config.worktrees, config.worktrees_image
     )
     assert report["mount_point"] == str(config.worktrees)
     assert report["mount_at"] == "worktrees_dir"
@@ -3402,7 +3402,7 @@ def test_real_direct_image_lifecycle(tmp_path: Path) -> None:
     try:
         worktreesimage.ensure_image_mounted(root, control, settings, slots)
         assert (
-            worktreesimage.current_state(root, slots, settings)
+            worktreesimage.current_state(root, control, slots, settings)
             == worktreesimage.MOUNTED
         )
         assert slots.stat().st_uid == os.getuid()
@@ -3429,7 +3429,7 @@ def test_real_direct_image_lifecycle(tmp_path: Path) -> None:
         os.rename(slot, fenced)
         assert (fenced / "work.txt").read_text(encoding="utf-8") == "work\n"
         os.rename(fenced, slot)
-        report = worktreesimage.status_report(root, slots, settings)
+        report = worktreesimage.status_report(root, control, slots, settings)
         assert report["mount_point"] == str(slots)
         assert report["quota_mode"] == "simple"
         assert report["binds"] == {}
@@ -3450,7 +3450,7 @@ def test_real_direct_image_lifecycle(tmp_path: Path) -> None:
             ["sudo", "-n", "umount", str(slots)], capture_output=True, check=False
         )
     assert (
-        worktreesimage.current_state(root, slots, settings)
+        worktreesimage.current_state(root, control, slots, settings)
         == worktreesimage.NOT_MOUNTED
     )
 
@@ -4006,10 +4006,11 @@ def test_status_lists_reclaim_markers_live_and_stale(tmp_path: Path) -> None:
     settings = config.worktrees_image
     assert settings is not None
     with worktreesimage.hold_reclaim_marker(config.control, "s1", writer="test"):
-        report = worktreesimage.status_report(config.root, config.worktrees, settings)
+        report = worktreesimage.status_report(config.root, config.control, config.worktrees, settings)
     assert report["reclaim_markers"] == {"s1": "live", "s2": "stale"}
     direct = worktreesimage.status_report(
         config.root,
+        config.control,
         config.worktrees,
         worktreesimage.WorktreesImageSettings(
             relative_path="worktrees.img",

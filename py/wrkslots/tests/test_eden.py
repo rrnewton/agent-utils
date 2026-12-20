@@ -9328,13 +9328,17 @@ def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.Monk
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    # Each case names the root that's supposed to refuse it, so a
+    # guard that stopped reading one of them can't hide behind a
+    # neighbouring overlap.
     masked = (
-        empty(backing / "alias"),
-        empty(config.control / "slot-state" / "alias"),
-        empty(home / "private-thing" / "alias"),
-        empty(home / "local" / ".eden" / "alias"),
-        empty(config.worktrees / "other" / ".eden-state" / "alias"),
-        backing.parent,  # above a mask: the mask would poke a hole in the bind
+        (empty(backing / "alias"), "must not overlap the Eden backing"),
+        (empty(config.control / "slot-state" / "alias"), "masked path"),
+        (empty(home / "private-thing" / "alias"), "masked path"),
+        (empty(home / "local" / ".eden" / "alias"), "masked path"),
+        (empty(config.worktrees / "other" / ".eden-state" / "alias"), "masked path"),
+        # Above the backing: the bind would poke a hole in its mask.
+        (backing.parent, "must not overlap the Eden backing"),
     )
     in_slot = empty(slot / "alias")
     in_mount = empty(mount / "alias")
@@ -9353,14 +9357,14 @@ def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.Monk
         (dataclasses.replace(record, checkouts=(*record.checkouts, *git.checkouts)), "cgroup", None, "one checkout"),
         # The view masks last, so each of these would lose its bind and
         # the lane's chdir would fail inside the pane.
-        *[(record, "userns", str(path), "masked path") for path in masked],
-        (record, "userns", f"/{backing / 'alias'}", "masked path"),
+        *[(record, "userns", str(path), message) for path, message in masked],
+        (record, "userns", f"/{backing / 'alias'}", "must not overlap the Eden backing"),
         (record, "userns", str(in_slot), "overlap the slot"),
         (record, "userns", str(in_mount), "overlap the Eden checkout"),
         # Only the final component used to get a symlink check.
         (record, "userns", str(tmp_path / "link-slot" / "alias"), "overlap the slot"),
         (record, "userns", str(tmp_path / "link-mount" / "alias"), "overlap the Eden checkout"),
-        (record, "userns", str(tmp_path / "link-backing" / "alias"), "masked path"),
+        (record, "userns", str(tmp_path / "link-backing" / "alias"), "must not overlap the Eden backing"),
         (record, "userns", str(nonempty), "not empty"),
         (record, "userns", str(final_link), "not a real directory"),
         (record, "userns", "/wrkslots-alias-missing-3195", "does not exist"),
@@ -9489,8 +9493,8 @@ def test_eden_alias_cli_json_run_and_refusals(
     assert payload["slot_path"] == str(root) and payload["box"] == "coordinator"
 
     for args, message in (
-        (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "masked path"),
-        (("run", "lane-a", "--print", "--checkout-alias", str(backing / "alias"), "--", "true"), "masked path"),
+        (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "must not overlap the Eden backing"),
+        (("run", "lane-a", "--print", "--checkout-alias", str(backing / "alias"), "--", "true"), "must not overlap the Eden backing"),
         (("run", "lane-a", "--print", "--checkout-alias", str(tmp_path / "link-slot" / "alias"), "--", "true"), "overlap the slot"),
         # No --print: cgroup builds no spec, so this is the entry that
         # used to ignore an alias altogether.
