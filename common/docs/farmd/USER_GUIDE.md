@@ -378,11 +378,14 @@ soak reclaim all skip it and the queue explains itself. The probe gives
 each runtime call preflight's own bound, so it can't call an image warm
 that preflight would time out on. Admission and execute both read the
 live cache as second gates, which means a relayed grant refuses without
-consuming an attempt, and jobs on one image plan one at a time. None of
-this replaces preflight: an image deleted after the probe still fails
-its first job as `image-absent`, but that error corrects the cache
-inside the gate, so every job claimed behind it refuses attempt-free
-instead of learning the same fact again.
+consuming an attempt, and jobs on one image take turns at the bounded
+preflight alone. The shape checks in front of it and the device and
+identity probes behind it run with no gate held, so one attempt's
+wedged account lookup costs its own slot rather than every slot on
+the image. None of this replaces preflight: an image deleted after
+the probe still fails its first job as `image-absent`, but that error
+corrects the cache inside the gate, so every job claimed behind it
+refuses attempt-free instead of learning the same fact again.
 Upgrade the server before workers, since a cold profile carries a field
 an older server refuses at the claim parse; rollback needs workers
 first and any persisted worker record still carrying it rewritten or

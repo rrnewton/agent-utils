@@ -2984,34 +2984,85 @@ pub struct AttemptDirs<'a> {
     pub checkout: &'a Path,
 }
 
-/// Build the spawn plan for one attempt, preflighting a container
-/// profile. `argv` is the profile template; placeholders expand to host
-/// paths for `host` and to `/work` and `/checkout` in a container.
-/// `cpus` is the set admission allocated where the profile opted
-/// into a cpuset; `None` (the default) is quota plus the thread-cap
-/// environment, no `--cpuset-cpus` at all. `governed` is the job
-/// cgroup a container must live inside (Podman `--cgroups=split`,
-/// network none; the root already carries quota, cpuset, and caps),
-/// `None` for host and ungoverned attempts.
-pub fn plan(
-    ex: &Executor,
-    argv: &[String],
-    job: &Job,
-    dirs: &AttemptDirs,
-    network: &str,
-    cpus: Option<&[u32]>,
-    governed: Option<&GovernedJob>,
-) -> Result<Plan, String> {
+/// One container plan's inputs and what the check phase derived
+/// from them, carried across the phase boundary so neither later
+/// phase re-judges a shape or re-derives a figure the first one
+/// settled.
+struct ContainerPlan<'a> {
+    ex: &'a Executor,
+    argv: &'a [String],
+    job: &'a Job,
+    attempt: &'a Path,
+    work: &'a Path,
+    checkout: &'a Path,
+    network: &'a str,
+    cpus: Option<&'a [u32]>,
+    governed: Option<&'a GovernedJob>,
+    container_host: bool,
+    memory: u64,
+    build_tmpfs: Option<u64>,
+    network_arg: String,
+}
+
+/// What remains of one plan after a phase: a host plan is already
+/// whole when the check builds it, so it rides through the later
+/// phases untouched, and a container carries its checked inputs.
+enum PlanWork<'a> {
+    Host(Box<Plan>),
+    Container(Box<ContainerPlan<'a>>),
+}
+
+/// A plan whose shapes and declarations the check phase judged.
+/// Only [`plan_check`] builds one, which is what stops a caller
+/// reaching preflight or custody around a check it skipped.
+pub(crate) struct CheckedPlan<'a>(PlanWork<'a>);
+
+/// A checked plan whose image and runtime the full fresh preflight
+/// judged, where it has either. Only [`plan_preflight`] builds one,
+/// and [`plan_with`] takes nothing else, so the unbounded finish —
+/// device and identity probes, custody, hooks — can't run in front
+/// of the bounded verdict it's supposed to follow.
+pub(crate) struct PreflightedPlan<'a>(PlanWork<'a>);
+
+fn expand_argv(argv: &[String], job: &Job, w: &str, c: &str) -> Vec<String> {
+    argv.iter()
+        .map(|a| {
+            a.replace("{checkout}", c)
+                .replace("{work}", w)
+                .replace("{job_id}", &job.id)
+        })
+        .collect()
+}
+
+/// Planning's first phase: every shape, declaration, and network
+/// refusal, in the order the whole plan always made them, and a
+/// host plan built whole at the end of them. Nothing here touches
+/// the filesystem, a device, NSS, or a runtime — the shape checks
+/// are pure beside reading `CONTAINER_HOST`, and the rest is
+/// arithmetic over the declaration — so a caller can run this
+/// wherever it likes without a wedged anything holding it up. Not
+/// even a host plan spawns, since building a `Command` runs
+/// nothing.
+///
+/// This is one of three phases the reference worker drives
+/// separately (see [`plan_preflight`] and [`plan_with`]), because
+/// its per-image gate may hold only the bounded middle: holding
+/// the whole plan once let one attempt's wedged NSS lookup stall
+/// every slot on its image indefinitely. [`plan`] still runs the
+/// three back to back for everyone else. Splitting at the points
+/// where the code already changed character is what keeps every
+/// planning error's name and priority where they were, since no check
+/// moved past another one.
+pub(crate) fn plan_check<'a>(
+    ex: &'a Executor,
+    argv: &'a [String],
+    job: &'a Job,
+    dirs: &AttemptDirs<'a>,
+    network: &'a str,
+    cpus: Option<&'a [u32]>,
+    governed: Option<&'a GovernedJob>,
+) -> Result<CheckedPlan<'a>, String> {
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
-    let expand = |w: &str, c: &str| -> Vec<String> {
-        argv.iter()
-            .map(|a| {
-                a.replace("{checkout}", c)
-                    .replace("{work}", w)
-                    .replace("{job_id}", &job.id)
-            })
-            .collect()
-    };
     // Rechecked here so no construction path grants a device, an
     // identity, or a mount by accident: config load is not the only
     // caller.
@@ -3087,14 +3138,19 @@ pub fn plan(
         return Err(e);
     }
     if ex.kind == "host" {
-        let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
+        let argv = expand_argv(
+            argv,
+            job,
+            &work.to_string_lossy(),
+            &checkout.to_string_lossy(),
+        );
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
-        return Ok(Plan {
+        return Ok(CheckedPlan(PlanWork::Host(Box::new(Plan {
             program: c,
             container: None,
             host_argv: Some(argv),
-        });
+        }))));
     }
     let r = &job.spec.resources;
     if ex.wall_timeout_only() && cpus.is_some() {
@@ -3157,7 +3213,77 @@ pub fn plan(
         .then(|| build_mount_tmpfs(memory))
         .transpose()?;
     let network_arg = network_arg(network, &ex.kind, container_host)?;
-    ex.preflight(cpus.is_some(), governed.is_some())?;
+    Ok(CheckedPlan(PlanWork::Container(Box::new(ContainerPlan {
+        ex,
+        argv,
+        job,
+        attempt,
+        work,
+        checkout,
+        network,
+        cpus,
+        governed,
+        container_host,
+        memory,
+        build_tmpfs,
+        network_arg,
+    }))))
+}
+
+/// Planning's middle phase, and the only one a per-image gate may
+/// hold: the full fresh preflight, with nothing unbounded inside
+/// it. Its external work is at most three runtime CLI calls —
+/// `info`, a governed job's `run --help` split check, and `image
+/// inspect` — and each one goes through `call_within` at
+/// `RUNTIME_CALL_BOUND`, which kills the CLI's whole group at the
+/// deadline rather than trusting it to answer. The judgments
+/// between the calls read only what those calls returned, a host
+/// plan passes straight through, and `oci-runner` refuses before
+/// any call at all, so the phase costs three bounds in the worst
+/// case and can't stretch past them however the store behaves.
+/// Preflight's snapshot itself isn't carried on, because the plan
+/// never read it: the token this returns is the proof it ran.
+pub(crate) fn plan_preflight(checked: CheckedPlan<'_>) -> Result<PreflightedPlan<'_>, String> {
+    if let PlanWork::Container(c) = &checked.0 {
+        c.ex.preflight(c.cpus.is_some(), c.governed.is_some())?;
+    }
+    Ok(PreflightedPlan(checked.0))
+}
+
+/// Planning's last phase: everything unbounded, in the order it
+/// always ran. The device opens and their ioctl come first, then
+/// the identity probe — whose `getpwuid_r` has no deadline a caller
+/// can impose, whatever the directory service is doing — and after
+/// those the ambient recheck, path resolution, the custody record,
+/// and a delegated attempt's hooks and endpoint pin. A wedged
+/// lookup or a hung filesystem can hold this attempt here for as
+/// long as it likes, which is exactly why the reference worker runs
+/// it with no image gate held; the attempt's own slot is the only
+/// thing it costs. Nothing spawns here, either. Custody is recorded
+/// on the same terms as before, after every probe has passed and
+/// before the command it describes is built, so a refused probe
+/// still leaves no record for a successor to reap.
+pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String> {
+    let c = match preflighted.0 {
+        PlanWork::Host(p) => return Ok(*p),
+        PlanWork::Container(c) => c,
+    };
+    let ContainerPlan {
+        ex,
+        argv: template,
+        job,
+        attempt,
+        work,
+        checkout,
+        network,
+        cpus,
+        governed,
+        container_host,
+        memory,
+        build_tmpfs,
+        network_arg,
+    } = *c;
+    let r = &job.spec.resources;
     // Per attempt, after rootless is proven: an absent, denied, or
     // wrong device is could-not-run by name, never a spawn without
     // it or a host fallback.
@@ -3225,7 +3351,7 @@ pub fn plan(
         .as_bytes(),
     )
     .map_err(|e| format!("record container runtime: {e}"))?;
-    let argv = expand("/work", "/checkout");
+    let argv = expand_argv(template, job, "/work", "/checkout");
     // Sized from payload memory, not the declaration: tmpfs pages
     // are charged to the payload cgroup the reserve already left.
     let tmpfs = (memory / 4).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
@@ -3466,6 +3592,36 @@ pub fn plan(
         }),
         host_argv: None,
     })
+}
+
+/// Build the spawn plan for one attempt, preflighting a container
+/// profile. `argv` is the profile template; placeholders expand to host
+/// paths for `host` and to `/work` and `/checkout` in a container.
+/// `cpus` is the set admission allocated where the profile opted
+/// into a cpuset; `None` (the default) is quota plus the thread-cap
+/// environment, no `--cpuset-cpus` at all. `governed` is the job
+/// cgroup a container must live inside (Podman `--cgroups=split`,
+/// network none; the root already carries quota, cpuset, and caps),
+/// `None` for host and ungoverned attempts.
+///
+/// The whole plan in one call, for callers holding no gate over it:
+/// the HTCondor wrapper plans one job in its own process, and the
+/// manifest doesn't plan at all, since it calls `preflight` for the
+/// snapshot alone. Only the reference worker drives the phases
+/// separately, and only so its image gate can hold the bounded
+/// middle by itself.
+pub fn plan(
+    ex: &Executor,
+    argv: &[String],
+    job: &Job,
+    dirs: &AttemptDirs,
+    network: &str,
+    cpus: Option<&[u32]>,
+    governed: Option<&GovernedJob>,
+) -> Result<Plan, String> {
+    plan_with(plan_preflight(plan_check(
+        ex, argv, job, dirs, network, cpus, governed,
+    )?)?)
 }
 
 /// The pid a prestart hook document names, where it carries this
@@ -4442,6 +4598,287 @@ mod tests {
         ] {
             assert!(!image_probe_error(why), "{why}");
         }
+    }
+    #[test]
+    fn the_plan_phases_split_where_the_code_changed_character() {
+        // The real phases against a fake runtime that records its
+        // calls, so the boundary is proven by what each phase
+        // touched rather than by where the functions sit. The check
+        // calls no runtime, preflight calls only the bounded pair
+        // and records no custody, and the finish is where a missing
+        // directory and the custody record live. Nothing in any
+        // phase spawns a container, which the call log says too: a
+        // plan has always been a command somebody else runs.
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-phases-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let (bin, log) = (dir.join("docker"), dir.join("calls"));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> {}\ncase \"$1\" in\ninfo) echo '{{\"ServerVersion\":\"0-fake\",\"Architecture\":\"x86_64\",\"DockerRootDir\":\"/fake\",\"Driver\":\"overlay2\",\"CgroupVersion\":\"2\",\"SecurityOptions\":[\"name=rootless\"]}}' ;;\nimage) echo '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:{}\",\"Config\":{{}},\"Size\":123,\"RepoDigests\":[\"{image}\"]}}]' ;;\nesac\n",
+                log.display(),
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let ex = Executor {
+            kind: "docker".into(),
+            image: Some(image),
+            binary: Some(bin.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        if let Some(e) = ex.ambient_error() {
+            eprintln!("SKIP plan phases: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let job = |memory: u64| -> Job {
+            serde_json::from_value(serde_json::json!({
+                "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+                "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "boxed",
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": memory,
+                        "disk_bytes": 33_554_432u64, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let attempt = |name: &str, whole: bool| {
+            let a = dir.join(name);
+            std::fs::create_dir_all(if whole { a.join("work") } else { a.clone() }).unwrap();
+            if whole {
+                std::fs::create_dir_all(a.join("checkout")).unwrap();
+            }
+            a
+        };
+        let argv = ["/guest".to_string()];
+        let check = |ex: &Executor, j: &Job, a: &Path, governed: Option<&GovernedJob>| {
+            // Only the verdict comes back: a checked plan borrows
+            // its paths, and each case that goes on past the check
+            // below keeps its own.
+            plan_check(
+                ex,
+                &argv,
+                j,
+                &AttemptDirs {
+                    attempt: a,
+                    work: &a.join("work"),
+                    checkout: &a.join("checkout"),
+                },
+                "none",
+                None,
+                governed,
+            )
+            .map(|_| ())
+        };
+        // A shape beats the declaration behind it, and neither one
+        // reaches the runtime: the call log doesn't exist yet.
+        let a = attempt("shape", true);
+        let unconfined = Executor {
+            seccomp: "unconfined".into(),
+            ..ex.clone()
+        };
+        let e = check(&unconfined, &job(1024), &a, None)
+            .err()
+            .expect("an unproven shape checked clean");
+        assert!(e.starts_with("seccomp-executor-unproven:"), "{e}");
+        let e = check(&ex, &job(1024), &a, None)
+            .err()
+            .expect("an undeclared container checked clean");
+        assert!(e.starts_with("container-limits-undeclared:"), "{e}");
+        assert!(!log.exists(), "the check called the runtime");
+        assert!(!a.join("container.json").exists());
+
+        // Preflight beats everything the finish would find. The
+        // work directory isn't there, and where the host allows the
+        // shapes, a device grant and a subordinate identity are
+        // waiting behind a runtime that doesn't exist either; the
+        // missing runtime is still the name each job gets, because
+        // the probes run after rootless is proven, as they always
+        // did.
+        let a = attempt("absent", false);
+        let j = job(67_108_864);
+        let (work, checkout) = (a.join("work"), a.join("checkout"));
+        let gone = Executor {
+            binary: Some(dir.join("no-such-runtime").to_string_lossy().into_owned()),
+            ..ex.clone()
+        };
+        let checked = plan_check(
+            &gone,
+            &argv,
+            &j,
+            &AttemptDirs {
+                attempt: &a,
+                work: &work,
+                checkout: &checkout,
+            },
+            "none",
+            None,
+            None,
+        )
+        .unwrap();
+        let e = plan_preflight(checked)
+            .err()
+            .expect("a missing runtime preflighted clean");
+        assert!(e.starts_with("runtime-absent:"), "{e}");
+        assert!(
+            !a.join("container.json").exists(),
+            "preflight recorded custody"
+        );
+        let podman = Executor {
+            kind: "podman".into(),
+            ..gone
+        };
+        if !container_host_set() && podman.ambient_error().is_none() {
+            let device = Executor {
+                devices: vec![DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                }],
+                ..podman.clone()
+            };
+            let governed = GovernedJob {
+                leaf: dir.join("leaf"),
+                generation: 1,
+                exe: dir.join("farmd"),
+            };
+            let identity = Executor {
+                identity: Some(Identity {
+                    size: 65_536,
+                    uid: 0,
+                    gid: 0,
+                }),
+                ..podman
+            };
+            let big = job(384 << 20);
+            for (what, ex, gov) in [
+                ("device", &device, None),
+                ("identity", &identity, Some(&governed)),
+            ] {
+                let checked = plan_check(
+                    ex,
+                    &argv,
+                    &big,
+                    &AttemptDirs {
+                        attempt: &a,
+                        work: &work,
+                        checkout: &checkout,
+                    },
+                    "none",
+                    None,
+                    gov,
+                )
+                .unwrap_or_else(|e| panic!("{what} shape refused: {e}"));
+                let e = plan_preflight(checked)
+                    .err()
+                    .expect("a missing runtime preflighted clean");
+                assert!(
+                    e.starts_with("runtime-absent:"),
+                    "{what} probe ran in front of preflight: {e}"
+                );
+            }
+        }
+
+        // A warm preflight over a missing work directory still
+        // records nothing, and the finish names the path without
+        // recording custody for a container that can't mount it.
+        let checked = plan_check(
+            &ex,
+            &argv,
+            &j,
+            &AttemptDirs {
+                attempt: &a,
+                work: &work,
+                checkout: &checkout,
+            },
+            "none",
+            None,
+            None,
+        )
+        .unwrap();
+        let preflighted = plan_preflight(checked).unwrap();
+        assert!(
+            !a.join("container.json").exists(),
+            "custody arrived with preflight"
+        );
+        let e = plan_with(preflighted)
+            .err()
+            .expect("a missing work directory planned clean");
+        assert!(e.starts_with("container-path-unmountable:"), "{e}");
+        assert!(!a.join("container.json").exists());
+
+        // Whole, custody lands in the finish and nowhere earlier,
+        // and the runtime saw its bounded pair and no run.
+        let a = attempt("whole", true);
+        let (work, checkout) = (a.join("work"), a.join("checkout"));
+        let checked = plan_check(
+            &ex,
+            &argv,
+            &j,
+            &AttemptDirs {
+                attempt: &a,
+                work: &work,
+                checkout: &checkout,
+            },
+            "none",
+            None,
+            None,
+        )
+        .unwrap();
+        let preflighted = plan_preflight(checked).unwrap();
+        assert!(!a.join("container.json").exists());
+        let p = plan_with(preflighted).unwrap();
+        assert!(p.container.is_some() && p.host_argv.is_none());
+        assert!(a.join("container.json").exists(), "no custody record");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.lines().all(|c| matches!(c, "info" | "image")),
+            "planning spawned something: {calls}"
+        );
+
+        // Host work rides through untouched: the check builds it,
+        // and neither later phase has an image to judge or custody
+        // to record.
+        let host = Executor::default();
+        let p = plan_with(
+            plan_preflight(
+                plan_check(
+                    &host,
+                    &["/bin/true".to_string(), "{work}".into()],
+                    &job(1024),
+                    &AttemptDirs {
+                        attempt: &a,
+                        work: &work,
+                        checkout: &checkout,
+                    },
+                    "none",
+                    None,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(p.container.is_none());
+        assert_eq!(
+            p.host_argv.unwrap(),
+            vec!["/bin/true".to_string(), work.to_string_lossy().into_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn governed_refusals_and_split_help() {
