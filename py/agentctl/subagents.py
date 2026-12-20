@@ -6785,7 +6785,7 @@ class ManagedAgents:
                     "--slot-checkout-alias below /tmp isn't supported for an agent lane (#3195): "
                     "the box creates that mount point in its own tmpfs, while the pane, revive "
                     "and restart need the recorded directory on the host. Use an existing empty host directory")
-            slot_command, held_slot, effective_isolation, root, eden_checkout = _slot_shell_command(
+            slot_command, held_slot, effective_isolation, root, eden_checkout, _slot_type = _slot_shell_command(
                 slot, isolation=slot_isolation, project=project,
                 explicit_project=slot_project is not None, registry=self.registry,
                 checkout_alias=slot_checkout_alias,
@@ -6834,7 +6834,7 @@ class ManagedAgents:
                     executable = self.client._harness_executable(harness)
                 except HerdrRunError as exc:
                     raise AgentDeliveryError(str(exc)) from exc
-                relay_command, _path, _isolation, _cwd, _eden = _slot_shell_command(
+                relay_command, _path, _isolation, _cwd, _eden, _relay_type = _slot_shell_command(
                     slot, isolation=slot_isolation, project=project,
                     explicit_project=slot_project is not None,
                     command=(executable, *arguments), registry=self.registry,
@@ -14416,6 +14416,37 @@ _LAUNCH_ENV_RELAY_REFUSAL = (
 RELAY_HARNESSES = ("claude", "codex", "muse")
 #: The relayed harnesses show this hint only while a turn is running.
 RELAY_WORKING_MARKER = "esc to interrupt"
+SLOT_TYPES = ("agent", "validate")
+
+
+def _validate_slot_refusal(slot: str, checkout: str | None = None) -> str:
+    """Why agentctl won't bind a lane to a validate slot, and what to do (#3132).
+
+    The lifecycle decides this rather than the launch, which is the
+    easy half: wrkslots can box a validate checkout perfectly well.
+    A lane bound to one couldn't finish, though. Validate slots
+    can't carry an agent handoff, so the ``slot-blockers`` judgement
+    a plain stop asks for reports ``no-handoff`` for good; removal
+    skips salvage because the checkout is a throwaway run checkout;
+    ``release`` refuses the type; and ``recycle`` is agent-only by
+    its own words, since a validation row exists to be removed.
+    Supporting the bind would mean redefining what a validate slot
+    is, so agentctl refuses by name and points at the two routes
+    that stand. Both editions say this verbatim.
+    """
+
+    run = f"wrkslots run {slot} --slot-type validate"
+    if checkout is not None:
+        run += f" --cwd {checkout}"
+    return (
+        f"slot {slot!r} is a validate slot, and agentctl binds lanes to agent slots only "
+        "(#3132 slot-type-launch): a validate slot can't carry the handoff a plain stop "
+        "requires, wrkslots doesn't salvage its work, and recycle refuses it, so a lane "
+        "bound to one couldn't finish its own lifecycle. For a lane, create a fresh agent "
+        "slot (wrkslots create NEW --slot-type agent ...) and start it with --slot NEW; an "
+        f"Eden lane needs cgroup isolation for Sapling work. To run a command in this "
+        f"checkout instead, use {run} -- COMMAND"
+    )
 
 
 def discovered_slot_project(slot_dir: str | Path) -> str | None:
@@ -14536,6 +14567,12 @@ def _bind_launched_slot_owner(
         row = next(item for item in document["active"] if item.get("slot") == slot)
     except (ValueError, KeyError, TypeError, StopIteration, AttributeError):
         return refused(f"slot {slot} is not active")
+    # Defence in depth (#3132): a start already refuses a validate
+    # slot, but a record written by hand or by an older pairing can
+    # still name one, and the status row this bind reads carries
+    # the type. No owner moves for such a row.
+    if row.get("slot_type") == "validate":
+        return refused(_validate_slot_refusal(slot))
     generation = row.get("generation")
     if not isinstance(generation, int) or isinstance(generation, bool):
         return refused("wrkslots status gave no generation")
@@ -14606,12 +14643,16 @@ def _slot_shell_command(
     slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
     command: Sequence[str] = (), registry: str | Path | None = None,
     checkout_alias: str | None = None,
-) -> tuple[str, str, str, str, str | None]:
+) -> tuple[str, str, str, str, str | None, str]:
     """Ask the slot manager for the exec-only line that boxes a pane shell (or ``command``).
 
     Returns the line, the slot directory, the effective isolation, the
-    landing directory the pane works in, and an Eden checkout's mount
-    (``None`` for any other slot, #3195).
+    landing directory the pane works in, an Eden checkout's mount
+    (``None`` for any other slot, #3195), and the slot type wrkslots
+    carried (#3132). Agentctl names no type in the call, because the
+    record is the one place that knows it; a validate slot then
+    refuses here, before any record, tab or pane, on every route
+    that asks -- start, the root relay line, revive and restart.
     """
     if isolation is not None and isolation not in SLOT_ISOLATIONS:
         raise AgentDeliveryError("--slot-isolation must be userns, cgroup, or root")
@@ -14688,7 +14729,25 @@ def _slot_shell_command(
             raise AgentDeliveryError(
                 f"wrkslots shell-command {slot!r} returned invalid JSON: its checkout alias "
                 f"{replied_alias!r} isn't the one that was asked for ({checkout_alias!r})")
-    return line, slot_path, str(effective), cwd, eden_checkout
+    # The landing check above runs first, so a manager predating
+    # #3195 still meets that refusal rather than this one. A manager
+    # that names a landing directory but no type is the #3195-era
+    # pairing: its omitted --slot-type defaulted to agent and a
+    # mismatch refused, so a reply that stands proves an agent slot,
+    # and requiring the field would break a pairing that works.
+    # What the reply does carry has to be a type wrkslots holds.
+    slot_type = document.get("slot_type", "agent")
+    if slot_type not in SLOT_TYPES:
+        raise AgentDeliveryError(
+            f"wrkslots shell-command {slot!r} returned invalid JSON: unknown slot type {slot_type!r}"
+        )
+    if slot_type == "validate":
+        # The run route names the checkout itself, never an alias:
+        # an alias exists only inside the box that binds it.
+        raise AgentDeliveryError(
+            _validate_slot_refusal(slot, eden_checkout if eden_checkout is not None else cwd)
+        )
+    return line, slot_path, str(effective), cwd, eden_checkout, str(slot_type)
 
 
 # The stamps typing evidence reads, beside ``typing_began`` itself: the

@@ -9466,6 +9466,7 @@ def test_eden_alias_cli_json_run_and_refusals(
     payload = json.loads(out)
     assert {key: payload[key] for key in payload if key != "command"} == {
         "slot_path": str(slot),
+        "slot_type": "agent",
         "isolation": "userns",
         "cwd": str(alias),
         "checkout": {"kind": "eden", "path": str(mount)},
@@ -9480,11 +9481,12 @@ def test_eden_alias_cli_json_run_and_refusals(
     payload = json.loads(out)
     assert payload["cwd"] == str(mount) and payload["checkout_alias"] is None
     assert f" run lane-a --slot-type agent --cwd {mount} --isolation cgroup -- " in payload["command"]
-    # The box shape carries no cwd; slot_path is where the pane lands.
+    # The box shape carries no cwd or slot type; slot_path is where the pane lands.
     code, out, _err = main("shell-command", "--box", "--format", "json", "--", "/bin/echo", "x")
     assert code == 0
     payload = json.loads(out)
-    assert "cwd" not in payload and payload["slot_path"] == str(root) and payload["box"] == "coordinator"
+    assert "cwd" not in payload and "slot_type" not in payload
+    assert payload["slot_path"] == str(root) and payload["box"] == "coordinator"
 
     for args, message in (
         (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "masked path"),

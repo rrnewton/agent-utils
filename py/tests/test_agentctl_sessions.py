@@ -1128,10 +1128,10 @@ def _fake_wrkslots(
     """
     script = tmp_path / f"fake-wrkslots-{behaviour}"
     answers = {
-        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path)})),
+        "ok": "printf '%s\\n' " + repr(json.dumps({"command": "exec boxed-shell", "slot_path": str(slot_path), "slot_type": "agent", "cwd": str(slot_path)})),
         "fail": "echo 'unknown slot s9' >&2; exit 3",
         "root": "printf '%s\\n' " + repr(json.dumps(
-            {"command": "exec boxed-shell", "slot_path": str(slot_path), "cwd": str(slot_path), "isolation": "root"})),
+            {"command": "exec boxed-shell", "slot_path": str(slot_path), "slot_type": "agent", "cwd": str(slot_path), "isolation": "root"})),
         "junk": "echo 'not json'",
     }
     # `status` and `transfer-owner` (the owner binding after a slot launch) append to
@@ -1147,7 +1147,8 @@ def _fake_wrkslots(
         f'  printf \'%s\\n\' "$*" >> {str(tmp_path / f"owner-calls-{behaviour}")!r}\n'
         '  if [ "$owner_call" = status ]; then\n'
         f'    if [ -e {str(tmp_path / "status-refuse-once")!r} ]; then rm {str(tmp_path / "status-refuse-once")!r}; echo \'REFUSED: registry is being rebuilt\' >&2; exit 3; fi\n'
-        '    printf \'{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent"}]}\\n\' "$slot"\n'
+        f'    slot_type=agent; [ -e {str(tmp_path / "status-validate")!r} ] && slot_type=validate\n'
+        '    printf \'{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent", "slot_type": "%s"}]}\\n\' "$slot" "$slot_type"\n'
         '    exit 0\n'
         '  fi\n'
         f'  if [ -e {str(tmp_path / "owner-refuse-once")!r} ]; then rm {str(tmp_path / "owner-refuse-once")!r}; echo \'REFUSED: owner generation not yet visible\' >&2; exit 3; fi\n'
@@ -1198,14 +1199,16 @@ def _eden_layout(tmp_path: Path, *, make_slot: bool = True, make_mount: bool = T
 
 def _eden_payload(
     layout: _EdenLayout, isolation: str, *, alias: Path | None = None,
+    slot_type: str = "agent",
 ) -> dict[str, object]:
     """The shell-command reply both wrkslots editions print for an Eden slot."""
     landing = alias if alias is not None else layout.mount
-    line = (f"exec boxed-shell run eden-slot --cwd {shlex.quote(str(landing))}"
+    line = (f"exec boxed-shell run eden-slot --slot-type {slot_type} --cwd {shlex.quote(str(landing))}"
             + (f" --checkout-alias {shlex.quote(str(alias))}" if alias is not None else "")
             + f" --isolation {isolation}")
     return {
-        "command": line, "slot_path": str(layout.slot), "isolation": isolation,
+        "command": line, "slot_path": str(layout.slot), "slot_type": slot_type,
+        "isolation": isolation,
         "cwd": str(landing), "checkout": {"kind": "eden", "path": str(layout.mount)},
         "checkout_alias": None if alias is None else str(alias),
     }
@@ -1416,11 +1419,52 @@ def test_slot_start_leaves_isolation_to_the_project_configuration(tmp_path: Path
     from agentctl.subagents import _slot_shell_command
 
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path / "slot")))
-    line, slot_path, isolation, cwd, eden = _slot_shell_command("s2", isolation=None, project=str(tmp_path))
+    line, slot_path, isolation, cwd, eden, slot_type = _slot_shell_command(
+        "s2", isolation=None, project=str(tmp_path))
     assert (line, slot_path, isolation) == ("exec boxed-shell", str(tmp_path / "slot"), "userns")
-    assert cwd == str(tmp_path / "slot") and eden is None
+    assert cwd == str(tmp_path / "slot") and eden is None and slot_type == "agent"
     argv = (tmp_path / "argv-ok").read_text(encoding="utf-8").splitlines()
+    # Agentctl names no type, because the record is the one place
+    # that knows it (#3132).
     assert argv[1:] == ["shell-command", "s2", "--format", "json"]
+
+
+def test_slot_shell_command_judges_the_carried_type_without_weakening_3195(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3132 slot-type-launch, at the one call every route makes. A
+    # manager that names a landing directory but no type is the
+    # #3195-era pairing, whose omitted --slot-type defaulted to
+    # agent and refused a mismatch, so its standing reply proves an
+    # agent slot. A manager with no landing directory still meets
+    # the #3195 refusal first, whatever type it claims, and a type
+    # wrkslots doesn't hold is a bad reply rather than a launch.
+    from agentctl.subagents import _slot_shell_command
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    base: dict[str, object] = {
+        "command": "exec boxed-shell", "slot_path": str(slot), "cwd": str(slot),
+    }
+    cases: tuple[tuple[str, dict[str, object], str | None], ...] = (
+        ("no-type", dict(base), None),
+        ("unknown", {**base, "slot_type": "bogus"}, "unknown slot type 'bogus'"),
+        ("number", {**base, "slot_type": 3}, "unknown slot type 3"),
+        ("old-validate", {"command": "exec boxed-shell", "slot_path": str(slot),
+                          "slot_type": "validate"},
+         "named no landing directory; that slot manager predates #3195"),
+        ("old-agent", {"command": "exec boxed-shell", "slot_path": str(slot)},
+         "named no landing directory; that slot manager predates #3195"),
+    )
+    for name, payload, expected in cases:
+        monkeypatch.setenv(
+            "AGENTCTL_WRKSLOTS_BIN",
+            str(_fake_wrkslots(tmp_path, slot, name, payload=payload)))
+        if expected is None:
+            assert _slot_shell_command("s2", isolation=None, project=str(tmp_path))[-1] == "agent"
+        else:
+            with pytest.raises(AgentDeliveryError, match=re.escape(expected)):
+                _slot_shell_command("s2", isolation=None, project=str(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -1620,6 +1664,93 @@ def test_eden_start_refuses_a_reply_that_lands_the_lane_elsewhere(
     assert fake.presentations == []
 
 
+@pytest.mark.parametrize("kind", ["git", "eden", "eden-alias", "eden-root"])
+def test_a_validate_slot_refuses_a_lane_by_name_with_the_supported_routes(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3132 slot-type-launch. Wrkslots now infers and carries the
+    # type, so agentctl can say what the old mismatch couldn't: the
+    # lifecycle won't let a bound lane finish, and here are the two
+    # routes that stand. Git and Eden refuse alike, an alias doesn't
+    # change it, and the validate refusal wins over root, since a
+    # fresh agent slot is the answer either way. Nothing is created
+    # and no owner call runs.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    entered, _boxed = _muse_slot_fake(fake, monkeypatch)
+    layout = _eden_layout(tmp_path)
+    with _host_alias(tmp_path) as alias:
+        if kind == "git":
+            checkout = layout.slot
+            payload: dict[str, object] = {
+                "command": f"exec boxed-shell run eden-slot --slot-type validate --cwd {layout.slot}",
+                "slot_path": str(layout.slot), "slot_type": "validate",
+                "isolation": "cgroup", "cwd": str(layout.slot),
+            }
+            isolation, asked = "cgroup", None
+        else:
+            checkout = layout.mount
+            isolation = "root" if kind == "eden-root" else "userns" if kind == "eden-alias" else "cgroup"
+            asked = alias if kind == "eden-alias" else None
+            payload = _eden_payload(layout, isolation, alias=asked, slot_type="validate")
+        monkeypatch.setenv(
+            "AGENTCTL_WRKSLOTS_BIN",
+            str(_fake_wrkslots(tmp_path, layout.slot, "validate", payload=payload)))
+        with pytest.raises(AgentDeliveryError) as refused:
+            sessions.start_session(
+                "worker", cwd=str(tmp_path), harness="muse",
+                harness_args=("--approval-mode=never",), slot="eden-slot",
+                slot_isolation=isolation, slot_project=str(layout.project),
+                slot_checkout_alias=None if asked is None else str(asked))
+    message = str(refused.value)
+    assert message == (
+        "slot 'eden-slot' is a validate slot, and agentctl binds lanes to agent slots only "
+        "(#3132 slot-type-launch): a validate slot can't carry the handoff a plain stop "
+        "requires, wrkslots doesn't salvage its work, and recycle refuses it, so a lane "
+        "bound to one couldn't finish its own lifecycle. For a lane, create a fresh agent "
+        "slot (wrkslots create NEW --slot-type agent ...) and start it with --slot NEW; an "
+        "Eden lane needs cgroup isolation for Sapling work. To run a command in this "
+        f"checkout instead, use wrkslots run eden-slot --slot-type validate --cwd {checkout} "
+        "-- COMMAND"
+    )
+    assert not (sessions.registry / "agents" / "worker").exists()
+    assert fake.presentations == [] and fake.launched == [] and entered == []
+    assert _owner_calls(tmp_path, "validate") == []
+    argv = (tmp_path / "argv-validate").read_text(encoding="utf-8").splitlines()
+    assert "--slot-type" not in argv, "agentctl leaves the type to the record"
+
+
+def test_the_owner_bind_moves_nothing_for_a_validate_status_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3132 defence in depth: a record written by hand or by an
+    # older pairing can still name a validate slot, and the status
+    # row the bind already reads carries the type.
+    from agentctl.subagents import AgentRecord, _bind_launched_slot_owner
+
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+
+    def enter(pane_id: str, command_line: str, *, timeout: float = 30.0) -> int:
+        return 4242
+
+    monkeypatch.setattr(fake, "enter_slot_sandbox", enter, raising=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path)))
+    sessions.start_session(
+        "worker", cwd=str(tmp_path), slot="s1", slot_isolation="cgroup",
+        slot_project=str(project))
+    (tmp_path / "status-validate").write_text("", encoding="utf-8")
+    loaded = AgentRecord.load(sessions.registry / "agents" / "worker" / "agent.json", "worker")
+    outcome, purpose = _bind_launched_slot_owner(
+        loaded, "s1", str(project.resolve()), sessions.registry)
+    assert purpose is None
+    assert outcome["action"] == "refused"
+    assert "is a validate slot, and agentctl binds lanes to agent slots only" in str(outcome["reason"])
+    assert "wrkslots run s1 --slot-type validate -- COMMAND" in str(outcome["reason"])
+    calls = _owner_calls(tmp_path, "ok")
+    assert len(calls) == 3 and calls[-1].endswith("status --slot s1 --format json"), calls
+
+
 def test_slot_help_names_eden_the_landing_directory_and_muse_root(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1630,6 +1761,8 @@ def test_slot_help_names_eden_the_landing_directory_and_muse_root(
     assert "plain-worktree, image-backed, or Eden" in shown
     assert "an Eden slot's mount (its alias with --slot-checkout-alias)" in shown
     assert "claude, codex and muse only, and never an Eden slot" in shown
+    assert "wrkslots agent slot" in shown
+    assert "a validate slot refuses by name with the routes that stand" in shown
     assert "the agent's cwd is the slot directory." not in shown
 
 
@@ -2019,10 +2152,10 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
         slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
         registry: object = None,
         checkout_alias: str | None = None,
-    ) -> tuple[str, str, str, str, str | None]:
+    ) -> tuple[str, str, str, str, str | None, str]:
         assert slot == "worker-slot" and isolation == "userns"
         assert project == str(tmp_path) and explicit_project
-        return "exec boxed-shell", str(slot_path), "userns", str(slot_path), None
+        return "exec boxed-shell", str(slot_path), "userns", str(slot_path), None, "agent"
 
     def enter(pane_id: str, command_line: str, *, timeout: float) -> int:
         assert fake.launched == [] and timeout > 0
