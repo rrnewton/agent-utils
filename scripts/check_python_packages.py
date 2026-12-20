@@ -91,6 +91,9 @@ PROJECTS: tuple[Project, ...] = (
             "examples/tick-hub-state.yaml",
         ),
         required_dependencies=("pyyaml",),
+        # Catalog checks run the agent and slot commands an operator
+        # configures, never imports, so the guide must name their paths.
+        sibling_package_exemptions=("agentctl", "wrkslots"),
     ),
     Project(
         directory="pr_landing_planner",
