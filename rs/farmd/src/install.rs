@@ -158,19 +158,6 @@ fn absolute(path: &Path, what: &str) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("bad-install-request: {what} must be absolute"));
     }
-    // std calls a root-relative Windows path absolute, but which
-    // drive it means depends on the process that happens to read it,
-    // so it names no directory a transaction could lock or compare.
-    #[cfg(windows)]
-    if !matches!(
-        path.components().next(),
-        Some(std::path::Component::Prefix(_))
-    ) {
-        return Err(format!(
-            "bad-install-request: {what} must name a drive or a share, \
-             not only a root"
-        ));
-    }
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -2140,7 +2127,9 @@ mod tests {
         let mut r = windows_request(&d, true);
         r.prefix = PathBuf::from(r"\farmd");
         let e = run("plan", &r, b"x").err().unwrap();
-        assert!(e.contains("must name a drive or a share"), "{e}");
+        // std already calls a root-relative path not absolute, so
+        // which drive it means never becomes the transaction's problem.
+        assert!(e.contains("prefix must be absolute"), "{e}");
     }
 
     /// Recovery while the standing binary is running, which is the
