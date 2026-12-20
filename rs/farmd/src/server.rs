@@ -181,6 +181,130 @@ fn signing_key(state: &Path) -> Result<ed25519_dalek::SigningKey, String> {
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
+fn read_signing_key_unlocked(state: &Path) -> Result<ed25519_dalek::SigningKey, String> {
+    let text = std::fs::read_to_string(state.join("identity.key"))
+        .map_err(|e| format!("identity read: {e}"))?;
+    let seed = unhex::<32>(text.trim()).ok_or("corrupt-record: identity.key")?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+fn effective_releases_dir(cfg: &ServerConfig) -> Option<PathBuf> {
+    if let Some(ref d) = cfg.releases_dir {
+        if d.is_dir() {
+            return Some(d.clone());
+        }
+        return None;
+    }
+    let default_dir = cfg.state.join("releases");
+    default_dir.is_dir().then_some(default_dir)
+}
+
+#[derive(Deserialize)]
+struct ReleaseOverride {
+    file: String,
+    version: String,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+struct ReleaseCandidate {
+    platform: String,
+    path: PathBuf,
+    version: String,
+    sig_override: Option<String>,
+    hash_override: Option<String>,
+}
+
+/// Scan `releases_dir` (either an explicit `releases.json` manifest or
+/// standard `farmd` / `farmd.exe` binaries) and sign each entry with the
+/// server's pinned Ed25519 key.
+fn scan_releases(
+    cfg: &ServerConfig,
+    key: &ed25519_dalek::SigningKey,
+) -> (self_update::ReleaseManifest, BTreeMap<String, PathBuf>) {
+    use ed25519_dalek::Signer as _;
+    let mut entries = Vec::new();
+    let mut paths = BTreeMap::new();
+    if let Some(dir) = effective_releases_dir(cfg) {
+        let mut candidates: Vec<ReleaseCandidate> = Vec::new();
+        let manifest_path = dir.join("releases.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, ReleaseOverride>>(&text) {
+                for (platform, ov) in map {
+                    let fname = Path::new(&ov.file)
+                        .file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    if fname.as_os_str().is_empty() {
+                        continue;
+                    }
+                    candidates.push(ReleaseCandidate {
+                        platform,
+                        path: dir.join(fname),
+                        version: ov.version,
+                        sig_override: ov.signature,
+                        hash_override: ov.sha256,
+                    });
+                }
+            }
+        } else {
+            for (platform, fname) in [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")] {
+                let p = dir.join(fname);
+                if p.is_file() {
+                    let ver_sidecar = dir.join(format!("{fname}.version"));
+                    let ver = std::fs::read_to_string(&ver_sidecar)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                    candidates.push(ReleaseCandidate {
+                        platform: platform.into(),
+                        path: p,
+                        version: ver,
+                        sig_override: None,
+                        hash_override: None,
+                    });
+                }
+            }
+        }
+        for c in candidates {
+            let Ok(meta) = std::fs::metadata(&c.path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > self_update::RELEASE_MAX_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&c.path) else {
+                continue;
+            };
+            let size = bytes.len() as u64;
+            let sha256 = c.hash_override.unwrap_or_else(|| sha256_hex(&bytes));
+            let signature = c.sig_override.unwrap_or_else(|| {
+                let msg = self_update::signing_message(&c.platform, &c.version, &sha256, size);
+                hex(&key.sign(&msg).to_bytes())
+            });
+            entries.push(self_update::ReleaseEntry {
+                platform: c.platform.clone(),
+                version: c.version,
+                sha256,
+                size,
+                signature,
+            });
+            paths.insert(c.platform, c.path);
+        }
+    }
+    (
+        self_update::ReleaseManifest {
+            schema: self_update::RELEASE_SCHEMA.into(),
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            releases: entries,
+        },
+        paths,
+    )
+}
+
 /// Public identity key (64 hex) clients pin with `--server-key`.
 pub fn identity(state: &Path) -> Result<String, String> {
     Ok(hex(signing_key(state)?.verifying_key().as_bytes()))
@@ -215,8 +339,8 @@ pub fn mint_pairing(
     if !safe_id(id) {
         return Err(format!("bad-id: {id:?}"));
     }
-    if !matches!(role, "submitter" | "worker" | "admin") {
-        return Err(format!("bad-role: {role} (submitter|worker|admin)"));
+    if !matches!(role, "submitter" | "worker" | "client" | "admin") {
+        return Err(format!("bad-role: {role} (submitter|worker|client|admin)"));
     }
     let ttl_ms = ttl_secs.clamp(60, 86_400).saturating_mul(1000);
     let _lock = txn_lock(state)?;
@@ -312,8 +436,8 @@ pub fn mint(state: &Path, id: &str, role: &str) -> Result<String, String> {
     if !safe_id(id) {
         return Err(format!("bad-id: {id:?}"));
     }
-    if !matches!(role, "submitter" | "worker" | "admin") {
-        return Err(format!("bad-role: {role} (submitter|worker|admin)"));
+    if !matches!(role, "submitter" | "worker" | "client" | "admin") {
+        return Err(format!("bad-role: {role} (submitter|worker|client|admin)"));
     }
     let _lock = txn_lock(state)?;
     let path = state.join("tokens").join(format!("{id}.json"));
@@ -1324,7 +1448,7 @@ fn handle(
         )),
         // Diagnostics beside ping, not a Scheduler verb (see health).
         "health" => {
-            role(&who, "health", &["worker", "submitter", "admin"])?;
+            role(&who, "health", &["client", "worker", "submitter", "admin"])?;
             if req.body.as_object().is_none_or(|o| !o.is_empty()) {
                 return Err("malformed-health: want {}".into());
             }
@@ -1334,7 +1458,7 @@ fn handle(
             ))
         }
         "worker-jobs" => {
-            role(&who, "worker-jobs", &["worker", "admin"])?;
+            role(&who, "worker-jobs", &["client", "worker", "admin"])?;
             let rows: Vec<Value> = all
                 .iter()
                 .filter(|j| {
@@ -1358,6 +1482,44 @@ fn handle(
                 })
                 .collect();
             Ok((json!({"jobs": rows}), no_blob()))
+        }
+        "releases" => {
+            role(
+                &who,
+                "releases",
+                &["client", "submitter", "worker", "admin"],
+            )?;
+            let key = read_signing_key_unlocked(state)?;
+            let (manifest, _) = scan_releases(cfg, &key);
+            Ok((serde_json::to_value(&manifest).unwrap(), no_blob()))
+        }
+        "get-release" => {
+            role(
+                &who,
+                "get-release",
+                &["client", "submitter", "worker", "admin"],
+            )?;
+            let platform = req.body["platform"]
+                .as_str()
+                .filter(|p| !p.is_empty() && p.len() <= 64)
+                .ok_or("bad-platform")?;
+            let key = read_signing_key_unlocked(state)?;
+            let (manifest, paths) = scan_releases(cfg, &key);
+            let entry = manifest
+                .releases
+                .iter()
+                .find(|r| r.platform == platform)
+                .ok_or_else(|| format!("no-release-for-platform: {platform}"))?;
+            let path = paths
+                .get(platform)
+                .ok_or_else(|| format!("no-release-for-platform: {platform}"))?;
+            let actual_hash =
+                sha256_hex(&std::fs::read(path).map_err(|e| format!("release read: {e}"))?);
+            let f = std::fs::File::open(path).map_err(|e| format!("release open: {e}"))?;
+            Ok((
+                serde_json::to_value(entry).unwrap(),
+                Outgoing::Blob(f, actual_hash),
+            ))
         }
         // Reference-wire have/want, inside `Scheduler::submit`, not a
         // client verb: does this caller already have this input stored?
@@ -2064,9 +2226,11 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
         "cancel" | "queue" | "have-blob" => (&["submitter", "admin"], 0),
-        "health" => (&["worker", "submitter", "admin"], 0),
-        "worker-jobs" => (&["worker", "admin"], 0),
-        "status" | "get-log" | "get-blob" | "ping" => (&["submitter", "worker", "admin"], 0),
+        "health" => (&["client", "worker", "submitter", "admin"], 0),
+        "worker-jobs" => (&["client", "worker", "admin"], 0),
+        "status" | "get-log" | "get-blob" | "ping" | "releases" | "get-release" => {
+            (&["client", "submitter", "worker", "admin"], 0)
+        }
         _ => return None,
     })
 }
@@ -2678,10 +2842,15 @@ fn handle_http_conn<S: Read + Write>(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     let mut content_len = 0usize;
+    let mut bearer_token = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = v.trim().strip_prefix("Bearer ") {
+                    bearer_token = tok.trim().to_string();
+                }
             }
         }
     }
@@ -2825,6 +2994,71 @@ fn handle_http_conn<S: Read + Write>(
                     write_http_json(&mut stream, 200, &json!({"ok": false, "error": e}));
                 }
             }
+        }
+        ("GET", "/releases") => {
+            if bearer_token.is_empty()
+                || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
+            {
+                write_http_json(
+                    &mut stream,
+                    401,
+                    &json!({"ok": false, "error": "unauthorized"}),
+                );
+                return;
+            }
+            let (manifest, _) = scan_releases(cfg, key);
+            write_http_json(&mut stream, 200, &serde_json::to_value(&manifest).unwrap());
+        }
+        ("GET", p) if p.starts_with("/releases/") => {
+            if bearer_token.is_empty()
+                || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
+            {
+                write_http_json(
+                    &mut stream,
+                    401,
+                    &json!({"ok": false, "error": "unauthorized"}),
+                );
+                return;
+            }
+            let platform = p.trim_start_matches("/releases/");
+            let (manifest, paths) = scan_releases(cfg, key);
+            let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
+                write_http_json(
+                    &mut stream,
+                    404,
+                    &json!({"ok": false, "error": "no-release-for-platform"}),
+                );
+                return;
+            };
+            let Some(path) = paths.get(platform) else {
+                write_http_json(
+                    &mut stream,
+                    404,
+                    &json!({"ok": false, "error": "no-release-for-platform"}),
+                );
+                return;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                write_http_json(
+                    &mut stream,
+                    500,
+                    &json!({"ok": false, "error": "release-read-failed"}),
+                );
+                return;
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Content-Length: {}\r\n\
+                 X-Content-Sha256: {}\r\n\
+                 Cache-Control: no-store\r\n\
+                 Connection: close\r\n\r\n",
+                bytes.len(),
+                entry.sha256,
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
         }
         _ => write_http_json(
             &mut stream,

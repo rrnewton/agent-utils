@@ -518,6 +518,22 @@ def main() -> int:
               off.get("status", {}).get("tray_autostart", {}).get("state") == "disabled"
               and not launcher.exists() and not stub.exists())
 
+        # Prove running uninstall FROM the installed binary deletes itself and
+        # cleans up the empty install directory without hanging a captured pipe.
+        installed_bin = d / "prefix" / "bin" / "farmd.exe"
+        r_un = subprocess.run(
+            [str(installed_bin), "uninstall", "--prefix", str(d / "prefix"),
+             "--config-dir", str(d / "config"), "--units-dir", str(d / "Startup")],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=15,
+        )
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and installed_bin.exists():
+            time.sleep(0.25)
+        check("self-uninstall removes installed farmd.exe without hanging",
+              r_un.returncode == 0 and not installed_bin.exists(),
+              f"rc={r_un.returncode} still_exists={installed_bin.exists()}")
+
         # Interactive setup GUI (no --request): starts in setup phase,
         # exchanges its handoff code, and plans from a POSTed request.
         setup_gui = subprocess.Popen(

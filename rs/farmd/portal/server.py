@@ -210,7 +210,7 @@ def mint_pairing_token(
         "--id",
         worker_name,
         "--role",
-        "worker",
+        "client",
         "--ttl-secs",
         str(ttl_secs),
     ]

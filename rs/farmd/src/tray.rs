@@ -323,13 +323,138 @@ pub(crate) fn user_presence_for(
     }
 }
 
-/// Probe live user presence for this session (via `GetLastInputInfo` on Windows).
+/// Small per-OS host surface behind which all menu text, presence policy,
+/// pause timers, `control.json`, and dashboard logic stay shared.
+pub(crate) trait PlatformHost {
+    /// Milliseconds since last mouse/keyboard input in this desktop session, if observable.
+    fn idle_ms(&self) -> Option<u64>;
+    /// Whether a `farmd tray` instance is currently running in this session.
+    fn tray_running(&self) -> bool;
+    /// Active desktop theme word (`dark`, `light`, or `system`).
+    fn theme_name(&self) -> &'static str;
+    /// Stop all running `farmd` tray/dashboard processes launched from `prefix`.
+    fn stop_installed_processes(&self, prefix: &Path);
+}
+
+struct NativeHost;
+
+impl PlatformHost for NativeHost {
+    fn idle_ms(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            crate::win32::last_input_idle_ms()
+        }
+        #[cfg(not(windows))]
+        {
+            crate::tray_linux::probe_session_idle_ms()
+        }
+    }
+
+    fn tray_running(&self) -> bool {
+        #[cfg(windows)]
+        {
+            crate::tray_windows::tray_window_exists()
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "farmd-tray.service"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    fn theme_name(&self) -> &'static str {
+        #[cfg(windows)]
+        {
+            crate::tray_windows::current_theme_name()
+        }
+        #[cfg(not(windows))]
+        {
+            "system"
+        }
+    }
+
+    fn stop_installed_processes(&self, prefix: &Path) {
+        #[cfg(windows)]
+        {
+            crate::tray_windows::close_existing_tray();
+            let _ = crate::win32::terminate_processes_under(prefix);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "farmd-tray.service"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let target = prefix.join("bin").join("farmd");
+            let self_pid = std::process::id();
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                        continue;
+                    };
+                    if pid == self_pid {
+                        continue;
+                    }
+                    let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+                        continue;
+                    };
+                    if exe == target {
+                        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn host() -> &'static dyn PlatformHost {
+    &NativeHost
+}
+
+/// Shared menu-open presence refresh: opening the tray menu is itself live
+/// mouse/keyboard input, so both Windows and Linux refresh the `presence`
+/// menu row immediately through this single helper.
+pub(crate) fn refresh_presence_on_menu_open(items: &mut Vec<MenuItem>, idle_ms: Option<u64>) {
+    let live_idle_ms = idle_ms.unwrap_or(0).min(1_000);
+    let is_paused = items.iter().any(|m| m.id == "resume");
+    let live_label = format!(
+        "You are active (last input {} s ago) — {}",
+        live_idle_ms / 1000,
+        if is_paused {
+            "farm is Paused"
+        } else {
+            "farm uses Light"
+        }
+    );
+    if let Some(pres) = items.iter_mut().find(|m| m.id == "presence") {
+        pres.label = live_label;
+    } else {
+        let pos = items
+            .iter()
+            .position(|m| m.id == "status")
+            .map_or(0, |i| i + 1);
+        items.insert(
+            pos,
+            MenuItem {
+                id: "presence".into(),
+                label: live_label,
+                default: false,
+                enabled: false,
+            },
+        );
+    }
+}
+
+/// Probe live user presence for this session through the shared `PlatformHost`.
 pub(crate) fn probe_user_presence(control: &ControlState, now_ms: u64) -> UserPresence {
-    #[cfg(windows)]
-    let idle_ms = crate::win32::last_input_idle_ms();
-    #[cfg(not(windows))]
-    let idle_ms = None;
-    user_presence_for(idle_ms, control, now_ms)
+    user_presence_for(host().idle_ms(), control, now_ms)
 }
 
 /// Sync a local worker's veto file with the control state when a worker
@@ -935,5 +1060,12 @@ mod tests {
             .iter()
             .any(|m| m.id == "pause-4h" && !m.label.starts_with("✓ ")));
         assert!(paused.mode_label(now).starts_with("Paused"));
+
+        // Opening the menu on any OS refreshes the presence row immediately to active.
+        let mut idle_menu = build_menu(None, &full, Some(true), Some(&idle), now);
+        refresh_presence_on_menu_open(&mut idle_menu, Some(900));
+        let pres_row = idle_menu.iter().find(|m| m.id == "presence").unwrap();
+        assert!(pres_row.label.contains("You are active"));
+        assert!(pres_row.label.contains("farm uses Light"));
     }
 }

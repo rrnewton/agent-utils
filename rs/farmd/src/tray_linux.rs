@@ -9,10 +9,95 @@ use std::os::unix::net::UnixStream;
 pub(crate) struct LinuxTray {
     stream: UnixStream,
     serial: u32,
+    menu_revision: u32,
     incoming: Vec<u8>,
     state: TrayState,
     pub(crate) action: Option<String>,
     name: String,
+}
+
+/// Query desktop session idle milliseconds via D-Bus (GNOME Mutter IdleMonitor
+/// first, then freedesktop ScreenSaver for KDE/XFCE). Returns `None` cleanly
+/// on headless systems where no session bus or desktop idle service answers.
+pub(crate) fn probe_session_idle_ms() -> Option<u64> {
+    let path = bus_path().ok()?;
+    let mut stream = UnixStream::connect(&path).ok()?;
+    let timeout = std::time::Duration::from_millis(250);
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let uid = unsafe { libc::getuid() };
+    let hex: String = uid
+        .to_string()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    stream
+        .write_all(format!("\0AUTH EXTERNAL {hex}\r\n").as_bytes())
+        .ok()?;
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while !line.ends_with(b"\r\n") {
+        if stream.read(&mut b).ok()? == 0 || line.len() > 256 {
+            return None;
+        }
+        line.push(b[0]);
+    }
+    if !line.starts_with(b"OK") {
+        return None;
+    }
+    stream.write_all(b"BEGIN\r\n").ok()?;
+    let mut serial = 0u32;
+    let mut incoming = Vec::new();
+    let mut rpc = |path: &str, dest: &str, iface: &str, member: &str| -> Option<Message> {
+        serial += 1;
+        let wire = method_call(serial, path, Some(dest), iface, member, "", &[]);
+        stream.write_all(&wire).ok()?;
+        let end = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < end {
+            if let Ok(Some((m, n))) = parse(&incoming) {
+                incoming.drain(..n);
+                if m.reply_serial == Some(serial) {
+                    return (m.kind == 2).then_some(m);
+                }
+                continue;
+            }
+            let mut buf = [0u8; 4096];
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => incoming.extend(&buf[..n]),
+            }
+        }
+        None
+    };
+    rpc(
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+    )?;
+    // GNOME / Fedora desktop: org.gnome.Mutter.IdleMonitor.GetIdletime -> u64 ms
+    if let Some(m) = rpc(
+        "/org/gnome/Mutter/IdleMonitor/Core",
+        "org.gnome.Mutter.IdleMonitor",
+        "org.gnome.Mutter.IdleMonitor",
+        "GetIdletime",
+    ) {
+        if m.body.len() >= 8 {
+            return Some(u64::from_le_bytes(m.body[..8].try_into().ok()?));
+        }
+    }
+    // KDE / XFCE / freedesktop: GetSessionIdleTime -> u32 ms
+    if let Some(m) = rpc(
+        "/org/freedesktop/ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+        "GetSessionIdleTime",
+    ) {
+        if m.body.len() >= 4 {
+            return Some(u64::from(u32::from_le_bytes(m.body[..4].try_into().ok()?)));
+        }
+    }
+    None
 }
 fn bus_path() -> Result<String, String> {
     let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -61,6 +146,7 @@ impl LinuxTray {
         let mut t = Self {
             stream,
             serial: 0,
+            menu_revision: 1,
             incoming: Vec::new(),
             state: crate::tray::unavailable("starting", crate::now_ms()),
             action: None,
@@ -259,6 +345,7 @@ impl LinuxTray {
             }
             (Some("org.kde.StatusNotifierItem"), Some("Activate")) => ("/StatusNotifierItem", "ii"),
             (Some("com.canonical.dbusmenu"), Some("GetLayout")) => ("/MenuBar", "iias"),
+            (Some("com.canonical.dbusmenu"), Some("AboutToShow")) => ("/MenuBar", "i"),
             (Some("com.canonical.dbusmenu"), Some("Event")) => ("/MenuBar", "isvu"),
             _ => return self.reply(m, "", &[]),
         };
@@ -279,23 +366,53 @@ impl LinuxTray {
                 self.action = Some("open-dashboard".into());
                 self.reply(m, "", &[])
             }
-            (Some("com.canonical.dbusmenu"), Some("GetLayout")) => {
-                // u(ia{sv}av): revision, root with children omitted in
-                // properties-only form hosts accept; labels ride a{sv}.
+            (Some("com.canonical.dbusmenu"), Some("AboutToShow")) => {
+                crate::tray::refresh_presence_on_menu_open(
+                    &mut self.state.menu,
+                    probe_session_idle_ms(),
+                );
+                self.menu_revision = self.menu_revision.wrapping_add(1).max(1);
                 let mut b = Vec::new();
-                put_u32(&mut b, 1);
+                put_u32(&mut b, 1); // needUpdate = true
+                self.reply(m, "b", &b)
+            }
+            (Some("com.canonical.dbusmenu"), Some("GetLayout")) => {
+                // u(ia{sv}av): revision, root with children; labels, enabled,
+                // and native checkmarks ride a{sv} so GNOME AppIndicator and
+                // KDE Plasma render disabled headers and dark/light themes natively.
+                let mut b = Vec::new();
+                put_u32(&mut b, self.menu_revision);
                 align(&mut b, 8);
                 put_i32(&mut b, 0);
                 put_array(&mut b, 8, |_| {});
                 put_array(&mut b, 1, |kids| {
                     for (i, item) in self.state.menu.iter().enumerate() {
+                        let (checked, display_label) = match item.label.strip_prefix("✓ ") {
+                            Some(rest) => (true, rest),
+                            None => (false, item.label.as_str()),
+                        };
                         put_sig(kids, "(ia{sv}av)");
                         align(kids, 8);
                         put_i32(kids, i as i32 + 1);
                         put_array(kids, 8, |props| {
+                            align(props, 8);
                             put_str(props, "label");
                             put_sig(props, "s");
-                            put_str(props, &item.label);
+                            put_str(props, display_label);
+                            align(props, 8);
+                            put_str(props, "enabled");
+                            put_sig(props, "b");
+                            put_u32(props, if item.enabled { 1 } else { 0 });
+                            if checked {
+                                align(props, 8);
+                                put_str(props, "toggle-type");
+                                put_sig(props, "s");
+                                put_str(props, "checkmark");
+                                align(props, 8);
+                                put_str(props, "toggle-state");
+                                put_sig(props, "i");
+                                put_i32(props, 1);
+                            }
                         });
                         put_u32(kids, 0);
                     }
@@ -354,6 +471,7 @@ impl LinuxTray {
 impl Adapter for LinuxTray {
     fn apply(&mut self, state: &TrayState) -> Result<(), String> {
         self.state = state.clone();
+        self.menu_revision = self.menu_revision.wrapping_add(1).max(1);
         for signal in ["NewIcon", "NewToolTip", "NewStatus"] {
             self.serial += 1;
             let mut fields = Vec::new();
@@ -391,6 +509,34 @@ impl Adapter for LinuxTray {
                 .write_all(&out)
                 .map_err(|e| format!("tray-bus: {e}"))?;
         }
+        // Notify dbusmenu hosts (GNOME AppIndicator / KDE Plasma) that menu items changed.
+        self.serial += 1;
+        let mut fields = Vec::new();
+        let f = |b: &mut Vec<u8>, c: u8, s: &str, w: &dyn Fn(&mut Vec<u8>)| {
+            align(b, 8);
+            b.push(c);
+            put_sig(b, s);
+            w(b);
+        };
+        f(&mut fields, 1, "o", &|b| put_str(b, "/MenuBar"));
+        f(&mut fields, 2, "s", &|b| {
+            put_str(b, "com.canonical.dbusmenu")
+        });
+        f(&mut fields, 3, "s", &|b| put_str(b, "LayoutUpdated"));
+        f(&mut fields, 8, "g", &|b| put_sig(b, "ui"));
+        let mut body = Vec::new();
+        put_u32(&mut body, self.menu_revision);
+        put_i32(&mut body, 0);
+        let mut out = vec![b'l', 4, 0, 1];
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(self.serial.to_le_bytes());
+        out.extend((fields.len() as u32).to_le_bytes());
+        out.extend(fields);
+        align(&mut out, 8);
+        out.extend(body);
+        self.stream
+            .write_all(&out)
+            .map_err(|e| format!("tray-bus: {e}"))?;
         Ok(())
     }
     fn wait(&mut self, delay: std::time::Duration) -> Option<String> {
@@ -498,6 +644,7 @@ mod tests {
         let tray = LinuxTray {
             stream: a,
             serial: 0,
+            menu_revision: 1,
             incoming: Vec::new(),
             state: crate::tray::unavailable("x", 1),
             action: None,
@@ -531,6 +678,7 @@ mod tests {
         let mut tray = LinuxTray {
             stream: a,
             serial: 0,
+            menu_revision: 1,
             incoming,
             state: crate::tray::unavailable("x", 1),
             action: None,

@@ -1714,8 +1714,23 @@ pub fn run(
     addr: String,
     server_key: String,
     token: String,
+    cfg: WorkerConfig,
+) -> Result<(), String> {
+    run_with_token_file(addr, server_key, token, None, cfg)
+}
+
+/// Pull-worker loop with an optional `token_file` path used to verify the
+/// new binary's `ping` health check during automatic self-upgrade.
+pub fn run_with_token_file(
+    addr: String,
+    server_key: String,
+    token: String,
+    token_file: Option<PathBuf>,
     mut cfg: WorkerConfig,
 ) -> Result<(), String> {
+    if let Ok(exe) = std::env::current_exe() {
+        crate::self_update::cleanup_prev_binary(&exe);
+    }
     secure_state_root(&cfg.state_dir)?;
     std::fs::create_dir_all(cfg.state_dir.join("attempts")).map_err(|e| e.to_string())?;
     // A relative state_dir (the quickstart shape) resolves once, here:
@@ -1782,7 +1797,57 @@ pub fn run(
     }
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
+    let update_interval = Duration::from_secs(
+        std::env::var("FARMD_UPDATE_CHECK_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(crate::self_update::UPDATE_CHECK_INTERVAL_SECS),
+    );
+    let mut last_update_check: Option<Instant> = None;
+    let mut deferred_logged = false;
     loop {
+        if ctx.cfg.auto_update && last_update_check.is_none_or(|t| t.elapsed() >= update_interval) {
+            let active_count = running.lock().unwrap().len();
+            if active_count > 0 {
+                if !deferred_logged {
+                    eprintln!(
+                        "farmd worker: auto-update check deferred while {active_count} job(s) running"
+                    );
+                    deferred_logged = true;
+                }
+            } else {
+                deferred_logged = false;
+                last_update_check = Some(Instant::now());
+                if let (Ok(exe), Some(ref tf)) = (std::env::current_exe(), &token_file) {
+                    match crate::self_update::check_and_apply(
+                        &ctx.addr,
+                        &ctx.server_key,
+                        &ctx.token,
+                        tf,
+                        &exe,
+                        &ctx.cfg.state_dir,
+                        env!("CARGO_PKG_VERSION"),
+                        Duration::from_secs(15),
+                    ) {
+                        Ok(Some(rec)) => {
+                            eprintln!(
+                                "farmd worker: updated {} -> {}; restarting",
+                                rec.from_version, rec.to_version
+                            );
+                            if let Err(e) = crate::self_update::reexec_self(&exe) {
+                                eprintln!("farmd worker: reexec failed ({e}); exiting for supervisor restart");
+                                std::process::exit(75);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("farmd worker: auto-update skipped/failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
         let mut probes = host_snapshot(&ctx);
         let ad = advertise_probed(
             &ctx.cfg,

@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.45.0] - 2026-12-20
+
+### Added
+
+- Automatic signature-verified self-upgrade for Linux pull workers and Windows tray clients (`rs/farmd/src/self_update.rs`) (#3105 farmd-tray-dashboard):
+  - `farmd serve --releases-dir DIR` publishes signed platform builds over both the authenticated reference wire (`releases` and `get-release`) and authenticated HTTPS API (`GET /farm-api/v1/releases` and `GET /farm-api/v1/releases/<platform>`, Bearer-token gated with `X-Content-Sha256`), signing each release with the server's pinned Ed25519 identity key.
+  - Linux workers and Windows tray clients check for newer builds on connect and every 3 hours (opt out with `"auto_update": false` in `worker.json` or `client.json`), verify size + SHA-256 + Ed25519 signature against the pinned `server_key`, swap binaries atomically while retaining `.prev`, verify `--version` + live `ping` health before committing (rolling back cleanly to `.prev` on probe failure), and restart automatically (`execv` on Linux, relaunch + exit on Windows). Workers strictly defer updates while any job is running.
+  - Persists `update-record.json` and displays `"Updated X → Y at <local time>"` on the dashboard.
+- Brought the Linux `StatusNotifierItem` desktop tray (`rs/farmd/src/tray_linux.rs`) to feature parity with Windows behind a shared `tray::PlatformHost` trait: native `enabled`, `toggle-type`/`toggle-state` checkmarks, `AboutToShow` + `LayoutUpdated` signals, D-Bus session idle detection (`org.gnome.Mutter.IdleMonitor` / `org.freedesktop.ScreenSaver`), live menu-open presence refresh, and Linux process cleanup during upgrade/uninstall.
+- Added first-class headless CLI install/upgrade flags (`farmd install apply --yes --code-file FILE [--client] [--worker] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]`) needing no browser or TTY, documented the one-liner at the top of `farmd help install` and the portal's Linux card, and covered fresh/upgrade/uninstall in `tests/self_update.rs`.
+- Added the `client` token role (used by portal connection codes for desktop tray/dashboard clients instead of `worker`), fixed Windows self-uninstall (`cmd /c` syntax without `goto` labels + CI assertion proving `bin\farmd.exe` is deleted), accepted `--no-open` on `farmd dashboard`, displayed live user presence in the dashboard hero, and showed configured CPU caps alongside free CPU in worker rows.
+
 ## [0.44.6] - 2026-12-20
 
 ### Changed

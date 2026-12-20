@@ -105,6 +105,8 @@ pub(crate) mod doctor_storage;
 pub(crate) mod health;
 /// The typed installer backend a GUI calls (`farmd install`).
 pub(crate) mod install;
+/// Authenticated, signature-verified automatic self-upgrade.
+pub mod self_update;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
 #[cfg(not(windows))]
@@ -1848,7 +1850,7 @@ pub fn validate_worker(w: &WorkerRecord) -> Result<(), String> {
 /// Semantic token-record validation.
 pub fn validate_token(t: &TokenRecord) -> Result<(), String> {
     if safe_id(&t.id)
-        && matches!(t.role.as_str(), "submitter" | "worker" | "admin")
+        && matches!(t.role.as_str(), "submitter" | "worker" | "client" | "admin")
         && sha256_id(&t.sha256)
     {
         Ok(())
@@ -1892,8 +1894,11 @@ pub struct ServerConfig {
     /// The same start, epoch milliseconds.
     pub started_ms: u64,
     /// Optional loopback HTTP API listener for reverse-proxied HTTPS clients
-    /// (`/farm-api/v1/{challenge,redeem,wire,healthz}`).
+    /// (`/farm-api/v1/{challenge,redeem,wire,releases}`).
     pub http_listen: Option<String>,
+    /// Optional directory containing platform binaries (`farmd`, `farmd.exe`,
+    /// or `releases.json`) served via authenticated signed releases.
+    pub releases_dir: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -1926,6 +1931,7 @@ impl ServerConfig {
             started: Instant::now(),
             started_ms: now_ms(),
             http_listen: None,
+            releases_dir: None,
         }
     }
 
@@ -2332,11 +2338,12 @@ fn response_caps(verb: &str) -> (u64, u64) {
     match verb {
         "queue" => (RESPONSE_BODY_CAP, 0),
         "get-blob" => (HEADER_CAP, BLOB_CAP),
+        "get-release" => (HEADER_CAP, self_update::RELEASE_MAX_BYTES),
         "get-log" => (HEADER_CAP, 65 << 20),
         "status" | "submit" | "claim" | "cancel" | "report" | "upload" => (4 << 20, 0),
         // 64 capped worker items fit easily; the cap is a refusal,
         // not a truncation.
-        "health" | "worker-jobs" => (256 * 1024, 0),
+        "health" | "worker-jobs" | "releases" => (256 * 1024, 0),
         _ => (HEADER_CAP, 0),
     }
 }

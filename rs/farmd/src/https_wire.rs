@@ -367,6 +367,160 @@ fn post_json(
     Ok((status, decoded))
 }
 
+fn get_bearer(
+    base_url: &str,
+    endpoint: &str,
+    token: &str,
+    deadline: Duration,
+    max_response: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let u = parse_url(base_url)?;
+    let end = Instant::now() + deadline;
+    let remaining = || -> Result<Duration, String> {
+        end.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("overall deadline ({} ms) exceeded", deadline.as_millis()))
+    };
+    let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("connect {}:{} failed: {e}", u.host, u.port))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "connect {}:{}: no addresses resolved",
+            u.host, u.port
+        ));
+    }
+    let mut last_err = String::new();
+    let mut tcp = None;
+    for addr in addrs {
+        let step = remaining()?.min(Duration::from_secs(10));
+        match TcpStream::connect_timeout(&addr, step) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| format!("connect {}:{}: {last_err}", u.host, u.port))?;
+    let rem = remaining()?;
+    let _ = tcp.set_read_timeout(Some(rem));
+    let _ = tcp.set_write_timeout(Some(rem));
+
+    let full_path = format!("{}{}", u.base_path, endpoint);
+    let req_bytes = format!(
+        "GET {full_path} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         User-Agent: farmd/{}\r\n\
+         Authorization: Bearer {}\r\n\
+         Connection: close\r\n\r\n",
+        u.host_header,
+        env!("CARGO_PKG_VERSION"),
+        token.trim(),
+    );
+
+    let mut raw = Vec::new();
+    let cap = max_response.saturating_add(32 * 1024);
+    let mut read_all = |stream: &mut dyn Read| -> Result<(), String> {
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = stream.read(&mut buf).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    "timed out reading HTTPS response".to_string()
+                } else {
+                    format!("connect {}:{} read: {e}", u.host, u.port)
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() + n > cap {
+                return Err("https-protocol: response exceeded cap".into());
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    };
+
+    if u.https {
+        let server_name = ServerName::try_from(u.host.clone())
+            .map_err(|_| format!("bad-server-url: invalid TLS server name {}", u.host))?;
+        let conn = ClientConnection::new(tls_config(), server_name)
+            .map_err(|e| format!("tls-init: {e}"))?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(req_bytes.as_bytes())
+            .and_then(|()| tls.flush())
+            .map_err(|e| format!("connect {}:{} tls write: {e}", u.host, u.port))?;
+        read_all(&mut tls)?;
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req_bytes.as_bytes())
+            .and_then(|()| tcp.flush())
+            .map_err(|e| format!("connect {}:{} write: {e}", u.host, u.port))?;
+        read_all(&mut tcp)?;
+    }
+
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("empty connection: no HTTP response header".into());
+    };
+    let head =
+        std::str::from_utf8(&raw[..split]).map_err(|_| "https-protocol: non-utf8 HTTP headers")?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("https-protocol: bad status line {status_line:?}"))?;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.trim().to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    let body_slice = &raw[split + 4..];
+    let decoded = if chunked {
+        decode_chunked(body_slice, max_response)?
+    } else {
+        body_slice.to_vec()
+    };
+    Ok((status, decoded))
+}
+
+/// Verify the server's pinned Ed25519 identity via `/challenge`, then perform
+/// a Bearer-authenticated `GET` against `endpoint` (e.g. `/releases`).
+pub(crate) fn get_authenticated(
+    base_url: &str,
+    server_key: &str,
+    token: &str,
+    endpoint: &str,
+    deadline: Duration,
+    max_response: usize,
+) -> Result<Vec<u8>, String> {
+    let start = Instant::now();
+    verify_server_challenge(base_url, server_key, deadline)?;
+    let rem = deadline
+        .checked_sub(start.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| format!("overall deadline ({} ms) exceeded", deadline.as_millis()))?;
+    let (status, body) = get_bearer(base_url, endpoint, token, rem, max_response)?;
+    if status == 401 || status == 403 {
+        return Err(format!("unauthorized: {endpoint} answered HTTP {status}"));
+    }
+    if status != 200 {
+        return Err(format!("https-error: {endpoint} answered HTTP {status}"));
+    }
+    Ok(body)
+}
+
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if s.len() % 2 != 0 {
         return Err("bad-hex: odd length".into());

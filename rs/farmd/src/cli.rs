@@ -179,7 +179,7 @@ fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
-        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n",
+        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
   build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "doctor" => "farmd doctor [--config FILE]\n  Runs no job, pulls nothing, starts no container; a governed config's
@@ -215,9 +215,9 @@ fn help(cmd: &str) -> Option<&'static str> {
         #[cfg(windows)]
         "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Mode (Full/Light), Pause\n  (1h/4h/until resumed), Start on login, Refresh, Uninstall farmd..., and\n  Quit farmd.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(not(windows))]
-        "install" => "farmd install plan|apply|status|gui [--code-file FILE] [--request FILE|-]\n              [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n  gui opens the local browser installer (one-field farmd1_ connection code\n  from your farm portal, or advanced HTTPS/SSH settings), redeems the\n  one-time pairing code for a private long-lived credential, installs or\n  upgrades farmd, verifies a live round trip, and exits cleanly on Finish\n  or idle timeout. --code-file FILE reads a farmd1_ connection code from a\n  file without exposing it in argv or browser DOM; with `install apply\n  --yes --code-file FILE [--launch-tray]`, it performs a full unattended\n  install/upgrade, credential redemption, and live health check.\n  --no-open prints an installer_url line carrying the single-use code.\n  Apply is transactional (rolling back partial failures); overlapping\n  directories refuse as install-path-collision. Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
+        "install" => "Headless CLI install / upgrade (no browser, no TTY):\n  farmd install apply --yes --code-file FILE [--client] [--worker]\n                      [--prefix DIR] [--config-dir DIR] [--units-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                [--client] [--worker] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n                [--request FILE|-] [--listen 127.0.0.1:0] [--yes] [--no-open]\n                [--launch-tray] [--uninstall]\n\n  `install apply --yes --code-file FILE` installs or upgrades farmd in place,\n  redeems the one-time farmd1_ connection code from FILE (deleting FILE on\n  success unless --keep-code-file), writes the client config and systemd user\n  units, starts them, verifies a live round trip to the farm, prints a JSON\n  result, and exits 0. Pass --client (default) for the desktop tray/dashboard\n  client and/or --worker to install and start the worker service.\n  `install gui` opens the optional local browser wizard; --no-open prints an\n  installer_url line carrying the single-use code. Apply is transactional\n  (rolling back partial failures); overlapping directories refuse as\n  install-path-collision. Use `farmd uninstall` or `farmd install gui --uninstall`\n  to remove an installation.\n",
         #[cfg(windows)]
-        "install" => "farmd install plan|apply|status|gui [--code-file FILE] [--request FILE|-]\n              [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n  Installs or upgrades the Windows farmd client, tray, and per-user Apps &\n  Features uninstall entry (no admin elevation required). Double-clicking\n  farmd.exe opens the local browser wizard: paste a one-time farmd1_\n  connection code from your farm portal (or pass --code-file FILE for\n  unattended/secret-free pairing), preview the plan, and click Install.\n  farmd stops any running older tray, redeems the pairing code for a\n  private long-lived credential (owner-only DACL), writes prefix\\bin\\farmd.exe,\n  config_dir\\client.json, config_dir\\farmd-tray.cmd, and the per-user\n  Startup stub, verifies a live HTTPS connection to the farm, and exits\n  cleanly on Finish / Close installer or idle timeout.\n  --code-file FILE reads the farmd1_ connection code from disk without\n  exposing it in argv or browser DOM; `farmd install apply --yes\n  --code-file FILE [--launch-tray]` runs a full unattended install/upgrade\n  with live health verification. --no-open prints an installer_url line.\n  Apply is transactional (rolling back on failure; overlapping directories\n  refuse as install-path-collision; paths with % or ! refuse as\n  install-batch-path when autostart is on). Status is read-only (note Task\n  Manager's StartupApproved switch is separate, and token_file_mode is null\n  on Windows because DACLs replace Unix modes). Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
+        "install" => "Headless CLI install / upgrade (no browser, no TTY):\n  farmd.exe install apply --yes --code-file FILE [--prefix DIR] [--config-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd.exe install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                    [--prefix DIR] [--config-dir DIR] [--request FILE|-]\n                    [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n\n  Installs or upgrades the Windows farmd client, tray, and per-user Apps &\n  Features uninstall entry (no admin elevation required). Run `install apply\n  --yes --code-file FILE --launch-tray` for a full unattended install/upgrade\n  that redeems the one-time farmd1_ connection code from FILE (deleting FILE\n  on success unless --keep-code-file), verifies a live HTTPS connection to\n  the farm, prints JSON, and exits 0. Double-clicking farmd.exe opens the\n  optional local browser wizard (--no-open prints an installer_url line).\n  farmd stops any running older tray or dashboard, stores the long-lived\n  credential with an owner-only DACL, writes prefix\\bin\\farmd.exe,\n  config_dir\\client.json, config_dir\\farmd-tray.cmd, and the per-user\n  Startup stub, and exits cleanly on Finish / Close installer or idle timeout.\n  Apply is transactional (rolling back on failure; overlapping directories\n  refuse as install-path-collision; paths with % or ! refuse as\n  install-batch-path when autostart is on). Status is read-only (note Task\n  Manager's StartupApproved switch is separate, and token_file_mode is null\n  on Windows because DACLs replace Unix modes). Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name; the Condor start still counts,\n  since no attempt-free retry exists yet. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
@@ -601,6 +601,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     "state",
                     "listen",
                     "http-listen",
+                    "releases-dir",
                     "lease-ms",
                     "protected-after-ms",
                     "log-cap-bytes",
@@ -618,6 +619,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             )?;
             let mut cfg = ServerConfig::new(PathBuf::from(o.req("state")?));
             cfg.http_listen = o.get("http-listen").map(str::to_string);
+            cfg.releases_dir = o.get("releases-dir").map(PathBuf::from);
             cfg.lease_ms = o.num("lease-ms", cfg.lease_ms)?;
             cfg.protected_after_ms = o.num("protected-after-ms", cfg.protected_after_ms)?;
             cfg.log_cap = o.num("log-cap-bytes", cfg.log_cap)?;
@@ -652,8 +654,9 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             if cfg.governor.is_some() {
                 governor::ensure_scope(&cfg.state_dir, args)?;
             }
+            let token_file = o.get("token-file").map(PathBuf::from);
             let (addr, token, key) = client(&o)?;
-            worker::run(addr, key, token, cfg)
+            worker::run_with_token_file(addr, key, token, token_file, cfg)
         }
         #[cfg(not(windows))]
         "doctor" => {
@@ -783,10 +786,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             let now = now_ms();
             let control = tray::ControlState::load(&control_path, now);
             let presence = tray::probe_user_presence(&control, now);
-            #[cfg(windows)]
-            let tray_running = crate::tray_windows::tray_window_exists();
-            #[cfg(not(windows))]
-            let tray_running = false;
+            let tray_running = tray::host().tray_running();
             let loaded_client = install::load_client(&cfg_path).ok();
             let server = loaded_client.as_ref().and_then(|c| c.client.server.clone());
             let installed_version = detect_existing_version(Path::new(&d.prefix));
@@ -1355,6 +1355,9 @@ fn dashboard_provider_with_controls(
                 control.lock().unwrap().effective(now)
             };
             d.control = Some(cur_ctrl);
+            if let Some(record_dir) = control_path.as_deref().and_then(Path::parent) {
+                d.last_update = crate::self_update::load_recent_update_record(record_dir, now);
+            }
             if d.health.backend.reachable {
                 d.job_rows = fetch_live_jobs(&choice, timeout);
             }
@@ -1384,7 +1387,7 @@ fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opt
 
 /// `farmd dashboard`: the loopback page, served until it's stopped.
 fn dashboard_cli(rest: &[String]) -> Result<(), String> {
-    let o = dashboard_opts(rest, &["listen"], &["handoff"])?;
+    let o = dashboard_opts(rest, &["listen"], &["handoff", "no-open"])?;
     let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
     let control_path = control_file_path(&o);
     let control = Arc::new(std::sync::Mutex::new(initial_control(
@@ -1654,16 +1657,104 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if !o.flag("once") && !o.flag("dump-menu") {
+        if let Ok(exe) = std::env::current_exe() {
+            crate::self_update::cleanup_prev_binary(&exe);
+        }
         let mut adapter = tray::platform()?;
         let source = tray_source(&o)?;
-        let _tunnel = o
+        let loaded_client_cfg = o
             .get("client-config")
-            .and_then(|cc| install::load_client(Path::new(cc)).ok())
-            .and_then(|cfg| {
-                let server = cfg.client.server?;
-                let tunnel = cfg.client.ssh_tunnel?;
-                Some(SshTunnelSupervisor::start(server, tunnel))
-            });
+            .and_then(|cc| install::load_client(Path::new(cc)).ok());
+        let _tunnel = loaded_client_cfg.as_ref().and_then(|cfg| {
+            let server = cfg.client.server.clone()?;
+            let tunnel = cfg.client.ssh_tunnel.clone()?;
+            Some(SshTunnelSupervisor::start(server, tunnel))
+        });
+        // Periodic background auto-update for the tray client (Windows/Linux).
+        if let (Some(cc_path), Some(cfg)) = (o.get("client-config"), loaded_client_cfg.as_ref()) {
+            if cfg.client.auto_update {
+                if let (Some(server), Some(server_key), Some(token_file)) = (
+                    cfg.client.server.clone(),
+                    cfg.client.server_key.clone(),
+                    cfg.client.token_file.clone(),
+                ) {
+                    let cc_buf = PathBuf::from(cc_path);
+                    let rec_dir = cc_buf
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let interval_secs = std::env::var("FARMD_UPDATE_CHECK_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(crate::self_update::UPDATE_CHECK_INTERVAL_SECS);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(15));
+                        loop {
+                            if let (Ok(exe), Ok(tok)) =
+                                (std::env::current_exe(), read_token_file(&token_file))
+                            {
+                                match crate::self_update::check_and_apply(
+                                    &server,
+                                    &server_key,
+                                    &tok,
+                                    &token_file,
+                                    &exe,
+                                    &rec_dir,
+                                    env!("CARGO_PKG_VERSION"),
+                                    Duration::from_secs(15),
+                                ) {
+                                    Ok(Some(rec)) => {
+                                        eprintln!(
+                                            "farmd tray: updated {} -> {}; relaunching",
+                                            rec.from_version, rec.to_version
+                                        );
+                                        #[cfg(windows)]
+                                        {
+                                            if let Some(prefix) =
+                                                exe.parent().and_then(Path::parent)
+                                            {
+                                                crate::win32::register_windows_uninstall_entry(
+                                                    prefix,
+                                                    &rec.to_version,
+                                                );
+                                            }
+                                            crate::win32::disable_std_handle_inheritance();
+                                            use std::os::windows::process::CommandExt;
+                                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                                            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                                            let _ = std::process::Command::new(&exe)
+                                                .args(["tray", "--client-config"])
+                                                .arg(&cc_buf)
+                                                .arg("--detach-console")
+                                                .creation_flags(
+                                                    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                                                )
+                                                .stdin(std::process::Stdio::null())
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .spawn();
+                                            crate::tray_windows::close_existing_tray();
+                                            return;
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            let _ = crate::self_update::reexec_self(&exe);
+                                            return;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        eprintln!("farmd tray: auto-update skipped/failed: {e}");
+                                    }
+                                }
+                            }
+                            std::thread::sleep(Duration::from_secs(interval_secs));
+                        }
+                    });
+                }
+            }
+        }
         let args = dashboard_args(rest);
         let mut open = move || open_dashboard(&args);
         #[cfg(not(windows))]
@@ -1767,10 +1858,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now),
     };
     if o.flag("dump-menu") {
-        #[cfg(windows)]
-        let theme = crate::tray_windows::current_theme_name();
-        #[cfg(not(windows))]
-        let theme = "system";
+        let theme = tray::host().theme_name();
         println!("theme: {theme}");
         println!("tooltip: {}", state.tooltip);
         println!("icon: {} ({})", state.icon, state.color);
@@ -1821,6 +1909,7 @@ fn default_request_for_code(code: &https_wire::ConnectionCode) -> install::Reque
             backend_config: None,
             worker_config: None,
             ssh_tunnel: None,
+            auto_update: true,
         },
     }
 }
@@ -1841,13 +1930,22 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     }
     let o = parse_opts(
         &rest[1..],
-        &["request", "listen", "code-file"],
+        &[
+            "request",
+            "listen",
+            "code-file",
+            "prefix",
+            "config-dir",
+            "units-dir",
+        ],
         &[
             "yes",
             "no-open",
             "uninstall",
             "launch-tray",
             "keep-code-file",
+            "client",
+            "worker",
         ],
     )?;
     let code_file_path = o.get("code-file").map(PathBuf::from);
@@ -1875,7 +1973,18 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     } else if mode == "gui" && !o.flag("yes") {
         None
     } else if let Some(ref code) = initial_code {
-        Some(default_request_for_code(code))
+        let mut r = default_request_for_code(code);
+        if let Some(p) = o.get("prefix") {
+            r.prefix = PathBuf::from(p);
+            r.client.token_file = Some(r.prefix.join("credentials").join("client.token"));
+        }
+        if let Some(c) = o.get("config-dir") {
+            r.config_dir = PathBuf::from(c);
+        }
+        if let Some(u) = o.get("units-dir") {
+            r.units_dir = PathBuf::from(u);
+        }
+        Some(r)
     } else if mode == "status" {
         let d = default_install_defaults();
         let cfg_path = PathBuf::from(&d.config_dir).join("client.json");
@@ -1891,6 +2000,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             backend_config: None,
             worker_config: None,
             ssh_tunnel: None,
+            auto_update: true,
         });
         Some(install::Request {
             schema: "farmd/install-request/v1".into(),
@@ -1955,6 +2065,72 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 }
             };
             let mut tray_launched = false;
+            let mut systemd_started: Vec<String> = Vec::new();
+            #[cfg(not(windows))]
+            if o.flag("worker") {
+                // On Linux with --worker, write/refresh a user systemd worker unit
+                // if a worker config exists in config_dir (or create a default host one).
+                let worker_cfg = request.config_dir.join("worker.json");
+                let unit_path = request.units_dir.join("farmd-worker.service");
+                if worker_cfg.is_file() {
+                    let bin = request.prefix.join("bin").join("farmd");
+                    let server = request.client.server.as_deref().unwrap_or("");
+                    let skey = request.client.server_key.as_deref().unwrap_or("");
+                    let tf = request
+                        .client
+                        .token_file
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let unit = format!(
+                        "[Unit]\nDescription=farmd pull worker\nAfter=network-online.target\n\n\
+                         [Service]\nExecStart={} worker --config {} --server {} --server-key {} --token-file {}\n\
+                         Restart=on-failure\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n",
+                        bin.display(),
+                        worker_cfg.display(),
+                        server,
+                        skey,
+                        tf,
+                    );
+                    let _ = std::fs::create_dir_all(&request.units_dir);
+                    let _ = std::fs::write(&unit_path, unit);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let default_units = PathBuf::from(default_install_defaults().units_dir);
+                if request.units_dir == default_units && (o.flag("client") || o.flag("worker")) {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    if o.flag("client")
+                        && std::process::Command::new("systemctl")
+                            .args(["--user", "enable", "--now", "farmd-tray.service"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    {
+                        systemd_started.push("farmd-tray.service".into());
+                    }
+                    if o.flag("worker")
+                        && request.units_dir.join("farmd-worker.service").is_file()
+                        && std::process::Command::new("systemctl")
+                            .args(["--user", "enable", "--now", "farmd-worker.service"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    {
+                        systemd_started.push("farmd-worker.service".into());
+                    }
+                }
+            }
             if o.flag("launch-tray") {
                 let _child = spawn_installed_tray(&request)?;
                 tray_launched = true;
@@ -1968,6 +2144,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                     "paired_id": worker_id,
                     "paired_role": role,
                     "tray_launched": tray_launched,
+                    "systemd_started": systemd_started,
                     "health": {
                         "reachable": h.backend.reachable,
                         "status": h.status,
@@ -1990,10 +2167,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         let ctrl_path = request.config_dir.join("control.json");
         let control = tray::ControlState::load(&ctrl_path, now);
         let presence = tray::probe_user_presence(&control, now);
-        #[cfg(windows)]
-        let tray_running = crate::tray_windows::tray_window_exists();
-        #[cfg(not(windows))]
-        let tray_running = false;
+        let tray_running = tray::host().tray_running();
         let connected = check_installed_health(&request)
             .ok()
             .is_some_and(|h| h.backend.reachable);
@@ -2138,22 +2312,43 @@ fn diagnose_install_health(
                      is upgraded to a compatible farmd version."
                         .into(),
                 )
+            } else if codes.contains(&"backend-corrupt") {
+                (
+                    "server-state-error".into(),
+                    "The farm server reported a corrupt or incompatible state record. \
+                     Check that the farm server has been upgraded to match this client version."
+                        .into(),
+                )
             } else if codes.contains(&"backend-timeout") {
                 (
                     "connection-timed-out".into(),
-                    format!(
-                        "Timed out connecting to {server}. Check that your SSH tunnel and the \
-                         farm server are running, then click Check connection again."
-                    ),
+                    if https_wire::is_http_server(server) {
+                        format!(
+                            "Timed out connecting to {server}. Check your internet connection and \
+                             that the farm server is running, then try again."
+                        )
+                    } else {
+                        format!(
+                            "Timed out connecting to {server}. Check that your SSH tunnel and the \
+                             farm server are running, then click Check connection again."
+                        )
+                    },
                 )
             } else {
                 (
                     "server-unreachable".into(),
-                    format!(
-                        "Could not connect to {server}. Start your SSH tunnel forwarding {server} \
-                         to the farm server, or check the server address, then click Check \
-                         connection again."
-                    ),
+                    if https_wire::is_http_server(server) {
+                        format!(
+                            "Could not connect to {server}. Check your network connection and \
+                             the server address, then try again."
+                        )
+                    } else {
+                        format!(
+                            "Could not connect to {server}. Start your SSH tunnel forwarding {server} \
+                             to the farm server, or check the server address, then click Check \
+                             connection again."
+                        )
+                    },
                 )
             }
         }
@@ -2544,13 +2739,7 @@ fn windows_double_click() -> Result<(), String> {
 }
 
 fn stop_installed_processes(prefix: &Path) {
-    #[cfg(windows)]
-    {
-        crate::tray_windows::close_existing_tray();
-        let _ = crate::win32::terminate_processes_under(prefix);
-    }
-    #[cfg(not(windows))]
-    let _ = prefix;
+    tray::host().stop_installed_processes(prefix);
 }
 
 fn cleanup_prev_binary(prefix: &Path) {
@@ -2664,10 +2853,16 @@ fn remove_managed_install(
                 crate::win32::disable_std_handle_inheritance();
                 let bin_dir = prefix.join("bin");
                 let cred_dir = prefix.join("credentials");
+                let p = path.display();
+                // Plain cmd /c sequence (no `goto`/labels, which cmd.exe only
+                // supports inside .cmd files): wait for this process to exit,
+                // retry deleting the binary, then remove empty managed dirs.
                 let script = format!(
-                    "for /L %i in (1,1,6) do (ping -n 2 127.0.0.1 >nul & del /f /q \"{}\" >nul 2>&1 & if not exist \"{}\" goto done) & :done & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1",
-                    path.display(),
-                    path.display(),
+                    "ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
+                     ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
+                     ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
+                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & \
+                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1",
                     bin_dir.display(),
                     config_dir.display(),
                     cred_dir.display(),
@@ -4169,6 +4364,7 @@ mod tests {
                 backend_config: None,
                 worker_config: None,
                 ssh_tunnel: None,
+                auto_update: true,
             },
         };
         let (code, hint) = diagnose_install_health(&req, &Err("nope".into()));

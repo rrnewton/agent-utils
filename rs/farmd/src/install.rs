@@ -63,6 +63,18 @@ pub(crate) struct Client {
     /// Optional managed SSH tunnel for reaching a remote farm over loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ssh_tunnel: Option<SshTunnel>,
+    /// Automatically self-upgrade when the farm server publishes a newer
+    /// signed build (default `true`).
+    #[serde(default = "auto_update_default", skip_serializing_if = "is_true")]
+    pub(crate) auto_update: bool,
+}
+
+fn auto_update_default() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// The client config the installer writes and the tray reads.
@@ -1385,6 +1397,7 @@ mod tests {
                 backend_config: None,
                 worker_config: None,
                 ssh_tunnel: None,
+                auto_update: true,
             },
         }
     }
@@ -1626,6 +1639,7 @@ mod tests {
                 backend_config: None,
                 worker_config: None,
                 ssh_tunnel: None,
+                auto_update: true,
             },
         }
     }
@@ -1940,6 +1954,7 @@ mod tests {
                 backend_config: None,
                 worker_config: None,
                 ssh_tunnel: None,
+                auto_update: true,
             },
         };
         let r = request("/farmd/prefix", "/farmd/config");

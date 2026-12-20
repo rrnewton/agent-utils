@@ -126,6 +126,14 @@ pub struct WorkerConfig {
     /// pool templates all refuse without it.
     #[serde(default)]
     pub data_tier: Option<String>,
+    /// Automatically self-upgrade when the farm server publishes a newer
+    /// signed Linux binary and this worker is idle (default `true`).
+    #[serde(default = "auto_update_default")]
+    pub auto_update: bool,
+}
+
+fn auto_update_default() -> bool {
+    true
 }
 
 impl WorkerConfig {

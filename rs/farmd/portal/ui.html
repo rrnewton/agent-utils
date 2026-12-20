@@ -344,9 +344,13 @@
         <div class="platform-box">
           <h3>Linux Binary (<code>farmd</code>, static x86-64)</h3>
           __LINUX_DOWNLOAD_BLOCK__
+          <p class="hint" style="margin:0.25rem 0 0;">Headless one-command CLI install or upgrade (no browser or TTY required — paste your Step 2 connection code into <code>~/code.txt</code> first):</p>
+          <div class="code-row" style="margin-bottom:0.4rem;">
+            <pre id="cmd-linux-cli" class="code">chmod +x ~/Downloads/farmd &amp;&amp; ~/Downloads/farmd install apply --yes --code-file ~/code.txt --client</pre>
+          </div>
           <ol class="steps-list">
-            <li>Download the static <code>farmd</code> binary directly, or enroll a pull worker with <code>install-worker.sh</code> after completing Step 2.</li>
-            <li>Need an SSH tunnel key for Step 2? Generate and print one in your terminal:</li>
+            <li>Or enroll a pull worker with <code>install-worker.sh</code> after completing Step 2 (once on <code>0.45.0+</code>, workers and trays self-upgrade automatically).</li>
+            <li>Need an SSH tunnel key for advanced setups? Generate and print one in your terminal:</li>
           </ol>
           <div class="code-row" style="margin-bottom:0;">
             <pre id="cmd-keygen" class="code">ssh-keygen -t ed25519 -f ~/.ssh/farmd-tunnel_ed25519 -N "" &amp;&amp; cat ~/.ssh/farmd-tunnel_ed25519.pub</pre>

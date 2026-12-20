@@ -99,6 +99,8 @@ pub(crate) struct Dashboard {
     pub(crate) control: Option<crate::tray::ControlState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) job_rows: Vec<JobRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_update: Option<crate::self_update::UpdateRecord>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -402,6 +404,7 @@ pub(crate) fn build(
         server_target: None,
         control: None,
         job_rows: Vec::new(),
+        last_update: None,
     }
 }
 
@@ -957,16 +960,27 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         ));
     }
 
+    let presence_line = if d.source == "live" {
+        let pres = crate::tray::probe_user_presence(&eff, now);
+        if pres.state != "unavailable" {
+            format!("<div class=\"muted\">{}</div>", esc(&pres.label))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     format!(
         "<section class=\"hero\">\
          <div class=\"hero-top\">\
-           <div><span class=\"{pill_class}\">{}</span><h2 class=\"hero-title\">{}</h2></div>\
+           <div><span class=\"{pill_class}\">{}</span><h2 class=\"hero-title\">{}</h2>{}</div>\
            {}\
          </div>\
          <div class=\"metrics-row\">{metrics}</div>\
          </section>",
         esc(&mode_label),
         esc(&headline),
+        presence_line,
         control_buttons(&eff, now),
     )
 }
@@ -1098,13 +1112,25 @@ fn workers_card(h: &Health) -> String {
                 )
             });
             if !i.stale {
+                let cap_note = if i.governor.is_some() {
+                    format!(
+                        "{} of {} free{gov}",
+                        cores(i.free_cpu_millicores),
+                        cores(i.cpu_millicores)
+                    )
+                } else {
+                    format!(
+                        "{} of {} configured free",
+                        cores(i.free_cpu_millicores),
+                        cores(i.cpu_millicores)
+                    )
+                };
                 out.push_str(&format!(
                     "<div class=\"entry\"><div class=\"entry-head\"><code>{}</code> {status_tag}</div>\
-                     <div class=\"muted\">{}/{} slots · {} free{gov} · seen {} ago</div></div>",
+                     <div class=\"muted\">{}/{} slots · {cap_note} · seen {} ago</div></div>",
                     esc(&i.id),
                     i.running,
                     i.slots,
-                    cores(i.free_cpu_millicores),
                     duration(i.age_ms),
                 ));
             } else {
@@ -1305,10 +1331,19 @@ pub(crate) fn render(d: &Dashboard) -> String {
         .as_deref()
         .map(|v| format!(" · server {v}"))
         .unwrap_or_default();
+    let update_note = d.last_update.as_ref().map_or_else(String::new, |u| {
+        format!(
+            " · Updated {} → {} at <time class=\"local-time\" data-ms=\"{}\">{}</time>",
+            esc(&u.from_version),
+            esc(&u.to_version),
+            u.updated_ms,
+            utc(u.updated_ms),
+        )
+    });
     out.push_str(&format!(
         "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
          <div class=\"brand\">{}<div><h1>{}</h1>\
-         <div class=\"sub-meta\">Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}</div></div></div>\
+         <div class=\"sub-meta\">Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}{}</div></div></div>\
          <span class=\"dot {}\" aria-hidden=\"true\"></span>\
          </header>",
         h.generated_ms,
@@ -1318,6 +1353,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
         h.generated_ms,
         utc(h.generated_ms),
         esc(&server_note),
+        update_note,
         esc(&tray.color),
     ));
 

@@ -1068,36 +1068,7 @@ impl WindowsTray {
         if items.is_empty() {
             return None;
         }
-        // Opening the tray menu is itself live mouse/keyboard input: refresh
-        // the presence readout immediately so the menu never shows stale "idle".
-        let live_idle_ms = crate::win32::last_input_idle_ms().unwrap_or(0).min(1_000);
-        let is_paused = items.iter().any(|m| m.id == "resume");
-        let live_label = format!(
-            "You are active (last input {} s ago) — {}",
-            live_idle_ms / 1000,
-            if is_paused {
-                "farm is Paused"
-            } else {
-                "farm uses Light"
-            }
-        );
-        if let Some(pres) = items.iter_mut().find(|m| m.id == "presence") {
-            pres.label = live_label;
-        } else {
-            let pos = items
-                .iter()
-                .position(|m| m.id == "status")
-                .map_or(0, |i| i + 1);
-            items.insert(
-                pos,
-                crate::tray::MenuItem {
-                    id: "presence".into(),
-                    label: live_label,
-                    default: false,
-                    enabled: false,
-                },
-            );
-        }
+        crate::tray::refresh_presence_on_menu_open(&mut items, crate::win32::last_input_idle_ms());
         sync_menu_theme();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
