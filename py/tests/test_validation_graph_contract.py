@@ -2484,7 +2484,9 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
     — including a push that changed only issue files. Mypy floated the
     same way: the hosted install took a release that reports errors in
     untouched files where the version lanes gate with is clean."""
-    pins: dict[str, set[str]] = {}
+    # Sameness is the point (#3248): both jobs read the one constraints
+    # file, so there isn't a one-sided bump left to make.
+    assert "mypy==" in (REPO_ROOT / "validation/python-tools.txt").read_text()
     for name, job_name in (("cross-dagrun.yml", "validate"),
                            ("nightly-all.yml", "contract")):
         job = _job(_workflow(name), job_name)
@@ -2495,10 +2497,8 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
             options = step.get("with")
             assert isinstance(options, dict) and options.get("submodules") is True, name
         installs = [run for run in _runs(job) if "pip install" in run and "mypy" in run]
-        assert installs and all("'mypy==" in run for run in installs), name
-        pins[name] = {run.split("'mypy==")[1].split("'")[0] for run in installs}
-    # Sameness is the point: a one-sided bump must fail here.
-    assert len(set().union(*pins.values())) == 1, pins
+        assert installs and all(
+            "-c validation/python-tools.txt" in run for run in installs), name
 
 
 def test_the_farmd_target_lanes_see_pull_requests() -> None:
@@ -3105,3 +3105,23 @@ def test_every_cargo_step_runs_locked() -> None:
                 "cargo --color always test --locked", "cargo -C rs fmt --all",
                 "cargo deny check --locked"):
         assert not unlocked_in(shlex.split(cmd)), cmd
+
+
+def test_python_tooling_is_pinned_in_one_place() -> None:
+    """#3248: workflows named versions inline, twice, while the rest
+    floated. One constraints file answers for CI and a local run."""
+    pins = {}
+    for line in (REPO_ROOT / "validation/python-tools.txt").read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, _, rest = line.partition("==")
+            assert rest and name not in pins, line
+            pins[name.lower()] = rest
+    assert set(pins) == {"mypy", "playwright", "pytest", "pyyaml", "setuptools",
+                         "types-pyyaml", "websockets"}
+    for path in sorted((REPO_ROOT / ".github/workflows").glob("*.yml")):
+        for line in path.read_text().splitlines():
+            if "pip install" in line:
+                assert "-c validation/python-tools.txt" in line, (path, line)
+                assert "==" not in line and ">=" not in line, (path, line)
+    assert "validation/python-tools.txt" in (REPO_ROOT / "setup").read_text()
