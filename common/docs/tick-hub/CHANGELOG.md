@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.0] - 2026-12-20
+
+### Added
+
+- Catalog check `git-pack-count` counts `.git/objects/pack/*.pack` files across configured `repos` and/or `glob` paths, relaying `HEALTH:`, `NOTE:` above `warn_packs` (default 50), and `ERROR:` + `ACTION: git-pack-count` above `error_packs` (default 150).
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

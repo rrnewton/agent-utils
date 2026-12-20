@@ -89,7 +89,10 @@ and/or `glob`, skipping files whose last non-empty line matches
 `terminal_regex` or whose optional `exempt_cmd` exits zero (busy elsewhere),
 and relaying `ACTION: lane-stalled` for quiet non-terminal files past
 `threshold_secs`. `git-submodule-pin` verifies that a submodule checkout's
-`HEAD` matches its superproject gitlink at `ref` (default `HEAD`). `bridge-health` treats only the documented down and degraded exits
+`HEAD` matches its superproject gitlink at `ref` (default `HEAD`).
+`git-pack-count` counts `.git/objects/pack/*.pack` files across configured
+`repos` and/or `glob` paths, relaying `NOTE:` above `warn_packs` and `ERROR:` +
+`ACTION: git-pack-count` above `error_packs`. `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.

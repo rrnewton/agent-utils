@@ -1401,6 +1401,64 @@ else:
 raise SystemExit(0)
 "##;
 
+const CATALOG_GIT_PACK_COUNT: &str = r##"
+import glob, json, os, sys
+name, glob_pat, repos_json, warn_packs, error_packs, skill = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6],
+)
+explicit_repos = [os.path.expanduser(p) for p in json.loads(repos_json)]
+def pack_dir_for(path):
+    for candidate in (os.path.join(path, ".git", "objects", "pack"), os.path.join(path, "objects", "pack")):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+targets = []
+seen = set()
+for repo in explicit_repos:
+    pdir = pack_dir_for(repo)
+    if pdir is None:
+        print(f"summary=could-not-check: no git pack dir under {repo}")
+        raise SystemExit(75)
+    real = os.path.realpath(pdir)
+    if real not in seen:
+        seen.add(real)
+        targets.append((os.path.basename(repo.rstrip("/")) or repo, pdir))
+if glob_pat:
+    for match in sorted(glob.glob(os.path.expanduser(glob_pat))):
+        pdir = pack_dir_for(match)
+        if pdir is None:
+            continue
+        real = os.path.realpath(pdir)
+        if real not in seen:
+            seen.add(real)
+            targets.append((os.path.basename(match.rstrip("/")) or match, pdir))
+results = []
+for label, pdir in targets:
+    try:
+        count = sum(1 for entry in os.listdir(pdir) if entry.endswith(".pack"))
+    except OSError as error:
+        print(f"summary=could-not-check: cannot read {pdir}: {error}")
+        raise SystemExit(75)
+    results.append((count, label))
+results.sort(key=lambda item: (-item[0], item[1]))
+worst, worst_label = results[0] if results else (0, "none")
+counts = " ".join(f"{label}={count}" for count, label in results) or "none"
+status = "stale" if worst > error_packs else "ok"
+detail = f"{counts} warn_packs={warn_packs} error_packs={error_packs}"
+safe_detail = detail.replace("\\", "\\\\").replace('"', '\\"')
+print(f'HEALTH: {name} {status} age_secs=0 threshold_secs=0 detail="{safe_detail}"')
+if worst > error_packs:
+    safe_label = worst_label.replace("\\", "\\\\").replace('"', '\\"')
+    print(f"ERROR: {name}: {worst_label} has {worst} git packs (> {error_packs} error threshold)")
+    print(
+        f'ACTION: {skill} repo="{safe_label}" packs={worst} warn_packs={warn_packs} '
+        f'error_packs={error_packs} title="{safe_label} has {worst} git packs (> {error_packs})"'
+    )
+elif worst > warn_packs:
+    print(f"NOTE: {name}: {worst_label} has {worst} git packs (> {warn_packs} warn threshold)")
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1522,6 +1580,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             "git-submodule-pin",
             &["repo", "submodule", "ref", "skill"],
             1800,
+            30,
+        ),
+        (
+            "git-pack-count",
+            &["glob", "repos", "warn_packs", "error_packs", "skill"],
+            3600,
             30,
         ),
         (
@@ -1948,6 +2012,54 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                 catalog_cmd(
                     CATALOG_GIT_SUBMODULE_PIN,
                     &[name.clone(), repo, submodule, git_ref, skill],
+                ),
+                String::new(),
+            )
+        }
+        "git-pack-count" => {
+            let glob_pat = if object.get("glob").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "glob", where_, "")?
+            } else {
+                String::new()
+            };
+            let repos = opt_str_list(object, "repos", where_)?;
+            if glob_pat.is_empty() && repos.is_empty() {
+                return Err(TickConfigError(format!(
+                    "{where_}: git-pack-count requires 'glob' and/or a non-empty 'repos' list"
+                )));
+            }
+            let warn_packs = opt_int(object, "warn_packs", 50, where_)?;
+            if warn_packs <= 0 {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'warn_packs' must be positive"
+                )));
+            }
+            let error_packs = opt_int(object, "error_packs", 150, where_)?;
+            if error_packs <= warn_packs {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'error_packs' ({error_packs}) must be greater than 'warn_packs' ({warn_packs})"
+                )));
+            }
+            let skill = catalog_str(object, "skill", where_, "git-pack-count")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            let repos_json = serde_json::to_string(&repos).unwrap();
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_GIT_PACK_COUNT,
+                    &[
+                        name.clone(),
+                        glob_pat,
+                        repos_json,
+                        warn_packs.to_string(),
+                        error_packs.to_string(),
+                        skill,
+                    ],
                 ),
                 String::new(),
             )
@@ -3674,6 +3786,99 @@ mod tests {
         for bad in [
             r#"{"checks":[{"use":"git-submodule-pin","repo":"/tmp"}]}"#,
             r#"{"checks":[{"use":"git-submodule-pin","repo":"/tmp","submodule":"../escape"}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_pack_count_reports_ok_warn_error_and_missing_repo() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-pack-count-{}-{nonce}",
+            std::process::id()
+        ));
+        let repo_a = root.join("runner-a");
+        let pack_dir = repo_a.join(".git/objects/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("pack-1.pack"), b"").unwrap();
+
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - {{use: git-pack-count, repos: [\"{}\"], warn_packs: 2, error_packs: 4}}\n",
+            repo_a.to_string_lossy()
+        );
+
+        // 1. 1 pack <= warn(2) -> ok, 0 actions
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-pack-count ok ") && l.contains("runner-a=1")));
+
+        // 2. 3 packs -> ok HEALTH + NOTE (> warn)
+        for i in 2..=3 {
+            std::fs::write(pack_dir.join(format!("pack-{i}.pack")), b"").unwrap();
+        }
+        let warn = run_case(&cfg);
+        assert_eq!(warn.actions_emitted, 0);
+        assert!(warn
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NOTE: git-pack-count: runner-a has 3 git packs")));
+
+        // 3. 5 packs -> stale HEALTH + ERROR + ACTION
+        for i in 4..=5 {
+            std::fs::write(pack_dir.join(format!("pack-{i}.pack")), b"").unwrap();
+        }
+        let err = run_case(&cfg);
+        assert_eq!(err.actions_emitted, 1);
+        assert!(err
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-pack-count stale ")));
+        assert!(err
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ERROR: git-pack-count: runner-a has 5 git packs")));
+        assert!(err
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: git-pack-count repo=\"runner-a\" packs=5")));
+
+        // 4. Missing explicit repo -> NO_RESULT (exit 75)
+        let missing =
+            run_case("checks:\n  - {use: git-pack-count, repos: [\"/no-such-git-repo-xyz\"]}\n");
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: git-pack-count ")));
+
+        for bad in [
+            r#"{"checks":[{"use":"git-pack-count"}]}"#,
+            r#"{"checks":[{"use":"git-pack-count","glob":"/tmp/*","warn_packs":50,"error_packs":50}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }
