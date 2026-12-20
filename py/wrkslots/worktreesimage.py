@@ -593,6 +593,12 @@ def eden_backing_repo_path(mount_point: Path, name: str) -> Path:
     return eden_backing_root(mount_point) / name
 
 
+def real_directory(path: Path) -> bool:
+    """A directory at exactly this spelling: no link at or above it."""
+
+    return not path.is_symlink() and path.is_dir() and path.resolve() == path
+
+
 def eden_backing_path(mount_point: Path, backing: EdenBacking) -> Path:
     """The in-image path of one configured backing, containment-checked.
 
@@ -4137,25 +4143,19 @@ def status_report(root: Path, control: Path, worktrees: Path, settings: Worktree
 
         entries: list[dict[str, object]] = []
         for backing in settings.eden_backing_repos:
-            try:
-                backing_path: Path | None = eden_backing_path(mount_point, backing)
-            except WorktreesImageError:
-                backing_path = None
-            problem = (
-                eden.backing_repo_problem(backing_path)
-                if state == MOUNTED and backing_path is not None
-                else None
-            )
+            # The configured lexical path, present only when it's a
+            # real directory there: a resolved reading followed a
+            # linked root onto the host and reported that store as
+            # the in-image one (#1567). Rust reports the same.
+            backing_path = eden_backing_root(mount_point) / backing.path
+            present = state == MOUNTED and real_directory(backing_path)
+            problem = eden.backing_repo_problem(backing_path) if present else None
             entries.append(
                 {
                     "configured_name": backing.name,
-                    "path": str(backing_path) if backing_path is not None else "",
-                    "present": (
-                        backing_path.is_dir()
-                        if state == MOUNTED and backing_path is not None
-                        else False
-                    ),
-                    "repo_ok": problem is None and state == MOUNTED and backing_path is not None,
+                    "path": str(backing_path),
+                    "present": present,
+                    "repo_ok": present and problem is None,
                 }
             )
         report["eden_backing"] = entries[0] if len(entries) == 1 else entries

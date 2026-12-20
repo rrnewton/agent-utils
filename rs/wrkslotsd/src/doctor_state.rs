@@ -962,18 +962,14 @@ fn doctor_cli_once(
                 let entries = std::fs::read_to_string("/proc/self/mountinfo")
                     .map(|text| crate::image_mounts::parse_mountinfo(&text))
                     .unwrap_or_default();
-                let mount_dir = settings.mount_point(&cfg.control, &cfg.worktrees);
-                let exists = mount_dir.is_dir();
-                let empty = if exists {
-                    std::fs::read_dir(&mount_dir)
-                        .map(|mut it| it.next().is_none())
-                        .unwrap_or(false)
-                } else {
-                    true
-                };
                 format!(
                     "applies: state={}",
-                    crate::worktrees_image::classify_mount(&mount_dir, &entries, exists, empty)
+                    crate::worktrees_image::current_state(
+                        &settings,
+                        &cfg.control,
+                        &cfg.worktrees,
+                        &entries
+                    )
                 )
             })
     } else {

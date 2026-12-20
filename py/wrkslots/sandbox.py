@@ -1598,7 +1598,7 @@ def writable_set(spec: Mapping[str, object], *, created_sources: Sequence[Path] 
     every mount (``/``). Bind sources that do not exist are left out, as the
     helper skips them, except ``created_sources``: directories that
     :func:`prepare_state` creates before the helper runs (see
-    :func:`planned_private_sources`), so a report made before preparing the
+    :func:`planned_created_sources`), so a report made before preparing the
     state names the binds the real entry will have.
     """
 
@@ -1621,14 +1621,24 @@ def writable_set(spec: Mapping[str, object], *, created_sources: Sequence[Path] 
     }
 
 
-def planned_private_sources(view: SlotView, settings: SandboxSettings) -> tuple[Path, ...]:
-    """The bind sources :func:`prepare_state` creates: every ``home_private`` directory in the layer.
+def planned_created_sources(view: SlotView, settings: SandboxSettings) -> tuple[Path, ...]:
+    """Bind sources a real entry creates before the helper runs.
 
-    Only these; an arbitrary missing ``read_write`` or shared path is not created
-    by anything and stays skipped.
+    Every ``home_private`` directory in the layer, which
+    :func:`prepare_state` creates, and a validated in-image Eden cache
+    that's still missing, which the entry's ``prepare_view`` repairs
+    (#1567). The spec names the cache bind either way, so leaving it
+    out here made a printed plan hand back expectations the real
+    entry then refused outright. Only these; an arbitrary missing
+    ``read_write`` or shared path isn't created by anything and stays
+    skipped, and a closed set's spec carries no cache bind for this
+    to keep.
     """
 
-    return tuple(private_home_directory(view, relative) for relative in settings.home_private)
+    created = [private_home_directory(view, relative) for relative in settings.home_private]
+    if view.eden_backing_writable and view.eden_problem is None and view.eden_cache is not None:
+        created.append(view.eden_cache)
+    return tuple(created)
 
 
 # ---------------------------------------------------------- building the view
@@ -4231,10 +4241,14 @@ def run(
     cwd: Path | None = None,
     print_only: bool = False,
     unit: str | None = None,
+    prepare_view: Callable[[SlotView], SlotView] | None = None,
 ) -> int:
     """Replace this process with ``command`` boxed to the slot (or coordinator box).
 
-    Returns only for ``print_only``.
+    Returns only for ``print_only``. ``prepare_view`` runs only for a
+    real file-system entry, after the request has been judged and
+    before sudo or private state, so a print, a cgroup run and every
+    refusal above it write nothing (#1567).
     """
 
     isolation = settings.isolation
@@ -4278,6 +4292,8 @@ def run(
             "`agentctl start ... --slot` (their terminal panes start outside this box), or run "
             "`wrkslots run` outside the box"
         )
+    if prepare_view is not None and isolation != "cgroup":
+        view = prepare_view(view)
     if isolation == "root":
         check_sudo()
     if isolation != "cgroup":
@@ -4420,8 +4436,9 @@ def in_scope_plan(
         git_config_policy=git_config_policy,
     )
     # Nothing is prepared here; the real entry creates the private
-    # directories first, and their binds are part of its writable set.
-    writable = writable_set(spec, created_sources=planned_private_sources(view, settings))
+    # directories and a missing Eden cache first, and their binds are
+    # part of its writable set.
+    writable = writable_set(spec, created_sources=planned_created_sources(view, settings))
     _check_expected_writable(writable, expected_writable)
     masks = mask_report(spec)
     _check_expected_masks(masks, expected_masks)
@@ -4494,6 +4511,7 @@ def enter_in_place(
     git_config_policy: str = "inherit",
     expected_masks: Mapping[str, object] | None = None,
     cgroup_file: Path = Path("/proc/self/cgroup"),
+    prepare_view: Callable[[SlotView], SlotView] | None = None,
 ) -> None:
     """Enter the slot's box from inside the caller's own scope; never creates or joins a scope.
 
@@ -4509,8 +4527,10 @@ def enter_in_place(
     and again from the spec about to be written; any difference refuses and
     nothing is executed. ``expected_masks`` (the ``masks`` object a ``--print``
     reported) is compared the same way, at the same two points, separately.
-    With ``git_config_policy="isolated"`` the helper masks the fixed Git
-    configuration locations strictly and confirms them inside the view before
+    ``prepare_view`` runs after those first comparisons and before
+    sudo, which is where a missing Eden cache the plan already named
+    gets created (#1567). With ``git_config_policy="isolated"`` the
+    helper masks the fixed Git configuration locations strictly and confirms them inside the view before
     the command starts. Returns only by raising.
     """
 
@@ -4530,7 +4550,7 @@ def enter_in_place(
     )
     _check_home(home)
     workdir = cwd or view.slot_path
-    planned = planned_private_sources(view, settings)
+    planned = planned_created_sources(view, settings)
     if expected_writable is not None:
         # Before anything is written: the same set the --print report derived.
         _check_expected_writable(
@@ -4545,6 +4565,8 @@ def enter_in_place(
                                    git_config_policy=git_config_policy)),
             expected_masks,
         )
+    if prepare_view is not None and slot_writable:
+        view = prepare_view(view)
     check_sudo(deadline_ns=deadline_ns)
     try:
         prepare_state(view, settings, home)

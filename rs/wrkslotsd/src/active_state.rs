@@ -1561,7 +1561,7 @@ pub(crate) fn configured_eden_backing_root(cfg: &Cfg, candidate: &Path) -> Optio
 }
 
 /// A directory at exactly this spelling: no link at or above it.
-fn real_directory(path: &Path) -> bool {
+pub(crate) fn real_directory(path: &Path) -> bool {
     !path.is_symlink()
         && path.is_dir()
         && crate::config_validate::resolve_existing_prefix(path) == path

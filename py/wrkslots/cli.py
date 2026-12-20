@@ -59003,17 +59003,23 @@ def _eden_backing_doctor_findings(
             )
         else:
             mount_point = settings.mount_point(config.control, config.worktrees)
+            backing_root = worktreesimage.eden_backing_root(mount_point)
             for backing in settings.eden_backing_repos:
-                try:
-                    resolved = worktreesimage.eden_backing_path(mount_point, backing)
-                except worktreesimage.WorktreesImageError as exc:
+                # The lexical path, judged the way a launch judges it:
+                # a resolved reading followed a linked root onto the
+                # host and called the store healthy (#1567).
+                lexical = backing_root / backing.path
+                shape = imagecmd._eden_store_shape_problem(
+                    mount_point, backing_root, lexical, missing_ok=True
+                )
+                if shape is not None:
                     findings.append(
                         _operational_finding(
-                            "eden-backing", None, config.machine, str(exc)
+                            "eden-backing", None, config.machine, shape
                         )
                     )
                     continue
-                problem = eden.backing_repo_problem(resolved)
+                problem = eden.backing_repo_problem(lexical)
                 if problem is not None:
                     findings.append(
                         _operational_finding(
@@ -59022,6 +59028,16 @@ def _eden_backing_doctor_findings(
                             config.machine,
                             f"{problem}; remedy: wrkslots worktrees-image "
                             "seed-eden-backing --from <host backing repo>",
+                        )
+                    )
+                    continue
+                _w, _c, launch_problem = imagecmd._writable_eden(
+                    config, lexical, repair=False
+                )
+                if launch_problem is not None:
+                    findings.append(
+                        _operational_finding(
+                            "eden-backing", None, config.machine, launch_problem
                         )
                     )
             root = worktreesimage.eden_backing_root(mount_point)
@@ -61022,11 +61038,19 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
     """Resolve a create --eden backing against the in-image rule (#1567).
 
     Unconfigured: the caller-supplied path stands. Configured: the
-    given name or its resolved in-image path is accepted and
-    normalised to the resolved path; anything else refuses before
-    anything is written (validate, never silently override: a
-    switched backing would orphan local-store-only commits). Create
-    never seeds; an unseeded backing refuses naming the seed verb.
+    given name or its in-image path is accepted and normalised to
+    the resolved path; anything else refuses before anything is
+    written (validate, never silently override: a switched backing
+    would orphan local-store-only commits). Create never seeds; an
+    unseeded backing refuses naming the seed verb.
+
+    A link on the configured path refuses here too (#1567), because
+    the resolved path would quietly record a host or neighbouring
+    store the configuration never asked for, and the lane would only
+    learn about it when a file-system launch refused. A linked or
+    read-only cache and a read-only backing are different: a cgroup
+    lane can genuinely use that store, so create warns in the
+    launch's own words and keeps the fallback.
     """
 
     settings = config.worktrees_image
@@ -61039,14 +61063,17 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
             "'wrkslots worktrees-image mount' first"
         )
     mount_point = settings.mount_point(config.control, config.worktrees)
+    root = worktreesimage.eden_backing_root(mount_point)
     resolved: Path | None = None
+    lexical: Path | None = None
     for backing in settings.eden_backing_repos:
         try:
             candidate = worktreesimage.eden_backing_path(mount_point, backing)
         except worktreesimage.WorktreesImageError as exc:
             raise Refusal(str(exc)) from exc
-        if given in {backing.name, backing.path, str(candidate)}:
+        if given in {backing.name, backing.path, str(candidate), str(root / backing.path)}:
             resolved = candidate
+            lexical = root / backing.path
             break
     if resolved is None:
         configured = ", ".join(
@@ -61060,12 +61087,27 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
             "its in-image path>, or unset eden_backing_repo to use an "
             "external backing"
         )
+    assert lexical is not None
+    shape = imagecmd._eden_store_shape_problem(
+        mount_point, root, lexical, missing_ok=True
+    )
+    if shape is not None:
+        raise Refusal(shape)
     problem = eden.backing_repo_problem(resolved)
     if problem is not None:
         raise Refusal(
             f"{problem}; seed it with 'wrkslots worktrees-image "
             "seed-eden-backing --from <host backing repo>' (dry run by "
             "default), then retry"
+        )
+    _writable, _cache, launch_problem = imagecmd._writable_eden(
+        config, lexical, repair=False
+    )
+    if launch_problem is not None:
+        print(
+            f"warning: {launch_problem}; a cgroup lane can still use "
+            "this store, but a file-system launch will refuse it",
+            file=sys.stderr,
         )
     return str(resolved)
 

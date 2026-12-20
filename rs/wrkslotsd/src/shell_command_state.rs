@@ -872,6 +872,16 @@ mod validate_root_tests {
         assert!(error.contains("crosses a symlink"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
     }
+    const EDEN_STORE_DRIVER: &str = r####"import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WRKSLOTS_PY_ROOT"])
+from wrkslots import cli, imagecmd, worktreesimage
+root, recorded, suffix, state = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+config = cli.Config(config_path=root / ".wrkslots.yml", root=root, worktrees=root / "worktrees", control=root / "worktrees", machine="node-a", default_remote="origin", default_landed_ref="refs/remotes/origin/main", heartbeat_ttl_seconds=60, liveness_command=root / "live.py", worktrees_image=worktreesimage.WorktreesImageSettings(relative_path="worktrees.img", size_bytes=1024**3, eden_backing_repos=(worktreesimage.EdenBacking("repo", suffix),)), worktrees_image_state=state)
+writable, cache, problem = imagecmd._writable_eden(config, recorded, repair=False)
+print(json.dumps([writable, str(cache) if cache is not None else None, problem]))
+"####;
+
     /// #1567: the configured store, in every shape the reviews drove
     /// by hand, through the real `shell_launch`. The resolved
     /// spellings are the point -- a link recorded by its resolved
@@ -1072,6 +1082,40 @@ mod validate_root_tests {
                     "{case}: {held_problem:?}"
                 );
                 assert_eq!(held_problem.is_some(), !problem.is_empty(), "{case}");
+                // The same fixture through Python's helper, whole:
+                // substrings here wouldn't notice the mounted wording,
+                // its quoting or the named path drifting apart, and a
+                // CLI differential can't mount btrfs to see it either.
+                let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|path| path.parent())
+                    .expect("repo root")
+                    .to_path_buf();
+                let output = Command::new("python3")
+                    .arg("-c")
+                    .arg(EDEN_STORE_DRIVER)
+                    .arg(&root)
+                    .arg(&repository)
+                    .arg(if case == "nested-internal" {
+                        "team/repo"
+                    } else {
+                        "repo"
+                    })
+                    .arg(state)
+                    .env("WRKSLOTS_PY_ROOT", repo_root.join("py"))
+                    .output()
+                    .expect("python helper runs");
+                assert!(output.status.success(), "{case}: {:?}", output.stderr);
+                let python: Value = serde_json::from_slice(&output.stdout).expect("python answer");
+                assert_eq!(
+                    python,
+                    json!([
+                        writable,
+                        held_cache.map(|path| path.to_string_lossy().into_owned()),
+                        held_problem
+                    ]),
+                    "{case}"
+                );
             }
             for isolation in ["userns", "cgroup", "root"] {
                 for given in [None, alias.to_str()] {

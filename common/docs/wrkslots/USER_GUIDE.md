@@ -3978,11 +3978,14 @@ from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
 --eden NAME=<name>` selects one by its configured name (or resolved
 in-image path); anything else refuses and lists the configured
-entries. Boxed lanes bind a configured in-image backing and its lazy
-cache writable, so Sapling works there; a host backing stays masked,
-and a configured store that's linked, missing, read-only or in an
-unmounted image refuses a writable view rather than binding
-something else. Seed each with `wrkslots worktrees-image seed-eden-backing
+entries. A link anywhere on the configured path refuses `create`,
+since the resolved path would record a host or neighbouring store
+nobody asked for; a linked or read-only lazy cache only warns,
+because a `cgroup` lane can still use that store. Boxed lanes bind a
+configured in-image backing and its lazy cache writable, so Sapling
+works there; a host backing stays masked, and a configured store
+that's linked, missing, read-only or in an unmounted image refuses a
+writable view rather than binding something else. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
 upstream and fetches into an in-image cache. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
@@ -5193,9 +5196,12 @@ checkout and its own `.eden-state`; the backing store's mask leaves a bare share
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
 `sl root` still works, while no host store file can be read. A
 configured in-image backing and its lazy cache bind writable
-instead, so Sapling works there; a host backing stays masked, a
-closed set masks even a healthy store and binds neither Eden path,
-and `cgroup` is still the answer for a host backing. The namespace
+instead, so Sapling works there; a host backing stays masked, and
+`cgroup` is still the answer for it. A closed set masks even a
+healthy backing and binds neither Eden path, though it doesn't hide
+the shared lazy cache or other configured backings, which stay
+readable through the ordinary read-only view like the rest of the
+image. The namespace
 is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same

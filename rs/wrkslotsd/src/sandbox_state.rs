@@ -1913,14 +1913,24 @@ pub(crate) fn mask_report(spec: &Value) -> Value {
     })
 }
 
-/// The bind sources `prepare_state` creates, mirroring Python
-/// `planned_private_sources`.
-pub(crate) fn planned_private_sources(view: &SlotView, settings: &SandboxSettings) -> Vec<PathBuf> {
-    settings
+/// Bind sources a real entry creates before the helper runs,
+/// mirroring Python `planned_created_sources`: every
+/// `home_private` directory, and a validated in-image Eden cache
+/// that's still missing (#1567). The spec names the cache bind
+/// either way, so leaving it out made a printed plan hand back
+/// expectations the real entry then refused.
+pub(crate) fn planned_created_sources(view: &SlotView, settings: &SandboxSettings) -> Vec<PathBuf> {
+    let mut created: Vec<PathBuf> = settings
         .home_private
         .iter()
         .map(|relative| home_layer(view).join(relative))
-        .collect()
+        .collect();
+    if view.eden_backing_writable && view.eden_problem.is_none() {
+        if let Some(cache) = &view.eden_cache {
+            created.push(cache.clone());
+        }
+    }
+    created
 }
 
 const PLACEHOLDERS_NAME: &str = "home-placeholders.json";

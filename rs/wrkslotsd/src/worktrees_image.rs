@@ -1519,6 +1519,21 @@ fn run_one(
     run_one_for(runner, spec, "worktrees-image")
 }
 
+/// The image's state, classifying the settings' own mount point,
+/// mirroring Python `current_state`. Doctor reads it here rather
+/// than deriving a directory of its own, which is how the nested
+/// layout (control is the slots directory) came to read its parent.
+pub(crate) fn current_state(
+    settings: &WorktreesImageSettings,
+    control: &Path,
+    worktrees: &Path,
+    entries: &[MountEntry],
+) -> &'static str {
+    let mount_dir = settings.mount_point(control, worktrees);
+    let (exists, empty) = dir_facts(&mount_dir);
+    classify_mount(&mount_dir, entries, exists, empty)
+}
+
 fn dir_facts(path: &Path) -> (bool, bool) {
     let exists = path.is_dir();
     let empty = if exists {
@@ -1757,14 +1772,19 @@ pub(crate) fn status_report_with_quota(
             .iter()
             .map(|(name, suffix)| {
                 let backing_path = mount_dir.join(EDEN_BACKING_SUBDIR).join(suffix);
-                let repo_ok = state == MOUNTED
+                // Present only as a real directory at the configured
+                // spelling, as Python reports it: a link onto the
+                // host isn't the in-image store (#1567).
+                let present =
+                    state == MOUNTED && crate::active_state::real_directory(&backing_path);
+                let repo_ok = present
                     && backing_path.join(".hg/requires").is_file()
                     && backing_path.join(".hg/store").is_dir()
                     && !backing_path.join(".hg/sharedpath").exists();
                 json!({
                     "configured_name": name,
                     "path": backing_path.to_string_lossy(),
-                    "present": state == MOUNTED && backing_path.is_dir(),
+                    "present": present,
                     "repo_ok": repo_ok,
                 })
             })
@@ -3636,6 +3656,66 @@ mod tests {
             vec!["s2".to_string()]
         );
         assert!(!reclaim_marker_path(&control, "s1").exists());
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn nested_layout_classifies_its_own_mount_for_status_and_doctor() {
+        // Control is the slots directory itself, so the binds mount is
+        // <worktrees>/.slots-image and the old parent derivation read
+        // a different path altogether (#1567). Doctor reads
+        // `current_state`, status its own report; both stand here.
+        let root = temp_root("nested-mount");
+        let worktrees = root.join("worktrees");
+        let mount_dir = worktrees.join(IMAGE_MOUNT_NAME);
+        std::fs::create_dir_all(mount_dir.join("s1")).expect("mount");
+        std::fs::create_dir_all(root.join("hostroot/repo/.hg/store")).expect("host store");
+        std::fs::write(root.join("hostroot/repo/.hg/requires"), "store\n").expect("requires");
+        std::os::unix::fs::symlink(root.join("hostroot"), mount_dir.join(EDEN_BACKING_SUBDIR))
+            .expect("linked root");
+        let entries = vec![MountEntry {
+            mount_point: mount_dir.clone(),
+            fstype: "btrfs".to_string(),
+            source: "/dev/loop99".to_string(),
+            device: "0:999".to_string(),
+            root: "/".to_string(),
+            propagation: String::new(),
+            options: "rw".to_string(),
+        }];
+        let settings = settings_from_obj(&json!({
+            "path": "wt.img", "size_bytes": 2_147_483_648_i64,
+            "eden_backing_repo": "repo"
+        }))
+        .expect("settings");
+        assert_eq!(
+            current_state(&settings, &worktrees, &worktrees, &entries),
+            MOUNTED
+        );
+        let ctx = WtCtx {
+            root: &root,
+            control: &worktrees,
+            worktrees: &worktrees,
+            entries: &entries,
+            skipped: None,
+        };
+        let report = status_report(&ctx, &settings);
+        assert_eq!(
+            report["mount_point"],
+            mount_dir.to_string_lossy().into_owned()
+        );
+        assert_eq!(report["state"], MOUNTED);
+        // A linked root isn't the in-image store, whatever stands
+        // behind it on the host.
+        assert_eq!(
+            report["eden_backing"]["path"],
+            mount_dir
+                .join(EDEN_BACKING_SUBDIR)
+                .join("repo")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(report["eden_backing"]["present"], false);
+        assert_eq!(report["eden_backing"]["repo_ok"], false);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

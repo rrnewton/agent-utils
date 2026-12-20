@@ -16,7 +16,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
   writable view in the same words whether Python or Rust is asked,
   while cgroup and a closed set keep their own answers. A host
   backing stays masked, a checkout alias can't overlap either path,
-  and only a real entry creates a missing cache.
+  and only a real entry creates a missing cache — a printed plan
+  names that cache in its writable set, so the expectations it hands
+  back are the ones the entry accepts. `create` refuses a link on
+  the configured path instead of recording the store it points at,
+  while warning about a cache only a file-system launch can't use,
+  and a seeding dry run reports the refusal `--yes` would give,
+  staging and active slots included.
 
 ## [0.22.0] - 2026-12-20
 
