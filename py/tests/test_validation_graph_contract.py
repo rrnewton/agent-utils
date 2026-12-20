@@ -2122,13 +2122,31 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
     assert "check_no_any" in target(REPO_ROOT / "Makefile", "mypy")
     assert "check_no_any" in target(REPO_ROOT / "vibe-talk/Makefile", "scripts-check")
     assert "mypy" in target(REPO_ROOT / "Makefile", "check-workspace").splitlines()[0]
+    assert "check-workspace" in target(REPO_ROOT / "Makefile", "check").splitlines()[0]
+    assert "cargo fmt" in target(REPO_ROOT / "Makefile", "fmt")
 
     def invokes(cmd: str, targets: set[str], needle: str) -> bool:
         if needle in cmd:
             return True
-        words = cmd.replace("&&", " ").split()
-        return any(words[i] == "make" and i + 1 < len(words)
-                   and words[i + 1] in targets for i in range(len(words)))
+        # Every target a make invocation names, not only the first: the
+        # graph already carries `make contract-check typecheck`, and
+        # `make -C dir mypy` shouldn't slip past either.
+        for part in cmd.replace("&&", ";").split(";"):
+            words = part.split()
+            if "make" not in words:
+                continue
+            rest = words[words.index("make") + 1:]
+            named, skip = [], False
+            for word in rest:
+                if skip:
+                    skip = False
+                elif word in ("-C", "-f", "-j", "--directory", "--file", "--jobs"):
+                    skip = True
+                elif not word.startswith(("-", "$")) and "=" not in word:
+                    named.append(word)
+            if targets & set(named):
+                return True
+        return False
 
     assert {tag for tag, cmd in commands.items()
             if invokes(cmd, {"fmt"}, "cargo fmt")} == set(
@@ -2142,7 +2160,7 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
         validate.PATH_STEPS["scripts/check_no_any.py"])
     hygiene = {tag for tag, step in steps.items()
                if "validation-hygiene" in (step.get("labels") or [])}
-    for path, extra in (("rustfmt.toml", 2), ("scripts/check_no_any.py", 25)):
+    for path, extra in (("rustfmt.toml", 2), ("scripts/check_no_any.py", 20)):
         monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
         assert validate.main(["--base", "pinned", "--list"]) == 0
@@ -2150,7 +2168,7 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
         chosen = {line.split()[-1] for line in listed.splitlines()
                   if "  STEP  " in line}
         # Hygiene-relative, so a new hygiene check doesn't break this.
-        assert len(chosen - hygiene) <= extra, (path, sorted(chosen - hygiene))
+        assert len(chosen - hygiene) == extra, (path, sorted(chosen - hygiene))
         assert set(validate.PATH_STEPS[path]) <= chosen
         assert not any("browser" in tag for tag in chosen), path
         # The header can't call a group skipped beside its steps.

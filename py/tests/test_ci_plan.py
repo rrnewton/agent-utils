@@ -84,7 +84,43 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
         decision = _decide([path], monkeypatch)
         assert decision["crates"] == "" and decision["full"] == "false", (path, decision)
     assert _decide(["scripts/validate.py"], monkeypatch)["full"] == "true"
-    workflow = (Path(__file__).resolve().parents[2]
-                / ".github" / "workflows" / "cross-dagrun.yml").read_text()
-    assert "full: ${{ steps.select.outputs.full }}" in workflow
-    assert 'if [[ "$FULL" == "true" ]]' in workflow
+    # The wiring whose loss would silently skip MSRV tests on a full run,
+    # parsed rather than grepped: decide clears crates when full, so a
+    # broken FULL mapping degrades to no tests, not to named ones.
+    import yaml
+    jobs = yaml.safe_load((Path(__file__).resolve().parents[2]
+                           / ".github" / "workflows" / "cross-dagrun.yml").read_text())["jobs"]
+    assert jobs["plan"]["outputs"]["full"] == "${{ steps.select.outputs.full }}"
+    step = next(s for s in jobs["rust-msrv"]["steps"] if s.get("id") == "msrv-tests")
+    assert step["env"] == {"CRATES": "${{ needs.plan.outputs.crates }}",
+                            "FULL": "${{ needs.plan.outputs.full }}"}
+    run = step["run"]
+    assert run.index('"$FULL" == "true"') < run.index("--workspace")
+    assert run.index('-n "$CRATES"') < run.index("$CRATES --all-targets")
+    assert "no chosen step tests a crate" in run
+
+
+def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
+    """#3243: empty can't tell "none" from "unknown", so the plan says
+    which. A --workspace step, a crate-local manifest, or a spelling the
+    reader doesn't know keeps the whole-workspace MSRV tests, including
+    beside named crates, where it used to be dropped in silence."""
+    for cmd in ("cargo test --workspace --manifest-path rs/Cargo.toml",
+                "cargo test --manifest-path rs/farmd/Cargo.toml",
+                "cargo test --locked --all-targets"):
+        assert validate._cargo_test_packages("rust.new.test", cmd) == ([], True), cmd
+    for cmd in ("cargo test -p farmd", "cargo test -p=farmd",
+                "cargo test --package farmd", "cargo test --package=farmd"):
+        assert validate._cargo_test_packages("rust.farmd.test", cmd) == (["farmd"], False)
+    assert validate._cargo_test_packages(
+        "vibe-talk.test.unit", "cd vibe-talk && cargo test --release") == ([], False)
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": True, "browser": False}, "all_contract": False,
+        "phases": {"main": ["rust.farmd.test", "rust.new.test"]}, "groups": [],
+        "graph": {"rust.farmd.test": {"packages": ["farmd"], "unnamed_crates": False},
+                  "rust.new.test": {"packages": [], "unnamed_crates": True}}}
+    assert ci_plan.decide(plan)["full"] == "true"
+    for broken in ({k: v for k, v in plan.items() if k != "all_contract"},
+                   {**plan, "all_contract": "false"}):
+        with pytest.raises(SystemExit):
+            ci_plan.decide(broken)
