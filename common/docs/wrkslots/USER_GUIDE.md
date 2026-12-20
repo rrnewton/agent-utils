@@ -827,6 +827,32 @@ string, runs in every slot type. The create journal records the hooks for its sl
 wrkslots before 0.8.0 refuses a mapping entry as not a string, so set `min_wrkslots_version: 0.8.0`
 when you use one: an older reader then names the version it needs instead.
 
+## Pre-remove hooks
+
+`pre_remove_hooks` lists shell commands that `remove` runs, in order, in every checkout of a slot
+before taking the global registry locks or salvaging/deleting anything. Entries take the same form
+as `post_provision_hooks`: either a plain shell command string or `{command, slot_types}` to limit
+a hook to `agent` or `validate` slots. Each hook runs with the checkout as its working directory,
+ambient Git location variables cleared, and these environment variables set:
+
+- `WRKSLOTS_PROJECT_ROOT`: the project root;
+- `WRKSLOTS_SLOT`: the slot name;
+- `WRKSLOTS_CHECKOUT`: the checkout's absolute path;
+- `WRKSLOTS_CHECKOUT_NAME`: the checkout's name;
+- `WRKSLOTS_SLOT_TYPE`: the slot type, `agent` or `validate`;
+- `WRKSLOTS_AGENT`: the recorded agent name;
+- `WRKSLOTS_GENERATION`: the recorded slot generation;
+- `WRKSLOTS_BRANCH`: the checkout's recorded branch;
+- `WRKSLOTS_HEAD`: the checkout's recorded head commit.
+
+If a hook exits non-zero (or cannot start), `remove` prints its output and refuses before any
+checkout is salvaged, fenced, archived, or deleted. Hooks are skipped for a checkout whose directory
+is absent, and do not run for held slots or stale generations. For one explicit `remove`, a
+coordinator may bypass configured pre-remove hooks with `--skip-pre-remove-hooks` (requires
+`--coordinator-authorized`; never accepted by `retire-pending` or batch removal). List
+`pre_remove_hooks` in `ignorable_keys` so older `wrkslots` versions ignore it with a warning
+instead of refusing the configuration.
+
 ## Shared submodule object stores
 
 Git's stock behaviour clones every submodule of a linked worktree into that worktree's own

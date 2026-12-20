@@ -113,3 +113,172 @@ def test_hook_env_drops_ambient_git_location(
     env = json.loads(seen.read_text(encoding="utf-8"))
     assert "GIT_DIR" not in env
     assert env["WRKSLOTS_CHECKOUT_NAME"] == "checkout"
+
+
+def _record(
+    tmp_path: Path, *, slot_type: str = "agent", checkout_name: str = "checkout"
+) -> cli.ActiveRecord:
+    return cli.ActiveRecord(
+        slot="slot01",
+        agent="agent-1",
+        task="task-1",
+        purpose="purpose",
+        machine="node-a",
+        generation=2,
+        created_at="2026-12-20T00:00:00Z",
+        heartbeat_at="2026-12-20T00:00:00Z",
+        heartbeat_ttl_seconds=60,
+        owner=None,
+        coordinator_lease=None,
+        coordinator_recovery_note=None,
+        checkouts=(_checkout(tmp_path, checkout_name, "git"),),
+        handoff=None,
+        slot_type=slot_type,
+    )
+
+
+def test_pre_remove_hooks_run_in_order_clear_git_env_and_filter_slot_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout_dir = tmp_path / "checkout"
+    checkout_dir.mkdir()
+    seen = tmp_path / "seen.json"
+    validate_only = tmp_path / "validate-only.txt"
+    monkeypatch.setenv("GIT_DIR", "/bare/repo.git")
+    config = cli.Config(
+        config_path=tmp_path / ".wrkslots.yml",
+        root=tmp_path,
+        worktrees=tmp_path,
+        control=tmp_path,
+        machine="node-a",
+        default_remote="origin",
+        default_landed_ref="refs/remotes/origin/main",
+        heartbeat_ttl_seconds=60,
+        liveness_command=tmp_path / "live.py",
+        pre_remove_hooks=(
+            "python3 -c \"import json,os; "
+            f"json.dump(dict(os.environ), open({str(seen)!r},'w'))\"",
+            f"printf ran > {str(validate_only)!r}",
+        ),
+        pre_remove_hook_slot_types=(None, ("validate",)),
+    )
+    total = cli._run_pre_remove_hooks(config, _record(tmp_path, slot_type="agent"))
+    assert total == 1
+    assert not validate_only.exists()
+    env = json.loads(seen.read_text(encoding="utf-8"))
+    assert "GIT_DIR" not in env
+    assert env["WRKSLOTS_PROJECT_ROOT"] == str(tmp_path)
+    assert env["WRKSLOTS_SLOT"] == "slot01"
+    assert env["WRKSLOTS_CHECKOUT"] == str(checkout_dir)
+    assert env["WRKSLOTS_CHECKOUT_NAME"] == "checkout"
+    assert env["WRKSLOTS_SLOT_TYPE"] == "agent"
+    assert env["WRKSLOTS_AGENT"] == "agent-1"
+    assert env["WRKSLOTS_GENERATION"] == "2"
+    assert env["WRKSLOTS_BRANCH"] == "main"
+    assert env["WRKSLOTS_HEAD"] == "a" * 40
+
+
+def test_pre_remove_hooks_refuse_on_nonzero_and_skip_absent_checkout(
+    tmp_path: Path,
+) -> None:
+    config = cli.Config(
+        config_path=tmp_path / ".wrkslots.yml",
+        root=tmp_path,
+        worktrees=tmp_path,
+        control=tmp_path,
+        machine="node-a",
+        default_remote="origin",
+        default_landed_ref="refs/remotes/origin/main",
+        heartbeat_ttl_seconds=60,
+        liveness_command=tmp_path / "live.py",
+        pre_remove_hooks=("echo 'missing stamp on PR' >&2; exit 7",),
+    )
+    # Absent checkout directory is skipped cleanly.
+    assert cli._run_pre_remove_hooks(config, _record(tmp_path)) == 1
+    # Present checkout directory runs the hook and refuses with exit code and message.
+    (tmp_path / "checkout").mkdir()
+    with pytest.raises(cli.Refusal, match=r"pre-remove hook 1.*failed with rc 7: missing stamp on PR"):
+        cli._run_pre_remove_hooks(config, _record(tmp_path))
+
+
+def test_remove_command_honors_pre_remove_hooks_and_skip_override(
+    tmp_path: Path,
+) -> None:
+    from wrkslots.tests.test_lifecycle import (
+        active_slots,
+        checkout,
+        command,
+        create,
+        make_project,
+        mark_owner_dead,
+        raw_command,
+        set_liveness,
+        update_configuration,
+    )
+
+    project, _repository, _remote = make_project(tmp_path)
+    for directory in (tmp_path, project, project / "worktrees"):
+        directory.chmod(0o755)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    preserved = tmp_path / "preserved.txt"
+    update_configuration(
+        project,
+        pre_remove_hooks=[
+            f"printf '%s\\n' \"$WRKSLOTS_SLOT:$WRKSLOTS_BRANCH\" > {str(preserved)!r}",
+            "echo 'open PR lacks stamp' >&2; exit 2",
+        ],
+    )
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+
+    refused = command(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--no-lock-budget",
+    )
+    assert refused.returncode == 3
+    assert "pre-remove hook 2" in refused.stderr
+    assert "open PR lacks stamp" in refused.stderr
+    assert preserved.read_text(encoding="utf-8").strip() == "slot01:codex/task"
+    # Slot and registry row are untouched on hook refusal.
+    assert tree.is_dir()
+    assert len(active_slots(project)) == 1
+
+    # --skip-pre-remove-hooks requires --coordinator-authorized.
+    no_auth = raw_command(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--skip-pre-remove-hooks",
+        "--no-lock-budget",
+    )
+    assert no_auth.returncode == 3
+    assert "--coordinator-authorized" in no_auth.stderr
+
+    # With --coordinator-authorized, --skip-pre-remove-hooks bypasses the refusing hook.
+    bypassed = command(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--skip-pre-remove-hooks",
+        "--no-lock-budget",
+    )
+    assert bypassed.returncode == 0, bypassed.stdout + bypassed.stderr
+    assert not tree.exists()
+    assert active_slots(project) == []

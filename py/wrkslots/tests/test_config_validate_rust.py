@@ -75,6 +75,11 @@ def _expected(
             None if types is None else list(types)
             for types in config.post_provision_hook_slot_types
         ],
+        "pre_remove_hooks": list(config.pre_remove_hooks),
+        "pre_remove_hook_slot_types": [
+            None if types is None else list(types)
+            for types in config.pre_remove_hook_slot_types
+        ],
         "reclaimable_ignored_paths": list(config.reclaimable_ignored_paths),
         "validation_exclusion_roots": [
             str(path) for path in config.validation_exclusion_roots
@@ -1034,3 +1039,17 @@ def test_validate_config_kache_store_guards_validate_root(tmp_path: Path) -> Non
     assert wrkslots_cli._load_config(str(root), None).build_cache_root == (
         base / "scratch-parent"
     )
+
+
+def test_validate_config_pre_remove_hooks_matches_python(tmp_path: Path) -> None:
+    root = _root(
+        tmp_path,
+        "pre_remove_hooks:\n"
+        "  - ./preserve-logs.sh\n"
+        "  - command: ./check-before-remove.sh\n"
+        "    slot_types:\n"
+        "      - agent\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _expected(root)

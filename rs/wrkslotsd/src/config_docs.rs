@@ -34,6 +34,10 @@ pub(crate) const TOP_DOCS: &[(&str, &str)] = &[
         "post_provision_hooks",
         "Shell commands run, in order, in every new checkout; an entry {command, slot_types} runs only in slots of those types.",
     ),
+    (
+        "pre_remove_hooks",
+        "Shell commands run, in order, in every checkout before removal; an entry {command, slot_types} runs only in slots of those types. A non-zero exit refuses the removal. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing.",
+    ),
     ("identity", "Git author identity ({name, email}) that create sets privately in each new slot: `git config --worktree` in the slot's own checkout, plain `git config` in each populated submodule. Absent means create leaves the identity alone."),
     ("harness_repo", "Harness repository name (#1299 harness-layout-mode), as create names it in --repo. With product_repos it declares harness mode: create refuses a slot that includes this repo unless --include-harness-checkout-i-know-this-is-heavy and --harness-checkout-reason are both given. Absent (with product_repos absent) means no harness mode. List the key in ignorable_keys so an older wrkslots ignores it."),
     ("product_repos", "Product repository names (#1299 harness-layout-mode), as create names them in --repo. Required with harness_repo and must not include it. Product-only slots are the normal create in harness mode. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
@@ -133,6 +137,7 @@ pub(crate) const OPTIONAL_KEYS: &[&str] = &[
     "kache_store",
     "kache_daemon_unit",
     "post_provision_hooks",
+    "pre_remove_hooks",
     "identity",
     "harness_repo",
     "product_repos",

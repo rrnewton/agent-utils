@@ -748,6 +748,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "kache_store",
         "kache_daemon_unit",
         "post_provision_hooks",
+        "pre_remove_hooks",
         "identity",
         "harness_repo",
         "product_repos",
@@ -964,6 +965,12 @@ CONFIG_KEY_DOCS: dict[str, str] = {
     "post_provision_hooks": (
         "Shell commands run, in order, in every new checkout; an entry {command, slot_types} "
         "runs only in slots of those types."
+    ),
+    "pre_remove_hooks": (
+        "Shell commands run, in order, in every checkout before removal; an entry "
+        "{command, slot_types} runs only in slots of those types. A non-zero exit refuses "
+        "the removal. List the key in ignorable_keys so an older wrkslots ignores it "
+        "instead of refusing."
     ),
     "identity": (
         "Git author identity ({name, email}) that create sets privately in each new slot: "
@@ -1951,6 +1958,10 @@ class Config:
     #: Per hook, parallel to ``post_provision_hooks``: the slot types it runs
     #: in, or None for every type (#1122).
     post_provision_hook_slot_types: tuple[tuple[str, ...] | None, ...] = ()
+    pre_remove_hooks: tuple[str, ...] = ()
+    #: Per hook, parallel to ``pre_remove_hooks``: the slot types it runs
+    #: in, or None for every type.
+    pre_remove_hook_slot_types: tuple[tuple[str, ...] | None, ...] = ()
     #: Git author identity set slot-privately in every new checkout (#1096);
     #: None, the meaning when the key is absent, leaves identity alone.
     identity: SlotIdentity | None = None
@@ -3283,6 +3294,19 @@ def _post_provision_hooks_for(config: Config, slot_type: str) -> tuple[str, ...]
     return tuple(
         command
         for command, types in zip(config.post_provision_hooks, selections)
+        if types is None or slot_type in types
+    )
+
+
+def _pre_remove_hooks_for(config: Config, slot_type: str) -> tuple[str, ...]:
+    """The configured hooks that run before removing a slot of ``slot_type``, in order."""
+
+    selections = config.pre_remove_hook_slot_types or (None,) * len(
+        config.pre_remove_hooks
+    )
+    return tuple(
+        command
+        for command, types in zip(config.pre_remove_hooks, selections)
         if types is None or slot_type in types
     )
 
@@ -6694,6 +6718,13 @@ def _config_from_raw(
             raw["post_provision_hooks"], "configuration.post_provision_hooks"
         )
     )
+    pre_remove_hooks, pre_remove_hook_slot_types = (
+        ((), ())
+        if "pre_remove_hooks" not in raw
+        else _post_provision_hook_entries(
+            raw["pre_remove_hooks"], "configuration.pre_remove_hooks"
+        )
+    )
     identity = (
         None
         if "identity" not in raw
@@ -6892,6 +6923,8 @@ def _config_from_raw(
         repo_cache_globs=repo_cache_globs,
         post_provision_hooks=post_provision_hooks,
         post_provision_hook_slot_types=post_provision_hook_slot_types,
+        pre_remove_hooks=pre_remove_hooks,
+        pre_remove_hook_slot_types=pre_remove_hook_slot_types,
         identity=identity,
         harness_repo=harness_repo,
         product_repos=product_repos,
@@ -58259,6 +58292,101 @@ def _run_post_provision_hooks(
     return total
 
 
+def _run_pre_remove_hooks(config: Config, record: ActiveRecord) -> int:
+    """Run configured ``pre_remove_hooks`` for ``record`` before any removal mutation.
+
+    Runs outside the global registry locks so hooks may preserve artifacts or
+    query external state without blocking other slot operations. A non-zero
+    exit or start failure raises ``Refusal`` so nothing is salvaged or removed.
+    """
+
+    hooks = _pre_remove_hooks_for(config, record.slot_type)
+    if not hooks:
+        return 0
+    total = len(record.checkouts) * len(hooks)
+    step = 0
+    for checkout in record.checkouts:
+        path = _stored_path(config, checkout.path, "hook checkout path")
+        for hook_index, command in enumerate(hooks):
+            step += 1
+            if not path.is_dir():
+                print(
+                    f"pre-remove hook {step}/{total} checkout={checkout.name}: "
+                    f"skipped (checkout directory absent at {path})",
+                    file=sys.stderr,
+                )
+                continue
+            env = os.environ.copy()
+            for name in _SETUP_HOOKS_CLEARED_ENV:
+                env.pop(name, None)
+            env.update(
+                {
+                    "WRKSLOTS_PROJECT_ROOT": str(config.root),
+                    "WRKSLOTS_SLOT": record.slot,
+                    "WRKSLOTS_CHECKOUT": str(path),
+                    "WRKSLOTS_CHECKOUT_NAME": checkout.name,
+                    "WRKSLOTS_SLOT_TYPE": record.slot_type,
+                    "WRKSLOTS_AGENT": record.agent,
+                    "WRKSLOTS_GENERATION": str(record.generation),
+                    "WRKSLOTS_BRANCH": checkout.branch,
+                    "WRKSLOTS_HEAD": checkout.head,
+                }
+            )
+            print(
+                f"pre-remove hook {step}/{total} checkout={checkout.name}: {command}",
+                file=sys.stderr,
+            )
+            try:
+                completed = subprocess.run(
+                    _with_proxy(["/bin/sh", "-c", command], env),
+                    cwd=path,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError as exc:
+                raise Refusal(
+                    f"pre-remove hook {hook_index + 1} for checkout {checkout.name} "
+                    f"could not start: {exc}. "
+                    "state: REFUSED -- no checkout was salvaged or removed"
+                ) from exc
+            if completed.returncode != 0:
+                if completed.stdout:
+                    print("pre-remove hook stdout:", file=sys.stderr)
+                    print(
+                        completed.stdout,
+                        end="" if completed.stdout.endswith("\n") else "\n",
+                        file=sys.stderr,
+                    )
+                if completed.stderr:
+                    print("pre-remove hook stderr:", file=sys.stderr)
+                    print(
+                        completed.stderr,
+                        end="" if completed.stderr.endswith("\n") else "\n",
+                        file=sys.stderr,
+                    )
+                detail = "\n".join(
+                    part
+                    for part in (completed.stderr.strip(), completed.stdout.strip())
+                    if part
+                )
+                suffix = f": {detail.splitlines()[0]}" if detail else ""
+                raise Refusal(
+                    f"pre-remove hook {hook_index + 1} for checkout {checkout.name} "
+                    f"failed with rc {completed.returncode}{suffix}. "
+                    "state: REFUSED -- no checkout was salvaged or removed"
+                )
+            skip_reason = _hook_skip_reason(completed.stderr)
+            if skip_reason is not None:
+                print(
+                    f"pre-remove hook {step}/{total} checkout={checkout.name}: "
+                    f"skipped ({skip_reason})",
+                    file=sys.stderr,
+                )
+    return total
+
+
 @dataclasses.dataclass(frozen=True)
 class _WorktreeConfigState:
     """One repository's worktree-config state, read from its common directory (#1435).
@@ -95926,6 +96054,46 @@ def _cmd_remove_budgeted(
         getattr(args, "owner_pid", None),
         allow_host_proof=bool(args.validate_complete) and proof_manifest is None,
     )
+    skip_pre_remove_hooks = bool(getattr(args, "skip_pre_remove_hooks", False))
+    if skip_pre_remove_hooks:
+        if not args.coordinator_authorized:
+            raise Refusal(
+                "--skip-pre-remove-hooks is the coordinator's decision and requires "
+                "--coordinator-authorized. state: REFUSED -- no checkout was salvaged or removed"
+            )
+        if (
+            agent_batch is not None
+            or private_cleanup is not None
+            or validation_removal_proof is not None
+            or getattr(args, "_retirement_candidate", None) is not None
+        ):
+            raise Refusal(
+                "--skip-pre-remove-hooks applies only to one explicit remove; "
+                "retire-pending and batch removal never accept it"
+            )
+        if _preflight_record is not None:
+            skipped_hooks = _pre_remove_hooks_for(config, _preflight_record.slot_type)
+            if skipped_hooks:
+                print(
+                    f"NOTE: --skip-pre-remove-hooks given; skipping {len(skipped_hooks)} "
+                    f"configured pre-remove hook(s) for slot {args.slot}",
+                    file=sys.stderr,
+                )
+    elif (
+        _preflight_record is not None
+        and _preflight_record.generation == args.expected_generation
+        and private_cleanup is None
+        and validation_removal_proof is None
+    ):
+        try:
+            preflight_held = (
+                _load_hold(config, _preflight_record.slot, _preflight_record.machine)
+                is not None
+            )
+        except (Refusal, StateError):
+            preflight_held = True
+        if not preflight_held:
+            _run_pre_remove_hooks(config, _preflight_record)
     if (
         private_cleanup is None
         and proof_manifest is None
@@ -133117,6 +133285,15 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--discard-ignored",
         action="store_true",
         help=_DISCARD_IGNORED_HELP,
+    )
+    remove.add_argument(
+        "--skip-pre-remove-hooks",
+        action="store_true",
+        help=(
+            "bypass configured pre_remove_hooks for this explicit remove "
+            "(requires --coordinator-authorized); cannot be used in batch "
+            "removal or retirement"
+        ),
     )
     remove.add_argument(
         "--retire-absent-row",

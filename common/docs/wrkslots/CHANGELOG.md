@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.23.0] - 2026-12-20
+
+### Added
+
+- `pre_remove_hooks` configuration key (both editions): shell commands or `{command, slot_types}` entries run in order in every checkout before `remove` takes the global locks or salvages/deletes anything, with `WRKSLOTS_*` slot/checkout environment variables and ambient Git location variables cleared. A non-zero exit (or failed start) refuses the removal with the hook's output while leaving the slot untouched. Explicit single-slot `remove` accepts `--skip-pre-remove-hooks` (with `--coordinator-authorized`) to bypass configured hooks when needed.
+
 ## [0.22.0] - 2026-12-20
 
 ### Added

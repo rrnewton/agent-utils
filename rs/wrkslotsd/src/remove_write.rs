@@ -5857,6 +5857,109 @@ fn refuse_undeclared_nested_linked_worktree(
 /// here, before the mutation locks are taken. The locked commit only
 /// re-checks that this slot's record is unchanged (#1857).
 #[allow(clippy::too_many_arguments)]
+fn run_pre_remove_hooks(
+    cfg: &Cfg,
+    config: &Value,
+    record: &Value,
+    slot: &str,
+    slot_type: &str,
+) -> Result<()> {
+    let hooks = crate::config_validate::pre_remove_hooks_for(config, slot_type);
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let checkouts = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let agent = record
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let generation = record
+        .get("generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .to_string();
+    const CLEARED: [&str; 8] = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ];
+    for checkout in &checkouts {
+        let name = checkout
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let rel = checkout
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let branch = checkout
+            .get("branch")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let head = checkout
+            .get("head")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let path = cfg.root.join(rel);
+        for (hook_index, hook) in hooks.iter().enumerate() {
+            if !path.is_dir() {
+                continue;
+            }
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", hook]).current_dir(&path).env_clear();
+            for (key, value) in std::env::vars() {
+                if !CLEARED.contains(&key.as_str()) {
+                    command.env(key, value);
+                }
+            }
+            command
+                .env("WRKSLOTS_PROJECT_ROOT", &cfg.root)
+                .env("WRKSLOTS_SLOT", slot)
+                .env("WRKSLOTS_CHECKOUT", &path)
+                .env("WRKSLOTS_CHECKOUT_NAME", name)
+                .env("WRKSLOTS_SLOT_TYPE", slot_type)
+                .env("WRKSLOTS_AGENT", agent)
+                .env("WRKSLOTS_GENERATION", &generation)
+                .env("WRKSLOTS_BRANCH", branch)
+                .env("WRKSLOTS_HEAD", head);
+            let output = command.output().map_err(|error| {
+                format!(
+                    "pre-remove hook {} for checkout {name} could not start: {error}. state: REFUSED -- no checkout was salvaged or removed",
+                    hook_index + 1
+                )
+            })?;
+            if !output.status.success() {
+                let code = output.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let first_line = stderr
+                    .trim()
+                    .lines()
+                    .next()
+                    .or_else(|| stdout.trim().lines().next());
+                let suffix = match first_line {
+                    Some(line) if !line.is_empty() => format!(": {line}"),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    "pre-remove hook {} for checkout {name} failed with rc {code}{suffix}. state: REFUSED -- no checkout was salvaged or removed",
+                    hook_index + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare_remove(
     root: Option<&Path>,
     cfg: &Cfg,
@@ -5920,6 +6023,7 @@ fn prepare_remove(
             ));
         }
     }
+    run_pre_remove_hooks(cfg, config, &record, slot, &slot_type)?;
     let (_present, expired, heartbeat_age) = heartbeat_expired(&record)?;
     let owner_value = record.get("owner").cloned().unwrap_or(Value::Null);
     let owner_absent = owner_value.is_null();

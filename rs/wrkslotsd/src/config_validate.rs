@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.22.0";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.23.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// Untracked per-host override beside the tracked configuration
@@ -47,7 +47,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 42] = [
+const OPTIONAL: [&str; 43] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -66,6 +66,7 @@ const OPTIONAL: [&str; 42] = [
     "cache_globs",
     "repo_cache_globs",
     "post_provision_hooks",
+    "pre_remove_hooks",
     "identity",
     "harness_repo",
     "product_repos",
@@ -607,8 +608,27 @@ fn post_provision_hook_entries(value: &Value, label: &str) -> Result<HookEntries
 
 /// The configured hooks that run in a new slot of `slot_type`, in order.
 pub(crate) fn post_provision_hooks_for(config: &Value, slot_type: &str) -> Vec<String> {
+    hooks_for(
+        config,
+        "post_provision_hooks",
+        "post_provision_hook_slot_types",
+        slot_type,
+    )
+}
+
+/// The configured hooks that run before removing a slot of `slot_type`, in order.
+pub(crate) fn pre_remove_hooks_for(config: &Value, slot_type: &str) -> Vec<String> {
+    hooks_for(
+        config,
+        "pre_remove_hooks",
+        "pre_remove_hook_slot_types",
+        slot_type,
+    )
+}
+
+fn hooks_for(config: &Value, hooks_key: &str, types_key: &str, slot_type: &str) -> Vec<String> {
     let hooks: Vec<String> = config
-        .get("post_provision_hooks")
+        .get(hooks_key)
         .and_then(Value::as_array)
         .map(|items| {
             items
@@ -618,7 +638,7 @@ pub(crate) fn post_provision_hooks_for(config: &Value, slot_type: &str) -> Vec<S
         })
         .unwrap_or_default();
     let selections: Vec<Value> = config
-        .get("post_provision_hook_slot_types")
+        .get(types_key)
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -2896,6 +2916,10 @@ pub(crate) fn load_config_with_sha(
         None => (Vec::new(), Vec::new()),
         Some(value) => post_provision_hook_entries(value, "configuration.post_provision_hooks")?,
     };
+    let (pre_remove_hooks, pre_remove_hook_slot_types) = match raw.get("pre_remove_hooks") {
+        None => (Vec::new(), Vec::new()),
+        Some(value) => post_provision_hook_entries(value, "configuration.pre_remove_hooks")?,
+    };
     let identity = identity_settings(raw)?;
     let (harness_repo, product_repos) = parse_harness_declaration(raw, &layout)?;
     // Rust doesn't share submodule stores, but it has to read the key:
@@ -3191,6 +3215,8 @@ pub(crate) fn load_config_with_sha(
         "max_active_slots": cap,
         "post_provision_hooks": hooks,
         "post_provision_hook_slot_types": hook_slot_types,
+        "pre_remove_hooks": pre_remove_hooks,
+        "pre_remove_hook_slot_types": pre_remove_hook_slot_types,
         "reclaimable_ignored_paths": reclaimable,
         "validation_exclusion_roots": validation_exclusion_roots,
         "provisioned_allowlist": provisioned_allowlist,
