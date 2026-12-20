@@ -804,7 +804,7 @@ pub(crate) fn local_snapshot(cfg: Option<&WorkerConfig>, now: u64) -> Result<Loc
     #[cfg(not(windows))]
     let governor = local_governor(cfg, now)?;
     #[cfg(windows)]
-    let governor = {
+    let governor: Option<LocalGovernor> = {
         let _ = now;
         None
     };
@@ -829,7 +829,7 @@ pub(crate) fn local_snapshot(cfg: Option<&WorkerConfig>, now: u64) -> Result<Loc
             .count() as u64,
     );
     #[cfg(windows)]
-    let pinned = None;
+    let pinned: Option<u64> = None;
     Ok(Local {
         status: if degraded { "degraded" } else { "ok" }.into(),
         vetoed: Some(cfg.veto_file.as_ref().is_some_and(|p| p.exists())),
