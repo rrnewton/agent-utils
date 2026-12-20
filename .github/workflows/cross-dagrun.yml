@@ -92,7 +92,7 @@ jobs:
         run: python3 scripts/check_rust_packages.py
   rust-msrv-tests:
     needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.msrv_shards != '[]'
     runs-on: ubuntu-latest
     # One full job compiled in 8:13, ran 175 binaries for about 34
     # minutes, and timed out before seven crates (50742502371). The plan

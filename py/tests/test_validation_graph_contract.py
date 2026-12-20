@@ -2105,24 +2105,52 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
     commands = {tag: str(step.get("cmd", "")) for tag, step in steps.items()}
-    assert {tag for tag, cmd in commands.items() if "cargo fmt" in cmd} == set(
-        validate.PATH_STEPS["rustfmt.toml"])
-    # Two callers go through a Makefile, so those files have to keep
-    # invoking the checker for the table to stay complete.
-    assert "scripts/check_no_any.py" in (REPO_ROOT / "Makefile").read_text()
-    assert "scripts/check_no_any.py" in (REPO_ROOT / "vibe-talk/Makefile").read_text()
+
+    def target(makefile: Path, name: str) -> str:
+        lines = makefile.read_text().splitlines()
+        first = next(i for i, line in enumerate(lines)
+                     if line.startswith(f"{name}:"))
+        body: list[str] = []
+        for line in lines[first:]:
+            if body and line and not line[0].isspace():
+                break
+            body.append(line)
+        return "\n".join(body)
+
+    # The Makefile targets that reach each policy, read as targets rather
+    # than substrings, so moving the checker out of `mypy` fails here.
+    assert "check_no_any" in target(REPO_ROOT / "Makefile", "mypy")
+    assert "check_no_any" in target(REPO_ROOT / "vibe-talk/Makefile", "scripts-check")
+    assert "mypy" in target(REPO_ROOT / "Makefile", "check-workspace").splitlines()[0]
+
+    def invokes(cmd: str, targets: set[str], needle: str) -> bool:
+        if needle in cmd:
+            return True
+        words = cmd.replace("&&", " ").split()
+        return any(words[i] == "make" and i + 1 < len(words)
+                   and words[i + 1] in targets for i in range(len(words)))
+
     assert {tag for tag, cmd in commands.items()
-            if "check_no_any" in cmd or cmd == "make mypy"
-            or "make scripts-check" in cmd} == set(
+            if invokes(cmd, {"fmt"}, "cargo fmt")} == set(
+        validate.PATH_STEPS["rustfmt.toml"])
+    assert {tag for tag, cmd in commands.items()
+            if invokes(cmd, {"mypy", "check", "check-workspace", "scripts-check"},
+                       "check_no_any")
+            # Vibe-talk's own `check` is clippy, not the root target.
+            and not ("cd vibe-talk" in cmd and "make check" in cmd
+                     and "scripts-check" not in cmd)} == set(
         validate.PATH_STEPS["scripts/check_no_any.py"])
-    for path, want in (("rustfmt.toml", 31), ("scripts/check_no_any.py", 49)):
+    hygiene = {tag for tag, step in steps.items()
+               if "validation-hygiene" in (step.get("labels") or [])}
+    for path, extra in (("rustfmt.toml", 2), ("scripts/check_no_any.py", 25)):
         monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
         assert validate.main(["--base", "pinned", "--list"]) == 0
         listed = capsys.readouterr().out
         chosen = {line.split()[-1] for line in listed.splitlines()
                   if "  STEP  " in line}
-        assert len(chosen) == want, (path, sorted(chosen))
+        # Hygiene-relative, so a new hygiene check doesn't break this.
+        assert len(chosen - hygiene) <= extra, (path, sorted(chosen - hygiene))
         assert set(validate.PATH_STEPS[path]) <= chosen
         assert not any("browser" in tag for tag in chosen), path
         # The header can't call a group skipped beside its steps.
