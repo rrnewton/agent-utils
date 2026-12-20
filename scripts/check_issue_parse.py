@@ -102,7 +102,7 @@ def ensure_mb(root: Path) -> Path:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (source / "Cargo.toml").is_file():
             _checkout_pinned(root, source)
-        done = _run(["cargo", "build", "--release", "--bin", "mb"], cwd=source)
+        done = _run(["cargo", "build", "--locked", "--release", "--bin", "mb"], cwd=source)
     binary = source / "target" / "release" / "mb"
     if done.returncode != 0 or not binary.is_file():
         raise SystemExit(
