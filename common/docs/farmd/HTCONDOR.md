@@ -72,8 +72,11 @@ Image readiness has since landed in code — the launcher probes its own
 stores in parallel with a date per verdict, the capacity cron drops a
 stale profile beside its warm neighbours, job Requirements ask for the
 profile in `FarmReadyProfiles` beside the static token, and the launcher
-judges the latest verdict again before custody or reclaim, though a
-Condor refusal still spends the start — but it
+judges the latest verdict again before custody or reclaim. That gate
+saves the displacement rather than the attempt: jobs already matched
+when a digest closes each spend their start there, because no
+attempt-free retry exists on this backend yet, so only steady-state
+matching is free of cold failures. The readiness work
 carries only fake-schedd, evaluator, and unit evidence, so a live pool
 still owes the proof that dynamic slots inherit the cron attributes;
 a legacy startd publishing no readiness at all keeps its old behavior,

@@ -30,7 +30,44 @@ type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
 /// the inspection again — so a warm entry carries no digest or path,
 /// and a cold one carries the probe's own error for admission to
 /// repeat verbatim. Host and `oci-runner` profiles have no entry.
-type ImageProbes = BTreeMap<String, Result<(), String>>;
+type ImageProbes = BTreeMap<String, ImageVerdict>;
+
+/// One image verdict and the moment the probe that judged it
+/// started, or the moment a job's preflight corrected it. The start
+/// is the date that matters, as it is for a pool verdict: a slow
+/// answer wears the age of the question rather than the freshness
+/// of its arrival, and dating a whole round one way or the other
+/// would lend one store's clock to its neighbours.
+#[derive(Clone)]
+struct ImageVerdict {
+    observed: Instant,
+    result: Result<(), String>,
+}
+
+/// How often the background thread starts an image probe round,
+/// measured from the last round's start.
+const IMAGE_PROBE_CADENCE: Duration = Duration::from_secs(60);
+/// How old an image verdict may be before nobody trusts it. This
+/// reads the pool's number rather than spelling a second one, so
+/// the two paths can't drift into disagreeing about what three
+/// minutes of silence means. Three cadences is the right slack
+/// here for the same reason: a parallel round costs about one
+/// probe's bound, so the next probe of an ordinary verdict starts
+/// a minute after the last one did, and a verdict nobody has
+/// renewed in three minutes is a probe thread
+/// that's wedged or gone rather than a busy host.
+const IMAGE_VERDICT_MAX_AGE: Duration = Duration::from_secs(crate::pool::READINESS_STALE_SECS);
+/// How many distinct image probes one round runs at once. A worker
+/// config refuses past sixty-four profiles, so this bound is every
+/// group a lawful config can name, exactly as in the pool sweep: no
+/// group queues behind another store's wedge, and a round costs
+/// about one probe's bound (fifteen seconds for `info` plus fifteen
+/// for `image inspect`) however many stores are slow. Sequential
+/// rounds were the alternative, and sixty-four wedged stores made
+/// one half an hour long, so its first verdicts would expire before
+/// its last ones landed. A smaller bound would push the last wave
+/// toward that same problem for no gain worth having.
+const IMAGE_PROBE_PARALLELISM: usize = 64;
 
 /// The image probes beside the moment a job's preflight last
 /// corrected one. A background probe that started before that
@@ -48,12 +85,28 @@ impl ImageCache {
             if self.corrected.get(name).is_some_and(|at| started <= *at) {
                 continue;
             }
-            self.results.insert(name.clone(), result.clone());
+            self.results.insert(
+                name.clone(),
+                ImageVerdict {
+                    observed: started,
+                    result: result.clone(),
+                },
+            );
         }
     }
-    fn correct(&mut self, profile: &str, error: String) {
-        self.corrected.insert(profile.to_string(), Instant::now());
-        self.results.insert(profile.to_string(), Err(error));
+    /// A correction is dated by the preflight that proved it, and it
+    /// expires on that date like any other verdict. Nothing unsafe
+    /// follows: a correction nobody renewed reads stale, which is
+    /// still cold, until a probe that started after it speaks again.
+    fn correct(&mut self, profile: &str, at: Instant, error: String) {
+        self.corrected.insert(profile.to_string(), at);
+        self.results.insert(
+            profile.to_string(),
+            ImageVerdict {
+                observed: at,
+                result: Err(error),
+            },
+        );
     }
 }
 
@@ -160,21 +213,53 @@ fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> O
     })
 }
 
-/// Why this profile refuses a job over its pinned image, if so: the
-/// cached probe's error verbatim, or no probe yet. A missing probe
-/// refuses rather than guessing, exactly as a missing device probe
-/// does; host work has no image, and `oci-runner` refuses every job
-/// in preflight by its own name, so neither is judged here.
-fn image_refusal(name: &str, profile: &Profile, probes: &ImageProbes) -> Option<String> {
+/// Why this profile refuses a job over its pinned image at `now`,
+/// if so: the cached probe's error verbatim while that verdict is
+/// still inside its window, `readiness-stale` past it, or no probe
+/// yet. Every reader comes through here — the advertisement,
+/// admission, the execute thread's first look, and the plan gate —
+/// because expiry that's judged in one place and forgotten in
+/// another isn't expiry at all. Judging the date before the result
+/// is what a pool verdict gets too, and for the same reason: an old
+/// warm answer is the dangerous one, and an old cold error repeated
+/// verbatim would send the operator after a store that may have
+/// healed an hour ago, where stale names the actual fact, which is
+/// that nobody has asked lately. It's also the backstop for the
+/// probe thread itself, since a thread that wedged or panicked
+/// can't renew anything, and the verdicts it left close on their
+/// own dates instead of advertising forever.
+///
+/// A missing probe refuses rather than guessing, exactly as a
+/// missing device probe does; host work has no image, and
+/// `oci-runner` refuses every job in preflight by its own name, so
+/// neither is judged here. There's no future allowance to spell:
+/// these dates are `Instant`s this process took itself, so no other
+/// clock can put one ahead of the reader.
+fn image_refusal(
+    name: &str,
+    profile: &Profile,
+    probes: &ImageProbes,
+    now: Instant,
+) -> Option<String> {
     if !profile.executor.probes_image() {
         return None;
     }
-    match probes.get(name) {
-        Some(Ok(_)) => None,
-        Some(Err(e)) => Some(e.clone()),
-        None => Some(format!(
+    let Some(verdict) = probes.get(name) else {
+        return Some(format!(
             "image-unprobed: profile {name} has no cached image probe; refusing rather than guessing"
-        )),
+        ));
+    };
+    // Strictly past the window, so a verdict exactly as old as the
+    // pool's bound is fresh here exactly as it is there.
+    if now.saturating_duration_since(verdict.observed) > IMAGE_VERDICT_MAX_AGE {
+        return Some(format!(
+            "readiness-stale: profile {name} has no image verdict inside {}s; refusing rather than trusting the last one anybody left",
+            crate::pool::READINESS_STALE_SECS
+        ));
+    }
+    match &verdict.result {
+        Ok(()) => None,
+        Err(e) => Some(e.clone()),
     }
 }
 
@@ -192,9 +277,11 @@ fn correct_image_profiles(
     let Some(key) = profile.executor.image_probe_key() else {
         return;
     };
+    // One moment for every sibling, as one probe gives them one date.
+    let at = Instant::now();
     for (name, p) in &cfg.profiles {
         if p.executor.image_probe_key().as_deref() == Some(key.as_str()) {
-            cache.correct(name, error.to_string());
+            cache.correct(name, at, error.to_string());
         }
     }
 }
@@ -215,9 +302,12 @@ fn refresh_images(probes: &mut HostProbes, cache: &Mutex<ImageCache>) {
 /// does. The execute thread asks at its start and again under the
 /// image gate, because admission's answer is already history by
 /// then: a bundle fetch alone can run for minutes, and a peer's
-/// correction may land anywhere inside it.
+/// correction may land anywhere inside it. Minutes of setup are
+/// also long enough for the verdict itself to expire where the probe
+/// thread has stopped renewing it, which the same question catches.
 fn fresh_image_refusal(cache: &Mutex<ImageCache>, name: &str, profile: &Profile) -> Option<String> {
-    image_refusal(name, profile, &lock_recover(cache).results)
+    let cache = lock_recover(cache);
+    image_refusal(name, profile, &cache.results, Instant::now())
 }
 
 /// One lock per probe key, created on first use and kept for the
@@ -884,19 +974,104 @@ fn image_probe_groups(cfg: &WorkerConfig) -> Vec<(Vec<String>, executor::Executo
         .collect()
 }
 
+/// One image probe round: the distinct groups in parallel, up to
+/// [`IMAGE_PROBE_PARALLELISM`], with each group recorded as it lands
+/// and dated by its own probe start. One wedged store therefore
+/// costs its own profiles the probe bound and nothing else, while
+/// its neighbours land beside it, and slow stores alone can't
+/// stretch a round until its early verdicts expire. The cost is
+/// that many concurrent read-only runtime calls, which is the trade
+/// the pool sweep already makes.
+///
+/// Failures stay inside the round they'd otherwise end. A probe
+/// that panics records its own group cold by that name and its
+/// worker picks up the next group, so one bad store can't take the
+/// background thread and every other profile's renewals with it. A
+/// worker that won't spawn is said out loud and the workers that did
+/// pick up its groups off the shared counter, more slowly; where
+/// none spawn, the round probes nothing, the next round tries
+/// again, and expiry is what closes the profiles meanwhile. That
+/// last part is why no supervision belongs here: a dead probe
+/// thread is already safe, just cold.
+fn probe_image_round<G: Sync>(
+    groups: &[(Vec<String>, G)],
+    probe: impl Fn(&G) -> Result<(), String> + Sync,
+    record: impl Fn(&[String], Instant, &Result<(), String>) + Sync,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let wanted = IMAGE_PROBE_PARALLELISM.min(groups.len());
+        let mut handles = Vec::new();
+        let mut spawn_error = None;
+        for _ in 0..wanted {
+            let worker = || loop {
+                let at = next.fetch_add(1, Ordering::SeqCst);
+                let Some((names, group)) = groups.get(at) else {
+                    return;
+                };
+                // Dated before the probe runs, so a slow answer
+                // wears the age of the question. The correction guard
+                // reads this same moment, which is what stops a probe
+                // that was out while a job's preflight corrected the
+                // cache from writing its older answer back, however
+                // the round's threads happen to interleave.
+                let started = Instant::now();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(group)))
+                        .unwrap_or_else(|_| {
+                            Err(
+                                "image-probe-panicked: the background image probe panicked; \
+                                 refusing rather than trusting what it left"
+                                    .into(),
+                            )
+                        });
+                record(names, started, &result);
+            };
+            match std::thread::Builder::new()
+                .name("image-probe-group".into())
+                .spawn_scoped(scope, worker)
+            {
+                Ok(handle) => handles.push(handle),
+                Err(e) => spawn_error = Some(e),
+            }
+        }
+        if let Some(e) = spawn_error {
+            eprintln!(
+                "farmd worker: {} of {wanted} image probe workers didn't spawn: {e}; {}",
+                wanted - handles.len(),
+                if handles.is_empty() {
+                    "this round probed nothing, so verdicts expire on their own dates"
+                } else {
+                    "the rest pick up their groups"
+                }
+            );
+        }
+        // The probes catch their own panics, so a join failing here
+        // is bookkeeping rather than a store; either way it ends this
+        // worker alone and the next round starts clean.
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
 /// Probe every pinned image on a background thread: once at once,
 /// then on a minute's cadence from each round's start. The thread is
 /// the point. A device open and an NSS lookup ride the poll loop's
 /// caches because they are local reads, but a runtime CLI can wedge
 /// for a call's whole bound twice over per store, and a claim poll
 /// that waited on that would stop renewing this worker's presence
-/// for work it could run. Each group lands in the cache as it
-/// finishes, so one wedged store doesn't hold another store's
+/// for work it could run. Each group lands in the cache as its own
+/// probe finishes, so one wedged store doesn't hold another store's
 /// verdict back, and until a profile's first result it advertises
 /// cold and claims nothing. The config is fixed for the life of the
 /// process — nothing reloads it — so the groups are settled here. A
 /// thread that won't spawn leaves container profiles cold rather
-/// than guessed warm, and says so.
+/// than guessed warm, and says so; where one spawns and later dies,
+/// the verdicts it left expire instead of advertising forever.
 fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
     let groups = image_probe_groups(cfg);
     if groups.is_empty() {
@@ -906,15 +1081,16 @@ fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
         .name("image-probe".into())
         .spawn(move || loop {
             let round = Instant::now();
-            for (names, ex) in &groups {
-                let started = Instant::now();
-                let result = ex.probe_image().map(|_| ());
-                lock_recover(&cache).record(names, started, &result);
-            }
-            // A round of wedged stores can outlast the minute; the
-            // next one then starts at once, since its verdicts are
-            // already that old.
-            std::thread::sleep(Duration::from_secs(60).saturating_sub(round.elapsed()));
+            probe_image_round(
+                &groups,
+                |ex| ex.probe_image().map(|_| ()),
+                |names, started, result| lock_recover(&cache).record(names, started, result),
+            );
+            // A round can still outlast the minute where workers
+            // wouldn't spawn and the rest walked the groups in turn;
+            // the next one then starts at once, since its verdicts
+            // are already that old.
+            std::thread::sleep(IMAGE_PROBE_CADENCE.saturating_sub(round.elapsed()));
         });
     if let Err(e) = spawned {
         eprintln!(
@@ -1316,7 +1492,8 @@ fn admit(
     // speaks after the shape refusals, which name rules no image
     // pull would fix, and the refusal report requeues the job
     // without consuming an attempt.
-    let image = profile.and_then(|p| image_refusal(&job.spec.profile, p, &probes.images));
+    let image =
+        profile.and_then(|p| image_refusal(&job.spec.profile, p, &probes.images, Instant::now()));
     let refusal = if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref()) {
         // Classification first, before veto or capacity: fixing the
         // box must not read as fixing where the content may go.
@@ -1790,6 +1967,9 @@ fn advertise_probed(
     let frozen = governor
         .as_ref()
         .is_some_and(|g| g.envelope_cpu_millicores == 0);
+    // One moment for the whole advertisement, taken where the
+    // verdicts are read rather than where the snapshot cloned them.
+    let now = Instant::now();
     Advertisement {
         labels: cfg.labels.iter().chain(generated).cloned().collect(),
         profiles: cfg
@@ -1814,8 +1994,10 @@ fn advertise_probed(
                 // instead of calling it unfittable; claiming is what
                 // skips a cold one. `can_claim` doesn't move either,
                 // or a cold-only worker would stop polling and never
-                // report the probe that warmed it.
-                image_ready: !p.executor.probes_image() || matches!(images.get(n), Some(Ok(_))),
+                // report the probe that warmed it. Readiness asks the
+                // same judge admission does, expiry included, rather
+                // than matching on an `Ok` of any age.
+                image_ready: image_refusal(n, p, images, now).is_none(),
                 manifest: manifests.get(n).cloned(),
             })
             .collect(),
@@ -3748,6 +3930,25 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// A verdict dated where the test says, so expiry is judged by
+    /// handing the reader a moment rather than by sleeping toward
+    /// one on a hot host.
+    fn image_verdict(observed: Instant, result: Result<(), String>) -> ImageVerdict {
+        ImageVerdict { observed, result }
+    }
+    fn warm_verdict() -> ImageVerdict {
+        image_verdict(Instant::now(), Ok(()))
+    }
+    /// Past the window by a second, for the readers that take their
+    /// own moment; the boundary itself is judged with a handed-in
+    /// `now`, where no elapsed test time can blur it.
+    fn expired_verdict(result: Result<(), String>) -> ImageVerdict {
+        image_verdict(
+            Instant::now() - IMAGE_VERDICT_MAX_AGE - Duration::from_secs(1),
+            result,
+        )
+    }
+
     #[test]
     fn panicking_attempt_stops_lease_renewal() {
         // The real renewal loop, counted instead of dialled: it must be
@@ -4223,7 +4424,11 @@ mod tests {
         let host = |devices: &DeviceProbes| HostProbes {
             devices: devices.clone(),
             // Warm, so the device verdicts below are what speaks.
-            images: [("kvm".into(), Ok(())), ("plain".into(), Ok(()))].into(),
+            images: [
+                ("kvm".into(), warm_verdict()),
+                ("plain".into(), warm_verdict()),
+            ]
+            .into(),
             ..Default::default()
         };
         let (ok_host, bad_host, service_host) = (host(&ok), host(&bad), host(&service));
@@ -4433,7 +4638,7 @@ mod tests {
             container_host: true,
             // Only the plain profile is warm: the shape refusals
             // below must speak before an unprobed image would.
-            images: [("plain".into(), Ok(()))].into(),
+            images: [("plain".into(), warm_verdict())].into(),
             ..Default::default()
         };
         let mut running = vec![];
@@ -4519,7 +4724,7 @@ mod tests {
             .unwrap()
         };
         let probed = |result: Result<(), String>| HostProbes {
-            images: [("boxed".into(), result)].into(),
+            images: [("boxed".into(), image_verdict(Instant::now(), result))].into(),
             ..Default::default()
         };
         let absent = format!(
@@ -4569,6 +4774,51 @@ mod tests {
                 "{profile} didn't admit"
             );
         }
+        // Expiry, on the boundary and in both directions. A verdict
+        // exactly as old as the pool's window is still fresh, warm
+        // or cold, and a millisecond past it both read stale: the
+        // warm one because advertising it forever is the bug, and
+        // the cold one because its old error isn't a fact about the
+        // store any more. The reader gets the moment, so nothing
+        // here sleeps or races the host.
+        let observed = Instant::now();
+        let stale = format!(
+            "readiness-stale: profile boxed has no image verdict inside {}s; refusing rather than trusting the last one anybody left",
+            crate::pool::READINESS_STALE_SECS
+        );
+        assert_eq!(
+            IMAGE_VERDICT_MAX_AGE,
+            IMAGE_PROBE_CADENCE * 3,
+            "the pool's window no longer leaves three cadences of slack"
+        );
+        for (result, at_window) in [(Ok(()), None), (Err(absent.clone()), Some(absent.clone()))] {
+            let images: ImageProbes = [("boxed".into(), image_verdict(observed, result))].into();
+            let judge = |now| image_refusal("boxed", &cfg.profiles["boxed"], &images, now);
+            assert_eq!(
+                judge(observed + IMAGE_VERDICT_MAX_AGE),
+                at_window,
+                "a verdict exactly at the window expired early"
+            );
+            assert_eq!(
+                judge(observed + IMAGE_VERDICT_MAX_AGE + Duration::from_millis(1)),
+                Some(stale.clone())
+            );
+        }
+        // Admission judges that same date itself, so a grant that
+        // arrives over a verdict nobody renewed burns no attempt
+        // whether the verdict said warm or cold.
+        for result in [Ok(()), Err(absent.clone())] {
+            let probes = HostProbes {
+                images: [("boxed".into(), expired_verdict(result))].into(),
+                ..Default::default()
+            };
+            let mut running = vec![];
+            match admit(&cfg, None, &mut running, &job("boxed"), 1, &probes) {
+                Admission::Refused(e) => assert_eq!(e, stale),
+                _ => panic!("admission trusted an expired verdict"),
+            }
+            assert!(running.is_empty(), "an expired verdict inserted accounting");
+        }
         // A veto still outranks a cold image: fixing the store must
         // not read as fixing why this box takes nothing.
         std::fs::write(state.join("veto"), "").unwrap();
@@ -4580,7 +4830,7 @@ mod tests {
             &mut running,
             &job("boxed"),
             1,
-            &probed(Err(absent)),
+            &probed(Err(absent.clone())),
         ) {
             Admission::Refused(e) => assert!(e.starts_with("vetoed here"), "{e}"),
             _ => panic!("a vetoed worker admitted"),
@@ -4589,8 +4839,15 @@ mod tests {
 
         // The advertisement keeps every profile and keeps claiming:
         // cold is a per-profile fact the server schedules around,
-        // not a worker that goes quiet.
-        let images: ImageProbes = [("boxed".into(), Ok(()))].into();
+        // not a worker that goes quiet. The twin's warm verdict is
+        // expired, which is the one the advertisement used to
+        // publish indefinitely after its probe thread stopped.
+        let images: ImageProbes = [
+            ("boxed".into(), warm_verdict()),
+            ("other".into(), image_verdict(Instant::now(), Err(absent))),
+            ("twin".into(), expired_verdict(Ok(()))),
+        ]
+        .into();
         let ad = advertise_probed(&cfg, &[], None, &[], &BTreeMap::new(), &images);
         assert!(ad.can_claim, "a partly cold worker stopped polling");
         assert_eq!(
@@ -4605,7 +4862,7 @@ mod tests {
                 ("plain", true),
                 ("twin", false),
             ],
-            "unprobed reads cold, host and oci-runner don't"
+            "expired warm and fresh cold both read cold, host and oci-runner don't"
         );
         validate_ad(&ad).unwrap();
 
@@ -4626,21 +4883,31 @@ mod tests {
         // correction speaks normally again.
         let mut cache = ImageCache::default();
         let before = Instant::now();
+        let corrected_at = before + Duration::from_millis(1);
         cache.record(&["boxed".into()], before, &Ok(()));
-        cache.correct("boxed", "image-absent: gone since the probe".into());
+        cache.correct(
+            "boxed",
+            corrected_at,
+            "image-absent: gone since the probe".into(),
+        );
         cache.record(&["boxed".into(), "twin".into()], before, &Ok(()));
         assert_eq!(
-            cache.results.get("boxed"),
+            cache.results.get("boxed").map(|v| &v.result),
             Some(&Err("image-absent: gone since the probe".to_string())),
             "an in-flight probe overwrote the correction"
         );
-        assert_eq!(cache.results.get("twin"), Some(&Ok(())));
+        assert_eq!(
+            cache.results["boxed"].observed, corrected_at,
+            "the in-flight probe re-dated the correction it couldn't overwrite"
+        );
+        assert_eq!(cache.results.get("twin").map(|v| &v.result), Some(&Ok(())));
+        assert_eq!(cache.results["twin"].observed, before);
         cache.record(
             &["boxed".into()],
-            Instant::now() + Duration::from_millis(1),
+            corrected_at + Duration::from_millis(1),
             &Ok(()),
         );
-        assert_eq!(cache.results.get("boxed"), Some(&Ok(())));
+        assert_eq!(cache.results.get("boxed").map(|v| &v.result), Some(&Ok(())));
         // The correction itself reaches every profile sharing the
         // probe, and no other store.
         correct_image_profiles(
@@ -4650,10 +4917,25 @@ mod tests {
             "image-absent: gone",
         );
         assert_eq!(
-            cache.results.get("twin"),
+            cache.results.get("twin").map(|v| &v.result),
             Some(&Err("image-absent: gone".to_string()))
         );
         assert!(!cache.results.contains_key("other"));
+        // A correction expires like anything else, and both siblings
+        // wear its one date. Past the window the profile reads stale
+        // rather than repeating the correction forever, which is
+        // still cold where the probe thread never came back.
+        let corrected_at = cache.results["twin"].observed;
+        assert_eq!(cache.results["boxed"].observed, corrected_at);
+        let judge = |now| image_refusal("boxed", &cfg.profiles["boxed"], &cache.results, now);
+        assert_eq!(
+            judge(corrected_at + IMAGE_VERDICT_MAX_AGE),
+            Some("image-absent: gone".into())
+        );
+        assert_eq!(
+            judge(corrected_at + IMAGE_VERDICT_MAX_AGE + Duration::from_millis(1)),
+            Some(stale)
+        );
         // Admission reads that correction even when the snapshot
         // that advertised still says warm, because the poll loop
         // refreshes the images at grant time. The correction can
@@ -4854,6 +5136,35 @@ mod tests {
             "refused:image-unprobed: profile unseen has no cached image probe; \
              refusing rather than guessing"
         );
+        // An expired warm verdict is the execute thread's problem
+        // twice over, because setup can run for minutes after
+        // admission believed it. The look at the thread's start and
+        // the recheck inside the gate ask the same question, and
+        // both refuse it without running plan, so the job requeues
+        // with its attempt whole rather than paying a could-not-run
+        // for a probe thread that stopped.
+        lock_recover(&cache).record(
+            &["unseen".into()],
+            Instant::now() - IMAGE_VERDICT_MAX_AGE - Duration::from_secs(1),
+            &Ok(()),
+        );
+        let stale = fresh_image_refusal(&cache, "unseen", &cfg.profiles["unseen"])
+            .expect("the execute thread trusted an expired warm verdict");
+        assert!(
+            stale.starts_with("readiness-stale: profile unseen"),
+            "{stale}"
+        );
+        assert_eq!(
+            label(plan_under_image_gate(
+                &cfg,
+                &cache,
+                &gates,
+                "unseen",
+                &cfg.profiles["unseen"],
+                || -> Result<(), String> { panic!("an expired image planned") },
+            )),
+            format!("refused:{stale}")
+        );
         assert_eq!(
             label(plan_under_image_gate(
                 &cfg,
@@ -4864,6 +5175,130 @@ mod tests {
                 || Ok(()),
             )),
             "planned"
+        );
+    }
+
+    #[test]
+    fn a_wedged_image_group_holds_only_its_own_profiles() {
+        // Event-chained rather than timed, as the pool sweep's test
+        // is, so a hot host can't reorder it: the slow group
+        // announces itself and then waits, the fast group answers
+        // only once that announcement arrives, and the test releases
+        // the slow one only after the fast verdict is in the cache.
+        // A sequential round can't get there at all, since the slow
+        // group comes first, and a round that published at its end
+        // couldn't show the fast verdict beside the slow profile's
+        // older one. A third group panics, because one bad probe
+        // shouldn't cost its neighbours their renewals either.
+        assert_eq!(IMAGE_PROBE_PARALLELISM, 64, "the configured profile cap");
+        let earlier = Instant::now() - Duration::from_secs(60);
+        let mut settled = ImageCache::default();
+        settled.record(&["slow".into(), "twin".into()], earlier, &Ok(()));
+        settled.record(
+            &["fast".into()],
+            earlier,
+            &Err("image-absent: an earlier round".into()),
+        );
+        let cache = Arc::new(Mutex::new(settled));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (recorded_tx, recorded_rx) = std::sync::mpsc::channel::<Vec<String>>();
+        let round = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                // Channel ends behind locks, since a round's workers
+                // share both callbacks.
+                let started_tx = Mutex::new(started_tx);
+                let started_rx = Mutex::new(started_rx);
+                let release_rx = Mutex::new(release_rx);
+                let recorded_tx = Mutex::new(recorded_tx);
+                let groups = vec![
+                    (vec!["slow".to_string(), "twin".into()], "slow"),
+                    (vec!["fast".into()], "fast"),
+                    (vec!["panics".into()], "panics"),
+                ];
+                probe_image_round(
+                    &groups,
+                    |group| match *group {
+                        "slow" => {
+                            let _ = started_tx.lock().unwrap().send(());
+                            release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(30))
+                                .expect("the slow group was never released");
+                            Ok(())
+                        }
+                        "fast" => {
+                            started_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(30))
+                                .expect("the slow group never started beside the fast one");
+                            Ok(())
+                        }
+                        _ => panic!("the probe itself panics"),
+                    },
+                    |names, started, result| {
+                        lock_recover(&cache).record(names, started, result);
+                        let _ = recorded_tx.lock().unwrap().send(names.to_vec());
+                    },
+                );
+            })
+        };
+        // The panicking group may land either side of the fast one;
+        // what can't land yet is the slow group, which nobody has
+        // released.
+        loop {
+            let names = recorded_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the fast group never landed beside the wedged one");
+            if names == ["fast".to_string()] {
+                break;
+            }
+            assert_ne!(
+                names.first().map(String::as_str),
+                Some("slow"),
+                "the held group landed before anybody released it"
+            );
+        }
+        {
+            let mut cache = lock_recover(&cache);
+            assert_eq!(cache.results["fast"].result, Ok(()));
+            assert!(cache.results["fast"].observed > earlier);
+            assert_eq!(
+                cache.results["slow"].observed, earlier,
+                "the wedged profile lost its older verdict while its neighbour landed"
+            );
+            // A job's preflight corrects the slow profile while its
+            // probe is still out. The probe judged an older store,
+            // so its warm answer may not write back over this when
+            // it finally arrives.
+            cache.correct(
+                "slow",
+                Instant::now(),
+                "image-absent: corrected while its probe was out".into(),
+            );
+        }
+        release_tx.send(()).unwrap();
+        round.join().unwrap();
+        let cache = lock_recover(&cache);
+        assert_eq!(
+            cache.results["slow"].result,
+            Err("image-absent: corrected while its probe was out".into()),
+            "an in-flight parallel probe overwrote the correction"
+        );
+        assert_eq!(cache.results["twin"].result, Ok(()));
+        assert!(cache.results["twin"].observed > earlier);
+        assert!(
+            cache.results["twin"].observed <= cache.results["slow"].observed,
+            "the slow verdict wears its arrival rather than its probe start"
+        );
+        assert!(
+            matches!(&cache.results["panics"].result,
+                Err(e) if e.starts_with("image-probe-panicked:")),
+            "{:?}",
+            cache.results["panics"].result
         );
     }
 
@@ -4905,7 +5340,11 @@ mod tests {
         };
         let gov = governor::test_runtime(&state);
         let host = HostProbes {
-            images: [("build".into(), Ok(())), ("plain".into(), Ok(()))].into(),
+            images: [
+                ("build".into(), warm_verdict()),
+                ("plain".into(), warm_verdict()),
+            ]
+            .into(),
             ..Default::default()
         };
         // Governed, 256 MiB declared is a 128 MiB payload: the

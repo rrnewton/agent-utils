@@ -339,8 +339,13 @@ id; the enrollment record says which, per box, though a pin recorded
 where the image was published now travels intact by any route, below.
 Cold-cost measurement remains unproven, but cached readiness isn't.
 Both backends probe each configured store in the background and won't
-claim or match a profile whose digest isn't there, so an unseeded box
-costs no attempts and the queue says why the work is waiting. Doctor
+claim or match new work to a profile whose digest isn't there, so an
+unseeded box doesn't collect failures in steady state and the queue says
+why the work is waiting. The reference backend goes further, since it
+owns its refusals: a flipped image costs at most one attempt there.
+HTCondor has no attempt-free retry yet, so jobs the negotiator already
+matched when an image leaves each spend their start at the launcher
+gate, however promptly the digest closes. Doctor
 is still the operator's check before a box is trusted, and the full
 preflight still runs before every job, so an image deleted between a
 probe and a spawn fails by name as it always did. Nothing pulls yet.
