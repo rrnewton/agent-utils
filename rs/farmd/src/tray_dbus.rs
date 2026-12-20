@@ -42,7 +42,7 @@ pub(crate) fn method_call(
     body: &[u8],
 ) -> Vec<u8> {
     let mut fields = Vec::new();
-    let mut field = |fields: &mut Vec<u8>, code: u8, sig: &str, write: &dyn Fn(&mut Vec<u8>)| {
+    let field = |fields: &mut Vec<u8>, code: u8, sig: &str, write: &dyn Fn(&mut Vec<u8>)| {
         align(fields, 8);
         fields.push(code);
         put_sig(fields, sig);

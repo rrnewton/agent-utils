@@ -684,8 +684,22 @@ pub(crate) fn status(request: &Request, self_bytes: &[u8]) -> Status {
     }
 }
 
+/// What an apply failure means, typed so the page can't misread it.
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) recovery_owed: bool,
+}
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            recovery_owed: false,
+        }
+    }
+}
+
 pub(crate) fn run(mode: &str, request: &Request, self_bytes: &[u8]) -> Result<Report, String> {
-    run_progress(mode, request, self_bytes, &|_| {})
+    run_progress(mode, request, self_bytes, &|_| {}).map_err(|e| e.message)
 }
 
 /// Apply with a word per landed artifact, which is what the
@@ -696,7 +710,7 @@ pub(crate) fn run_progress(
     request: &Request,
     self_bytes: &[u8],
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Report, String> {
+) -> Result<Report, Failure> {
     validate(request)?;
     let _locks;
     let items = artifacts(request, self_bytes)?;
@@ -705,14 +719,23 @@ pub(crate) fn run_progress(
             install_lock(&request.config_dir)?,
             install_lock(&request.prefix)?,
         );
-        recover(request, &items)?;
+        recover(request, &items).map_err(|message| Failure {
+            recovery_owed: request.config_dir.join("install-journal.json").exists()
+                && !message.contains("nothing was touched"),
+            message,
+        })?;
     }
     let planned = actions(&items);
     let changed = planned.iter().any(|a| a.action != "unchanged");
     if mode == "apply" {
-        commit(request, &items, None, progress)?;
+        commit(request, &items, None, progress).map_err(|message| Failure {
+            recovery_owed: request.config_dir.join("install-journal.json").exists(),
+            message,
+        })?;
     } else if mode != "plan" && mode != "status" {
-        return Err("usage: farmd install plan|apply|status --request FILE|-".into());
+        return Err("usage: farmd install plan|apply|status --request FILE|-"
+            .to_string()
+            .into());
     }
     Ok(Report {
         schema: REPORT_SCHEMA.into(),
