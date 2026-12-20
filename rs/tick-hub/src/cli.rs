@@ -12,6 +12,10 @@ use crate::cadence::{
 };
 use crate::emit::{format_error, format_tick_header};
 use crate::engine::{plan_due, run_tick_with_emit};
+use crate::history::{
+    advanced_reminders, append_run_log, read_run_log, render_history, render_history_json,
+    TickRunRecord, DEFAULT_HISTORY_HOURS, DEFAULT_HISTORY_LIMIT, DEFAULT_RUN_LOG, RUN_LOG_ENV,
+};
 use crate::io::{config_from_json, config_from_yaml, config_to_json, config_to_yaml};
 use crate::model::{TickConfig, EVERY_TICK};
 use crate::probes::{wall_clock_now, GlobFileAgeProbe, SubprocessGateRunner};
@@ -75,6 +79,7 @@ positional arguments:\n\
   <command>\n\
     tick        run one tick (emit HEALTH/ACTION/NOTE/ERROR lines)\n\
     plan        list due reminder headers only (no gates, no state write)\n\
+    history     list recent ticks from the run log\n\
     state       validate + show the ops-state's own lines\n\
     list        list the reminders + health checks\n\
     json        re-emit the config as canonical JSON\n\
@@ -214,7 +219,7 @@ fn command_help(command: &str) -> String {
         "tick" => format!(
             "usage: {PROG} tick --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\
                     [--current-tick-min N] [--driver NAME] [--driver-window-secs N]\n\
-                    [--flush] [--report-pending] [--no-header]\n\n\
+                    [--run-log FILE] [--flush] [--report-pending] [--no-header]\n\n\
 options:\n\
   -h, --help                 show this help message and exit\n\
   --config FILE              reminder-set config; .yaml/.yml load as YAML, else JSON\n\
@@ -225,9 +230,20 @@ options:\n\
   --driver NAME              identify the scheduler driving this tick (or ${DRIVER_ENV});\n\
                              emits ERROR if another driver touched the fired-state within window\n\
   --driver-window-secs N     conflict window in seconds for --driver (default {DEFAULT_DRIVER_WINDOW_SECS})\n\
+  --run-log FILE             append a JSONL run record to FILE (or ${RUN_LOG_ENV})\n\
   --flush                    persist the advanced fired-state\n\
   --report-pending           print CLEAN/SUPPRESSED verdicts for due reminders\n\
   --no-header                suppress the explanatory stderr banner"
+        ),
+        "history" => format!(
+            "usage: {PROG} history [--run-log FILE] [--hours N] [--limit N] [--now EPOCH] [--json]\n\n\
+options:\n\
+  -h, --help        show this help message and exit\n\
+  --run-log FILE    JSONL run log to read (default ${RUN_LOG_ENV} or {DEFAULT_RUN_LOG})\n\
+  --hours N         lookback window in hours (default {DEFAULT_HISTORY_HOURS})\n\
+  --limit N         maximum recent runs to print (default {DEFAULT_HISTORY_LIMIT})\n\
+  --now EPOCH       override the clock for deterministic queries\n\
+  --json            emit machine-readable JSON instead of text"
         ),
         "plan" => format!(
             "usage: {PROG} plan --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\n\
@@ -273,9 +289,30 @@ struct TickArgs {
     current_tick_min: Option<i64>,
     driver: Option<String>,
     driver_window_secs: Option<i64>,
+    run_log: Option<String>,
     flush: bool,
     report_pending: bool,
     no_header: bool,
+}
+
+struct HistoryArgs {
+    run_log: Option<String>,
+    hours: i64,
+    limit: usize,
+    now: Option<i64>,
+    json: bool,
+}
+
+impl Default for HistoryArgs {
+    fn default() -> Self {
+        Self {
+            run_log: None,
+            hours: DEFAULT_HISTORY_HOURS,
+            limit: DEFAULT_HISTORY_LIMIT,
+            now: None,
+            json: false,
+        }
+    }
 }
 
 fn value_after(args: &[String], index: &mut usize, option: &str) -> Result<String, String> {
@@ -371,6 +408,8 @@ fn parse_tick(args: &[String]) -> Result<TickArgs, String> {
             out.driver = Some(driver);
         } else if let Some(value) = option_value(args, &mut index, arg, "--driver-window-secs") {
             out.driver_window_secs = Some(parse_positive_i64(value?, "--driver-window-secs")?);
+        } else if let Some(value) = option_value(args, &mut index, arg, "--run-log") {
+            out.run_log = Some(value?);
         } else if arg == "--flush" {
             out.flush = true;
         } else if arg == "--report-pending" {
@@ -411,7 +450,50 @@ fn parse_plan(args: &[String]) -> Result<TickArgs, String> {
     if out.driver.is_some() || out.driver_window_secs.is_some() {
         return Err("--driver is not valid for plan: plan never records or checks drivers".into());
     }
+    if out.run_log.is_some() {
+        return Err("--run-log is not valid for plan: plan never writes a run log".into());
+    }
     Ok(out)
+}
+
+fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
+    let mut out = HistoryArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = option_value(args, &mut index, arg, "--run-log") {
+            out.run_log = Some(value?);
+        } else if let Some(value) = option_value(args, &mut index, arg, "--hours") {
+            out.hours = parse_positive_i64(value?, "--hours")?;
+        } else if let Some(value) = option_value(args, &mut index, arg, "--limit") {
+            let parsed = parse_positive_i64(value?, "--limit")?;
+            out.limit = usize::try_from(parsed)
+                .map_err(|_| format!("argument --limit: invalid int value: '{parsed}'"))?;
+        } else if let Some(value) = option_value(args, &mut index, arg, "--now") {
+            out.now = Some(parse_nonnegative_i64(value?, "--now")?);
+        } else if arg == "--json" {
+            out.json = true;
+        } else {
+            return Err(format!("unrecognized arguments: {arg}"));
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn explicit_run_log_path(argument: Option<&str>) -> Option<PathBuf> {
+    argument
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os(RUN_LOG_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+fn history_run_log_path(argument: Option<&str>) -> PathBuf {
+    explicit_run_log_path(argument).unwrap_or_else(|| PathBuf::from(DEFAULT_RUN_LOG))
 }
 
 fn parse_named_options(
@@ -656,6 +738,24 @@ fn run_tick_command(
     if let Some(driver) = effective_driver.as_deref() {
         let _ = check_and_record_driver(&mut result.fired, driver, now, driver_window);
     }
+    if let Some(log_path) = explicit_run_log_path(args.run_log.as_deref()) {
+        let record = TickRunRecord {
+            epoch: now,
+            mode: if args.flush { "flush" } else { "dry-run" }.to_string(),
+            driver: effective_driver.clone(),
+            label: state.label.clone(),
+            actions_emitted: result.actions_emitted,
+            fired_reminders: advanced_reminders(&fired, &result.fired),
+            pid: std::process::id(),
+        };
+        if let Err(error) = append_run_log(&log_path, &record) {
+            let _ = writeln!(
+                stderr,
+                "{PROG}: warning: cannot append run log to {}: {error}",
+                log_path.display()
+            );
+        }
+    }
     if args.flush {
         if let Err(error) = persist_fired_state(&path, &result.fired) {
             let _ = writeln!(
@@ -713,6 +813,22 @@ fn run_plan_command(args: TickArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
     0
 }
 
+fn run_history_command(args: HistoryArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let path = history_run_log_path(args.run_log.as_deref());
+    let records = read_run_log(&path);
+    let now = args.now.unwrap_or_else(wall_clock_now);
+    let output = if args.json {
+        render_history_json(&records, now, args.hours, args.limit)
+    } else {
+        render_history(&records, &path, now, args.hours, args.limit)
+    };
+    if let Err(error) = writeln!(stdout, "{output}").and_then(|()| stdout.flush()) {
+        let _ = writeln!(stderr, "{PROG}: could not write history: {error}");
+        return 1;
+    }
+    0
+}
+
 fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let c = Palette { enabled: color };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -741,7 +857,15 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
         && matches!(
             command,
-            "tick" | "plan" | "state" | "list" | "json" | "yaml" | "quickstart" | "catalog"
+            "tick"
+                | "plan"
+                | "history"
+                | "state"
+                | "list"
+                | "json"
+                | "yaml"
+                | "quickstart"
+                | "catalog"
         )
     {
         let _ = writeln!(stdout, "{}", command_help(command));
@@ -776,6 +900,10 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         },
         "plan" => match parse_plan(rest) {
             Ok(parsed) => run_plan_command(parsed, stdout, stderr),
+            Err(error) => report_parse_error(stderr, command, &error),
+        },
+        "history" => match parse_history(rest) {
+            Ok(parsed) => run_history_command(parsed, stdout, stderr),
             Err(error) => report_parse_error(stderr, command, &error),
         },
         "state" => match parse_named_options(rest, "--state", true) {
@@ -904,7 +1032,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.6.0\n"));
+        assert!(version.starts_with("tick-hub 0.7.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
@@ -1817,5 +1945,86 @@ mod tests {
 
         let _ = fs::remove_file(config);
         let _ = fs::remove_file(fired);
+    }
+
+    #[test]
+    fn tick_appends_run_log_and_history_lists_recent_ticks() {
+        let config = temp_file(
+            "history-cfg.json",
+            r#"{"reminders":[{"name":"ping","cadence_secs":3600,"emit":{"skill":"ops","title":"pong"}}]}"#,
+        );
+        let fired = config.with_extension("state");
+        let run_log = config.with_extension("jsonl");
+        let cfg = config.to_string_lossy();
+        let st = fired.to_string_lossy();
+        let log = run_log.to_string_lossy();
+
+        let (code, _, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &st,
+            "--run-log",
+            &log,
+            "--driver",
+            "systemd-timer",
+            "--now",
+            "100000",
+            "--flush",
+            "--no-header",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+
+        let (code, _, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &st,
+            "--run-log",
+            &log,
+            "--now",
+            "100600",
+            "--no-header",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+
+        let (code, stdout, stderr) = invoke(&[
+            "history",
+            "--run-log",
+            &log,
+            "--hours",
+            "1",
+            "--now",
+            "101000",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("Tick history for last 1h"));
+        assert!(stdout.contains("2 total (1 flush, 1 dry-run), 1 emitted ACTION(s)"));
+        assert!(
+            stdout.contains("epoch=100000: mode=flush actions=1 fired=ping driver=systemd-timer")
+        );
+        assert!(stdout.contains("epoch=100600: mode=dry-run actions=0 fired=none"));
+
+        let (code, json_out, stderr) = invoke(&[
+            "history",
+            "--run-log",
+            &log,
+            "--hours",
+            "1",
+            "--now",
+            "101000",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["runs"][0]["epoch"], 100600);
+        assert_eq!(parsed["runs"][1]["fired_reminders"][0], "ping");
+
+        let _ = fs::remove_file(config);
+        let _ = fs::remove_file(fired);
+        let _ = fs::remove_file(run_log);
     }
 }

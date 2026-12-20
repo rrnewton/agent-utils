@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- Append-only JSONL run log (`--run-log FILE` / `TICK_HUB_RUN_LOG` on `tick`) and `tick-hub history [--run-log FILE] [--hours N] [--limit N] [--now EPOCH] [--json]` subcommand to inspect recent ticks.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

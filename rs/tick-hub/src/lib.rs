@@ -8,6 +8,7 @@ pub mod cadence;
 pub mod cli;
 pub mod emit;
 pub mod engine;
+pub mod history;
 pub mod io;
 pub mod model;
 pub mod probes;
@@ -29,6 +30,11 @@ pub use emit::{
 pub use engine::{
     evaluate_health, parse_kv_lines, plan_due, render_emit, run_tick, run_tick_with_emit,
     TickResult, UnresolvedPlaceholderError,
+};
+pub use history::{
+    advanced_reminders, append_run_log, read_run_log, recent_runs, render_history,
+    render_history_json, TickRunRecord, DEFAULT_HISTORY_HOURS, DEFAULT_HISTORY_LIMIT,
+    DEFAULT_RUN_LOG, RUN_LOG_ENV,
 };
 pub use io::{config_from_json, config_from_yaml, config_to_json, config_to_yaml, TickConfigError};
 pub use model::{

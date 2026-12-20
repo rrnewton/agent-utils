@@ -367,7 +367,9 @@ useful for validation and canonicalization.
 
 | Command | Purpose |
 |---|---|
-| `tick` | Evaluate one heartbeat; write cadence state only with `--flush`. |
+| `tick` | Evaluate one heartbeat; write cadence state only with `--flush`. Pass `--run-log FILE` (or `TICK_HUB_RUN_LOG`) to append a JSONL run record. |
+| `plan` | List due reminder headers only; runs no gates and writes no state. |
+| `history` | Summarize and list recent ticks from the JSONL run log (`--hours N`, `--limit N`, `--json`). |
 | `state` | Validate and render a per-host state file. |
 | `list` | List configured reminders and health checks. |
 | `json` / `yaml` | Validate and convert configuration. |
