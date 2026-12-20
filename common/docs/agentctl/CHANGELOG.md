@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-20
+
+### Added
+
+- Per-agent scopes and opt-in strict freeze (#3334). Interactive panes that don't already have a slot scope get their own at launch, and `strict-check --pause-opt-in` freezes only provable violations aged past the grace period. `strict-resume` thaws the agent with its session and queue intact.
+
 ## [0.44.0] - 2026-12-20
 
 ### Added

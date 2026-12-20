@@ -481,7 +481,16 @@ enum Commands {
     Pause(Named),
     /// Report strict disk violations in this registry, provable and inferred apart. Report only: pausing is default off and agentctl pause only holds automation input (#3334)
     #[command(after_help = "Example: agentctl --registry ~/project/.agentctl strict-check")]
-    StrictCheck,
+    StrictCheck {
+        /// Freeze provable violations aged past the grace period. Default off.
+        #[arg(long)]
+        pause_opt_in: bool,
+        /// Seconds a provable violation may age before opt-in freeze.
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: i64,
+    },
+    /// Thaw an agent strict-check froze, preserving its session and queue
+    StrictResume(Named),
     /// Serve the spawn trampoline socket, or ask it for a child (#3334)
     Trampoline(TrampolineArgs),
     /// Reset an idle headless turn-runner worker's conversation context
@@ -7617,12 +7626,20 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             }
             return Ok(0);
         }
-        Commands::StrictCheck => {
+        Commands::StrictResume(value) => {
+            let report = crate::strict_disk::resume(&args.registry, &value.name)?;
+            write_json(&report).map_err(Failure::Output)?;
+            return Ok(0);
+        }
+        Commands::StrictCheck {
+            pause_opt_in,
+            grace_secs,
+        } => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let report = crate::strict_disk::detect(&args.registry, now)?;
+            let report = crate::strict_disk::detect(&args.registry, now, grace_secs, pause_opt_in)?;
             let bad = report["violations"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty());
@@ -10098,7 +10115,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         | Commands::WatchAgents(_)
         | Commands::Tabs(_)
         | Commands::Health(_)
-        | Commands::StrictCheck
+        | Commands::StrictCheck { .. }
+        | Commands::StrictResume(_)
         | Commands::Trampoline(_)
         | Commands::Hold(_)
         | Commands::Tail(_)

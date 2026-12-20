@@ -4,6 +4,7 @@
 //! Chat and headless adapters are supplied by the optional runtime extensions.
 
 pub mod agent;
+pub(crate) mod agent_scope;
 pub mod agent_watch;
 pub mod blank_working;
 pub(crate) mod build_info;

@@ -3498,6 +3498,12 @@ impl HerdrClient {
         )))
     }
 
+    /// Move a fresh pane shell into its own systemd scope (#3334).
+    pub fn enter_agent_scope(&self, pane_id: &str, unit: &str) -> Result<()> {
+        let state = self.pane_process_state(pane_id, &|| false)?;
+        crate::agent_scope::place_pid(state.shell_pid, unit).map_err(AdapterError::unavailable)
+    }
+
     /// Type the registry's launch-environment line into a pane's interactive shell and wait
     /// until that shell is alone in the foreground again, so the harness line that follows
     /// starts from a prompt whose environment already holds it.
