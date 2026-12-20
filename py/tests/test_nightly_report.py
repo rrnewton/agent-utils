@@ -274,3 +274,15 @@ def test_a_mixed_lane_does_not_read_as_measured(tmp_path: Path) -> None:
     result = nightly_report.report([f"gate={root}"], None)
     assert result["measured"] is False
     assert result["lanes"][0]["no_result"] == ["rust.b"]  # type: ignore[index]
+
+
+def test_a_passing_lane_with_stranded_steps_is_not_measured(tmp_path: Path) -> None:
+    root = tmp_path / "lane"
+    root.mkdir()
+    (root / "plan.json").write_text(json.dumps(
+        {"phases": {"main": ["g.x", "setup.node22"]}}))
+    (root / "records.json").write_text(json.dumps(
+        {"verdict": "pass", "exit_code": 0, "failed_steps": [],
+         "not_launched": ["g.x", "setup.node22"]}))
+    result = nightly_report.report([f"gate={root}"], None)
+    assert result["measured"] is False

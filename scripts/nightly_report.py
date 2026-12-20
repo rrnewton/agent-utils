@@ -229,7 +229,9 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             "not_launched": _strings_of(records.get("not_launched")),
             "complete": (bool(tags) and well and not records.get("no_result_steps")
                          and records.get("verdict") in ("pass", "failed")
-                         and bool(failed_tags) == (records.get("verdict") == "failed")),
+                         and bool(failed_tags) == (records.get("verdict") == "failed")
+                         and not (records.get("verdict") == "pass"
+                                  and records.get("not_launched"))),
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
