@@ -84,6 +84,8 @@ pub(crate) mod health;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
 pub(crate) mod tray_dbus;
+#[cfg(unix)]
+pub(crate) mod tray_linux;
 #[cfg(windows)]
 pub(crate) mod tray_windows;
 
