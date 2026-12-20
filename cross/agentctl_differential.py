@@ -29,7 +29,8 @@ from herdr_agent_differential import (
     _option_values, _printed_token, _queue_snapshot, _revive_interop, _state, _submitted,
     SENDER_HEADER,
     _normalize_recovery_text, _record_sha256_shaped, _stop_recovery_arguments,
-    guarded_path, init_case_repository, with_case_git, without_ambient_executables,
+    guarded_path, init_case_repository, with_case_git, with_case_systemctl,
+    without_ambient_executables,
     TIMEOUT_SECONDS, _tree_cpu_seconds, run_tolerant,
 )
 
@@ -981,6 +982,22 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
                 (registry / "restore.json").write_bytes(contents)
 
     try:
+        # No service manager at all (#3165): a probe that can't run
+        # names the same reason in both editions. This phase is the
+        # one place the missing program is the subject, since every
+        # other case gets the harness's fake manager.
+        os.environ["AGENTCTL_SYSTEMCTL"] = "/nonexistent/agentctl-differential-systemctl"
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-no-systemctl-status",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-no-systemctl",
+                       hygiene.get("state") == "unknown" and hygiene.get("via") == "none"
+                       and hygiene.get("detail") == (
+                           "the keeper unit cannot be probed: cannot run "
+                           "/nonexistent/agentctl-differential-systemctl: "
+                           "No such file or directory (os error 2)"),
+                       f"missing systemctl not unknown alike: {hygiene!r}")
+        os.environ["AGENTCTL_SYSTEMCTL"] = str(script)
         # Off: no runner active.
         mode_file.write_text("off")
         python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-off-status",
@@ -1194,12 +1211,18 @@ def _lifecycle(harness: Harness, report: Report) -> None:
                        and all(entry not in json.dumps(status) for entry in expected_environment),
                        f"status exposed launch environment values: {status!r}")
         hygiene = status.get("tab_hygiene") if isinstance(status, dict) else None
+        # The case's own fake manager knows no units and its watch
+        # state is empty (#3165), so an ordinary status is off via
+        # none on every host; anything else means an ambient
+        # service manager or health file leaked into the pair.
         report.require(f"primary/{kind}/tab-hygiene-object",
-                       isinstance(hygiene, dict)
-                       and hygiene.get("state") in ("on", "off", "pinned-off", "unknown")
-                       and hygiene.get("via") in ("watch", "timer", "none")
-                       and (hygiene.get("fix") == "agentctl tabs enable") == (hygiene.get("state") == "off"),
-                       f"status tab_hygiene object malformed: {hygiene!r}")
+                       hygiene == {
+                           "state": "off", "via": "none", "unit": None,
+                           "duty_tab_hygiene": True, "pin_reason": None,
+                           "last_pass": None, "fix": "agentctl tabs enable",
+                           "detail": "no keeper or timer is active",
+                       },
+                       f"status tab_hygiene is not the fixture's answer: {hygiene!r}")
         # A pin written identically to both registries reads back
         # pinned-off in status and list (#2878); the tabs subcommands
         # themselves are Rust-only, so no pair is run for them.
@@ -2889,10 +2912,11 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     staged, paused = idle.replace("❯\n", "❯ owner draft\n"), idle.replace(footer, "Goal (paused)\n" + footer)
     headed = "Muse Code 1.4.0\n" + paused.replace("YOLO", "Auto-review")
     headed_staged = "Muse Code 1.4.0\n" + staged.replace("YOLO", "Auto-review")
+    collapsed = idle.replace(divider, "── ctrl+o to expand " + "─" * 20 + "\n", 1)
     frames = (("idle", "done", idle, "idle"), ("staged", "done", staged, "staged"),
               ("paused", "done", paused, "idle"), ("echo", "done", "Goal (paused)\n" + idle, "idle"),
               ("busy-headerless", "working", paused, "idle"), ("busy-headed", "working", headed, "idle"),
-              ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"))
+              ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"), ("collapsed-rule", "done", collapsed, "idle"))
     for label, status, screen, expected in frames:
         _change(case, {"status": status, "screen": screen})
         outcomes = _pair(harness, report, case, f"primary/muse14/{label}/status",
@@ -5145,7 +5169,8 @@ def _mcp_invoke(harness: Harness, case: PairCase, payload: str) -> tuple[Outcome
                 127, "", f"cross harness host CLI guard: refused to run the editions: {refusal}\n",
             ), root))
             continue
-        environment = with_case_git(without_ambient_executables(dict(os.environ)), root)
+        environment = with_case_systemctl(
+            with_case_git(without_ambient_executables(dict(os.environ)), root), root)
         existing = environment.get("PYTHONPATH", "")
         local = str(REPO_ROOT / "py")
         environment["PYTHONPATH"] = local if not existing else local + os.pathsep + existing

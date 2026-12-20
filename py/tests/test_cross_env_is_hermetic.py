@@ -821,6 +821,54 @@ def test_an_ambient_executable_override_is_not_inherited(
     assert [failure.split(":", 1)[0] for failure in report.failures] == ["harness/no-host-cli"]
 
 
+def test_an_edition_probes_the_case_service_manager_and_watch_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tab hygiene judges `systemctl --user` and the watch health file, and the
+    harness runs the editions one after the other (#3165). Ambient answers can
+    therefore change mid-pair — the keeper restarting, a probe timing out, a
+    watch pass moving `last_pass` — so the case owns both inputs, while a
+    phase that states its own manager and health still gets exactly those.
+    """
+    import json
+
+    herdr_agent = _cross_module("herdr_agent_differential")
+    hostile = tmp_path / "hostile-systemctl"
+    hostile.write_text("#!/bin/sh\necho active\n", encoding="utf-8")
+    hostile.chmod(0o700)
+    health = tmp_path / "host-state" / "agentctl" / "watch" / "health.json"
+    health.parent.mkdir(parents=True)
+    health.write_text('{"checked_at": 1}', encoding="utf-8")
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(hostile))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "host-state"))
+    edition = [
+        sys.executable, "-c",
+        "import json, os, pathlib, subprocess; "
+        "done = subprocess.run([os.environ['AGENTCTL_SYSTEMCTL'], '--user', 'is-active', "
+        "'agent-watch.service'], capture_output=True, text=True); "
+        "state = pathlib.Path(os.environ['XDG_STATE_HOME']); "
+        "print(json.dumps({'probe': [done.returncode, done.stdout.strip()], "
+        "'health': (state / 'agentctl/watch/health.json').exists(), "
+        "'own': state.parent == pathlib.Path.cwd() "
+        "and pathlib.Path(os.environ['AGENTCTL_SYSTEMCTL']).parent == pathlib.Path.cwd()}))",
+    ]
+    harness = herdr_agent.Harness(tmp_path / "cross", edition, edition)
+    try:
+        case = harness.case("case-systemctl")
+        python, rust = harness.invoke(case, herdr_agent.FIXTURE_HERDR)
+        # A phase that states its own inputs, as the tab-hygiene states do.
+        monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(hostile))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "host-state"))
+        stated, _ = harness.invoke(case, herdr_agent.FIXTURE_HERDR)
+    finally:
+        harness.close()
+
+    assert python == rust
+    assert python.returncode == 0, python
+    assert json.loads(python.stdout) == {"probe": [4, "inactive"], "health": False, "own": True}
+    assert json.loads(stated.stdout) == {"probe": [0, "active"], "health": True, "own": False}
+
+
 # The Git both editions run (agentctl/profiles.py, profiles.rs) and the call they make with it.
 _SYSTEM_GIT = "/usr/bin/git"
 _CHECK_IGNORE = ("check-ignore", "--quiet", "--", ".agentctl/profiles.toml")

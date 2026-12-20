@@ -31,6 +31,9 @@ fn capabilities_report_the_build_edition_and_fingerprint() {
 
 #[test]
 fn version_lines_are_unchanged() {
+    // The crate version, not a literal: the shape is what's pinned here,
+    // and a literal went stale on the 0.42.1 bump (#3165) because the
+    // version checker compares manifests and never reads test pins.
     if option_env!("AGENTCTL_BUILD_SOURCE_COMMIT").is_some() {
         // A build that names its commit adds provenance lines; the first line still matches.
         let output = Command::new(env!("CARGO_BIN_EXE_agentctl"))
@@ -38,12 +41,21 @@ fn version_lines_are_unchanged() {
             .output()
             .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.starts_with("agentctl 0.42.0\ncommit "), "{text}");
+        assert!(
+            text.starts_with(concat!("agentctl ", env!("CARGO_PKG_VERSION"), "\ncommit ")),
+            "{text}"
+        );
         return;
     }
     for (binary, expected) in [
-        (env!("CARGO_BIN_EXE_agentctl"), "agentctl 0.42.0\n"),
-        (env!("CARGO_BIN_EXE_herdr-agent"), "herdr-agent 0.42.0\n"),
+        (
+            env!("CARGO_BIN_EXE_agentctl"),
+            concat!("agentctl ", env!("CARGO_PKG_VERSION"), "\n"),
+        ),
+        (
+            env!("CARGO_BIN_EXE_herdr-agent"),
+            concat!("herdr-agent ", env!("CARGO_PKG_VERSION"), "\n"),
+        ),
     ] {
         let output = Command::new(binary).arg("--version").output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
