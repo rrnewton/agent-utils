@@ -468,10 +468,13 @@ def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, obj
         return finish - begin if begin is not None and finish is not None \
             and finish >= begin else None
 
-    def population(chosen: list[Row]) -> dict[str, object]:
+    def population(chosen: list[Row], *, payload: bool = True) -> dict[str, object]:
         return {"runs": len(chosen),
-                "payload": dist([d for r in chosen if (d := duration(r)) is not None]),
+                "payload": dist([d for r in chosen if (d := duration(r)) is not None])
+                if payload else dist([]),
                 "queue_wait": dist(_nums(chosen, "wait_s")),
+                "defer_wait_overlapping": dist(_nums(chosen, "defer_wait_s")),
+                "memory_wait_overlapping": dist(_nums(chosen, "memory_wait_s")),
                 "verdicts": dict(Counter(str(r.get("verdict")) for r in chosen))}
 
     def steps_of(row: Row) -> int | None:
@@ -500,15 +503,24 @@ def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, obj
             bad = {x for x in raw_bad if isinstance(x, str)} if isinstance(raw_bad, list) else set()
             good = {x for x in raw_good if isinstance(x, str)} if isinstance(raw_good, list) else set()
             failed.update(bad)
-            ran.update(bad | good)
+            raw_cut = row.get("incomplete_steps")
+            cut = {x for x in raw_cut if isinstance(x, str)} \
+                if isinstance(raw_cut, list) else set()
+            ran.update(bad | good | cut)
         return [{"step": step, "failed": count,
                  "of": ran[step] if denominator == "executions" else len(chosen)}
                 for step, count in failed.most_common(15)]
 
-    required = [r for r in gates if r.get("local_preflight") != "not-required"]
+    # Missing flags are historical rows, not evidence either way.
+    required = [r for r in gates if isinstance(r.get("local_preflight"), str)
+                and r["local_preflight"] != "not-required"]
     waivers = [r for r in required if isinstance(r.get("local_preflight"), str)
                and str(r["local_preflight"]).startswith("skipped: --no-local-preflight")]
-    loads = _nums(gates, "load1_median")
+    loads = [x for x in _nums(gates, "load1_median") if math.isfinite(x)]
+    refusal_pop = population(refused, payload=False)
+    refusal_pop["failed_preflight"] = dist(
+        [d for r in refused if r.get("preflight") == "failed"
+         and (d := duration(r)) is not None])
     return {
         "schema": "agent-utils-gate-timing/v1",
         "host": host, "first_day": first, "last_day": last,
@@ -518,15 +530,17 @@ def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, obj
         "ledger_records": len(ledger), "records_in_range": len(rows),
         "malformed_lines": MALFORMED,
         "populations": {"gates": population(gates),
-                        "exclusive": population(exclusive),
-                        "preflight_refused": population(refused)},
+                        "exclusive_rerun_kind": population(exclusive),
+                        "preflight_refused": refusal_pop},
         "gates": len(gates),
         "by_size": buckets,
         "preflight": dict(Counter(str(r.get("preflight")) for r in rows)),
         "local_preflight_waivers": {"gates": len(waivers), "of": len(required),
                                     "rate": rate(len(waivers), len(required))},
         "reruns": sum(r.get("rerun") is True for r in exclusive),
-        "exclusive_not_reruns": sum(r.get("rerun") is not True for r in exclusive),
+        "exclusive_not_reruns": sum(r.get("rerun") is False for r in exclusive),
+        "exclusive_rerun_unknown": sum(
+            not isinstance(r.get("rerun"), bool) for r in exclusive),
         "nested_phases": sum(r.get("nested_phase") is True for r in rows),
         "failed_steps_executions": step_counts(executed, "executions"),
         "gates_with_passed_steps": len(executed),
@@ -545,6 +559,12 @@ def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, obj
             "and memory waits overlap queue wait rather than adding to it",
             "payload time stops before evidence copying and pruning",
             "steps counts reported completions, not the planned size",
+            "the exclusive-rerun kind mixes exclusive work with shared "
+            "reruns, since the ledger doesn't record class, and nested "
+            "phases run inside their parent's payload — don't sum "
+            "populations into host time",
+            "historical rows without rerun or local-preflight flags "
+            "count as unknown, not as either answer",
         ],
     }
 
@@ -580,8 +600,16 @@ def render_timing(report: dict[str, object]) -> str:
     lines += ["", f"Preflight: {report['preflight']}. Local-preflight waivers: "
               f"{waivers['gates']}/{waivers['of']} gates where it applied. Reruns: "
               f"{report['reruns']}, exclusive rows that weren't reruns: "
-              f"{report['exclusive_not_reruns']}, nested phases: {report['nested_phases']}. "
+              f"{report['exclusive_not_reruns']} (unknown {report['exclusive_rerun_unknown']}), "
+              f"nested phases: {report['nested_phases']}. "
+              f"Malformed ledger lines skipped: {report['malformed_lines']}. "
               f"Load1 median p50 {_fmt(load['p50'])}.", ""]
+    refused_pop = pops["preflight_refused"]
+    if isinstance(refused_pop, dict) and isinstance(
+            refused_pop.get("failed_preflight"), dict):
+        fp = refused_pop["failed_preflight"]
+        lines += [f"Failed-preflight duration p50 {_fmt(fp['p50_s'], 's')} "
+                  f"(n={fp['n']}); refusals ran no payload.", ""]
     for title, key in (("Failed steps per execution", "failed_steps_executions"),
                        ("Failed steps in preflight refusals", "failed_steps_refusals")):
         lines += [f"## {title}", "", "| Step | Failed |", "|---|---:|"]
@@ -627,6 +655,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(1, f"gate_stats: no ledger records at {args.ledger}; "
                            "refusing to publish zeros\n")
         report_t = timing(ledger, days[0], days[1], args.host)
+        if not report_t["records_in_range"]:
+            parser.exit(1, "gate_stats: nothing in that range; "
+                           "refusing to publish zeros\n")
         text = json.dumps(report_t, indent=1, sort_keys=True) + "\n" \
             if args.json else render_timing(report_t)
     else:
