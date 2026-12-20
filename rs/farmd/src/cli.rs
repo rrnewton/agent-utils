@@ -189,8 +189,8 @@ fn help(cmd: &str) -> Option<&'static str> {
   wider one is named state-permissions, neither chmodded nor probed
   under, and the verdict is nonzero), so a FUSE stack
   that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), a subordinate identity's ranges and TMPDIR\n  ancestry read on the host beside its FUSE /work and bounding-set\n  caveats, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. With a config it also prints\n  read-only storage lines before any governed probe: state_dir,\n  bundles (quota or off), attempts, and each distinct profile\n  storage_root, present or missing (never created by these lines; a\n  missing tier's filesystem is its nearest existing ancestor's, said\n  as such) with st_dev and statvfs capacity/available bytes, a podman or\n  docker profile without a storage_root named as the runtime's\n  resolved store (that profile's report names it when the runtime\n  answers), shared and unbounded, an oci-runner's store not\n  configured and not resolved by farmd (unbounded; jobs refuse\n  anyway), and the worst-case arithmetic once\n  (governed bounded disk_bytes + bundle_cache_bytes, checkout/setup/\n  log and the image store outside it; ungoverned no hard disk quota,\n  retention 20 directories of any size). Available bytes under the\n  bounded worst case are a named finding, not a failure; nothing\n  walks attempts or bundles, and there is no compiler-cache or\n  environment line. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n",
-        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n",
-        "status" => "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n",
+        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n",
+        "status" => "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n",
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
         "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
@@ -764,6 +764,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     CLIENT[2],
                     CLIENT[3],
                     "job",
+                    "graph",
                     "client-config",
                     "warn-hours",
                     "alert-hours",
@@ -797,6 +798,10 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 let q = backend(&o)?.queue()?;
                 let qh = scheduler::evaluate_queue_health(&q, &policy, now_ms());
                 print(&serde_json::to_value(&qh).unwrap());
+                return Ok(());
+            }
+            if let Some(graph_id) = o.get("graph") {
+                print(&backend(&o)?.graph_status(graph_id)?);
                 return Ok(());
             }
             if let Some(job) = o.get("job") {
@@ -939,9 +944,18 @@ fn submit(rest: &[String]) -> Result<(), String> {
             "timeout-secs",
             "max-attempts",
             "output",
+            "graph",
         ],
         &["exclusive"],
     )?;
+    if let Some(graph_path) = o.get("graph") {
+        let bytes =
+            std::fs::read(graph_path).map_err(|e| format!("graph manifest {graph_path}: {e}"))?;
+        let manifest: dag::GraphManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("bad-graph-manifest: {graph_path}: {e}"))?;
+        print(&backend(&o)?.submit_graph(&manifest)?);
+        return Ok(());
+    }
     let (input, blob) = match o.get("bundle") {
         Some(p) => (
             Input {

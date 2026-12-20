@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.0] - 2026-12-20
+
+### Added
+
+- Inter-job data-flow dependency graphs lowered to HTCondor DAGMan (`#424 farmd-inter-job-dependencies`, `#425 farmd-htcondor-primary`):
+  - Added `dag` module (`farmd/graph/v1` manifest with `after` and `input_refs`, cycle/unknown-parent/unknown-output refusal at submit, deterministic topological ordering, HTCondor `.dag` lowering with `JOB ... DIR ...`, `RETRY`, and `PARENT ... CHILD`, and transitive `waiting`/`blocked (parent failed)` state resolution).
+  - Implemented `Scheduler::submit_graph` and `Scheduler::graph_status` on `HtCondorScheduler` (submitting via `condor_submit_dag`, persisting durable graph records under `state_dir/graphs/`, and surfacing `waiting`/`blocked` states in `status`, `queue`, `--queue-health`, and the dashboard).
+  - Added `farmd submit --graph MANIFEST.json` and `farmd status --graph GRAPH_ID` CLI flags.
+
 ## [0.48.0] - 2026-12-20
 
 ### Added

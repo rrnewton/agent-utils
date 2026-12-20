@@ -3710,6 +3710,7 @@ impl Scheduler for HtCondorScheduler {
             let pending = pending_resubmit(&rec, &done);
             reconciled.push((rec, done.explain, pending));
         }
+        self.apply_graph_states_to_reconciled(&mut reconciled);
         drop(lock);
         let mut jobs = Vec::new();
         for (mut rec, mut explain, pending) in reconciled {
@@ -3865,6 +3866,351 @@ impl Scheduler for HtCondorScheduler {
             json!({"job": job_id, "state": job.state, "out": out.display().to_string(),
                   "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
         )
+    }
+    fn submit_graph(&self, manifest: &crate::dag::GraphManifest) -> Result<Value, String> {
+        let order = crate::dag::validate_graph(manifest)?;
+        let by_name: BTreeMap<&str, &crate::dag::GraphNode> = manifest
+            .nodes
+            .iter()
+            .map(|n| (n.node.as_str(), n))
+            .collect();
+        // Validate every node against HTCondor rules before creating any record.
+        let mut normalized_specs: BTreeMap<String, SubmitBody> = BTreeMap::new();
+        for name in &order {
+            let mut spec = by_name[name.as_str()].spec.clone();
+            server::validate_submit_blob(&mut spec, 0, &sha256_hex(&[]))?;
+            if spec.classification == "undecided" {
+                return Err(format!(
+                    "classification-undecided: graph node {name:?} must declare classification internal-only or external-approved"
+                ));
+            }
+            if spec.resources.exclusive {
+                return Err(format!(
+                    "backend-unsupported-exclusive: graph node {name:?} requests exclusive worker"
+                ));
+            }
+            if !lowercase_id(&spec.profile) {
+                return Err(format!(
+                    "backend-unsupported-label: graph node {name:?} profile {:?}",
+                    spec.profile
+                ));
+            }
+            if let Some(l) = spec.requirements.iter().find(|l| !lowercase_id(l)) {
+                return Err(format!(
+                    "backend-unsupported-label: graph node {name:?} label {l:?}"
+                ));
+            }
+            normalized_specs.insert(name.clone(), spec);
+        }
+
+        let graph_body_sha = sha256_hex(serde_json::to_string(manifest).unwrap().as_bytes());
+        let _lock = self.lock()?;
+        let existing_graphs = self.graph_records()?;
+        if let Some(g) = existing_graphs.iter().find(|g| {
+            g.submitter == self.cfg.submitter && g.idempotency_key == manifest.idempotency_key
+        }) {
+            if g.body_sha256 != graph_body_sha {
+                return Err(format!(
+                    "idempotency-conflict: graph key {} already names {} with a different body",
+                    manifest.idempotency_key, g.id
+                ));
+            }
+            return Ok(json!({
+                "schema": "farmd/graph-submit/v1",
+                "graph": g,
+                "duplicate": true,
+            }));
+        }
+
+        let all = self.records()?;
+        let mut next_seq = all
+            .iter()
+            .map(|r| r.job.sequence)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .filter(|n| *n < u64::MAX - 1)
+            .ok_or("corrupt-record: sequence overflow")?;
+        let graph_seq = existing_graphs
+            .iter()
+            .map(|g| g.sequence)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let graph_id = format!("graph-{graph_seq:06}");
+        let now = now_ms();
+
+        let mut links = Vec::with_capacity(order.len());
+        let mut submit_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for name in &order {
+            let node = by_name[name.as_str()];
+            let spec = normalized_specs.remove(name).unwrap();
+            let parents = crate::dag::effective_parents(node);
+            let initial_state = if parents.is_empty() {
+                "queued"
+            } else {
+                "waiting"
+            };
+            let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
+            let job_id = format!("job-{next_seq:06}");
+            next_seq = next_seq
+                .checked_add(1)
+                .ok_or("corrupt-record: sequence overflow")?;
+            let rec = Record {
+                job: Job {
+                    schema: JOB_SCHEMA.into(),
+                    id: job_id.clone(),
+                    sequence: next_seq - 1,
+                    submitter: self.cfg.submitter.clone(),
+                    body_sha256,
+                    spec,
+                    state: initial_state.into(),
+                    submitted_ms: now,
+                    updated_ms: now,
+                    attempts: vec![],
+                    cancel_requested: false,
+                    log_bytes: 0,
+                    log_truncated: false,
+                    artifacts: vec![],
+                    missing_outputs: vec![],
+                    stale_rejections: vec![],
+                    result_reason: None,
+                    exit_code: None,
+                    progress: None,
+                    evictions: 0,
+                },
+                cluster: None,
+                proc_id: 0,
+                submit_error: None,
+                upload: None,
+                cancel_tombstone: false,
+                epoch: 0,
+                epoch_generation_base: 0,
+                resubmit: None,
+            };
+            self.save(&rec)?;
+            let spool = self.write_spool(&rec, &[])?;
+            submit_files.insert(name.clone(), spool.join("job.sub"));
+            links.push(crate::dag::GraphNodeLink {
+                node: name.clone(),
+                job_id,
+                parents,
+                input_refs: node.input_refs.clone(),
+            });
+        }
+
+        let dag_dir = self.cfg.state_dir.join("graphs").join(&graph_id);
+        std::fs::create_dir_all(&dag_dir).map_err(|e| format!("graph dir: {e}"))?;
+        let dag_file = dag_dir.join("graph.dag");
+        let dag_text = crate::dag::render_dagman(manifest, &submit_files)?;
+        atomic_write(&dag_file, dag_text.as_bytes())?;
+
+        let mut graph_rec = GraphRecord {
+            schema: "farmd/graph-record/v1".into(),
+            id: graph_id.clone(),
+            sequence: graph_seq,
+            submitter: self.cfg.submitter.clone(),
+            idempotency_key: manifest.idempotency_key.clone(),
+            body_sha256: graph_body_sha,
+            submitted_ms: now,
+            dag_cluster: None,
+            dag_file: dag_file.display().to_string(),
+            nodes: links,
+            submit_error: None,
+        };
+        self.save_graph(&graph_rec)?;
+
+        match self.condor_submit_dag(&dag_dir, &dag_file) {
+            SubmitOutcome::Submitted(cluster, _) => {
+                graph_rec.dag_cluster = Some(cluster);
+                self.save_graph(&graph_rec)?;
+                Ok(json!({
+                    "schema": "farmd/graph-submit/v1",
+                    "graph": graph_rec,
+                    "duplicate": false,
+                }))
+            }
+            SubmitOutcome::NotStarted(why) | SubmitOutcome::Unconfirmed(why) => {
+                graph_rec.submit_error = Some(why.clone());
+                self.save_graph(&graph_rec)?;
+                Err(format!(
+                    "scheduler-submit-unconfirmed: {graph_id} is recorded but condor_submit_dag did not name a cluster: {why}"
+                ))
+            }
+        }
+    }
+    fn graph_status(&self, graph_id: &str) -> Result<Value, String> {
+        let graphs = self.graph_records()?;
+        let g = graphs
+            .into_iter()
+            .find(|g| g.id == graph_id && g.submitter == self.cfg.submitter)
+            .ok_or_else(|| format!("unknown-graph: {graph_id}"))?;
+        let records = self.records()?;
+        let job_states: BTreeMap<String, String> = records
+            .into_iter()
+            .map(|r| (r.job.id, r.job.state))
+            .collect();
+        let resolved = crate::dag::resolve_dag_node_states(&g.nodes, &job_states);
+        let nodes: Vec<Value> = g
+            .nodes
+            .iter()
+            .map(|link| {
+                let st = resolved.get(&link.node);
+                json!({
+                    "node": link.node,
+                    "job_id": link.job_id,
+                    "parents": link.parents,
+                    "state": st.map_or("waiting", |s| s.state.as_str()),
+                    "reason": st.map_or("waiting", |s| s.reason.as_str()),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "schema": "farmd/graph-status/v1",
+            "id": g.id,
+            "idempotency_key": g.idempotency_key,
+            "dag_cluster": g.dag_cluster,
+            "dag_file": g.dag_file,
+            "nodes": nodes,
+        }))
+    }
+}
+
+type ReconciledRow = (Record, String, Option<(String, u64, u64)>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphRecord {
+    schema: String,
+    id: String,
+    sequence: u64,
+    submitter: String,
+    idempotency_key: String,
+    body_sha256: String,
+    submitted_ms: u64,
+    dag_cluster: Option<u64>,
+    dag_file: String,
+    nodes: Vec<crate::dag::GraphNodeLink>,
+    #[serde(default)]
+    submit_error: Option<String>,
+}
+
+impl HtCondorScheduler {
+    fn graphs_dir(&self) -> PathBuf {
+        self.cfg.state_dir.join("graphs")
+    }
+
+    fn save_graph(&self, g: &GraphRecord) -> Result<(), String> {
+        let dir = self.graphs_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("graphs dir: {e}"))?;
+        let path = dir.join(format!("{}.json", g.id));
+        atomic_write(&path, serde_json::to_string_pretty(g).unwrap().as_bytes())
+    }
+
+    fn graph_records(&self) -> Result<Vec<GraphRecord>, String> {
+        let dir = self.graphs_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes =
+                std::fs::read(&p).map_err(|e| format!("graph record {}: {e}", p.display()))?;
+            let rec: GraphRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("corrupt-record: graph {}: {e}", p.display()))?;
+            out.push(rec);
+        }
+        out.sort_by_key(|g| g.sequence);
+        Ok(out)
+    }
+
+    fn condor_submit_dag(&self, dag_dir: &Path, dag_file: &Path) -> SubmitOutcome {
+        let mut args = self.schedd_args();
+        args.push(dag_file.to_string_lossy().into_owned());
+        let submitted = self.tool_within(
+            "condor_submit_dag",
+            &args,
+            Some(dag_dir),
+            Duration::from_secs(self.cfg.command_timeout_secs),
+        );
+        match submitted {
+            Err(e) if !e.spawned => SubmitOutcome::NotStarted(e.message),
+            Err(e) => SubmitOutcome::Unconfirmed(e.message),
+            Ok((ok, out, err)) => {
+                // Parse either "1 job(s) submitted to cluster 42." or terse "42.0".
+                let cluster = ok.then(|| {
+                    if let Some(after) = out.split("submitted to cluster ").nth(1) {
+                        after
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|c| *c > 0)
+                    } else {
+                        out.split(|c: char| !c.is_ascii_digit() && c != '.')
+                            .find_map(|t| {
+                                let (c, _) = t.split_once('.')?;
+                                c.parse::<u64>().ok().filter(|n| *n > 0)
+                            })
+                    }
+                });
+                match cluster.flatten() {
+                    Some(c) => SubmitOutcome::Submitted(c, 0),
+                    None => {
+                        let why = truncate_str(&clean_text(format!("{out} {err}").trim()), 500);
+                        SubmitOutcome::Unconfirmed(if why.trim().is_empty() {
+                            "condor_submit_dag did not report a cluster id".into()
+                        } else {
+                            why
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_graph_states_to_reconciled(&self, reconciled: &mut [ReconciledRow]) {
+        let Ok(graphs) = self.graph_records() else {
+            return;
+        };
+        if graphs.is_empty() {
+            return;
+        }
+        let job_states: BTreeMap<String, String> = reconciled
+            .iter()
+            .map(|(r, _, _)| (r.job.id.clone(), r.job.state.clone()))
+            .collect();
+        let mut overrides: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for g in &graphs {
+            let resolved = crate::dag::resolve_dag_node_states(&g.nodes, &job_states);
+            for link in &g.nodes {
+                if let Some(st) = resolved.get(&link.node) {
+                    if matches!(st.state.as_str(), "waiting" | "blocked") {
+                        overrides
+                            .insert(link.job_id.clone(), (st.state.clone(), st.reason.clone()));
+                    }
+                }
+            }
+        }
+        for (rec, explain, _) in reconciled.iter_mut() {
+            if let Some((st, reason)) = overrides.get(&rec.job.id) {
+                if !matches!(
+                    rec.job.state.as_str(),
+                    "running" | "succeeded" | "failed" | "could_not_run" | "cancelled" | "aborted"
+                ) {
+                    rec.job.state = st.clone();
+                    if st == "blocked" {
+                        rec.job.result_reason = Some(reason.clone());
+                    }
+                    *explain = reason.clone();
+                }
+            }
+        }
     }
 }
 
@@ -4892,5 +5238,203 @@ mod tests {
         assert!(!serde_json::to_string(&profiles)
             .unwrap()
             .contains("manifest"));
+    }
+
+    #[test]
+    fn htcondor_submit_graph_lowers_to_dagman_and_blocks_children_on_parent_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-dagman-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let bins = dir.join("bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(&bins).unwrap();
+        let condor_cfg = dir.join("condor_config");
+        std::fs::write(&condor_cfg, "# test\n").unwrap();
+
+        let dag_log = dir.join("dag_submit.log");
+        let fake_dag = bins.join("condor_submit_dag");
+        std::fs::write(
+            &fake_dag,
+            format!(
+                "#!/bin/sh\necho \"$@\" > \"{}\"\necho \"1 job(s) submitted to cluster 77.\"\n",
+                dag_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_dag, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_status = bins.join("condor_status");
+        let now_secs = now_ms() / 1000;
+        std::fs::write(
+            &fake_status,
+            format!(
+                "#!/bin/sh\ncat <<'EOF'\n[{{\"Name\":\"slot1@ep1\",\"FarmNode\":\"ep1\",\"FarmDataTier\":\"internal\",\"FarmProfiles\":\"p:ci:foreground:none\",\"FarmLabels\":\"\",\"FarmSlots\":4,\"FarmCapacityObserved\":{now_secs},\"FarmVetoed\":false,\"PartitionableSlot\":true,\"SlotTypeId\":1,\"Cpus\":4,\"TotalCpus\":4,\"Memory\":4096,\"TotalMemory\":4096,\"Disk\":1000000,\"TotalDisk\":1000000,\"State\":\"Unclaimed\",\"MyAddress\":\"<127.0.0.1:9618>\",\"LastHeardFrom\":{now_secs}}}]\nEOF\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_status, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_q = bins.join("condor_q");
+        std::fs::write(&fake_q, "#!/bin/sh\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&fake_q, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sched = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: state.clone(),
+            submitter: "me".into(),
+            condor_config: condor_cfg,
+            condor_bin_dir: Some(bins),
+            schedd: None,
+            inventory: vec!["ep1".into()],
+            upload_quota_bytes: 8 * 1024 * 1024,
+            upload_quota_files: 64,
+            log_cap_bytes: 1024 * 1024,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+
+        let mk_spec = |k: &str, outputs: &[&str]| SubmitBody {
+            idempotency_key: k.into(),
+            label: k.into(),
+            class: "ci".into(),
+            placement: "foreground".into(),
+            profile: "p".into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus: 1,
+                cpu_millicores: Some(1000),
+                memory_bytes: 256 * 1024 * 1024,
+                disk_bytes: 256 * 1024 * 1024,
+                exclusive: false,
+            },
+            network: "none".into(),
+            classification: "internal-only".into(),
+            approval_ref: None,
+            requirements: vec![],
+            timeout_secs: 600,
+            max_attempts: 1,
+            outputs: outputs.iter().map(|s| s.to_string()).collect(),
+            validate: None,
+        };
+
+        let manifest = crate::dag::GraphManifest {
+            schema: crate::dag::GRAPH_SCHEMA.into(),
+            idempotency_key: "dag-e2e-1".into(),
+            nodes: vec![
+                crate::dag::GraphNode {
+                    node: "prod_a".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    retries: 0,
+                    spec: mk_spec("dag-e2e-1-a", &["out/a.bin"]),
+                },
+                crate::dag::GraphNode {
+                    node: "prod_b".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    retries: 0,
+                    spec: mk_spec("dag-e2e-1-b", &["out/b.bin"]),
+                },
+                crate::dag::GraphNode {
+                    node: "train".into(),
+                    after: vec!["prod_a".into(), "prod_b".into()],
+                    input_refs: vec![crate::dag::InputRef {
+                        from_node: "prod_a".into(),
+                        output: "out/a.bin".into(),
+                    }],
+                    retries: 1,
+                    spec: mk_spec("dag-e2e-1-train", &["out/model.bin"]),
+                },
+                crate::dag::GraphNode {
+                    node: "eval".into(),
+                    after: vec!["train".into()],
+                    input_refs: vec![],
+                    retries: 0,
+                    spec: mk_spec("dag-e2e-1-eval", &[]),
+                },
+            ],
+        };
+
+        let res = sched.submit_graph(&manifest).unwrap();
+        assert_eq!(res["duplicate"], false);
+        assert_eq!(res["graph"]["dag_cluster"], 77);
+        let graph_id = res["graph"]["id"].as_str().unwrap().to_string();
+        let dag_path = PathBuf::from(res["graph"]["dag_file"].as_str().unwrap());
+        let dag_text = std::fs::read_to_string(&dag_path).unwrap();
+        assert!(
+            dag_text.contains("PARENT prod_a prod_b CHILD train\n"),
+            "{dag_text}"
+        );
+        assert!(dag_text.contains("PARENT train CHILD eval\n"), "{dag_text}");
+        assert!(dag_text.contains("RETRY train 1\n"), "{dag_text}");
+
+        // Initial graph_status: prod_a & prod_b queued, train & eval waiting.
+        let gs = sched.graph_status(&graph_id).unwrap();
+        let by_node: BTreeMap<String, String> = gs["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n["node"].as_str().unwrap().to_string(),
+                    n["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(by_node["prod_a"], "queued");
+        assert_eq!(by_node["prod_b"], "queued");
+        assert_eq!(by_node["train"], "waiting");
+        assert_eq!(by_node["eval"], "waiting");
+
+        // Mark prod_a failed and prod_b succeeded -> train & eval become blocked,
+        // and queue-health grades ALERT (zero runnable queued jobs, 2 blocked).
+        let prod_a_id = res["graph"]["nodes"][0]["job_id"].as_str().unwrap();
+        let prod_b_id = res["graph"]["nodes"][1]["job_id"].as_str().unwrap();
+        for (jid, st) in [(prod_a_id, "failed"), (prod_b_id, "succeeded")] {
+            let mut rec = sched.find(sched.records().unwrap(), jid).unwrap();
+            rec.job.state = st.into();
+            rec.job.attempts.push(Attempt {
+                worker: "ep1".into(),
+                generation: 1,
+                lease_expires_ms: 0,
+                started_ms: 1,
+                outcome: Some(st.into()),
+                reason: Some(st.into()),
+                peaks: None,
+                timings: None,
+            });
+            sched.save(&rec).unwrap();
+        }
+        let gs2 = sched.graph_status(&graph_id).unwrap();
+        let by_node2: BTreeMap<String, String> = gs2["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n["node"].as_str().unwrap().to_string(),
+                    n["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(by_node2["train"], "blocked");
+        assert_eq!(by_node2["eval"], "blocked");
+
+        let q = sched.queue().unwrap();
+        let qh = crate::scheduler::evaluate_queue_health(
+            &q,
+            &crate::scheduler::QueueHealthPolicy::default(),
+            now_ms(),
+        );
+        assert_eq!(qh.grade, "ALERT");
+        assert_eq!(qh.queued_runnable, 0);
+        assert_eq!(qh.queued_blocked, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

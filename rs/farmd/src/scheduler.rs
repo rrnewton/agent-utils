@@ -336,6 +336,22 @@ pub trait Scheduler {
     /// its declared path under `out`, verifying every artifact hash
     /// against the record, and return the summary the CLI prints.
     fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String>;
+    /// `farmd submit --graph FILE`: submit a validated multi-stage dependency
+    /// graph in one request, lowered to HTCondor DAGMan (`#424`).
+    fn submit_graph(&self, _manifest: &crate::dag::GraphManifest) -> Result<Value, String> {
+        Err(
+            "backend-unsupported-graph: inter-job dependencies require the HTCondor backend (#424)"
+                .into(),
+        )
+    }
+    /// `farmd status --graph ID`: inspect every node's live reconciled state
+    /// (`queued | waiting | blocked | running | succeeded | failed`) in a graph.
+    fn graph_status(&self, _graph_id: &str) -> Result<Value, String> {
+        Err(
+            "backend-unsupported-graph: inter-job dependencies require the HTCondor backend (#424)"
+                .into(),
+        )
+    }
 }
 
 /// The dumb reference backend: a client of the hand-rolled loopback queue

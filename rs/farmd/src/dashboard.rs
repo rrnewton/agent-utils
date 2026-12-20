@@ -988,7 +988,11 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
 fn jobs_card(d: &Dashboard) -> String {
     let mut out = String::from("<section class=\"jobs-card\"><h2>Jobs</h2>");
     let running_rows: Vec<&JobRow> = d.job_rows.iter().filter(|r| r.state == "running").collect();
-    let queued_rows: Vec<&JobRow> = d.job_rows.iter().filter(|r| r.state == "queued").collect();
+    let queued_rows: Vec<&JobRow> = d
+        .job_rows
+        .iter()
+        .filter(|r| matches!(r.state.as_str(), "queued" | "waiting" | "blocked"))
+        .collect();
 
     if !running_rows.is_empty() || !queued_rows.is_empty() {
         if !running_rows.is_empty() {

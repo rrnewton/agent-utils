@@ -41,6 +41,7 @@ pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.
 #[cfg(not(windows))]
 pub mod cpuset;
+pub mod dag;
 /// Host and per-job container executors.
 #[cfg(not(windows))]
 pub mod executor;
@@ -985,7 +986,7 @@ pub struct Job {
 impl Job {
     /// Whether no further work will happen.
     pub fn terminal(&self) -> bool {
-        !matches!(self.state.as_str(), "queued" | "running")
+        !matches!(self.state.as_str(), "queued" | "running" | "waiting")
     }
     /// Attempts that count against `max_attempts`: every grant except
     /// a local admission refusal, which ran nothing (a foreground
@@ -1587,6 +1588,8 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     validate_spec(&j.spec, true)?;
     let states = [
         "queued",
+        "waiting",
+        "blocked",
         "running",
         "succeeded",
         "failed",
@@ -1683,7 +1686,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         .all(retried)
         && match j.state.as_str() {
             "running" => last.is_some_and(|a| a.outcome.is_none()),
-            "queued" => !j.cancel_requested && last.is_none_or(retried),
+            "queued" | "waiting" | "blocked" => !j.cancel_requested && last.is_none_or(retried),
             "cancelled" => j.cancel_requested && last.is_none_or(retried),
             "succeeded" | "failed" => last.is_some_and(|a| a.outcome.as_deref() == Some(&j.state)),
             "aborted" => last
