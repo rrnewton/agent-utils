@@ -2842,35 +2842,60 @@ fn remove_managed_install(
         #[cfg(windows)]
         {
             let is_self = self_exe.as_ref().is_some_and(|me| {
-                me.to_string_lossy()
+                if me
+                    .to_string_lossy()
                     .eq_ignore_ascii_case(&path.to_string_lossy())
+                {
+                    return true;
+                }
+                match (std::fs::canonicalize(me), std::fs::canonicalize(&path)) {
+                    (Ok(a), Ok(b)) => a
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy()),
+                    _ => false,
+                }
             });
-            if is_self {
+            let schedule_self_delete = is_self || {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed.push(path.display().to_string());
+                    continue;
+                }
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            };
+            if schedule_self_delete {
                 // Running binary on Windows cannot unlink itself directly;
                 // schedule retried deletion + empty-dir cleanup after process exit.
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 crate::win32::disable_std_handle_inheritance();
+                let clean = |p: &Path| -> String {
+                    let s = p.display().to_string();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                };
                 let bin_dir = prefix.join("bin");
                 let cred_dir = prefix.join("credentials");
-                let p = path.display();
-                // Plain cmd /c sequence (no `goto`/labels, which cmd.exe only
-                // supports inside .cmd files): wait for this process to exit,
-                // retry deleting the binary, then remove empty managed dirs.
-                let script = format!(
-                    "ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
+                let p = clean(&path);
+                // Use raw_arg with `cmd.exe /d /s /c "..."` so Rust's Windows
+                // Command arg-quoting does NOT escape inner double quotes as
+                // `\"` (which cmd.exe does not understand). Set cwd to temp_dir
+                // so the helper never holds a directory handle on `prefix`.
+                let raw = format!(
+                    "/d /s /c \"ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
                      ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
                      ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
                      rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & \
-                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1",
-                    bin_dir.display(),
-                    config_dir.display(),
-                    cred_dir.display(),
-                    prefix.display(),
+                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1\"",
+                    clean(&bin_dir),
+                    clean(config_dir),
+                    clean(&cred_dir),
+                    clean(prefix),
                 );
                 let _ = std::process::Command::new("cmd.exe")
-                    .args(["/d", "/c", &script])
+                    .raw_arg(&raw)
+                    .current_dir(std::env::temp_dir())
                     .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -2879,11 +2904,14 @@ fn remove_managed_install(
                 removed.push(format!("{} (scheduled on exit)", path.display()));
                 continue;
             }
+            continue;
         }
         #[cfg(not(windows))]
-        let _ = &self_exe;
-        if std::fs::remove_file(&path).is_ok() {
-            removed.push(path.display().to_string());
+        {
+            let _ = &self_exe;
+            if std::fs::remove_file(&path).is_ok() {
+                removed.push(path.display().to_string());
+            }
         }
     }
     // Best-effort cleanup of empty managed directories (never deletes non-empty user dirs).

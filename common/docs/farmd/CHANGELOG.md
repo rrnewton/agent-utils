@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.45.1] - 2026-12-20
+
+### Fixed
+
+- Fixed Windows self-uninstall (`farmd.exe uninstall` invoked from the installed binary) by passing the deferred `cmd.exe /d /s /c "..."` cleanup command via `CommandExt::raw_arg` (avoiding MSVCRT `\"` quote escaping that `cmd.exe` rejects) with `current_dir(temp_dir)` so `bin\farmd.exe` and the empty install prefix are deleted cleanly (#3105 farmd-tray-dashboard).
+
 ## [0.45.0] - 2026-12-20
 
 ### Added

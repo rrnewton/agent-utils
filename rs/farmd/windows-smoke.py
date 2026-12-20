@@ -527,12 +527,12 @@ def main() -> int:
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=15,
         )
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and installed_bin.exists():
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and (installed_bin.exists() or (d / "prefix").exists()):
             time.sleep(0.25)
         check("self-uninstall removes installed farmd.exe without hanging",
-              r_un.returncode == 0 and not installed_bin.exists(),
-              f"rc={r_un.returncode} still_exists={installed_bin.exists()}")
+              r_un.returncode == 0 and not installed_bin.exists() and not (d / "prefix").exists(),
+              f"rc={r_un.returncode} bin={installed_bin.exists()} prefix={(d / 'prefix').exists()} out={r_un.stdout.strip()[:200]}")
 
         # Interactive setup GUI (no --request): starts in setup phase,
         # exchanges its handoff code, and plans from a POSTed request.
