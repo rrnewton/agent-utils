@@ -41,7 +41,7 @@ jobs:
         id: partition
         run: |
           set -euo pipefail
-          python3 scripts/validate.py --all --json > /tmp/validation-plan.json
+          python3 scripts/validate.py --all --cross-all --json > /tmp/validation-plan.json
           echo "matrix=$(python3 scripts/nightly_partition.py /tmp/validation-plan.json)" >> "$GITHUB_OUTPUT"
 
   contract:
