@@ -1454,7 +1454,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         owner_console: std::result::Result<(String, String), String>,
     ) -> Result<Value> {
         let refuse = |text: String| refused(format!("{what} refused: {text}; nothing was changed"));
-        let caller = self.registered_caller(&snapshot.records).map_err(&refuse)?;
+        let caller = self.registered_caller(&snapshot.records).map_err(refuse)?;
         let Some((name, token)) = caller else {
             return match owner_console {
                 Ok((user, _tty)) => Ok(json!({"kind": "owner-console", "user": user})),
@@ -1465,7 +1465,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
         };
         self.revalidate_registered_caller(&snapshot.records, &name, &token)
-            .map_err(&refuse)?;
+            .map_err(refuse)?;
         let designated = snapshot
             .designated
             .as_deref()
