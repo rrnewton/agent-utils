@@ -22,8 +22,8 @@ The base is `localhost/rust-cargo-focused-v6@sha256:9b71a93c036751fab57d119e02d4
 
 The four wheels beside pytest are its whole runtime closure on Python 3.12, and pip resolves that closure itself from `--find-links` rather than taking `--no-deps`, so a closure that grew shows up as a refusal instead of a thinner install. Wheels come from PyPI's JSON metadata. Sapling doesn't, because PyPI's `sapling` is an unrelated subtree tool; it's the official GitHub release asset, with GitHub's published digest, and it carries its own Python 3.12.
 
-- Baked image: `localhost/pytest-sapling-v1@sha256:ad6705b7707d5ac1291ae1de7aae7ef35c68999a25543ba37e85dad26be3c14a` (id `4797437a98bac5c090d5f5404acd036b489bb0f2e41dd9e3fe80aac9e94a550d`, 2026-12-20, in a disposable store that already held the base)
-- Baked size: 6,141,920,584 bytes, against the base's 6,002,278,534
+- Baked image: `localhost/pytest-sapling-v1@sha256:2481059b9c4e1313a4441334686779dc2d883c284eb4f14be53b02aa352a76c0` (id `21928839cf8d4eced49d693afb6258b0e96278bf893e59c657cd6c5e56487a56`, 2026-12-20, in a disposable store that already held the base, baked from the recipe at `c8da5bbfc1caa4fa1162b84c12a7541d386936e0`)
+- Baked size: 6,141,926,216 bytes, against the base's 6,002,278,534
 
 A digest copied from another box doesn't count, and a rebuild records the digest its own store holds. Layer timestamps alone can move it, so the number above names the bake that was actually judged, not a promise that every bake reproduces it.
 
@@ -68,7 +68,7 @@ One profile per leg, disposable, sharing the one image. Governed or not, the sha
           "py/wrkslots/tests/test_eden_salvage.py"],
  "classes": ["ci"], "network": "none", "cpuset": true,
  "executor": {"kind": "podman",
-              "image": "localhost/pytest-sapling-v1@sha256:ad6705b7707d5ac1291ae1de7aae7ef35c68999a25543ba37e85dad26be3c14a",
+              "image": "localhost/pytest-sapling-v1@sha256:2481059b9c4e1313a4441334686779dc2d883c284eb4f14be53b02aa352a76c0",
               "pids": 2048, "host_machine_id": true,
               "storage_root": "/path/to/a/disposable/podman"}}
 ```
@@ -85,7 +85,7 @@ The whole Eden salvage suite collected 33, passed 31, failed 2, and skipped none
 
 Two refusals were shown in the baked image itself, since a runner that only ever sees a good box hasn't proved its names. With the Sapling tree masked by an empty mount the runner exits 78, `REFUSED unevaluated: missing required binary: sl`, and without the identity bind it exits 82, naming the grant the profile forgot.
 
-That bake predates the runner fixes its review asked for, so the digest above doesn't hold the runner in this directory. Bake it again and record the digest that store holds before judging a job with it.
+That first bake predates the runner fixes its review asked for, and its digest isn't the one above. A rebake after the counting fix (`sha256:8a03b248b565fd4902d7598e004073ae82cf84c73757bf14926cc537d7bcfcac`) ran the deselected profile for real at `collected=33 junit_tests=31 passed=31 failed=0 errors=0 skipped=0 deselected=2`, and then the identity-shape fix changed a file the image bakes, so that digest went stale in its turn. The digest in the terms and the profile is the bake after both fixes, with the runner inside it hashing to the committed recipe's runner. Its own disposable job is what judges it; this record catches up once that job has run, and a record-only commit can't move the digest, because the Containerfile bakes the recipe's inputs, install scripts, and runner, not these terms.
 
 ## What a green leg means
 
