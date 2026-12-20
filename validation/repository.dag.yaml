@@ -562,7 +562,7 @@ steps:
     cmdtype: cargo-test
     # No validation-rust (#1253): this is wrkslotsd's own debug
     # profile, and every crate used to run it for no stated reason.
-    labels: [validation-workspace, component-wrkslots]
+    labels: [validation-workspace, validation-rust-workspace-tests, component-wrkslots]
     timeout: 9600
     cpu_timeout: 1200
     hint:
