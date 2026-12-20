@@ -45,7 +45,23 @@ Two safety properties, both tested in `--self-test`:
   `AGENT_UTILS_INCLUDE_DISABLED=1`) is the explicit opt-in that runs them on demand.
 
 Usage:
-    python3 scripts/validate.py                 # against origin/main
+    python3 scripts/validate.py                 # this tree, against origin/main
+    python3 scripts/validate.py commit REV      # one commit, exactly (#3242)
+    python3 scripts/validate.py range A..B      # the net diff
+    python3 scripts/validate.py range A...B     # since the merge base: the pull request
+    python3 scripts/validate.py all             # the entire portable contract
+    python3 scripts/validate.py adv ...         # groups, opt-ins, evidence, the self-test
+
+  A commit or range is judged with no working tree in it, using that tree's
+  manifest, lock and graph, so a dirty checkout can plan any commit honestly
+  and an old commit keeps its own steps. Running one needs it checked out
+  cleanly. `--list` prints the plan, `--json` prints it as JSON with nothing
+  else on stdout, and `--keep-going` reports every independent failure. The
+  older flag spellings still parse, because gate.py and the workflows read
+  them; `--base HEAD~1` in particular still means this tree against a base,
+  uncommitted work included, which is why it was never a commit.
+
+  Older spellings, kept as aliases:
     python3 scripts/validate.py --base HEAD~1
     python3 scripts/validate.py --all           # the entire portable contract (cross steps path-filtered, #1190)
     python3 scripts/validate.py --all --cross-all  # the entire contract, no cross path filter
@@ -82,6 +98,7 @@ import atexit
 import contextlib
 import functools
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -90,20 +107,23 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 import case_timings
 import private_tmp
 import slot_root
 from run_component_tests import (
     Manifest,
+    ManifestError,
     components_for_paths,
     load_manifest,
+    load_manifest_at,
     separate_suites_for_paths,
 )
 
@@ -1283,6 +1303,160 @@ def changed_paths(base: str, *, repo_root: Path = REPO_ROOT) -> list[str]:
         out.update(line for line in done.stdout.splitlines() if line)
     return sorted(out)
 
+class ChangeRange(NamedTuple):
+    """One exact change to judge, with no working tree in it (#3242)."""
+
+    before: str | None  # None for a root commit, whose before is the empty tree
+    target: str
+    description: str
+
+
+def _git_text(argv: tuple[str, ...], repo_root: Path, *, what: str) -> str:
+    done = subprocess.run(argv, cwd=repo_root, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"validate: cannot {what}:\n{done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def _resolve_commit(revision: str, repo_root: Path) -> str:
+    return _git_text(
+        ("git", "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"),
+        repo_root,
+        what=f"resolve {revision!r} to a commit",
+    )
+
+
+def change_range(verb: str, value: str, *, repo_root: Path = REPO_ROOT) -> ChangeRange:
+    """Resolve `commit REV`, `range A..B` or `range A...B` exactly (#3242).
+
+    A merge is judged against its first parent, which is the question a
+    person asking about that commit means, and a root commit diffs against
+    the empty tree. `A...B` starts at the merge base, so it's the pull
+    request's own change even when main moved after the branch point.
+    """
+
+    if verb == "commit":
+        target = _resolve_commit(value, repo_root)
+        parents = _git_text(
+            ("git", "rev-list", "--parents", "-n", "1", target), repo_root,
+            what=f"read the parents of {value!r}",
+        ).split()[1:]
+        if not parents:
+            return ChangeRange(None, target, f"root commit {target[:12]}")
+        merge = " (merge, judged against its first parent)" if len(parents) > 1 else ""
+        return ChangeRange(parents[0], target, f"commit {target[:12]}{merge}")
+    for spelling, from_merge_base in (("...", True), ("..", False)):
+        if spelling in value:
+            left, _, right = value.partition(spelling)
+            break
+    else:
+        raise SystemExit(
+            f"validate: {value!r} isn't a range; write A..B for the net diff "
+            "or A...B for the change since the merge base"
+        )
+    if not left or not right or ".." in right:
+        raise SystemExit(f"validate: {value!r} isn't a range with two ends")
+    target = _resolve_commit(right, repo_root)
+    before = _resolve_commit(left, repo_root)
+    if from_merge_base:
+        before = _git_text(
+            ("git", "merge-base", before, target), repo_root,
+            what=f"find the merge base of {value!r}",
+        )
+        return ChangeRange(before, target, f"range {value} (since {before[:12]})")
+    return ChangeRange(before, target, f"range {value}")
+
+
+def range_paths(change: ChangeRange, *, repo_root: Path = REPO_ROOT) -> list[str]:
+    """The range's paths only. Uncommitted and untracked work isn't in it."""
+
+    argv = (
+        ("git", "diff-tree", "--no-commit-id", "--no-renames",
+         "--name-only", "-r", "--root", change.target)
+        if change.before is None
+        else ("git", "diff", "--no-renames", "--name-only",
+              f"{change.before}..{change.target}")
+    )
+    out = _git_text(argv, repo_root, what=f"list the paths in {change.description}")
+    return sorted({line for line in out.splitlines() if line})
+
+
+def _blob_text(revision: str | None, path: str, repo_root: Path) -> str | None:
+    if revision is None:
+        return None
+    shown = subprocess.run(
+        ("git", "show", f"{revision}:{path}"), cwd=repo_root,
+        capture_output=True, check=False,
+    )
+    if shown.returncode != 0:
+        return None
+    with contextlib.suppress(UnicodeDecodeError):
+        return shown.stdout.decode("utf-8")
+    return None
+
+
+def range_file_diffs(
+    change: ChangeRange, paths: list[str], *, repo_root: Path = REPO_ROOT
+) -> dict[str, FileDiff]:
+    """Both sides from blobs, where a tree change reads its after from disk."""
+
+    return {
+        path: FileDiff(
+            _blob_text(change.before, path, repo_root),
+            _blob_text(change.target, path, repo_root),
+        )
+        for path in paths if path in DIFF_ROUTED_PATHS
+    }
+
+
+def target_manifest(change: ChangeRange, *, repo_root: Path = REPO_ROOT) -> Manifest:
+    """The target tree's manifest, or a refusal naming why it won't load."""
+
+    text = _blob_text(change.target, COMPONENT_MANIFEST, repo_root)
+    if text is None:
+        raise SystemExit(
+            f"validate: {change.description} has no readable {COMPONENT_MANIFEST}, "
+            "so there's nothing honest to route its paths with"
+        )
+    listing = _git_text(
+        ("git", "ls-tree", "-r", "--name-only", change.target), repo_root,
+        what=f"list {change.description}",
+    )
+    try:
+        return load_manifest_at(
+            text,
+            frozenset(line for line in listing.splitlines() if line),
+            source=f"{change.target[:12]}:{COMPONENT_MANIFEST}",
+        )
+    except ManifestError as error:
+        raise SystemExit(
+            f"validate: the manifest in {change.description} won't load under "
+            f"this planner, so it can't be planned honestly:\n{error}"
+        ) from error
+
+
+#: What the graph loader needs from a tree. Everything else a step names is
+#: a command string the loader doesn't open.
+GRAPH_INPUTS = ("validation.dag.yaml", "validation", "vibe-talk/tests.dag.yaml",
+                "vibe-talk/tests/dag.d")
+
+
+def target_graph_dir(change: ChangeRange, *, repo_root: Path = REPO_ROOT) -> Path:
+    """The target tree's graph, extracted, so an old commit keeps its steps."""
+
+    root = Path(tempfile.mkdtemp(prefix="validate-target-graph-"))
+    archive = subprocess.run(
+        ("git", "archive", change.target, *GRAPH_INPUTS), cwd=repo_root,
+        capture_output=True, check=False,
+    )
+    if archive.returncode != 0:
+        raise SystemExit(
+            f"validate: cannot extract the graph from {change.description}:\n"
+            f"{archive.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(root, filter="data")
+    return root
 
 #: The cross-language differential writes one JSON verdict record per tool into this directory
 #: (``COVERAGE_DIR_ENV`` in ``cross/differential.py``). dagrun reports a node that passed with
@@ -2333,7 +2507,11 @@ def report(
 
 
 def selected_graph(
-    selected: frozenset[str], components: frozenset[str], *, all_contract: bool
+    selected: frozenset[str],
+    components: frozenset[str],
+    *,
+    all_contract: bool,
+    graph_root: Path = REPO_ROOT,
 ) -> tuple[dict[str, dict[str, object]], set[str]]:
     """Load the canonical graph with the public loader and select what `run` would run.
 
@@ -2346,9 +2524,9 @@ def selected_graph(
             str(REPO_ROOT / "common" / "bin" / "dagrun"),
             "json",
             "--dag",
-            str(REPO_ROOT / "validation.dag.yaml"),
+            str(graph_root / "validation.dag.yaml"),
         ),
-        cwd=REPO_ROOT,
+        cwd=graph_root,
         capture_output=True,
         text=True,
         check=False,
@@ -2636,6 +2814,10 @@ def _structured_plan(
         raw = steps[tag].get("deps")
         return [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
 
+    def labels(tag: str) -> list[str]:
+        raw = steps[tag].get("labels")
+        return sorted(x for x in raw if isinstance(x, str)) if isinstance(raw, list) else []
+
     return {
         "schema": EVIDENCE_PLAN_SCHEMA,
         "mode": mode,
@@ -2660,7 +2842,19 @@ def _structured_plan(
                 "artifact_deps": steps[tag].get("artifact_deps") or [],
                 "write_domains": steps[tag].get("write_domains") or [],
                 "unchosen_after": sorted(dep for dep in deps(tag) if dep not in chosen),
+                "labels": labels(tag),
             } for tag in sorted(chosen)},
+        # Derived from chosen steps, not groups (#3242): a documentation
+        # change whose component steps include Rust tests mustn't skip the
+        # Rust compatibility lane, which is what grepping RUN lines did.
+        "needs": {
+            "rust": any(tag.startswith(("rust.", "rust-packages.", "cross."))
+                        or tag == "repository.check.rust-clippy" for tag in chosen),
+            "python": any(tag.startswith(("python.", "python-lifecycle.", "packages."))
+                          for tag in chosen),
+            "browser": any("browser" in _step_resources(steps[tag]) for tag in chosen),
+            "components": sorted(components),
+        },
         "dropped_steps": dropped,
         "expected_cross_nodes": expected_cross,
         "expected_timing_gates": expected_timing,
@@ -3704,9 +3898,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"validate: private temp root {private.root} ({how}; #2383, "
                     f"{private_tmp.SWITCH_ENV}=0 opts out)",
+                    file=sys.stderr if "--json" in (argv if argv is not None else sys.argv[1:]) else sys.stdout,
                     flush=True,
                 )
-            code = _main(argv, private.root)
+            if "--json" in (argv if argv is not None else sys.argv[1:]):
+                stream = sys.stdout
+                with contextlib.redirect_stdout(sys.stderr):
+                    code = _main(argv, private.root, json_stream=stream)
+            else:
+                code = _main(argv, private.root)
             private.failed = code != 0
             return code
     finally:
@@ -3715,7 +3915,27 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(signal.SIGTERM, previous)  # type: ignore[arg-type]
 
 
-def _main(argv: list[str] | None, run_root: Path | None) -> int:
+def _split_verb(argv: list[str] | None) -> tuple[str | None, str | None, list[str] | None]:
+    """`commit REV`, `range A..B`, `all` and `adv`, ahead of the flags (#3242).
+
+    The old spellings stay as aliases, because gate.py, the workflows and
+    merge-queue all read them. `adv` is where the obscure options live in
+    the help; it doesn't change what parses.
+    """
+
+    if not argv or argv[0] not in ("commit", "range", "all", "adv"):
+        return None, None, argv
+    verb, rest = argv[0], argv[1:]
+    if verb == "adv":
+        return None, None, rest
+    if verb == "all":
+        return None, None, ["--all", *rest]
+    if not rest or rest[0].startswith("-"):
+        raise SystemExit(f"validate: {verb} needs a {'revision' if verb == 'commit' else 'range'}")
+    return verb, rest[0], rest[1:]
+
+
+def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="origin/main", help="compare against this ref (default: origin/main)")
     parser.add_argument(
@@ -3759,6 +3979,12 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     )
     parser.add_argument("--list", action="store_true", help="print the plan and exit without running")
     parser.add_argument(
+        "--json", action="store_true",
+        help="print the structured plan as JSON and exit, with nothing else on stdout "
+        "(#3242); the human plan goes to stderr. Example: validate.py commit HEAD --json",
+    )
+    parser.add_argument("verb", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    parser.add_argument(
         "--keep-going",
         action="store_true",
         help="after a failed step, keep running every step that does not depend on it (dagrun "
@@ -3781,7 +4007,15 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         "with --list only the plan is written. Example: python3 "
         "scripts/validate.py --list --evidence-dir ~/evidence/run-1",
     )
+    verb, verb_value, argv = _split_verb(list(sys.argv[1:]) if argv is None else argv)
     args = parser.parse_args(argv)
+    if args.verb:
+        parser.error(f"unexpected argument(s): {' '.join(args.verb)}")
+    change = change_range(verb, verb_value) if verb and verb_value else None
+    if change is not None and (args.all or args.groups or args.self_test):
+        parser.error(f"{verb} can't combine with --all, --groups or --self-test")
+    if args.json:
+        args.list = True
     os.environ["VALIDATE_BASE"] = args.base
     # The gate's allowance is for this process only; steps must not inherit it.
     allowed_by_gate = os.environ.pop("AGENT_UTILS_ALLOW_SLOT_ROOT", None) == "1"
@@ -3834,7 +4068,34 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             [],
         )
         print("validate: --all, running the entire portable, current-toolchain contract")
-    else:
+    graph_root = REPO_ROOT
+    if change is not None:
+        paths = range_paths(change)
+        plan_paths = paths
+        diffs = range_file_diffs(change, paths)
+        selected, because, components, component_because = selection_for(
+            paths,
+            manifest=target_manifest(change),
+            diffs=diffs,
+            lock_text=_blob_text(change.target, CARGO_LOCK, REPO_ROOT),
+        )
+        graph_root = target_graph_dir(change)
+        print(f"validate: {change.description}, {len(paths)} changed path(s), "
+              "with that tree's manifest, lock and graph")
+        if not args.list:
+            head = _resolve_commit("HEAD", REPO_ROOT)
+            dirty = _git_text(("git", "status", "--porcelain"), REPO_ROOT,
+                              what="read this tree's status")
+            if head != change.target or dirty:
+                print(
+                    "validate: refusing to run a tree that isn't checked out cleanly; "
+                    f"HEAD is {head[:12]}, the target is {change.target[:12]}"
+                    + (" and this tree is dirty" if dirty else "")
+                    + f". Plan it with --list, or check it out first: git checkout {change.target}",
+                    file=sys.stderr,
+                )
+                return 2
+    elif not args.groups and not args.all:
         paths = changed_paths(args.base)
         plan_paths = paths
         diffs = changed_file_diffs(args.base, paths)
@@ -3843,7 +4104,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         )
     all_contract = args.all or selected == ALL_GROUPS
     graph_steps, graph_chosen = selected_graph(
-        selected, components, all_contract=all_contract
+        selected, components, all_contract=all_contract, graph_root=graph_root
     )
     if args.groups:
         graph_chosen = explicit_group_steps(graph_steps, selected, graph_chosen)
@@ -4013,9 +4274,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         selected, components, all_contract=all_contract, chosen_tags=final_chosen,
         steps=graph_steps,
     )
-    if evidence is not None:
-        try:
-            _write_json_atomic(evidence / "plan.json", _structured_plan(
+    if evidence is not None or args.json:
+        plan = _structured_plan(
                 mode=mode,
                 base=args.base,
                 changed=plan_paths,
@@ -4052,12 +4312,26 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
                 },
                 expected_cross=expected,
                 expected_timing=expected_timing,
-            ))
+        )
+        plan["change"] = (
+            None if change is None else {
+                "before": change.before, "target": change.target,
+                "description": change.description,
+            }
+        )
+        if args.json and json_stream is not None:
+            print(json.dumps(plan, indent=2, sort_keys=True), file=json_stream)
+        if evidence is None:
+            plan = {}
+        try:
+            if evidence is not None:
+                _write_json_atomic(evidence / "plan.json", plan)
         except OSError as error:
             # Evidence was asked for, so running without it isn't an option.
             print(f"validate: cannot write the evidence plan: {error}", file=sys.stderr)
             return 2
-        print(f"validate: evidence plan {evidence / 'plan.json'}", flush=True)
+        if evidence is not None:
+            print(f"validate: evidence plan {evidence / 'plan.json'}", flush=True)
     if args.list:
         report_selected_graph(
             selected,
