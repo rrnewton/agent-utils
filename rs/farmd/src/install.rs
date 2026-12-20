@@ -903,6 +903,23 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_or_unreadable_journal_owes_recovery() {
+        let d = scratch("corrupt");
+        let r = request(&d, true);
+        run("apply", &r, b"old").unwrap();
+        let j = r.config_dir.join("install-journal.json");
+        std::fs::write(&j, b"{not json").unwrap();
+        let e = run_progress("apply", &r, b"new", &|_| {}).err().unwrap();
+        assert!(e.recovery_owed, "{}", e.message);
+        assert_eq!(std::fs::read(&j).unwrap(), b"{not json");
+        std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&j).is_err() {
+            let e = run_progress("apply", &r, b"new", &|_| {}).err().unwrap();
+            assert!(e.recovery_owed && e.message.contains("install-journal"));
+        }
+    }
+
+    #[test]
     fn requests_cannot_mix_backends_or_wander() {
         let d = scratch("bad");
         let mut r = request(&d, true);

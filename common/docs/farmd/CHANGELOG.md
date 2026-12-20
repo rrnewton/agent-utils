@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.19] - 2026-12-19
+
+### Fixed
+
+- Regressions cover dashboard reopening, corrupt journals, and the 65th bus message, so those fixes can't quietly come back (#3103).
+
 ## [0.37.18] - 2026-12-19
 
 ### Fixed
