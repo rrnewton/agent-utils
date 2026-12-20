@@ -1564,13 +1564,17 @@ def _read_failed_steps(path: Path) -> list[dict[str, object]] | None:
     with contextlib.suppress(OSError):
         path.write_text("", encoding="utf-8")
     if isinstance(raw, dict):
+        if not all(isinstance(raw.get(k), list)
+                   for k in ("failed", "not_launched", "aborted")):
+            return None
         failed = raw.get("failed")
         tags = [x for x in failed if isinstance(x, dict)] if isinstance(failed, list) else []
         unrun: list[str] = []
-        for key in ("not_launched", "aborted"):
+        for key in ("not_launched", "aborted", "runtime_skips"):
             value = raw.get(key)
             if isinstance(value, list):
-                unrun.extend(x for x in value if isinstance(x, str))
+                unrun.extend(x if isinstance(x, str) else str(x.get("tag"))
+                             for x in value if isinstance(x, (str, dict)))
         return tags + ([{"tag": "", "not_launched": sorted(set(unrun))}] if unrun else [])
     if not isinstance(raw, list):
         return None
@@ -2435,6 +2439,8 @@ def run(
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
             failed_out.append(_read_failed_steps(failed_path))
+    if exclusive_tags and result != 0 and not keep_going and failed_out is not None:
+        failed_out.append([{"tag": "", "not_launched": sorted(exclusive_tags)}])
     if no_result_out is not None:
         no_result_out.extend(no_result_steps)
     if no_result_steps and result == 0:
@@ -4527,6 +4533,9 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         )
 
         def finish(final_code: int, verdict: str) -> int:
+            if verdict == "pass" and any(
+                    x.get("not_launched") for phase in failed_steps for x in phase or []):
+                verdict = "partial"
             if evidence is None:
                 return final_code
             try:
