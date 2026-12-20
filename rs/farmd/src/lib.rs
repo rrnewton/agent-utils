@@ -83,6 +83,8 @@ pub(crate) mod doctor_storage;
 pub(crate) mod health;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
+#[cfg(windows)]
+pub(crate) mod tray_windows;
 
 /// Wire schema name. v4 breaks v3 on purpose, as v3 broke v2 over
 /// strict-schema `peaks` and v2 broke v1 (millicores, network modes,
