@@ -627,7 +627,8 @@ mod tests {
         let mut r = request(&d, true);
         r.client.backend_config = Some(d.join("backend.json"));
         assert!(run("plan", &r, b"x")
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("never a mixture"));
         let mut r = request(&d, true);
         r.prefix = PathBuf::from("relative");
