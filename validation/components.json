@@ -416,6 +416,7 @@
         "scripts/check_site.py",
         "scripts/check_standalone.py",
         "scripts/check_tool_versions.py",
+        "scripts/ci_plan.py",
         "scripts/dag_partition.py",
         "scripts/embed_userguides.py",
         "scripts/gate.py",
@@ -451,6 +452,7 @@
       "test_files": [
         "py/tests/test_agent_log_archive_fetcher.py",
         "py/tests/test_case_timings.py",
+        "py/tests/test_ci_plan.py",
         "py/tests/test_dag_partition.py",
         "py/tests/test_editions.py",
         "py/tests/test_engine_resolver_default.py",
