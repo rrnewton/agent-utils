@@ -4664,13 +4664,22 @@ def _validate_script_index(command: list[str]) -> int | None:
     script = (_repo_root() / "scripts" / "validate.py").resolve()
     index = 1 if command and Path(command[0]).name.startswith("python") else 0
     if index:
-        # Interpreter flags that take no argument can sit before the
-        # script, so `python -u scripts/validate.py` is still validate.
-        # -c and -m aren't here, because what follows them isn't a script.
-        while index < len(command) and re.fullmatch(r"-[uBsSEIOqvd]+|--", command[index]):
-            index += 1
-            if command[index - 1] == "--":
+        # CPython's own options can sit before the script, so
+        # `python -W ignore scripts/validate.py` is still validate. -W and
+        # -X take an argument and can end a cluster, attached or separate.
+        # -c and -m stop the scan, because what follows isn't a script.
+        # This prevents accidents rather than enforcing a boundary: an
+        # arbitrary command still gates, and `env python3 ...` isn't here.
+        while index < len(command):
+            word = command[index]
+            if word == "--":
+                index += 1; break
+            if word == "--check-hash-based-pycs":
+                index += 2; continue
+            cluster = re.fullmatch(r"-[bBdEiILOPqsSuvx]*([WX].*)?", word)
+            if not cluster or word == "-":
                 break
+            index += 2 if cluster.group(1) in ("W", "X") else 1
     if index >= len(command):
         return None
     try:
