@@ -975,10 +975,13 @@ def test_create_refuses_a_linked_store_and_warns_about_the_cache(
     assert "Eden cache" in capsys.readouterr().err
     details = [str(item["detail"]) for item in cli._eden_backing_doctor_findings(config, [])]
     assert any("Eden cache" in detail for detail in details), details
+    # Repair the cache whatever the uid: the namespace shards run
+    # mapped to root, where only the read-only check below can't
+    # run, and the healthy store after it needs a real cache.
+    cache.unlink(); cache.mkdir()
     if os.getuid() != 0:
         final.chmod(0o555)
         try:
-            cache.unlink(); cache.mkdir()
             assert cli._resolve_eden_backing(config, "repo") == str(final)
             assert "is not writable" in capsys.readouterr().err
         finally:

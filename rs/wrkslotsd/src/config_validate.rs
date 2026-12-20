@@ -3146,6 +3146,22 @@ pub(crate) fn load_config_with_sha(
         } else {
             crate::worktrees_image::image_mount_dir(&control)
         };
+        if !direct {
+            // Python's establishing loader creates the binds mount
+            // directory before it classifies (`ensure_image_mounted`
+            // makes it, then a missing image file refuses), so a
+            // fresh project reads not-mounted there, never missing.
+            // This loader still never mounts; making the empty mount
+            // point is the part of that attempt every later Rust
+            // classification (the warning here, `load_cfg`, doctor,
+            // image status and migrate) needs to agree with it. The
+            // nested layout exposed the gap once both editions
+            // classified <control>/.slots-image: they had read the
+            // parent's directory before, which nobody created. A
+            // directory that can't be made (a read-only control, a
+            // file in the way) keeps the classification it has.
+            let _ = std::fs::create_dir_all(&mount_dir);
+        }
         let entries = crate::image_dispatch::host_mount_entries()?;
         let exists = mount_dir.is_dir();
         let empty = if exists {

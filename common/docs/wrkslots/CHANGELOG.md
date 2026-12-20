@@ -36,6 +36,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   through a reader for the normalized pairs, and doctor reports the
   Eden backing and discovery findings Python does, which a
   real-configuration differential over both commands holds them to.
+  Rust's loader also makes the empty binds mount point Python's
+  establishing load makes, without mounting anything, so a fresh
+  nested project reads not-mounted in either edition rather than
+  missing in one of them; the generated state and handoff schemas
+  were regenerated for the insertion order `preserve_order` gives
+  them, with no semantic change.
 
 ## [0.22.0] - 2026-12-20
 

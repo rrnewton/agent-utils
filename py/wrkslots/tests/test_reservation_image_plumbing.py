@@ -710,8 +710,11 @@ def test_launch_refusal_wired_through_cmd_run(
     config.reservation_image = _settings()  # type: ignore[attr-defined]
     config.sandbox_settings = object()  # type: ignore[attr-defined]
     monkeypatch.setattr(imagecmd, "_config", lambda _args: config)
+    # The view carries the type the record supplied (#3132), and
+    # the reservation refusal judges that type.
     monkeypatch.setattr(
-        imagecmd, "slot_view", lambda *a, **k: object()
+        imagecmd, "slot_view",
+        lambda *a, **k: argparse.Namespace(slot_type="agent"),
     )
     monkeypatch.setattr(cli, "_slot_directory", lambda _c, _s, _t: slot_path)
     monkeypatch.setattr(imagecmd, "_override_settings", lambda s, _a: s)
@@ -1161,8 +1164,9 @@ def test_box_cwd_inside_unproven_reservation_slot_refuses(
     with pytest.raises(Exception, match="lane-a"):
         imagecmd._cmd_box(args)
     shell = argparse.Namespace(
-        box=True, slot=None, name="coord", cwd=str(slot_path), command=[],
-        checkout_alias=None, raw_arguments=[],
+        box=True, slot=None, slot_type=None, name="coord",
+        cwd=str(slot_path), command=[], checkout_alias=None,
+        raw_arguments=[],
     )
     with pytest.raises(Exception, match="lane-a"):
         imagecmd._cmd_shell_command(shell)

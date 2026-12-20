@@ -1,23 +1,98 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ActiveState",
+  "description": "The `ACTIVE.<machine>.json` envelope, schema 2.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "description": "Format schema; always 2.",
+      "type": "integer",
+      "const": 2
+    },
+    "machine": {
+      "description": "Machine this shard belongs to.",
+      "type": "string"
+    },
+    "revision": {
+      "description": "Monotonic revision of the shard.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "slots": {
+      "description": "Active slot records.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ActiveRecord"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "machine",
+    "revision",
+    "slots"
+  ],
   "$defs": {
     "ActiveRecord": {
-      "additionalProperties": false,
       "description": "One active slot record in `ACTIVE.<machine>.json`.",
+      "type": "object",
       "properties": {
+        "slot": {
+          "description": "Slot name.",
+          "type": "string"
+        },
         "agent": {
           "description": "Owning agent name.",
           "type": "string"
         },
-        "checkouts": {
-          "description": "The slot's checkouts.",
-          "items": {
-            "$ref": "#/$defs/Checkout"
-          },
-          "type": "array"
+        "task": {
+          "description": "Task the slot serves.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "Purpose of the slot.",
+          "type": "string"
+        },
+        "machine": {
+          "description": "Machine the slot lives on.",
+          "type": "string"
+        },
+        "generation": {
+          "description": "Slot generation.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "created_at": {
+          "description": "When the slot was created.",
+          "type": "string"
+        },
+        "heartbeat_at": {
+          "description": "Last heartbeat time.",
+          "type": "string"
+        },
+        "heartbeat_ttl_seconds": {
+          "description": "Heartbeat time-to-live in seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "owner": {
+          "description": "Bound owner process, or null.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "coordinator_lease": {
-          "$ref": "#/$defs/ProcessIdentity",
-          "description": "Coordinator lease process; always present on a valid record\n(both editions refuse a record without one)."
+          "description": "Coordinator lease process; always present on a valid record\n(both editions refuse a record without one).",
+          "$ref": "#/$defs/ProcessIdentity"
         },
         "coordinator_recovery_note": {
           "description": "Recovery note, or null.",
@@ -26,17 +101,8 @@
             "null"
           ]
         },
-        "created_at": {
-          "description": "When the slot was created.",
-          "type": "string"
-        },
-        "generation": {
-          "description": "Slot generation.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
-        },
         "handoff": {
+          "description": "Latest handoff summary, or null.",
           "anyOf": [
             {
               "$ref": "#/$defs/HandoffSummary"
@@ -44,20 +110,25 @@
             {
               "type": "null"
             }
-          ],
-          "description": "Latest handoff summary, or null."
+          ]
         },
-        "heartbeat_at": {
-          "description": "Last heartbeat time.",
-          "type": "string"
+        "checkouts": {
+          "description": "The slot's checkouts.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Checkout"
+          }
         },
-        "heartbeat_ttl_seconds": {
-          "description": "Heartbeat time-to-live in seconds.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
+        "slot_type": {
+          "description": "Slot kind; absent means `agent`.",
+          "$ref": "#/$defs/SlotType"
+        },
+        "layout": {
+          "description": "Checkout layout, when recorded.",
+          "$ref": "#/$defs/Layout"
         },
         "import_source": {
+          "description": "Import provenance, when imported.",
           "anyOf": [
             {
               "$ref": "#/$defs/ImportSource"
@@ -65,49 +136,14 @@
             {
               "type": "null"
             }
-          ],
-          "description": "Import provenance, when imported."
-        },
-        "layout": {
-          "$ref": "#/$defs/Layout",
-          "description": "Checkout layout, when recorded."
-        },
-        "machine": {
-          "description": "Machine the slot lives on.",
-          "type": "string"
-        },
-        "owner": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProcessIdentity"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Bound owner process, or null."
-        },
-        "purpose": {
-          "description": "Purpose of the slot.",
-          "type": "string"
-        },
-        "slot": {
-          "description": "Slot name.",
-          "type": "string"
-        },
-        "slot_type": {
-          "$ref": "#/$defs/SlotType",
-          "description": "Slot kind; absent means `agent`."
-        },
-        "task": {
-          "description": "Task the slot serves.",
-          "type": "string"
+          ]
         },
         "task_scope": {
-          "$ref": "#/$defs/TaskScope",
-          "description": "Task scope identity, when recorded."
+          "description": "Task scope identity, when recorded.",
+          "$ref": "#/$defs/TaskScope"
         }
       },
+      "additionalProperties": false,
       "required": [
         "agent",
         "checkouts",
@@ -123,34 +159,271 @@
         "purpose",
         "slot",
         "task"
-      ],
-      "type": "object"
+      ]
     },
-    "Checkout": {
-      "additionalProperties": false,
-      "description": "One checkout of a slot.",
+    "ProcessIdentity": {
+      "description": "A process identity recorded in a state record.",
+      "type": "object",
       "properties": {
-        "branch": {
-          "description": "Branch checked out.",
+        "pid": {
+          "description": "Process identifier.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "start_ticks": {
+          "description": "Process start time in clock ticks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "boot_id": {
+          "description": "Boot identifier.",
           "type": "string"
         },
-        "containing_remote_refs": {
-          "description": "Remote refs containing the head.",
+        "host_id": {
+          "description": "Host identifier.",
+          "type": "string"
+        },
+        "cgroup_path": {
+          "description": "The process's cgroup path.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pid",
+        "start_ticks",
+        "boot_id",
+        "host_id",
+        "cgroup_path"
+      ]
+    },
+    "HandoffSummary": {
+      "description": "The handoff summary embedded in an active record.",
+      "type": "object",
+      "properties": {
+        "recorded_at": {
+          "description": "When the handoff was recorded.",
+          "type": "string"
+        },
+        "validation": {
+          "description": "Validation evidence.",
+          "type": "array",
           "items": {
             "type": "string"
-          },
-          "type": "array"
+          }
         },
-        "head": {
-          "description": "Head digest.",
-          "maxLength": 40,
-          "minLength": 40,
+        "limitations": {
+          "description": "Known limitations.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "continuation": {
+          "description": "Exact continuation instructions.",
           "type": "string"
         },
-        "landed_ref": {
-          "description": "Ref the work is expected to land on.",
+        "discarded_unaccounted": {
+          "description": "Commits finish discarded under --discard-unaccounted (#1364).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignored_files": {
+          "description": "Gitignored files finish archived or discarded (#1686), by checkout.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HandoffIgnoredFile"
+          }
+        },
+        "ignored_archives": {
+          "description": "Verified tars for the archived ignored files (#1686).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HandoffIgnoredArchive"
+          }
+        },
+        "ignored_summary": {
+          "description": "Bounded summary of every recorded ignored file (#1772).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IgnoredEvidenceSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "recorded_at",
+        "validation",
+        "limitations",
+        "continuation"
+      ]
+    },
+    "HandoffIgnoredFile": {
+      "description": "One gitignored file finish judged under --archive/--discard-ignored (#1686).",
+      "type": "object",
+      "properties": {
+        "checkout": {
+          "description": "Checkout holding the file (a submodule is `parent/relative`).",
           "type": "string"
         },
+        "path": {
+          "description": "Path relative to that checkout.",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "File size in bytes (a symlink's target length).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "SHA-256 of the file bytes (of the target text for a symlink).",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "disposition": {
+          "description": "archived or discarded.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "checkout",
+        "path",
+        "bytes",
+        "sha256",
+        "disposition"
+      ]
+    },
+    "HandoffIgnoredArchive": {
+      "description": "The verified tar one checkout's archived ignored files were kept in (#1686).",
+      "type": "object",
+      "properties": {
+        "checkout": {
+          "description": "Checkout the tar belongs to.",
+          "type": "string"
+        },
+        "archive_root": {
+          "description": "Salvage archive root holding the tar.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Tar path relative to the archive root.",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "Tar size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "SHA-256 of the tar bytes.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "checkout",
+        "archive_root",
+        "path",
+        "bytes",
+        "sha256"
+      ]
+    },
+    "IgnoredEvidenceSummary": {
+      "description": "Bounded ignored-file evidence (#1772): counts plus a manifest receipt.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Total recorded ignored files.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_bytes": {
+          "description": "Total recorded ignored bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dispositions": {
+          "description": "File count per disposition (archived or discarded).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "manifest_sha256": {
+          "description": "SHA-256 of the canonical sorted per-file manifest lines.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "manifest": {
+          "description": "The manifest receipt file beside the salvage receipt.",
+          "$ref": "#/$defs/IgnoredManifestRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "total_bytes",
+        "dispositions",
+        "manifest_sha256",
+        "manifest"
+      ]
+    },
+    "IgnoredManifestRef": {
+      "description": "The manifest receipt holding the full per-file ignored list (#1772).",
+      "type": "object",
+      "properties": {
+        "archive_root": {
+          "description": "Salvage archive root holding the manifest.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Manifest path relative to the archive root.",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "Manifest size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "SHA-256 of the manifest bytes.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "archive_root",
+        "path",
+        "bytes",
+        "sha256"
+      ]
+    },
+    "Checkout": {
+      "description": "One checkout of a slot.",
+      "type": "object",
+      "properties": {
         "name": {
           "description": "Checkout name.",
           "type": "string"
@@ -159,12 +432,19 @@
           "description": "Path relative to the slot directory.",
           "type": "string"
         },
-        "provisioned": {
-          "description": "Untracked/ignored paths the create hooks made (#1369).",
-          "items": {
-            "$ref": "#/$defs/ProvisionedPath"
-          },
-          "type": "array"
+        "repository": {
+          "description": "Repository the checkout came from.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Branch checked out.",
+          "type": "string"
+        },
+        "start_point": {
+          "description": "Start-point digest.",
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 40
         },
         "remote": {
           "description": "Remote name.",
@@ -172,25 +452,40 @@
         },
         "remote_url_sha256": {
           "description": "Digest of the remote URL.",
-          "maxLength": 64,
+          "type": "string",
           "minLength": 64,
+          "maxLength": 64
+        },
+        "landed_ref": {
+          "description": "Ref the work is expected to land on.",
           "type": "string"
         },
-        "repository": {
-          "description": "Repository the checkout came from.",
-          "type": "string"
-        },
-        "start_point": {
-          "description": "Start-point digest.",
-          "maxLength": 40,
+        "head": {
+          "description": "Head digest.",
+          "type": "string",
           "minLength": 40,
-          "type": "string"
+          "maxLength": 40
+        },
+        "containing_remote_refs": {
+          "description": "Remote refs containing the head.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "vcs": {
-          "$ref": "#/$defs/Vcs",
-          "description": "Version-control system; currently always `git`."
+          "description": "Version-control system; currently always `git`.",
+          "$ref": "#/$defs/Vcs"
+        },
+        "provisioned": {
+          "description": "Untracked/ignored paths the create hooks made (#1369).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProvisionedPath"
+          }
         }
       },
+      "additionalProperties": false,
       "required": [
         "name",
         "path",
@@ -203,389 +498,33 @@
         "head",
         "containing_remote_refs",
         "vcs"
-      ],
-      "type": "object"
-    },
-    "HandoffIgnoredArchive": {
-      "additionalProperties": false,
-      "description": "The verified tar one checkout's archived ignored files were kept in (#1686).",
-      "properties": {
-        "archive_root": {
-          "description": "Salvage archive root holding the tar.",
-          "type": "string"
-        },
-        "bytes": {
-          "description": "Tar size in bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "checkout": {
-          "description": "Checkout the tar belongs to.",
-          "type": "string"
-        },
-        "path": {
-          "description": "Tar path relative to the archive root.",
-          "type": "string"
-        },
-        "sha256": {
-          "description": "SHA-256 of the tar bytes.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        }
-      },
-      "required": [
-        "checkout",
-        "archive_root",
-        "path",
-        "bytes",
-        "sha256"
-      ],
-      "type": "object"
-    },
-    "HandoffIgnoredFile": {
-      "additionalProperties": false,
-      "description": "One gitignored file finish judged under --archive/--discard-ignored (#1686).",
-      "properties": {
-        "bytes": {
-          "description": "File size in bytes (a symlink's target length).",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "checkout": {
-          "description": "Checkout holding the file (a submodule is `parent/relative`).",
-          "type": "string"
-        },
-        "disposition": {
-          "description": "archived or discarded.",
-          "type": "string"
-        },
-        "path": {
-          "description": "Path relative to that checkout.",
-          "type": "string"
-        },
-        "sha256": {
-          "description": "SHA-256 of the file bytes (of the target text for a symlink).",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        }
-      },
-      "required": [
-        "checkout",
-        "path",
-        "bytes",
-        "sha256",
-        "disposition"
-      ],
-      "type": "object"
-    },
-    "HandoffSummary": {
-      "additionalProperties": false,
-      "description": "The handoff summary embedded in an active record.",
-      "properties": {
-        "continuation": {
-          "description": "Exact continuation instructions.",
-          "type": "string"
-        },
-        "discarded_unaccounted": {
-          "description": "Commits finish discarded under --discard-unaccounted (#1364).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "ignored_archives": {
-          "description": "Verified tars for the archived ignored files (#1686).",
-          "items": {
-            "$ref": "#/$defs/HandoffIgnoredArchive"
-          },
-          "type": "array"
-        },
-        "ignored_files": {
-          "description": "Gitignored files finish archived or discarded (#1686), by checkout.",
-          "items": {
-            "$ref": "#/$defs/HandoffIgnoredFile"
-          },
-          "type": "array"
-        },
-        "ignored_summary": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/IgnoredEvidenceSummary"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Bounded summary of every recorded ignored file (#1772)."
-        },
-        "limitations": {
-          "description": "Known limitations.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "recorded_at": {
-          "description": "When the handoff was recorded.",
-          "type": "string"
-        },
-        "validation": {
-          "description": "Validation evidence.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "recorded_at",
-        "validation",
-        "limitations",
-        "continuation"
-      ],
-      "type": "object"
-    },
-    "IgnoredEvidenceSummary": {
-      "additionalProperties": false,
-      "description": "Bounded ignored-file evidence (#1772): counts plus a manifest receipt.",
-      "properties": {
-        "count": {
-          "description": "Total recorded ignored files.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "dispositions": {
-          "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "description": "File count per disposition (archived or discarded).",
-          "type": "object"
-        },
-        "manifest": {
-          "$ref": "#/$defs/IgnoredManifestRef",
-          "description": "The manifest receipt file beside the salvage receipt."
-        },
-        "manifest_sha256": {
-          "description": "SHA-256 of the canonical sorted per-file manifest lines.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        },
-        "total_bytes": {
-          "description": "Total recorded ignored bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "count",
-        "total_bytes",
-        "dispositions",
-        "manifest_sha256",
-        "manifest"
-      ],
-      "type": "object"
-    },
-    "IgnoredManifestRef": {
-      "additionalProperties": false,
-      "description": "The manifest receipt holding the full per-file ignored list (#1772).",
-      "properties": {
-        "archive_root": {
-          "description": "Salvage archive root holding the manifest.",
-          "type": "string"
-        },
-        "bytes": {
-          "description": "Manifest size in bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "path": {
-          "description": "Manifest path relative to the archive root.",
-          "type": "string"
-        },
-        "sha256": {
-          "description": "SHA-256 of the manifest bytes.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        }
-      },
-      "required": [
-        "archive_root",
-        "path",
-        "bytes",
-        "sha256"
-      ],
-      "type": "object"
-    },
-    "ImportFormat": {
-      "description": "Import source format.",
-      "oneOf": [
-        {
-          "const": "worktree-state-v3",
-          "description": "The v3 worktree-state format.",
-          "type": "string"
-        }
       ]
     },
-    "ImportSource": {
-      "additionalProperties": false,
-      "description": "Where an imported record came from.",
-      "properties": {
-        "file_sha256": {
-          "description": "Digest of the source file.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        },
-        "format": {
-          "$ref": "#/$defs/ImportFormat",
-          "description": "Source format; currently `worktree-state-v3`."
-        },
-        "path": {
-          "description": "Source path relative to the registry.",
-          "type": "string"
-        },
-        "row": {
-          "additionalProperties": true,
-          "description": "The source row itself; its own format is historical.",
-          "type": "object"
-        },
-        "row_sha256": {
-          "description": "Digest of the source row.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        },
-        "status": {
-          "$ref": "#/$defs/ImportStatus",
-          "description": "Status of the source row."
-        }
-      },
-      "required": [
-        "format",
-        "path",
-        "file_sha256",
-        "row_sha256",
-        "status",
-        "row"
-      ],
-      "type": "object"
-    },
-    "ImportStatus": {
-      "description": "Status of an imported source row.",
+    "Vcs": {
+      "description": "Version-control system of a checkout.",
       "oneOf": [
         {
-          "const": "active",
-          "description": "Live.",
-          "type": "string"
+          "description": "Git.",
+          "type": "string",
+          "const": "git"
         },
         {
-          "const": "lease-quarantined",
-          "description": "Quarantined by its lease.",
-          "type": "string"
-        },
-        {
-          "const": "owner-lease-revoked",
-          "description": "Owner lease revoked.",
-          "type": "string"
-        },
-        {
-          "const": "release-requested",
-          "description": "Release requested.",
-          "type": "string"
+          "description": "Eden.",
+          "type": "string",
+          "const": "eden"
         }
       ]
-    },
-    "Layout": {
-      "description": "Checkout layout of a slot.",
-      "oneOf": [
-        {
-          "const": "nested",
-          "description": "Checkouts nested under one slot directory.",
-          "type": "string"
-        },
-        {
-          "const": "flat",
-          "description": "One checkout at the slot directory.",
-          "type": "string"
-        }
-      ]
-    },
-    "ProcessIdentity": {
-      "additionalProperties": false,
-      "description": "A process identity recorded in a state record.",
-      "properties": {
-        "boot_id": {
-          "description": "Boot identifier.",
-          "type": "string"
-        },
-        "cgroup_path": {
-          "description": "The process's cgroup path.",
-          "type": "string"
-        },
-        "host_id": {
-          "description": "Host identifier.",
-          "type": "string"
-        },
-        "pid": {
-          "description": "Process identifier.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "start_ticks": {
-          "description": "Process start time in clock ticks.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "pid",
-        "start_ticks",
-        "boot_id",
-        "host_id",
-        "cgroup_path"
-      ],
-      "type": "object"
     },
     "ProvisionedPath": {
-      "additionalProperties": false,
       "description": "One path provisioning made in a checkout, recorded at create (#1369).",
+      "type": "object",
       "properties": {
-        "file_count": {
-          "description": "Large-directory fingerprint: file count.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "path": {
+          "description": "Path relative to the checkout root.",
+          "type": "string"
         },
         "kind": {
           "description": "file, symlink, or directory.",
-          "type": "string"
-        },
-        "max_mtime_ns": {
-          "description": "Large-directory fingerprint: newest mtime (ns).",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "path": {
-          "description": "Path relative to the checkout root.",
           "type": "string"
         },
         "sha256": {
@@ -602,74 +541,186 @@
             "null"
           ]
         },
-        "total_bytes": {
-          "description": "Large-directory fingerprint: total bytes.",
-          "format": "uint64",
-          "minimum": 0,
+        "file_count": {
+          "description": "Large-directory fingerprint: file count.",
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_bytes": {
+          "description": "Large-directory fingerprint: total bytes.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_mtime_ns": {
+          "description": "Large-directory fingerprint: newest mtime (ns).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
         }
       },
+      "additionalProperties": false,
       "required": [
         "path",
         "kind"
-      ],
-      "type": "object"
+      ]
     },
     "SlotType": {
       "description": "Slot kind.",
       "oneOf": [
         {
-          "const": "agent",
           "description": "A working agent slot.",
-          "type": "string"
+          "type": "string",
+          "const": "agent"
         },
         {
-          "const": "validate",
           "description": "A validation slot.",
+          "type": "string",
+          "const": "validate"
+        }
+      ]
+    },
+    "Layout": {
+      "description": "Checkout layout of a slot.",
+      "oneOf": [
+        {
+          "description": "Checkouts nested under one slot directory.",
+          "type": "string",
+          "const": "nested"
+        },
+        {
+          "description": "One checkout at the slot directory.",
+          "type": "string",
+          "const": "flat"
+        }
+      ]
+    },
+    "ImportSource": {
+      "description": "Where an imported record came from.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "description": "Source format; currently `worktree-state-v3`.",
+          "$ref": "#/$defs/ImportFormat"
+        },
+        "path": {
+          "description": "Source path relative to the registry.",
           "type": "string"
+        },
+        "file_sha256": {
+          "description": "Digest of the source file.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "row_sha256": {
+          "description": "Digest of the source row.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "status": {
+          "description": "Status of the source row.",
+          "$ref": "#/$defs/ImportStatus"
+        },
+        "row": {
+          "description": "The source row itself; its own format is historical.",
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "path",
+        "file_sha256",
+        "row_sha256",
+        "status",
+        "row"
+      ]
+    },
+    "ImportFormat": {
+      "description": "Import source format.",
+      "oneOf": [
+        {
+          "description": "The v3 worktree-state format.",
+          "type": "string",
+          "const": "worktree-state-v3"
+        }
+      ]
+    },
+    "ImportStatus": {
+      "description": "Status of an imported source row.",
+      "oneOf": [
+        {
+          "description": "Live.",
+          "type": "string",
+          "const": "active"
+        },
+        {
+          "description": "Quarantined by its lease.",
+          "type": "string",
+          "const": "lease-quarantined"
+        },
+        {
+          "description": "Owner lease revoked.",
+          "type": "string",
+          "const": "owner-lease-revoked"
+        },
+        {
+          "description": "Release requested.",
+          "type": "string",
+          "const": "release-requested"
         }
       ]
     },
     "TaskScope": {
-      "additionalProperties": false,
       "description": "The task scope identity recorded on an active record.",
+      "type": "object",
       "properties": {
-        "boot_id": {
-          "description": "Boot identifier.",
-          "type": "string"
-        },
-        "cgroup_path": {
-          "description": "Cgroup path of the task.",
+        "unit": {
+          "description": "The systemd unit of the task leader.",
           "type": "string"
         },
         "invocation_id": {
           "description": "Invocation identifier of the unit.",
           "type": "string"
         },
+        "cgroup_path": {
+          "description": "Cgroup path of the task.",
+          "type": "string"
+        },
+        "boot_id": {
+          "description": "Boot identifier.",
+          "type": "string"
+        },
         "leader_pid": {
           "description": "Leader process identifier.",
+          "type": "integer",
           "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
+          "minimum": 1
         },
         "leader_start_ticks": {
           "description": "Leader start ticks.",
+          "type": "integer",
           "format": "uint64",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "unit": {
-          "description": "The systemd unit of the task leader.",
-          "type": "string"
+          "minimum": 1
         },
         "verification": {
-          "$ref": "#/$defs/Verification",
-          "description": "How the scope was verified."
+          "description": "How the scope was verified.",
+          "$ref": "#/$defs/Verification"
         }
       },
+      "additionalProperties": false,
       "required": [
         "unit",
         "invocation_id",
@@ -678,68 +729,17 @@
         "leader_pid",
         "leader_start_ticks",
         "verification"
-      ],
-      "type": "object"
-    },
-    "Vcs": {
-      "description": "Version-control system of a checkout.",
-      "oneOf": [
-        {
-          "const": "git",
-          "description": "Git.",
-          "type": "string"
-        },
-        {
-          "const": "eden",
-          "description": "Eden.",
-          "type": "string"
-        }
       ]
     },
     "Verification": {
       "description": "Task-scope verification method.",
       "oneOf": [
         {
-          "const": "systemd-runtime-invocation-symlink-v1",
           "description": "The systemd runtime invocation symlink proof.",
-          "type": "string"
+          "type": "string",
+          "const": "systemd-runtime-invocation-symlink-v1"
         }
       ]
     }
-  },
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
-  "description": "The `ACTIVE.<machine>.json` envelope, schema 2.",
-  "properties": {
-    "machine": {
-      "description": "Machine this shard belongs to.",
-      "type": "string"
-    },
-    "revision": {
-      "description": "Monotonic revision of the shard.",
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
-    },
-    "schema": {
-      "const": 2,
-      "description": "Format schema; always 2.",
-      "type": "integer"
-    },
-    "slots": {
-      "description": "Active slot records.",
-      "items": {
-        "$ref": "#/$defs/ActiveRecord"
-      },
-      "type": "array"
-    }
-  },
-  "required": [
-    "schema",
-    "machine",
-    "revision",
-    "slots"
-  ],
-  "title": "ActiveState",
-  "type": "object"
+  }
 }
