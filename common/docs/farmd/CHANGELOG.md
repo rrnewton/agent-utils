@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.2] - 2026-12-20
+
+### Fixed
+
+- Background readiness queues like everything else. A stale or empty background sweep was suppressing the soak record, so the only node's background submit refused outright while the same cold store queued foreground work; the reasons now stay in pool-check without deciding the record, and Requirements does the matching. Beside that, a runtime that dies between probe rounds corrects the reference cache the way a deleted image does, the image probe gets preflight's whole thirty seconds rather than half, the launcher drops inherited container configuration in its own process instead of in a library call tests share, and the reader's future allowance reads the named constant.
+
 ## [0.39.1] - 2026-12-20
 
 ### Fixed

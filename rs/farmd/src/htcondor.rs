@@ -651,8 +651,18 @@ fn ad_num(ad: &Value, key: &str) -> Option<u64> {
     ad[key].as_u64()
 }
 
+fn fresh_stamp_within(t: Option<u64>, bound: u64, future: u64, now: u64) -> bool {
+    t.is_some_and(|t| t.saturating_add(bound) >= now && t <= now.saturating_add(future))
+}
+
+/// The capacity, band, and `LastHeardFrom` stamps, with the thirty
+/// seconds of future allowance the capacity cron and `START` also
+/// spell. Readiness carries its own pair of numbers in `pool`, and
+/// its reader asks for those rather than borrowing this one, so the
+/// cron, the job Requirements, and this view can't drift apart just
+/// because the two allowances happen to match today.
 fn fresh_stamp(t: Option<u64>, bound: u64, now: u64) -> bool {
-    t.is_some_and(|t| t.saturating_add(bound) >= now && t <= now.saturating_add(30))
+    fresh_stamp_within(t, bound, 30, now)
 }
 
 fn has_ccb(ad: &Value) -> bool {
@@ -765,10 +775,15 @@ fn not_ready_reasons(
 }
 
 /// One startd ad's image readiness, split by what it may decide.
-/// Hard reasons join the placement's own reasons, so they settle
-/// `can_claim` in the foreground and suppress the soak record in
-/// the background. Advisory ones only name the node in
-/// `not_ready` and pool-check: a node with one cold digest beside
+/// A hard reason says this placement can run nothing it configures
+/// right now, which settles `can_claim` in the foreground. It
+/// doesn't suppress the soak record in the background, though,
+/// because that record is also what submit fit asks for, and
+/// dropping it would refuse background work as unfittable instead
+/// of queueing it the way foreground and reference work queue.
+/// The job Requirements already do the matching there. Advisory
+/// reasons only name the node in `not_ready` and pool-check, as a
+/// background hard reason does: a node with one cold digest beside
 /// a warm one still runs the warm profile's work, and calling it
 /// unclaimable whole would throw away exactly the capacity
 /// per-profile readiness exists to keep.
@@ -829,9 +844,10 @@ fn ad_readiness(
             return out;
         }
     };
-    if !fresh_stamp(
+    if !fresh_stamp_within(
         ad_num(ad, "FarmReadyObserved"),
         crate::pool::READINESS_STALE_SECS,
+        crate::pool::READINESS_FUTURE_SECS,
         now,
     ) {
         out.hard.push(format!("{prefix}stale-readiness"));
@@ -1223,23 +1239,32 @@ impl HtCondorScheduler {
                 continue;
             }
             // Image readiness per placement, since the two crons run
-            // on their own clocks over the same capacity mount: the
-            // foreground's hard reasons settle claiming, the
-            // background's suppress its soak record below, and a
-            // fresh subset in either only names the cold profiles.
-            // Configured profiles stay in the record whatever the
-            // sweep said, marked by the foreground's reading, so
-            // submit queues work a configured node fits statically
-            // instead of calling it unfittable while a digest is
-            // still on its way to the store.
+            // on their own clocks over the same capacity mount. The
+            // foreground's hard reasons settle claiming, while the
+            // background's stay out of `bg_reasons` on purpose: any
+            // reason in that list suppresses the soak record below,
+            // and static fit wants a soak record for background
+            // work, so a stale sweep or a wholly cold store would
+            // refuse that work at submit instead of queueing it as
+            // foreground and reference work do. Nothing is lost by
+            // keeping the record, since the job Requirements are
+            // what keep a cold digest from matching, and the reasons
+            // still name the node below. A fresh subset in either
+            // placement only names the cold profiles. Configured
+            // profiles stay in the record whatever the sweep said,
+            // marked by the foreground's reading, so submit queues
+            // work a configured node fits statically instead of
+            // calling it unfittable while a digest is still on its
+            // way to the store.
             let configured: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
             let generated = self.cfg.capacity_staleness_secs.is_some();
             let foreground_ready = ad_readiness(fg, &configured, generated, false, now);
             fg_reasons.extend(foreground_ready.hard);
             let mut advisory = foreground_ready.advisory;
+            let mut background_readiness = Vec::new();
             if let Some(bg) = bg {
                 let background_ready = ad_readiness(bg, &configured, generated, true, now);
-                bg_reasons.extend(background_ready.hard);
+                background_readiness = background_ready.hard;
                 advisory.extend(background_ready.advisory);
             }
             if let Some(ready) = foreground_ready.ready {
@@ -1273,6 +1298,7 @@ impl HtCondorScheduler {
                     None => {
                         fg_reasons.push("bad-governor-ad".into());
                         fg_reasons.extend(bg_reasons);
+                        fg_reasons.extend(background_readiness);
                         fg_reasons.extend(advisory);
                         not_ready.push((node, fg_reasons));
                         continue;
@@ -1307,10 +1333,16 @@ impl HtCondorScheduler {
                         .envelope_cpu_millicores
                         .saturating_sub(band.declared_cpu)
                         .min(band.max_cpu);
-                    // Any background reason suppresses the soak
-                    // record. Static fit then refuses background work
-                    // by name, while a temporarily full foreground
-                    // still fits statically.
+                    // Any background reason in `bg_reasons`
+                    // suppresses the soak record, and static fit then
+                    // refuses background work by name, while a
+                    // temporarily full foreground still fits
+                    // statically. That's right for a vetoed, stale,
+                    // or torn background ad, which can't describe the
+                    // capacity at all. Image readiness isn't in the
+                    // list, above, because a cold store still leaves
+                    // the capacity exactly as advertised and the job
+                    // should wait for its digest rather than refuse.
                     let soak = bg.filter(|_| bg_reasons.is_empty()).map(|a| {
                         let cap = ad_num(a, "FarmSoakMemoryCapBytes").unwrap_or(0);
                         let declared_memory = ad_num(a, "FarmDeclaredMemoryBytes").unwrap_or(0);
@@ -1390,14 +1422,18 @@ impl HtCondorScheduler {
             // Ready and free, never free alone: the node whose
             // shared port hadn't bound had eight free CPUs in its ad
             // and no way for the negotiator to reach it. Foreground
-            // reasons alone decide it, since the background's own
-            // reasons already suppressed its record above, and
-            // advisory reasons decide neither: a fresh subset
-            // keeps the node claimable and its soak record standing
-            // while pool-check names the cold profiles.
+            // reasons alone decide it, the foreground's hard image
+            // readiness included, since the background's own
+            // capacity reasons already suppressed its record above
+            // where they had to. Background readiness and advisory
+            // reasons decide neither, so a fresh subset, a stale
+            // background sweep, and a wholly cold background store
+            // all keep the soak record standing while pool-check
+            // names what the sweep found.
             let can_claim = fg_reasons.is_empty() && running < slots && free_capacity;
             let mut reasons = fg_reasons;
             reasons.extend(bg_reasons);
+            reasons.extend(background_readiness);
             reasons.extend(advisory);
             if !reasons.is_empty() {
                 not_ready.push((node.clone(), reasons));
@@ -4620,6 +4656,8 @@ mod tests {
         );
         // A future stamp is no fresher than a stale one, in either
         // placement, and the arithmetic can't overflow into fresh.
+        // This is the capacity stamps' thirty seconds; readiness
+        // reads its own constants, below.
         assert!(!fresh_stamp(Some(now + 31), 120, now));
         assert!(fresh_stamp(Some(now + 30), 120, now));
         assert!(!fresh_stamp(Some(u64::MAX), 120, now));
@@ -4639,12 +4677,15 @@ mod tests {
         assert!(r.hard.is_empty(), "{:?}", r.hard);
         assert_eq!(r.ready, Some(vec!["check".to_string()]));
         assert_eq!(r.advisory, ["profile-not-ready:other:readiness-unknown"]);
-        // The window's edges, and a date that isn't one.
+        // The window's edges, spelled from the constants the cron
+        // and the Requirements read, and a date that isn't one.
+        // Literals here would keep passing if this reader borrowed
+        // the capacity stamps' allowance again.
         for (at, hard) in [
-            (json!(now - 180), false),
-            (json!(now - 181), true),
-            (json!(now + 30), false),
-            (json!(now + 31), true),
+            (json!(now - crate::pool::READINESS_STALE_SECS), false),
+            (json!(now - crate::pool::READINESS_STALE_SECS - 1), true),
+            (json!(now + crate::pool::READINESS_FUTURE_SECS), false),
+            (json!(now + crate::pool::READINESS_FUTURE_SECS + 1), true),
             (json!(0), true),
             (json!("now"), true),
             (Value::Null, true),

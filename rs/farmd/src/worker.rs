@@ -174,11 +174,11 @@ fn image_refusal(name: &str, profile: &Profile, probes: &ImageProbes) -> Option<
     }
 }
 
-/// Record a preflight image error against every profile that shares
-/// the job profile's probe key. The inspection judged exactly the
-/// runtime, store, and digest they share, so leaving a sibling warm
-/// would only spend one could-not-run per sibling learning the
-/// same fact again.
+/// Record an error in the probe's own vocabulary against every
+/// profile that shares the job profile's probe key. Preflight judged
+/// exactly the runtime, store, and digest they share, a runtime that
+/// stopped answering included, so leaving a sibling warm would only
+/// spend one could-not-run per sibling learning the same fact again.
 fn correct_image_profiles(
     cfg: &WorkerConfig,
     cache: &mut ImageCache,
@@ -768,7 +768,7 @@ fn image_probe_groups(cfg: &WorkerConfig) -> Vec<(Vec<String>, executor::Executo
 /// then on a minute's cadence from each round's start. The thread is
 /// the point. A device open and an NSS lookup ride the poll loop's
 /// caches because they are local reads, but a runtime CLI can wedge
-/// for the probe's whole fifteen seconds per store, and a claim poll
+/// for the probe's whole thirty seconds per store, and a claim poll
 /// that waited on that would stop renewing this worker's presence
 /// for work it could run. Each group lands in the cache as it
 /// finishes, so one wedged store doesn't hold another store's
@@ -3177,15 +3177,19 @@ fn execute(
                 // the same could-not-run.
                 lock_recover(&ctx.identities).0 = None;
             }
-            if e.starts_with("image-") && profile.executor.probes_image() {
+            if executor::image_probe_error(&e) && profile.executor.probes_image() {
                 // The full fresh preflight just judged the store the
-                // background probe called warm — the image left, or
-                // was replaced badly, since that round. Record its
-                // error against this profile and its probe siblings
-                // at once, so the next poll advertises them cold
-                // instead of claiming another job into the same
+                // background probe called warm — the image left, was
+                // replaced badly, or the runtime itself stopped
+                // answering since that round. Record its error
+                // against this profile and its probe siblings at
+                // once, so the next poll advertises them cold instead
+                // of claiming another job into the same
                 // could-not-run, and so a probe already in flight
-                // can't overwrite the newer fact.
+                // can't overwrite the newer fact. The predicate keeps
+                // this to the probe's own vocabulary, since a
+                // rootful socket or a missing controller isn't a fact
+                // about the digest and the next round would erase it.
                 correct_image_profiles(&ctx.cfg, &mut lock_recover(&ctx.images), profile, &e);
             }
             // Plan records custody only on its success path.
