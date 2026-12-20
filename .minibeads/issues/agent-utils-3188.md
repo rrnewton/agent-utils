@@ -7,7 +7,7 @@ labels:
 - farmd
 - testing
 created_at: 2026-12-19T05:09:13+00:00
-updated_at: 2026-12-19T05:09:13+00:00
+updated_at: 2026-12-20T09:53:50+00:00
 ---
 
 # Description
@@ -58,9 +58,35 @@ A disposable farmd job ran the whole Eden salvage suite for real:
 33 collected, 31 passed, 2 failed, none skipped. Both failures are
 `unknown command 'hide'`, because public Sapling hasn't got that
 command and no release extension provides it. The dark profile
-deselects those two by name, and that job succeeded at 31 of 31 with
-2 deselected in the counts. A masked Sapling tree makes the runner
+deselects those two by name. That bake's runner called JUnit's test
+count `collected`, so it wrote `collected=31` beside `deselected=2`;
+the run was 33 collected with 31 in the JUnit, and the runner here
+records it as `collected=33 junit_tests=31 passed=31 failed=0
+errors=0 skipped=0 deselected=2`. A masked Sapling tree makes the runner
 refuse by name at 78, and a missing identity bind refuses at 82.
 Standing profiles, vetoes, and tokens stayed untouched, and making
 the fixtures dotdir-agnostic, or giving them a hidden-draft seam
 public Sapling can serve, remains suite work rather than image work.
+
+The review's runner fixes each earned their own bake, because each
+changed a file the image bakes. A rebake after the counting fix
+(`sha256:8a03b248…`) ran the deselected profile at `collected=33
+junit_tests=31 passed=31 skipped=0 deselected=2`, and then the
+identity-shape fix — the runner now mirrors farmd's probe, 32
+lowercase hex digits, instead of accepting any non-empty bytes —
+made that digest stale too. The terms and the dark profile name the
+bake after both fixes,
+`localhost/pytest-sapling-v1@sha256:2481059b9c4e1313a4441334686779dc2d883c284eb4f14be53b02aa352a76c0`,
+and a real disposable job judged it with the profile as written:
+`COUNTS collected=33 junit_tests=31 passed=31 failed=0 errors=0
+skipped=0 deselected=2 pytest_rc=0`, 256.74 s of pytest, doctor
+clean beforehand, standing worker untouched. The baked image also
+refused a masked `sl` at 78 and both an absent identity bind and a
+mounted `synthetic-shared-id` at 82, without reporting the value.
+The digest went into the tree before the job, so the checkout the
+job ran names the image it ran in; the evidence followed in a
+record-only commit, which changes the tree and can't move the
+digest, since the Containerfile bakes no terms. The whole-suite run
+stays first-bake evidence — which two cases need `hide` isn't
+something a runner fix changes — and a synthetic id baked in systemd
+shape still wouldn't be caught from inside the container.

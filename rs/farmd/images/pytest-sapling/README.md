@@ -75,17 +75,33 @@ One profile per leg, disposable, sharing the one image. Governed or not, the sha
 
 Resources start where the Cargo legs start, and a Python suite that spawns `sl` per case wants the width more than the memory: 16 CPUs, 32,000,000,000 bytes of memory, 24,000,000,000 of disk, timeout 3,600 s, one attempt. The checkout sits outside the disk declaration, which the box budget has to say out loud.
 
-There's no manifest for this profile, and that's a decision rather than a gap. The machine identity is an undeclared host input a job can read into its outputs, so hashing a bool would let two boxes share a fingerprint, while hashing the value would advertise a stable correlator for the box. HTCondor refuses the grant on both its surfaces for the same family of reasons.
+There's no manifest for this profile, and that's a decision rather than a gap. The machine identity is an undeclared host input a job can read into its outputs, so hashing a bool would let two boxes share a fingerprint, while hashing the value would advertise a stable correlator for the box. HTCondor refuses the grant on both its surfaces for the same family of reasons. The profile as written speaks as `manifest-cpuset-unmodelled` in doctor, because the cpuset check comes before the identity one; either reason alone withholds the claim, and the judged job's doctor line said exactly that name.
 
 ## The bake that was judged
 
-On 2026-12-20 the image was baked into a disposable store that already held the base, and a real loopback farmd job ran it. The farm was disposable end to end — its own server, worker, state, and throwaway tokens, torn down the same run — and the standing worker kept running throughout, untouched. Doctor was clean beforehand and named the machine identity line itself.
+Three bakes ran on 2026-12-20, and only the last one is the digest above. Each runner fix changed a file the image bakes, so each fix earned its own bake and its own job rather than borrowing the previous one's evidence.
 
-The whole Eden salvage suite collected 33, passed 31, failed 2, and skipped none, in 260.63 s of pytest. Both failures are one boundary rather than two bugs: public Sapling has no `hide` command, and no extension in the release provides one, so `test_hidden_and_merge_drafts_salvaged` and `test_verification_scratch_is_store_isolated_from_siblings` stop at `unknown command 'hide'` in their own fixtures. The profile above therefore deselects those two by name, and that job succeeded over the other 31. The runner of that bake called JUnit's test count `collected`, so it recorded `collected=31` beside `deselected=2`; the runner here records that same run as `collected=33 junit_tests=31 passed=31 failed=0 errors=0 skipped=0 deselected=2`. Deselection is in the counts precisely so nobody has to take the profile's word for how much ran.
+The first bake is where the terms learned their shape. A real loopback farmd job ran the whole Eden salvage suite in it: 33 collected, 31 passed, 2 failed, and none skipped, in 260.63 s of pytest. Both failures are one boundary rather than two bugs, since public Sapling has no `hide` command and no extension in the release provides one, so `test_hidden_and_merge_drafts_salvaged` and `test_verification_scratch_is_store_isolated_from_siblings` stop at `unknown command 'hide'` in their own fixtures. The profile above therefore deselects those two by name. That bake's runner also called JUnit's test count `collected` and accepted any non-empty machine identity, so its deselected job recorded `collected=31` beside `deselected=2`. Its review asked for both fixes, and its digest went stale with the first of them. The whole-suite run wasn't repeated on the later bakes, because what it proved — which two cases public Sapling can't serve — isn't something a runner counting fix changes.
 
-Two refusals were shown in the baked image itself, since a runner that only ever sees a good box hasn't proved its names. With the Sapling tree masked by an empty mount the runner exits 78, `REFUSED unevaluated: missing required binary: sl`, and without the identity bind it exits 82, naming the grant the profile forgot.
+A rebake after the counting fix, `sha256:8a03b248b565fd4902d7598e004073ae82cf84c73757bf14926cc537d7bcfcac`, ran the deselected profile for real at `collected=33 junit_tests=31 passed=31 failed=0 errors=0 skipped=0 deselected=2 pytest_rc=0`. Then the identity-shape fix changed the baked runner again, and that digest went stale in its turn.
 
-That first bake predates the runner fixes its review asked for, and its digest isn't the one above. A rebake after the counting fix (`sha256:8a03b248b565fd4902d7598e004073ae82cf84c73757bf14926cc537d7bcfcac`) ran the deselected profile for real at `collected=33 junit_tests=31 passed=31 failed=0 errors=0 skipped=0 deselected=2`, and then the identity-shape fix changed a file the image bakes, so that digest went stale in its turn. The digest in the terms and the profile is the bake after both fixes, with the runner inside it hashing to the committed recipe's runner. Its own disposable job is what judges it; this record catches up once that job has run, and a record-only commit can't move the digest, because the Containerfile bakes the recipe's inputs, install scripts, and runner, not these terms.
+The digest in the terms and the profile is the bake after both fixes, from the recipe at `c8da5bbfc1caa4fa1162b84c12a7541d386936e0`, with the seven inputs re-verified against the manifest and the runner inside the image hashing to the committed recipe's runner. The terms recorded that digest before the job ran, so the checkout the job judged is the one naming the image it ran in. Doctor was clean beforehand: it named the image and its size, probed the host identity as 32 lowercase hex digits, and said the profile has no manifest claim. The farm was disposable end to end — its own server, worker built from the recipe's commit, state, and throwaway tokens, torn down the same run — and the standing worker wasn't touched.
+
+That job succeeded on its one attempt, with the profile exactly as written above:
+
+```text
+checkout_head=1e62d6d49e906268778ba72c2f684c55891a17b8
+inputs_manifest_sha256=3436a297c099daff4e5e9bf74dc71e2e8c0ac154617b3c74ca6cfec26592af2c
+host_machine_id=present (the value isn't reported)
+COUNTS collected=33 junit_tests=31 passed=31 failed=0 errors=0 skipped=0 deselected=2 pytest_rc=0
+runner_rc=0
+```
+
+Pytest took 256.74 s of a 269,779 ms attempt, and the collected artifacts were `out/result.txt` (`e70e6dda…`), `out/pytest.log` (`8f9c2bdc…`), and `out/junit.xml` (`0464a0fc…`), with nothing missing. Collected and deselected say how much of the suite ran, so nobody has to take the profile's word for it.
+
+The refusals were shown in this baked image too, since a runner that only ever sees a good box hasn't proved its names. With the Sapling tree masked by an empty mount it exits 78, `REFUSED unevaluated: missing required binary: sl`. Without the identity bind it exits 82 on the empty mountpoint, and with `synthetic-shared-id` mounted there instead it also exits 82 — the file holds 20 bytes where 32 lowercase hex digits belong, and the refusal doesn't carry the value it read.
+
+One piece of bookkeeping deserves stating plainly. The evidence above was recorded in a commit after the job, so that commit changed the tree the job had run. It can't have moved the digest, though, because the Containerfile bakes the inputs, the install scripts, and the runner, and a record-only commit touches none of them. A commit that does touch one owes a new bake and a new job, which is the whole lesson of the three bakes.
 
 ## What a green leg means
 

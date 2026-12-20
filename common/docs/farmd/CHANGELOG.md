@@ -18,10 +18,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   and refuses anything else by name at 82 without reporting what it
   read. A baked id that already has the systemd shape still looks
   like the host's file from inside the container, so keeping
-  synthetic ids out of images stays with the recipe. The recorded
-  bake predates this runner; the terms need a fresh bake, its
-  digest, and a real disposable job before the image judges
-  anything again.
+  synthetic ids out of images stays with the recipe. The image was
+  baked again after the fix and the terms and dark profile carry that
+  digest, and a real disposable job judged it at `collected=33
+  junit_tests=31 passed=31 skipped=0 deselected=2`, with a masked
+  `sl` refusing at 78 and a mounted placeholder identity at 82 in
+  the baked image itself.
 
 ## [0.37.1] - 2026-12-20
 
