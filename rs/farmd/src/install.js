@@ -208,7 +208,7 @@ function draw(state) {
         ? queued + " queued"
         : "idle";
     const workers = h.workers
-      ? ", " + h.workers.fresh + " of " + h.workers.registered + " workers online"
+      ? ", " + h.workers.fresh + " of " + h.workers.total + " workers online"
       : "";
     return "Connected to the farm: " + activity + workers + ".";
   }

@@ -207,11 +207,11 @@ fn help(cmd: &str) -> Option<&'static str> {
         #[cfg(windows)]
         "health" => "farmd health [--format json] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: the farm's job and\n  worker counts, storage, and limits, named problems, and a tray\n  icon/summary/read-only action ids. The local section is always\n  not-configured, since there's no worker on this machine to describe, and\n  that isn't a problem. --format is json only (the default); --timeout-ms is\n  the overall bound in milliseconds, 100..=10000. Exit 0 ok, 2 degraded, 3\n  unavailable, JSON on stdout in all three; 1 is usage only, on stderr with\n  no JSON. --config and --backend-config are usage here, refusing by name as\n  windows-client-only: because a worker config and an HTCondor backend are\n  both things this client hasn't got, and a client.json naming either one\n  refuses the same way when it's read, as one naming a unix: server refuses\n  as unix-socket-unsupported. A unix: server on\n  argv is different on purpose: the fetch refuses it as\n  unix-socket-unsupported, so health comes back as a red unavailable\n  snapshot rather than a usage error, which is what a tray needs to show.\n  Read-only: no sweep, retention, reconcile, or probe. Poll no oftener than\n  every 5 s, never overlap polls, back off on backend-busy/backend-timeout.\n  It does not prove a job can run, image presence, or worker-process\n  liveness. Example:\n    farmd health --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         #[cfg(not(windows))]
-        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls, CPU\n  and RAM usage, workers, and storage. --timeout-ms is the backend health\n  bound in milliseconds, 100..=10000 (default 2000). The server owns the\n  poll contract (5 s floor, backing off to 60 s while failing); a tab that\n  stops hearing from farmd shows a disconnected banner.\n  --listen is numeric loopback only (127.0.0.1 or [::1]); port 0 picks a\n  free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --server https://farm.example.com/farm-api/v1 \\\n      --server-key HEX --token-file client.token\n  See farmd userguide, Dashboard and tray.\n",
+        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls, CPU\n  and RAM usage, workers, and storage. --timeout-ms is the backend health\n  bound in milliseconds, 100..=10000 (default 2000); local storage probes\n  get their own two-second deadline. The server owns the poll contract\n  (5 s floor, backing off to 60 s while failing); a tab that stops hearing\n  from farmd shows a disconnected banner.\n  --listen is numeric loopback only (127.0.0.1 or [::1]); port 0 picks a\n  free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --server https://farm.example.com/farm-api/v1 \\\n      --server-key HEX --token-file client.token\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(windows)]
         "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls,\n  workers, and storage. The tray keeps one dashboard server on a stable\n  loopback port for its lifetime and mints fresh one-time handoff codes.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract (5 s floor, backing off\n  to 60 s while failing); a tab that stops hearing from farmd shows a\n  disconnected banner. --listen is numeric loopback only (127.0.0.1 or\n  [::1]); port 0 picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(not(windows))]
-        "tray" => "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title and\n  state lines, Open farmd dashboard, Mode (Full/Light), Pause (1h/4h/until\n  resumed), Start on login, Refresh, Uninstall farmd..., and Quit farmd.\n  --once prints farmd/tray/v1 JSON; --dump-menu prints the rendered menu\n  and theme; --invoke ACTION executes a menu action (e.g. light, full,\n  pause-1h, open-dashboard, refresh, quit); --stream [--polls N] prints\n  JSON lines per poll. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  See farmd userguide, Dashboard and tray.\n",
+        "tray" => "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title,\n  status, Open farmd dashboard, Mode (Full/Light), Pause (1h/4h/until\n  resumed), Start on login, Refresh, Uninstall farmd..., and Quit farmd.\n  --config adds this machine's local governor and no storage tier is probed.\n  --once prints farmd/tray/v1 JSON (Exit 0 whenever a state prints, red included);\n  --dump-menu prints the menu and theme; --invoke ACTION executes an action;\n  --stream [--polls N] prints JSON lines per poll; --fixture replays a\n  saved snapshot. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(windows)]
         "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Mode (Full/Light), Pause\n  (1h/4h/until resumed), Start on login, Refresh, Uninstall farmd..., and\n  Quit farmd.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
         #[cfg(not(windows))]
@@ -755,11 +755,85 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         "status" => {
             let o = parse_opts(
                 rest,
-                &[CLIENT[0], CLIENT[1], CLIENT[2], CLIENT[3], "job"],
+                &[
+                    CLIENT[0],
+                    CLIENT[1],
+                    CLIENT[2],
+                    CLIENT[3],
+                    "job",
+                    "client-config",
+                ],
                 &[],
             )?;
-            let job = o.req("job")?.to_string();
-            print(&backend(&o)?.status(&job)?);
+            if let Some(job) = o.get("job") {
+                print(&backend(&o)?.status(job)?);
+                return Ok(());
+            }
+            // Local client status (no --job): version, install state, tray
+            // running, control mode, live user presence, and farm reachability.
+            let d = default_install_defaults();
+            let cfg_path = o
+                .get("client-config")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&d.config_dir).join("client.json"));
+            let control_path = cfg_path
+                .parent()
+                .map(|p| p.join("control.json"))
+                .unwrap_or_else(|| PathBuf::from(&d.config_dir).join("control.json"));
+            let now = now_ms();
+            let control = tray::ControlState::load(&control_path, now);
+            let presence = tray::probe_user_presence(&control, now);
+            #[cfg(windows)]
+            let tray_running = crate::tray_windows::tray_window_exists();
+            #[cfg(not(windows))]
+            let tray_running = false;
+            let loaded_client = install::load_client(&cfg_path).ok();
+            let server = loaded_client.as_ref().and_then(|c| c.client.server.clone());
+            let installed_version = detect_existing_version(Path::new(&d.prefix));
+            let health_summary = if cfg_path.is_file() {
+                let mut ho = Opts::default();
+                ho.0.insert(
+                    "client-config".into(),
+                    vec![cfg_path.to_string_lossy().into_owned()],
+                );
+                live_source(&ho)
+                    .and_then(|(timeout, cfg, choice)| {
+                        Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0)
+                    })
+                    .ok()
+                    .map(|h| {
+                        json!({
+                            "reachable": h.backend.reachable,
+                            "status": h.status,
+                            "server_version": h.backend.version,
+                            "summary": h.tray.summary,
+                            "workers_online": h.workers.as_ref().map(|w| w.fresh),
+                            "workers_total": h.workers.as_ref().map(|w| w.total),
+                        })
+                    })
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema": "farmd/client-status/v1",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "installed_version": installed_version,
+                    "prefix": d.prefix,
+                    "client_config": cfg_path.display().to_string(),
+                    "server": server,
+                    "tray_running": tray_running,
+                    "control": {
+                        "mode": control.mode,
+                        "label": control.mode_label(now),
+                        "paused_until_ms": control.paused_until_ms,
+                    },
+                    "presence": presence,
+                    "health": health_summary,
+                }))
+                .unwrap()
+            );
             Ok(())
         }
         "cancel" => {
@@ -1700,11 +1774,19 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         println!("theme: {theme}");
         println!("tooltip: {}", state.tooltip);
         println!("icon: {} ({})", state.icon, state.color);
+        if let Some(ref p) = state.presence {
+            match p.idle_ms {
+                Some(ms) => println!("presence: {} ({ms} ms) — {}", p.state, p.label),
+                None => println!("presence: {}", p.state),
+            }
+        }
         for m in &state.menu {
-            let flags = match (m.enabled, m.default) {
-                (false, _) => "[disabled]",
-                (true, true) => "[default]",
-                (true, false) => "[enabled]",
+            let checked = m.label.starts_with("✓ ");
+            let flags = match (m.enabled, m.default, checked) {
+                (false, _, _) => "[disabled]",
+                (true, true, _) => "[default]",
+                (true, false, true) => "[checked]",
+                (true, false, false) => "[enabled]",
             };
             println!("{flags:10} {:18} {}", m.id, m.label);
         }
@@ -1902,6 +1984,33 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     let report = install::run(mode, &request, &self_bytes)?;
     if mode == "apply" && o.flag("launch-tray") {
         let _child = spawn_installed_tray(&request)?;
+    }
+    if mode == "status" && o.get("request").is_none() && o.get("code-file").is_none() {
+        let now = now_ms();
+        let ctrl_path = request.config_dir.join("control.json");
+        let control = tray::ControlState::load(&ctrl_path, now);
+        let presence = tray::probe_user_presence(&control, now);
+        #[cfg(windows)]
+        let tray_running = crate::tray_windows::tray_window_exists();
+        #[cfg(not(windows))]
+        let tray_running = false;
+        let connected = check_installed_health(&request)
+            .ok()
+            .is_some_and(|h| h.backend.reachable);
+        let mut val = serde_json::to_value(&report).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+            obj.insert(
+                "installed_version".into(),
+                json!(detect_existing_version(&request.prefix)),
+            );
+            obj.insert("server".into(), json!(request.client.server));
+            obj.insert("connected".into(), json!(connected));
+            obj.insert("tray_running".into(), json!(tray_running));
+            obj.insert("presence".into(), json!(presence));
+        }
+        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        return Ok(());
     }
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())

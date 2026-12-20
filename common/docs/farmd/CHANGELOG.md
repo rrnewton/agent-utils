@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.6] - 2026-12-20
+
+### Changed
+
+- Added live desktop user-presence detection via Windows `GetLastInputInfo` (`tray::UserPresence`, e.g. `You are active (last input 2 s ago) — farm uses Light` / `Desktop idle 14 min — farm uses Full`), refreshed immediately whenever the tray menu opens so opening the menu counts as activity, and exposed presence in `farmd tray --dump-menu`, `farmd tray --once`, `farmd status` (no `--job`), and `farmd install status` (no args) (#3105 farmd-tray-dashboard).
+- Checked the active Pause duration (`Pause for 1 hour`, `Pause for 4 hours`, or `Pause until resumed`) at the top level of the tray menu with native `MF_CHECKED` checkmarks on Windows, formatted timed pause status with local wall-clock resume time (`Paused — resumes 5:12 PM`), and fixed `h.workers.total` on the installer finished screen.
+
 ## [0.44.5] - 2026-12-20
 
 ### Fixed

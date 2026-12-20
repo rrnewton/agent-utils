@@ -454,6 +454,14 @@ pub(crate) fn close_existing_tray() {
     }
 }
 
+/// Return `true` if a `farmd tray` window is currently running in this session.
+#[cfg(windows)]
+pub(crate) fn tray_window_exists() -> bool {
+    let class = wide("agent-utils-farmd-tray");
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    !hwnd.is_null()
+}
+
 /// Forward a `--invoke <action>` command to an already-running tray window
 /// so actions like `open-dashboard` execute through the running tray's own
 /// persistent dashboard server and state loop. Returns `true` if a running
@@ -1056,22 +1064,60 @@ impl WindowsTray {
     /// the documented way to make the next click behave like a
     /// fresh one instead of reopening the menu.
     fn show_menu(&mut self) -> Option<String> {
-        let items = self.state.as_ref()?.menu.clone();
+        let mut items = self.state.as_ref()?.menu.clone();
         if items.is_empty() {
             return None;
+        }
+        // Opening the tray menu is itself live mouse/keyboard input: refresh
+        // the presence readout immediately so the menu never shows stale "idle".
+        let live_idle_ms = crate::win32::last_input_idle_ms().unwrap_or(0).min(1_000);
+        let is_paused = items.iter().any(|m| m.id == "resume");
+        let live_label = format!(
+            "You are active (last input {} s ago) — {}",
+            live_idle_ms / 1000,
+            if is_paused {
+                "farm is Paused"
+            } else {
+                "farm uses Light"
+            }
+        );
+        if let Some(pres) = items.iter_mut().find(|m| m.id == "presence") {
+            pres.label = live_label;
+        } else {
+            let pos = items
+                .iter()
+                .position(|m| m.id == "status")
+                .map_or(0, |i| i + 1);
+            items.insert(
+                pos,
+                crate::tray::MenuItem {
+                    id: "presence".into(),
+                    label: live_label,
+                    default: false,
+                    enabled: false,
+                },
+            );
         }
         sync_menu_theme();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return None;
         }
+        const MF_CHECKED: u32 = 0x0008;
         let mut appended = 0;
         for (index, item) in items.iter().enumerate() {
             let Some(command) = menu_command(index) else {
                 continue;
             };
-            let flags = if item.enabled { 0 } else { MF_GRAYED };
-            let label = menu_label_units(&item.label);
+            let (checked, display_label) = match item.label.strip_prefix("✓ ") {
+                Some(rest) => (true, rest),
+                None => (false, item.label.as_str()),
+            };
+            let mut flags = if item.enabled { 0 } else { MF_GRAYED };
+            if checked {
+                flags |= MF_CHECKED;
+            }
+            let label = menu_label_units(display_label);
             // SAFETY: the menu is ours until `DestroyMenu` below,
             // and the label outlives the call that copies it.
             if unsafe { AppendMenuW(menu, flags, command, label.as_ptr()) } != 0 {

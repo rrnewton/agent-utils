@@ -28,6 +28,20 @@ pub(crate) struct MenuItem {
     pub(crate) enabled: bool,
 }
 
+/// Default inactivity threshold (5 minutes) separating active desktop use
+/// (Light) from idle desktop (Full).
+pub(crate) const DESKTOP_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
+
+/// User presence readout as observed by `farmd` for the current session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UserPresence {
+    /// `active` | `idle` | `unavailable`.
+    pub(crate) state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) idle_ms: Option<u64>,
+    pub(crate) label: String,
+}
+
 /// What a tray draws for one snapshot.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct TrayState {
@@ -39,6 +53,8 @@ pub(crate) struct TrayState {
     pub(crate) tooltip: String,
     pub(crate) menu: Vec<MenuItem>,
     pub(crate) generated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) presence: Option<UserPresence>,
 }
 
 pub(crate) const TRAY_SCHEMA: &str = "farmd/tray/v1";
@@ -84,11 +100,41 @@ pub(crate) struct ControlState {
     pub(crate) mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) paused_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_choice: Option<String>,
     #[serde(default)]
     pub(crate) updated_ms: u64,
 }
 
 pub(crate) const CONTROL_SCHEMA: &str = "farmd/control/v1";
+
+pub(crate) fn format_clock_12h(hour_24: u16, minute: u16) -> String {
+    let suffix = if hour_24 >= 12 { "PM" } else { "AM" };
+    let h12 = match hour_24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12}:{minute:02} {suffix}")
+}
+
+fn local_clock_hhmm_for_unix_ms(unix_ms: u64) -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::win32::local_clock_hhmm_for_unix_ms(unix_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = (unix_ms / 1000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return None;
+        }
+        Some(format_clock_12h(
+            tm.tm_hour.clamp(0, 23) as u16,
+            tm.tm_min.clamp(0, 59) as u16,
+        ))
+    }
+}
 
 impl ControlState {
     pub(crate) fn default_full() -> Self {
@@ -96,6 +142,7 @@ impl ControlState {
             schema: CONTROL_SCHEMA.into(),
             mode: "full".into(),
             paused_until_ms: None,
+            pause_choice: None,
             updated_ms: 0,
         }
     }
@@ -110,14 +157,22 @@ impl ControlState {
                 schema: CONTROL_SCHEMA.into(),
                 mode: mode.into(),
                 paused_until_ms: None,
+                pause_choice: None,
                 updated_ms: now_ms,
             }),
             "paused" => {
                 let until = pause_minutes.map(|m| now_ms.saturating_add(m.saturating_mul(60_000)));
+                let pause_choice = match pause_minutes {
+                    Some(60) => Some("pause-1h".into()),
+                    Some(240) => Some("pause-4h".into()),
+                    None => Some("pause-forever".into()),
+                    Some(_) => None,
+                };
                 Ok(Self {
                     schema: CONTROL_SCHEMA.into(),
                     mode: "paused".into(),
                     paused_until_ms: until,
+                    pause_choice,
                     updated_ms: now_ms,
                 })
             }
@@ -133,6 +188,7 @@ impl ControlState {
                 schema: CONTROL_SCHEMA.into(),
                 mode: "full".into(),
                 paused_until_ms: None,
+                pause_choice: None,
                 updated_ms: now_ms,
             }
         } else {
@@ -183,17 +239,21 @@ impl ControlState {
             "light" => "Light".into(),
             "paused" => match eff.paused_until_ms {
                 Some(until) if until > now_ms => {
-                    let mins = (until - now_ms).div_ceil(60_000);
-                    if mins >= 60 {
-                        let h = mins / 60;
-                        let m = mins % 60;
-                        if m == 0 {
-                            format!("Paused ({h}h left)")
-                        } else {
-                            format!("Paused ({h}h {m}m left)")
-                        }
+                    if let Some(clock) = local_clock_hhmm_for_unix_ms(until) {
+                        format!("Paused — resumes {clock}")
                     } else {
-                        format!("Paused ({mins}m left)")
+                        let mins = (until - now_ms).div_ceil(60_000);
+                        if mins >= 60 {
+                            let h = mins / 60;
+                            let m = mins % 60;
+                            if m == 0 {
+                                format!("Paused ({h}h left)")
+                            } else {
+                                format!("Paused ({h}h {m}m left)")
+                            }
+                        } else {
+                            format!("Paused ({mins}m left)")
+                        }
                     }
                 }
                 _ => "Paused".into(),
@@ -201,6 +261,74 @@ impl ControlState {
             _ => "Full".into(),
         }
     }
+}
+
+fn format_idle_span(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{} s", ms / 1000)
+    } else if ms < 3_600_000 {
+        format!("{} min", ms / 60_000)
+    } else {
+        let h = ms / 3_600_000;
+        let m = (ms % 3_600_000) / 60_000;
+        if m == 0 {
+            format!("{h} h")
+        } else {
+            format!("{h} h {m} min")
+        }
+    }
+}
+
+/// Derive the user-presence readout line from an observed idle duration and
+/// the current control state.
+pub(crate) fn user_presence_for(
+    idle_ms: Option<u64>,
+    control: &ControlState,
+    now_ms: u64,
+) -> UserPresence {
+    let eff = control.effective(now_ms);
+    let Some(ms) = idle_ms else {
+        return UserPresence {
+            state: "unavailable".into(),
+            idle_ms: None,
+            label: "Desktop presence unavailable".into(),
+        };
+    };
+    let is_active = ms < DESKTOP_IDLE_THRESHOLD_MS;
+    let span = format_idle_span(ms);
+    let farm_uses = match eff.mode.as_str() {
+        "paused" => "farm is Paused",
+        "light" => "farm uses Light",
+        _ => {
+            if is_active {
+                "farm uses Light"
+            } else {
+                "farm uses Full"
+            }
+        }
+    };
+    if is_active {
+        UserPresence {
+            state: "active".into(),
+            idle_ms: Some(ms),
+            label: format!("You are active (last input {span} ago) — {farm_uses}"),
+        }
+    } else {
+        UserPresence {
+            state: "idle".into(),
+            idle_ms: Some(ms),
+            label: format!("Desktop idle {span} — {farm_uses}"),
+        }
+    }
+}
+
+/// Probe live user presence for this session (via `GetLastInputInfo` on Windows).
+pub(crate) fn probe_user_presence(control: &ControlState, now_ms: u64) -> UserPresence {
+    #[cfg(windows)]
+    let idle_ms = crate::win32::last_input_idle_ms();
+    #[cfg(not(windows))]
+    let idle_ms = None;
+    user_presence_for(idle_ms, control, now_ms)
 }
 
 /// Sync a local worker's veto file with the control state when a worker
@@ -244,6 +372,7 @@ fn build_menu(
     health: Option<&Health>,
     control: &ControlState,
     autostart: Option<bool>,
+    presence: Option<&UserPresence>,
     now_ms: u64,
 ) -> Vec<MenuItem> {
     let eff = control.effective(now_ms);
@@ -260,25 +389,52 @@ fn build_menu(
             format!("farmd {} — job farm client", env!("CARGO_PKG_VERSION")),
         ),
         disabled_item("status", status_summary(health, &eff, now_ms)),
-        item("open-dashboard", "Open farmd dashboard", true),
-        item("mode-full", &check(eff.mode == "full", "Mode: Full"), false),
-        item(
-            "mode-light",
-            &check(eff.mode == "light", "Mode: Light"),
-            false,
-        ),
     ];
+    if let Some(p) = presence {
+        if p.state != "unavailable" {
+            menu.push(disabled_item("presence", p.label.clone()));
+        }
+    }
+    menu.push(item("open-dashboard", "Open farmd dashboard", true));
+    menu.push(item(
+        "mode-full",
+        &check(eff.mode == "full", "Mode: Full"),
+        false,
+    ));
+    menu.push(item(
+        "mode-light",
+        &check(eff.mode == "light", "Mode: Light"),
+        false,
+    ));
     if eff.mode == "paused" {
         menu.push(item("resume", "Resume farm jobs", false));
     }
-    menu.push(item("pause-1h", "Pause for 1 hour", false));
-    menu.push(item("pause-4h", "Pause for 4 hours", false));
+    let pause_1h_active = eff.mode == "paused"
+        && (eff.pause_choice.as_deref() == Some("pause-1h")
+            || (eff.pause_choice.is_none()
+                && eff
+                    .paused_until_ms
+                    .is_some_and(|u| u.saturating_sub(now_ms) <= 90 * 60_000)));
+    let pause_4h_active = eff.mode == "paused"
+        && (eff.pause_choice.as_deref() == Some("pause-4h")
+            || (eff.pause_choice.is_none()
+                && eff
+                    .paused_until_ms
+                    .is_some_and(|u| u.saturating_sub(now_ms) > 90 * 60_000)));
+    let pause_forever_active = eff.mode == "paused" && eff.paused_until_ms.is_none();
+    menu.push(item(
+        "pause-1h",
+        &check(pause_1h_active, "Pause for 1 hour"),
+        false,
+    ));
+    menu.push(item(
+        "pause-4h",
+        &check(pause_4h_active, "Pause for 4 hours"),
+        false,
+    ));
     menu.push(item(
         "pause-forever",
-        &check(
-            eff.mode == "paused" && eff.paused_until_ms.is_none(),
-            "Pause until resumed",
-        ),
+        &check(pause_forever_active, "Pause until resumed"),
         false,
     ));
     if let Some(enabled) = autostart {
@@ -341,6 +497,17 @@ pub(crate) fn state_with_control(
     autostart: Option<bool>,
     now_ms: u64,
 ) -> TrayState {
+    let presence = probe_user_presence(control, now_ms);
+    state_with_control_and_presence(health, control, autostart, Some(presence), now_ms)
+}
+
+pub(crate) fn state_with_control_and_presence(
+    health: &Health,
+    control: &ControlState,
+    autostart: Option<bool>,
+    presence: Option<UserPresence>,
+    now_ms: u64,
+) -> TrayState {
     let eff = control.effective(now_ms);
     let icon_color = if !health.backend.reachable || health.tray.icon == "down" {
         "red"
@@ -360,14 +527,17 @@ pub(crate) fn state_with_control(
         },
         color: icon_color.into(),
         tooltip: format_tooltip(health, &eff, now_ms),
-        menu: build_menu(Some(health), &eff, autostart, now_ms),
+        menu: build_menu(Some(health), &eff, autostart, presence.as_ref(), now_ms),
         generated_ms: health.generated_ms,
+        presence,
     }
 }
 
 /// The tray when no snapshot could be had at all.
 pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
     let ver = env!("CARGO_PKG_VERSION");
+    let ctrl = ControlState::default_full();
+    let presence = probe_user_presence(&ctrl, generated_ms);
     TrayState {
         schema: TRAY_SCHEMA.into(),
         icon: "down".into(),
@@ -376,8 +546,9 @@ pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
             "farmd {ver} — Can't reach farm ({})",
             truncate_str(code, 60)
         ),
-        menu: build_menu(None, &ControlState::default_full(), None, generated_ms),
+        menu: build_menu(None, &ctrl, None, Some(&presence), generated_ms),
         generated_ms,
+        presence: Some(presence),
     }
 }
 
@@ -728,5 +899,34 @@ mod tests {
         };
         run_loop(&mut a, || Ok((tray("idle"), false)), None).unwrap();
         assert_eq!(a.applied.len(), 1);
+    }
+
+    #[test]
+    fn user_presence_and_top_level_pause_checkmarks() {
+        let now = 1_797_798_000_000u64;
+        let full = ControlState::default_full();
+        let active = user_presence_for(Some(2_000), &full, now);
+        assert_eq!(active.state, "active");
+        assert!(active.label.contains("You are active (last input 2 s ago)"));
+        assert!(active.label.contains("farm uses Light"));
+
+        let idle = user_presence_for(Some(14 * 60_000), &full, now);
+        assert_eq!(idle.state, "idle");
+        assert!(idle.label.contains("Desktop idle 14 min"));
+        assert!(idle.label.contains("farm uses Full"));
+
+        let mut paused = ControlState::default_full();
+        assert!(paused.apply_action("pause-1h", now));
+        let p_pres = user_presence_for(Some(1_000), &paused, now);
+        assert!(p_pres.label.contains("farm is Paused"));
+        let menu = build_menu(None, &paused, Some(true), Some(&p_pres), now);
+        assert!(menu.iter().any(|m| m.id == "presence" && !m.enabled));
+        assert!(menu
+            .iter()
+            .any(|m| m.id == "pause-1h" && m.label.starts_with("✓ ")));
+        assert!(menu
+            .iter()
+            .any(|m| m.id == "pause-4h" && !m.label.starts_with("✓ ")));
+        assert!(paused.mode_label(now).starts_with("Paused"));
     }
 }

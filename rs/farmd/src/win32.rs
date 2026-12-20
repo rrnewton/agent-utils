@@ -48,6 +48,39 @@ unsafe extern "system" {
     ) -> isize;
 }
 #[cfg(windows)]
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn FreeConsole() -> i32;
@@ -56,6 +89,9 @@ unsafe extern "system" {
     fn GetStdHandle(std_handle: u32) -> *mut c_void;
     fn SetHandleInformation(object: *mut c_void, mask: u32, flags: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetTickCount() -> u32;
+    fn FileTimeToLocalFileTime(file_time: *const FileTime, local_file_time: *mut FileTime) -> i32;
+    fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> *mut c_void;
     fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
@@ -186,6 +222,46 @@ pub(crate) fn launched_from_shell() -> bool {
     let mut pids = [0u32; 2];
     // SAFETY: `pids` has room for 2 entries, matching `count`.
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+/// Milliseconds since the last mouse or keyboard input in the current
+/// interactive Windows session, via `GetLastInputInfo`.
+#[cfg(windows)]
+pub(crate) fn last_input_idle_ms() -> Option<u64> {
+    let mut lii = LastInputInfo {
+        cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    // SAFETY: `cb_size` matches `LastInputInfo` and the struct lives for the call.
+    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+        return None;
+    }
+    let now_tick = unsafe { GetTickCount() };
+    Some(u64::from(now_tick.wrapping_sub(lii.dw_time)))
+}
+
+/// Format a Unix epoch millisecond timestamp as local wall-clock time (e.g. `5:12 PM`).
+#[cfg(windows)]
+pub(crate) fn local_clock_hhmm_for_unix_ms(unix_ms: u64) -> Option<String> {
+    // Windows FILETIME epoch is 1601-01-01 (11644473600 s before 1970-01-01), in 100 ns ticks.
+    const EPOCH_DIFF_MS: u64 = 11_644_473_600_000;
+    let ticks = unix_ms.checked_add(EPOCH_DIFF_MS)?.checked_mul(10_000)?;
+    let utc = FileTime {
+        low_date_time: ticks as u32,
+        high_date_time: (ticks >> 32) as u32,
+    };
+    let mut local = FileTime {
+        low_date_time: 0,
+        high_date_time: 0,
+    };
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
+        return None;
+    }
+    let mut st: SystemTime = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToSystemTime(&local, &mut st) } == 0 {
+        return None;
+    }
+    Some(crate::tray::format_clock_12h(st.hour, st.minute))
 }
 
 /// Clear `HANDLE_FLAG_INHERIT` on this process's standard input, output,
@@ -888,5 +964,8 @@ mod tests {
             r"C:\Users\alice\AppData\Local\farmd\bin\notepad.exe",
             r"C:\Users\alice\AppData\Local\farmd"
         ));
+        assert_eq!(crate::tray::format_clock_12h(0, 5), "12:05 AM");
+        assert_eq!(crate::tray::format_clock_12h(12, 0), "12:00 PM");
+        assert_eq!(crate::tray::format_clock_12h(17, 12), "5:12 PM");
     }
 }
