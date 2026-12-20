@@ -1,0 +1,46 @@
+name: farmd windows client
+
+# #3105 farmd-tray-dashboard. The ordinary gate builds the host target,
+# which is exactly how the first Windows tray stood unbuilt in the tree
+# until somebody removed it. This job builds the client on Windows,
+# runs its unit tests there, and smokes the real .exe: refusals, tray
+# state, the dashboard fixture, and the installer into a temp tree. It
+# can't click a tray icon, and the smoke says so rather than implying
+# a runner's shell is a person's desktop.
+
+on:
+  push:
+    paths: [rs/farmd/**, rs/Cargo.toml, rs/Cargo.lock, .github/workflows/farmd-windows.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy, all targets
+        run: cargo clippy --locked --release --all-targets --manifest-path rs/Cargo.toml -p farmd -- -D warnings
+      - name: Build farmd.exe
+        run: cargo build --locked --release --manifest-path rs/Cargo.toml -p farmd
+      - name: Unit tests
+        run: cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml -p farmd --lib --bins
+      - name: Smoke the client
+        shell: pwsh
+        run: python rs/farmd/windows-smoke.py --farmd rs/target/release/farmd.exe
+      - name: Size and hash
+        shell: pwsh
+        run: |
+          $b = "rs/target/release/farmd.exe"
+          "bytes=$((Get-Item $b).Length)"
+          (Get-FileHash $b -Algorithm SHA256).Hash.ToLower()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farmd-x86_64-windows
+          path: rs/target/release/farmd.exe

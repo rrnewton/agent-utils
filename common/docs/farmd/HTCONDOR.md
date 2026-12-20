@@ -392,7 +392,9 @@ the field, still parses; upgrade the coordinator before the wrappers,
 because an older coordinator refuses a result that carries timings.
 
 `farmd health --backend-config FILE` is the read-only tray snapshot
-(USER_GUIDE.md, Health and tray polling): coordinator records as last
+(USER_GUIDE.md, Health and tray polling), on Linux only — a Windows
+client speaks the reference wire alone and refuses `--backend-config`
+by name, so an HTCondor farm has no Windows tray: coordinator records as last
 reconciled, with no lock taken and nothing created, a capped CAS and log
 scan (spool excluded), then one `condor_status` given only the remaining
 health deadline, which is also checked inside the record, storage, and

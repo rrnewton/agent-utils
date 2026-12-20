@@ -4,6 +4,9 @@
 //! policy itself is unit-tested beside the controller, where usage
 //! readings can be scripted.
 
+// Not on Windows: image collection belongs to a worker's cache filesystem.
+#![cfg(not(windows))]
+
 use farmd::image_gc::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

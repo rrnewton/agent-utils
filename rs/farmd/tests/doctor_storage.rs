@@ -6,6 +6,9 @@
 //! run free of any runtime, and no number is priced against the
 //! host filesystem's free space.
 
+// Not on Windows: `doctor` refuses by name on Windows, where there's no worker to inspect.
+#![cfg(not(windows))]
+
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command;

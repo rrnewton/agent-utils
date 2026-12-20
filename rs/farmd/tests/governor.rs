@@ -3,6 +3,9 @@
 //! skip loudly without a delegated user scope unless
 //! `FARMD_GOVERNOR_REQUIRED=1`.
 
+// Not on Windows: the governor, Unix transport, and cgroups are all Linux worker ground.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
