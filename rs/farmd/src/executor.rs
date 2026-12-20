@@ -2516,7 +2516,7 @@ impl Executor {
         match host_machine_id_shape_error(self.host_machine_id, self.identity.is_some(), &self.kind, network, container_host) {
             Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             None if self.host_machine_id => match probe_host_machine_id() {
-                Ok(()) => lines.push("  host machine identity: /etc/machine-id probed as a regular file holding 32 lowercase hex digits (the value isn't reported), mounted read-only at the same path (ro,nosuid,nodev,noexec) for named trusted submitters at network none, so the job can read which host it is on and can't write, execute, or send that anywhere; the image needs the file as a mountpoint, doctor starts no container, and a profile naming it has no manifest, because the id is an undeclared host input".into()),
+                Ok(()) => lines.push("  host machine identity: /etc/machine-id probed as a regular file holding 32 lowercase hex digits (the value isn't reported), mounted read-only at the same path (ro,nosuid,nodev,noexec) for named trusted submitters at network none, so the job can read which host it is on, can't write or execute it, and has no network to send it over, while what it copies into a declared output stays the trusted-code boundary for artifacts; the image needs the file as a mountpoint, doctor starts no container, and a profile naming it has no manifest, because the id is an undeclared host input".into()),
                 Err(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             },
             None => {}

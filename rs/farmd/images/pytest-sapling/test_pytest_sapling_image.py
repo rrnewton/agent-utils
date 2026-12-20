@@ -164,11 +164,14 @@ class RunnerTest(unittest.TestCase):
                 '<testsuites><testsuite tests="34" failures="1" errors="0" skipped="2"/>'
                 "</testsuites>"
             )
-            got = pytest_focused.counts(junit, "collected 36 items / 2 deselected\n")
+            got = pytest_focused.counts(
+                junit, "collecting ... collected 36 items / 2 deselected / 34 selected\n"
+            )
             self.assertEqual(
                 got,
                 {
-                    "collected": 34,
+                    "collected": 36,
+                    "junit_tests": 34,
                     "passed": 31,
                     "failed": 1,
                     "errors": 0,
@@ -179,12 +182,99 @@ class RunnerTest(unittest.TestCase):
             code, refusal = pytest_focused.verdict(got, 1)
             self.assertEqual(code, pytest_focused.EXIT_SKIPPED)
             self.assertIn("skipped", refusal or "")
-            zero = dict(got, collected=0, passed=0, failed=0, skipped=0)
-            self.assertEqual(pytest_focused.verdict(zero, 5)[0], pytest_focused.EXIT_ZERO_COLLECTED)
+            # The zero refusal keys on JUnit, not collection, since a
+            # filter can deselect every case pytest collected.
+            zero = dict(got, junit_tests=0, passed=0, failed=0, skipped=0)
+            self.assertEqual(
+                pytest_focused.verdict(zero, 5)[0], pytest_focused.EXIT_ZERO_JUNIT_TESTS
+            )
             red = dict(got, skipped=0)
             self.assertEqual(pytest_focused.verdict(red, 1), (1, None), "a failure keeps its code")
             green = dict(got, failed=0, skipped=0, passed=34)
             self.assertEqual(pytest_focused.verdict(green, 0), (0, None))
+
+    def test_collection_line_is_pytests_own_not_the_suites(self) -> None:
+        # Every log shape below is one real pytest writes, minus the
+        # captured output a failing case can print after collection.
+        cases = [
+            # A teardown error adds a JUnit testcase, so JUnit alone
+            # can't say how much pytest collected.
+            (
+                '<testsuite tests="2" failures="1" errors="1" skipped="0"/>',
+                "collecting ... collected 1 item\n",
+                {"collected": 1, "junit_tests": 2, "deselected": 0},
+            ),
+            (
+                '<testsuite tests="1" failures="1" errors="0" skipped="0"/>',
+                "collecting ... collected 1 item\n999 deselected\n"
+                "collected 999 items / 999 deselected\n1 failed in 0.01s\n",
+                {"collected": 1, "junit_tests": 1, "deselected": 0},
+            ),
+            (
+                '<testsuite tests="0" failures="0" errors="0" skipped="0"/>',
+                "collecting ... collected 1 item / 1 deselected / 0 selected\n",
+                {"collected": 1, "junit_tests": 0, "deselected": 1},
+            ),
+            (
+                '<testsuite tests="2" failures="0" errors="1" skipped="1"/>',
+                "collecting ... collected 1 item / 1 error / 1 skipped\n",
+                {"collected": 1, "junit_tests": 2, "deselected": 0},
+            ),
+            # An ini addopts of -q drops the "collecting ..." prefix.
+            (
+                '<testsuite tests="1" failures="0" errors="0" skipped="0"/>',
+                "collected 2 items / 1 deselected / 1 selected\n",
+                {"collected": 2, "junit_tests": 1, "deselected": 1},
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            junit = pathlib.Path(raw) / "junit.xml"
+            for body, log, want in cases:
+                junit.write_text(body)
+                got = pytest_focused.counts(junit, log)
+                self.assertEqual({key: got[key] for key in want}, want, log)
+
+    def test_a_record_the_runner_cant_read_refuses_by_name(self) -> None:
+        log = "collecting ... collected 1 item\n"
+        bodies = [
+            "",
+            '<testsuites><testsuite tests="1"',
+            '<testsuite tests="x" failures="0" errors="0" skipped="0"/>',
+            '<testsuite tests="-1" failures="0" errors="0" skipped="0"/>',
+            '<testsuite tests="1" failures="1" errors="1" skipped="0"/>',
+            '<testsuite tests="1"/>',
+            "<testsuites/>",
+            "<html/>",
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            junit = root / "junit.xml"
+            records = [(body, log) for body in bodies]
+            # addopts can suppress the collection line outright, and
+            # a record that hides deselection isn't evidence either.
+            records.append(
+                ('<testsuite tests="1" failures="0" errors="0" skipped="0"/>', "1 passed\n")
+            )
+            for body, text in records:
+                junit.write_text(body)
+                code, lines = pytest_focused.judge_record(junit, text, 0)
+                self.assertEqual(code, pytest_focused.EXIT_BAD_RECORD, body or text)
+                self.assertEqual(len(lines), 1, body or text)
+                self.assertIn("REFUSED unevaluated", lines[0])
+                self.assertIn("pytest_rc=0", lines[0])
+            # An absent file keeps the same name and code, so main()
+            # writes result.txt on every path past the run.
+            code, lines = pytest_focused.judge_record(root / "absent.xml", log, 2)
+            self.assertEqual(code, pytest_focused.EXIT_BAD_RECORD)
+            self.assertIn("wrote no JUnit", lines[0])
+            # Two records that disagree don't get to keep the greener
+            # one: counts land, and then the pair refuses.
+            junit.write_text('<testsuite tests="1" failures="1" errors="0" skipped="0"/>')
+            code, lines = pytest_focused.judge_record(junit, log, 0)
+            self.assertEqual(code, pytest_focused.EXIT_BAD_RECORD)
+            self.assertTrue(lines[0].startswith("COUNTS collected=1 junit_tests=1"), lines)
+            self.assertIn("disagree", lines[1])
+            self.assertEqual(pytest_focused.judge_record(junit, log, 1)[0], 1)
 
     def test_machine_identity_and_declared_environment(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

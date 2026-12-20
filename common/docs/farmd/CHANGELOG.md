@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.1] - 2026-12-20
+
+### Fixed
+
+- The pytest/Sapling runner counts what pytest collected, and it
+  refuses a record it can't read instead of crashing on one (#3188
+  farmd-pytest-sapling-image). `collected` and `deselected` come from
+  pytest's own collection line beside `junit_tests`, since JUnit's
+  test count holds neither deselected cases nor a stable relationship
+  to them — a teardown error adds a testcase. Captured output can't
+  supply that line, because pytest writes it before any case runs. An
+  empty, truncated, or malformed JUnit, counts that don't add up, a
+  log with no collection line, and a green exit beside failures in
+  the JUnit refuse by name at 81 with the result still written, while
+  the zero refusal stays keyed on the JUnit. Doctor and the runner's
+  terms also state their boundaries as they stand: a job has no
+  network for the host identity but artifacts remain the trusted-code
+  boundary, and the checkout's conftest and ini `addopts` run by
+  design. The recorded bake predates these runner fixes and needs
+  baking again before it judges a job.
+
 ## [0.37.0] - 2026-12-20
 
 ### Added
