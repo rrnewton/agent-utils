@@ -880,3 +880,22 @@ def test_high2_connection_code_embeds_pinned_release_keys(portal_env: PortalEnv)
     padded = b64 + "=" * (-len(b64) % 4)
     decoded = json.loads(base64.urlsafe_b64decode(padded))
     assert decoded["release_keys"] == [rel_key]
+
+
+def test_high5_install_worker_sh_rejects_injection_chars(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent / "install-worker.sh"
+    bad_cases = [
+        ["--ssh-host", "farm.example.com\nExecStartPost=/bin/id"],
+        ["--ssh-host", "farm.example.com;id"],
+        ["--ssh-user", "farmd\nExecStartPost=/bin/id"],
+        ["--config-dir", f"{tmp_path}/cfg\nExecStartPost=/bin/id"],
+        ["--state-dir", f"{tmp_path}/state$(id)"],
+    ]
+    for extra in bad_cases:
+        proc = subprocess.run(
+            ["bash", str(script), "--dry-run", "--worker-name", "safe-worker", *extra],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 2, f"expected rc=2 for {extra}, got {proc.returncode}: {proc.stderr}"

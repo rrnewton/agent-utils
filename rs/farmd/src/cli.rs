@@ -1500,6 +1500,56 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
 /// for it could block a tray click, or the installer's own server,
 /// behind a browser that's still starting, so a thread reaps it and
 /// its exit status isn't a verdict about the page.
+#[cfg(not(windows))]
+fn create_handoff_redirect_file(url: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let uid = unsafe { libc::geteuid() };
+    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("farmd-open"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state/farmd/tmp"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("farmd-open-{uid}")));
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("open-url-failed: redirect dir {}: {e}", base_dir.display()))?;
+    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("open-url-failed: chmod {}: {e}", base_dir.display()))?;
+    let meta = std::fs::symlink_metadata(&base_dir)
+        .map_err(|e| format!("open-url-failed: stat {}: {e}", base_dir.display()))?;
+    if meta.file_type().is_symlink() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return Err(format!(
+            "open-url-failed: unsafe redirect dir {}",
+            base_dir.display()
+        ));
+    }
+    let nonce = dashboard::mint_token()?;
+    let file_path = base_dir.join(format!("open-{}.html", &nonce[..16]));
+    let js_url = serde_json::to_string(url).map_err(|e| format!("open-url-failed: {e}"))?;
+    let html_url = url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let doc = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={html_url}\">\
+         <title>Opening farmd…</title></head>\
+         <body><script>window.location.replace({js_url});</script></body></html>\n"
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file_path)
+        .map_err(|e| format!("open-url-failed: create {}: {e}", file_path.display()))?;
+    std::io::Write::write_all(&mut f, doc.as_bytes())
+        .map_err(|e| format!("open-url-failed: write {}: {e}", file_path.display()))?;
+    Ok(file_path)
+}
+
 fn open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1507,18 +1557,35 @@ fn open_url(url: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
+        // Never pass URLs carrying a #code= or #token= secret directly in
+        // xdg-open's argv (visible in /proc/<pid>/cmdline — HIGH-7). Write a
+        // short-lived mode-0600 redirect HTML file in a mode-0700 dir instead.
+        let (target, cleanup) = if url.contains('#') {
+            let redirect_path = create_handoff_redirect_file(url)?;
+            let target = format!("file://{}", redirect_path.display());
+            (target, Some(redirect_path))
+        } else {
+            (url.to_string(), None)
+        };
         let mut opener = std::process::Command::new("xdg-open")
-            .arg(url)
+            .arg(&target)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| {
+                if let Some(ref p) = cleanup {
+                    let _ = std::fs::remove_file(p);
+                }
                 format!(
                     "open-url-failed: couldn't start xdg-open, so no browser took the page: {e}"
                 )
             })?;
         std::thread::spawn(move || {
             let _ = opener.wait();
+            if let Some(p) = cleanup {
+                std::thread::sleep(Duration::from_secs(15));
+                let _ = std::fs::remove_file(p);
+            }
         });
         Ok(())
     }
@@ -2228,21 +2295,11 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                     .client
                     .token_file
                     .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                let unit = format!(
-                    "[Unit]\nDescription=farmd pull worker\nAfter=network-online.target\n\n\
-                     [Service]\nCPUWeight=idle\nIOWeight=1\n\
-                     ExecStart={} worker --config {} --server {} --server-key {} --token-file {}\n\
-                     Restart=always\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n",
-                    bin.display(),
-                    worker_cfg.display(),
-                    server,
-                    skey,
-                    tf,
-                );
+                    .ok_or("bad-install-request: missing token_file for worker unit")?;
+                let unit = render_linux_worker_unit(&bin, &worker_cfg, server, skey, tf)?;
                 let _ = std::fs::create_dir_all(&request.units_dir);
-                let _ = std::fs::write(&unit_path, unit);
+                std::fs::write(&unit_path, unit)
+                    .map_err(|e| format!("write {}: {e}", unit_path.display()))?;
             }
             #[cfg(not(windows))]
             {
@@ -2559,6 +2616,9 @@ fn spawn_ssh_tunnel(
         .filter(|s| !s.is_empty())
         .unwrap_or("/run/farmd/farmd.sock");
     let forward = format!("{local_addr}:{remote}");
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new(crate::win32::system32_openssh_exe("ssh.exe"));
+    #[cfg(not(windows))]
     let mut cmd = std::process::Command::new("ssh");
     cmd.args([
         "-N",
@@ -2691,6 +2751,10 @@ fn ensure_ssh_keypair(cred_dir: &Path) -> Option<(PathBuf, String)> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(cred_dir, std::fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        let mut cmd =
+            std::process::Command::new(crate::win32::system32_openssh_exe("ssh-keygen.exe"));
+        #[cfg(not(windows))]
         let mut cmd = std::process::Command::new("ssh-keygen");
         cmd.args(["-t", "ed25519", "-N", "", "-C", "farmd-client", "-f"])
             .arg(&key_path)
@@ -3050,41 +3114,31 @@ fn remove_managed_install(
             if schedule_self_delete {
                 // Running binary on Windows cannot unlink itself directly;
                 // schedule retried deletion + empty-dir cleanup after process exit.
+                // All paths are validated against cmd metacharacters and passed
+                // via environment variables into a fixed static command string
+                // run by %SystemRoot%\System32\cmd.exe (HIGH-5, HIGH-6).
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 crate::win32::disable_std_handle_inheritance();
-                let clean = |p: &Path| -> String {
-                    let s = p.display().to_string();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                };
                 let bin_dir = prefix.join("bin");
                 let cred_dir = prefix.join("credentials");
-                let p = clean(&path);
-                // Use raw_arg with `cmd.exe /d /s /c "..."` so Rust's Windows
-                // Command arg-quoting does NOT escape inner double quotes as
-                // `\"` (which cmd.exe does not understand). Set cwd to temp_dir
-                // so the helper never holds a directory handle on `prefix`.
-                let raw = format!(
-                    "/d /s /c \"ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
-                     ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
-                     ping -n 2 127.0.0.1 >nul & del /f /q \"{p}\" >nul 2>&1 & \
-                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1 & \
-                     rd /q \"{}\" >nul 2>&1 & rd /q \"{}\" >nul 2>&1\"",
-                    clean(&bin_dir),
-                    clean(config_dir),
-                    clean(&cred_dir),
-                    clean(prefix),
-                );
-                let _ = std::process::Command::new("cmd.exe")
-                    .raw_arg(&raw)
-                    .current_dir(std::env::temp_dir())
-                    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                removed.push(format!("{} (scheduled on exit)", path.display()));
+                if let Ok(plan) =
+                    windows_self_delete_cmd_and_env(&path, &bin_dir, config_dir, &cred_dir, prefix)
+                {
+                    let mut cmd = std::process::Command::new(crate::win32::system32_exe("cmd.exe"));
+                    cmd.raw_arg(&plan.raw_args)
+                        .current_dir(std::env::temp_dir())
+                        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    for (k, v) in plan.envs {
+                        cmd.env(k, v);
+                    }
+                    let _ = cmd.spawn();
+                    removed.push(format!("{} (scheduled on exit)", path.display()));
+                }
                 continue;
             }
             continue;
@@ -3279,6 +3333,10 @@ fn install_gui(
             }
         };
     let has_preloaded_code = initial_code.is_some();
+    let trusted_prefix = initial_request
+        .as_ref()
+        .map(|r| r.prefix.clone())
+        .unwrap_or_else(|| PathBuf::from(default_install_defaults().prefix));
     let active_request = Arc::new(Mutex::new(initial_request));
     let pending_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let pending_known_hosts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3467,11 +3525,23 @@ fn install_gui(
                             .and_then(|o| o.remove("connection_code"))
                             .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
                             .filter(|t| !t.is_empty());
-                        let pasted_code_file = raw_val
+                        // Reject connection_code_file over HTTP (CLI --code-file only — HIGH-7).
+                        if raw_val
                             .as_object_mut()
                             .and_then(|o| o.remove("connection_code_file"))
-                            .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
-                            .filter(|t| !t.is_empty());
+                            .is_some()
+                        {
+                            *active_request.lock().unwrap() = None;
+                            *pending_token.lock().unwrap() = None;
+                            *pending_known_hosts.lock().unwrap() = None;
+                            *pending_code.lock().unwrap() = None;
+                            *pending_code_file.lock().unwrap() = None;
+                            s.steps = make_steps(None);
+                            s.report = None;
+                            s.phase = "setup".into();
+                            s.error = "bad-install-request: connection_code_file is only accepted via the --code-file CLI option, not over HTTP".into();
+                            return page("application/json", &serde_json::to_string(&*s).unwrap());
+                        }
                         let (parsed_code, resolved_code_file) = match pasted_code_str {
                             Some(ref raw) => match https_wire::parse_connection_code(raw) {
                                 Ok(c) => (Some(c), None),
@@ -3491,30 +3561,10 @@ fn install_gui(
                                     );
                                 }
                             },
-                            None => match pasted_code_file {
-                                Some(ref path) => match read_connection_code_file(path) {
-                                    Ok(c) => (Some(c), Some(PathBuf::from(path))),
-                                    Err(msg) => {
-                                        *active_request.lock().unwrap() = None;
-                                        *pending_token.lock().unwrap() = None;
-                                        *pending_known_hosts.lock().unwrap() = None;
-                                        *pending_code.lock().unwrap() = None;
-                                        *pending_code_file.lock().unwrap() = None;
-                                        s.steps = make_steps(None);
-                                        s.report = None;
-                                        s.phase = "setup".into();
-                                        s.error = msg;
-                                        return page(
-                                            "application/json",
-                                            &serde_json::to_string(&*s).unwrap(),
-                                        );
-                                    }
-                                },
-                                None => (
-                                    preloaded_code.lock().unwrap().clone(),
-                                    initial_code_file.clone(),
-                                ),
-                            },
+                            None => (
+                                preloaded_code.lock().unwrap().clone(),
+                                initial_code_file.clone(),
+                            ),
                         };
                         match serde_json::from_value::<install::Request>(raw_val)
                             .map_err(|e| format!("bad-install-request: {e}"))
@@ -3542,7 +3592,13 @@ fn install_gui(
                                     .map(|plan| (parsed, plan))
                             }) {
                             Ok((parsed, plan)) => {
-                                s.existing_version = detect_existing_version(&parsed.prefix);
+                                // Only probe existing_version on the trusted default/CLI prefix;
+                                // never execute an arbitrary binary named in POST /api/plan (HIGH-7).
+                                s.existing_version = if parsed.prefix == trusted_prefix {
+                                    detect_existing_version(&parsed.prefix)
+                                } else {
+                                    None
+                                };
                                 *active_request.lock().unwrap() = Some(parsed);
                                 *pending_token.lock().unwrap() = pasted_token;
                                 *pending_known_hosts.lock().unwrap() = pasted_kh;
@@ -4281,10 +4337,101 @@ fn write_private_token_file(path: &Path, raw_token: &str) -> Result<(), String> 
     }
     #[cfg(windows)]
     {
-        std::fs::write(path, format!("{token}\n"))
-            .map_err(|e| format!("token write {}: {e}", path.display()))?;
-        crate::win32::lock_token_file_to_owner(path)
+        crate::win32::write_owner_only_file(path, format!("{token}\n").as_bytes())
     }
+}
+
+#[cfg(any(windows, test))]
+struct SelfDeletePlan {
+    raw_args: String,
+    envs: Vec<(&'static str, String)>,
+}
+
+/// Build the fixed static `cmd.exe` self-delete command line and sanitized
+/// environment bindings (HIGH-5). No user-supplied path ever appears inside
+/// the command string itself, and cmd metacharacters are rejected up front.
+#[cfg(any(windows, test))]
+fn windows_self_delete_cmd_and_env(
+    exe: &Path,
+    bin_dir: &Path,
+    config_dir: &Path,
+    cred_dir: &Path,
+    prefix: &Path,
+) -> Result<SelfDeletePlan, String> {
+    let sanitize = |p: &Path, what: &str| -> Result<String, String> {
+        let s = p
+            .to_str()
+            .ok_or_else(|| format!("bad-uninstall-path: {what} is not valid UTF-8"))?;
+        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(s);
+        install::batch_path(Path::new(cleaned), what)?;
+        if cleaned
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '^' | '<' | '>'))
+        {
+            return Err(format!(
+                "bad-uninstall-path: {what} contains cmd shell metacharacter"
+            ));
+        }
+        Ok(cleaned.to_string())
+    };
+    let envs = vec![
+        ("FARMD_DEL_EXE", sanitize(exe, "exe")?),
+        ("FARMD_DEL_BIN", sanitize(bin_dir, "bin_dir")?),
+        ("FARMD_DEL_CFG", sanitize(config_dir, "config_dir")?),
+        ("FARMD_DEL_CRED", sanitize(cred_dir, "cred_dir")?),
+        ("FARMD_DEL_PREFIX", sanitize(prefix, "prefix")?),
+    ];
+    let raw_args =
+        "/d /v:off /s /c \"ping -n 2 127.0.0.1 >nul & del /f /q \"%FARMD_DEL_EXE%\" >nul 2>&1 & \
+               ping -n 2 127.0.0.1 >nul & del /f /q \"%FARMD_DEL_EXE%\" >nul 2>&1 & \
+               ping -n 2 127.0.0.1 >nul & del /f /q \"%FARMD_DEL_EXE%\" >nul 2>&1 & \
+               rd /q \"%FARMD_DEL_BIN%\" >nul 2>&1 & rd /q \"%FARMD_DEL_CFG%\" >nul 2>&1 & \
+               rd /q \"%FARMD_DEL_CRED%\" >nul 2>&1 & rd /q \"%FARMD_DEL_PREFIX%\" >nul 2>&1\""
+            .to_string();
+    Ok(SelfDeletePlan { raw_args, envs })
+}
+
+/// Render the Linux `farmd-worker.service` systemd user unit with strict
+/// control-character validation and `systemd_word` quoting (HIGH-5).
+#[cfg(not(windows))]
+fn render_linux_worker_unit(
+    bin: &Path,
+    worker_cfg: &Path,
+    server: &str,
+    server_key: &str,
+    token_file: &Path,
+) -> Result<String, String> {
+    let check = |s: &str, what: &str| -> Result<(), String> {
+        if s.is_empty() || s.chars().any(char::is_control) {
+            return Err(format!(
+                "bad-worker-unit: {what} is empty or contains control characters"
+            ));
+        }
+        Ok(())
+    };
+    let bin_s = bin.to_str().ok_or("bad-worker-unit: bin path not UTF-8")?;
+    let cfg_s = worker_cfg
+        .to_str()
+        .ok_or("bad-worker-unit: worker config path not UTF-8")?;
+    let tf_s = token_file
+        .to_str()
+        .ok_or("bad-worker-unit: token file path not UTF-8")?;
+    check(bin_s, "bin")?;
+    check(cfg_s, "worker_cfg")?;
+    check(server, "server")?;
+    check(server_key, "server_key")?;
+    check(tf_s, "token_file")?;
+    Ok(format!(
+        "[Unit]\nDescription=farmd pull worker\nAfter=network-online.target\n\n\
+         [Service]\nCPUWeight=idle\nIOWeight=1\n\
+         ExecStart={} worker --config {} --server {} --server-key {} --token-file {}\n\
+         Restart=always\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n",
+        install::systemd_word(bin_s),
+        install::systemd_word(cfg_s),
+        install::systemd_word(server),
+        install::systemd_word(server_key),
+        install::systemd_word(tf_s),
+    ))
 }
 
 /// Open the dashboard on a single stable loopback server for the
@@ -4685,5 +4832,100 @@ mod tests {
         );
         assert!(req.client.ssh_tunnel.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high5_windows_self_delete_uses_env_vars_and_rejects_metachars() {
+        let plan = windows_self_delete_cmd_and_env(
+            Path::new(r"C:\Users\alice\AppData\Local\farmd\bin\farmd.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\farmd\bin"),
+            Path::new(r"C:\Users\alice\AppData\Local\farmd\config"),
+            Path::new(r"C:\Users\alice\AppData\Local\farmd\credentials"),
+            Path::new(r"C:\Users\alice\AppData\Local\farmd"),
+        )
+        .unwrap();
+        assert!(plan.raw_args.contains("/v:off"));
+        assert!(
+            !plan.raw_args.contains("alice"),
+            "paths must ride in env vars, not command string"
+        );
+        assert_eq!(plan.envs.len(), 5);
+
+        // Injection attempts must be refused cleanly.
+        for bad in [
+            r"C:\Users\a&calc.exe\farmd.exe",
+            r"C:\Users\a|calc.exe\farmd.exe",
+            "C:\\Users\\a\"&calc\\farmd.exe",
+            r"C:\Users\%TEMP%\farmd.exe",
+        ] {
+            assert!(
+                windows_self_delete_cmd_and_env(
+                    Path::new(bad),
+                    Path::new(r"C:\a\bin"),
+                    Path::new(r"C:\a\cfg"),
+                    Path::new(r"C:\a\cred"),
+                    Path::new(r"C:\a"),
+                )
+                .is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn high5_linux_worker_unit_quotes_and_rejects_newlines() {
+        let unit = render_linux_worker_unit(
+            Path::new("/home/alice/my dir/farmd"),
+            Path::new("/home/alice/cfg/worker.json"),
+            "https://farm.example.com/farm-api/v1",
+            &"a".repeat(64),
+            Path::new("/home/alice/creds/client.token"),
+        )
+        .unwrap();
+        assert!(unit.contains("ExecStart=\"/home/alice/my dir/farmd\" worker --config"));
+        assert!(render_linux_worker_unit(
+            Path::new("/home/alice/farmd\nExecStartPost=/bin/id"),
+            Path::new("/home/alice/worker.json"),
+            "https://farm.example.com/farm-api/v1",
+            &"a".repeat(64),
+            Path::new("/home/alice/client.token"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn high6_win32_system32_resolves_absolute_paths() {
+        let p = crate::win32::system32_exe("icacls.exe");
+        let s = p.to_string_lossy();
+        assert!(s.contains("System32") && s.ends_with("icacls.exe"), "{s}");
+        let ssh = crate::win32::system32_openssh_exe("ssh.exe");
+        let ss = ssh.to_string_lossy();
+        assert!(ss.contains("System32") && ss.ends_with("ssh.exe"), "{ss}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn high7_linux_redirect_file_hides_handoff_code_from_argv_and_is_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let secret = "handoff_secret_canary_123456";
+        let url = format!("http://127.0.0.1:43210/#code={secret}");
+        let path = create_handoff_redirect_file(&url).unwrap();
+        let path_str = path.to_string_lossy();
+        assert!(
+            !path_str.contains(secret),
+            "redirect file path must never carry the secret: {path_str}"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "redirect file must be mode 0600");
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "redirect dir must be mode 0700");
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains(&url));
+        let _ = std::fs::remove_file(&path);
     }
 }

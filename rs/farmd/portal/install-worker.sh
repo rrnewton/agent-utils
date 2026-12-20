@@ -122,6 +122,38 @@ if [[ ! "${SERVER_KEY}" =~ ^[0-9a-f]{64}$ ]]; then
     exit 2
 fi
 
+if [[ ! "${SSH_HOST}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]]; then
+    echo "ERROR: Invalid --ssh-host '${SSH_HOST}'." >&2
+    exit 2
+fi
+
+if [[ ! "${SSH_USER}" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+    echo "ERROR: Invalid --ssh-user '${SSH_USER}'." >&2
+    exit 2
+fi
+
+validate_safe_path() {
+    local label="$1"
+    local val="$2"
+    if [[ -z "${val}" ]]; then
+        return 0
+    fi
+    if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* || "${val}" == *'"'* || "${val}" == *"'"* || "${val}" == *'`'* || "${val}" == *'$'* || "${val}" == *';'* ]]; then
+        echo "ERROR: Unsafe characters in ${label}." >&2
+        exit 2
+    fi
+}
+
+validate_safe_path "--portal-url" "${PORTAL_URL}"
+validate_safe_path "--config-dir" "${CONFIG_DIR}"
+validate_safe_path "--state-dir" "${STATE_DIR}"
+validate_safe_path "--bin-dir" "${BIN_DIR}"
+validate_safe_path "--units-dir" "${UNITS_DIR}"
+validate_safe_path "--ssh-key" "${SSH_KEY}"
+validate_safe_path "--token-file" "${TOKEN_FILE}"
+validate_safe_path "--farmd-bin" "${FARMD_BIN}"
+validate_safe_path "--smoke-socket" "${SMOKE_SOCKET}"
+
 if [[ -z "${TOKEN_FILE}" ]]; then
     TOKEN_FILE="${CONFIG_DIR}/worker-${WORKER_NAME}.token"
 fi

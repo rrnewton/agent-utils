@@ -390,3 +390,135 @@ fn high2_server_never_autosigns_releases_with_identity_key() {
     assert_eq!(m2.releases.len(), 1);
     farmd::self_update::verify_release(&m2.releases[0], b"unsigned-binary", &[rel_pub]).unwrap();
 }
+
+#[test]
+fn high7_install_gui_plan_rejects_code_file_and_never_execs_arbitrary_prefix() {
+    let tmp = TempDir::new("high7");
+    let mut child = Command::new(bin())
+        .args(["install", "gui", "--no-open", "--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let url = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "installer exited before printing installer_url");
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Some(u) = v["installer_url"].as_str() {
+                break u.to_string();
+            }
+        }
+    };
+    let _guard = KillOnDrop(child);
+
+    let (base, frag) = url.split_once('#').unwrap();
+    let addr = base.trim_start_matches("http://").trim_end_matches('/');
+    let code = frag.trim_start_matches("code=");
+
+    // Exchange handoff code for session token (empty POST body).
+    let (st_ex, body_ex) = {
+        let req = format!(
+            "POST /api/handoff HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let st: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (st, String::from_utf8_lossy(&raw[split + 4..]).to_string())
+    };
+    assert_eq!(st_ex, 200, "exchange failed: {body_ex}");
+    let session_tok = serde_json::from_str::<Value>(&body_ex).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Arbitrary binary at attacker-supplied prefix MUST NOT be executed by /api/plan!
+    let evil_prefix = tmp.0.join("evil-prefix");
+    let evil_bin_dir = evil_prefix.join("bin");
+    std::fs::create_dir_all(&evil_bin_dir).unwrap();
+    let pwned_marker = tmp.0.join("pwned.marker");
+    let evil_bin = evil_bin_dir.join("farmd");
+    std::fs::write(
+        &evil_bin,
+        format!(
+            "#!/bin/sh\necho pwned > \"{}\"\necho farmd 0.0.1\n",
+            pwned_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&evil_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (st_plan, body_plan) = http_post_json(
+        addr,
+        "/api/plan",
+        &json!({
+            "schema": "farmd/install-request/v1",
+            "prefix": evil_prefix,
+            "config_dir": tmp.0.join("cfg"),
+            "units_dir": tmp.0.join("units"),
+            "tray_autostart": false,
+            "client": {
+                "server": "https://farm.example.com/farm-api/v1",
+                "server_key": "a".repeat(64),
+                "token_file": tmp.0.join("tok"),
+                "backend_config": null,
+                "worker_config": null
+            }
+        }),
+        &[("Authorization", &format!("Bearer {session_tok}"))],
+    );
+    assert_eq!(st_plan, 200, "plan body: {body_plan}");
+    assert!(
+        !pwned_marker.exists(),
+        "POST /api/plan executed attacker-controlled <prefix>/bin/farmd!"
+    );
+
+    // 2. HTTP POST /api/plan MUST reject connection_code_file (CLI-only).
+    let secret_file = tmp.0.join("secret.txt");
+    std::fs::write(&secret_file, "farmd1_bogus").unwrap();
+    let (st_cf, body_cf) = http_post_json(
+        addr,
+        "/api/plan",
+        &json!({
+            "schema": "farmd/install-request/v1",
+            "prefix": tmp.0.join("p2"),
+            "config_dir": tmp.0.join("c2"),
+            "units_dir": tmp.0.join("u2"),
+            "tray_autostart": false,
+            "connection_code_file": secret_file,
+            "client": {
+                "server": "https://farm.example.com/farm-api/v1",
+                "server_key": "a".repeat(64),
+                "token_file": tmp.0.join("tok2"),
+                "backend_config": null,
+                "worker_config": null
+            }
+        }),
+        &[("Authorization", &format!("Bearer {session_tok}"))],
+    );
+    assert_eq!(st_cf, 200);
+    let plan_cf: Value = serde_json::from_str(&body_cf).unwrap();
+    assert!(
+        plan_cf["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("connection_code_file"),
+        "expected /api/plan to refuse connection_code_file over HTTP, got: {body_cf}"
+    );
+}

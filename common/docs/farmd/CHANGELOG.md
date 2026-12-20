@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.4] - 2026-12-20
+
+### Security
+
+- Eliminated installer command/unit injection (HIGH-5): Windows self-uninstall now validates all paths against `cmd.exe` metacharacters and passes them exclusively via environment variables into a fixed `/d /v:off /s /c` command; Linux `install --worker` rejects control characters and quotes every `ExecStart` argument via `systemd_word`; `portal/install-worker.sh` strictly validates `--ssh-host`, `--ssh-user`, and path options.
+- Eliminated Windows binary planting and plaintext token ACL race (HIGH-6): all Windows system tool invocations (`cmd.exe`, `reg.exe`, `icacls.exe`, `ssh.exe`, `ssh-keygen.exe`) now resolve explicitly under `%SystemRoot%\System32` (never searching `Downloads\`/CWD); Windows token writes now create a sibling temp file with a protected owner-only DACL at creation time via `CreateFileW` + `SECURITY_ATTRIBUTES` (`D:P(A;;FA;;;<USER_SID>)`) and atomically replace via `MoveFileExW`.
+- Eliminated local handoff secret argv leak and installer `/api/plan` abuse (HIGH-7): Linux `open_url` writes a short-lived mode-0600 HTML redirect file in a mode-0700 directory instead of passing `#code=`/`#token=` to `xdg-open` argv; `POST /api/plan` refuses HTTP `connection_code_file` (CLI `--code-file` only) and refuses to execute `<prefix>/bin/farmd --version` on arbitrary user-supplied prefixes.
+
 ## [0.49.3] - 2026-12-20
 
 ### Security

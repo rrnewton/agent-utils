@@ -9,9 +9,40 @@
 //! than leaving the one security decision here to a machine the
 //! tests don't have.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::{ffi::c_void, ffi::OsStr};
+
+/// Resolve a Windows system executable under `%SystemRoot%\System32` so
+/// `CreateProcessW` never searches the executable's directory (e.g.
+/// `Downloads\`) before the OS system folder (HIGH-6).
+#[cfg(any(windows, test))]
+pub(crate) fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+/// Resolve an inbox Windows OpenSSH executable under
+/// `%SystemRoot%\System32\OpenSSH` (falling back to `%SystemRoot%\System32`
+/// if not present there), never resolving from CWD/Downloads (HIGH-6).
+#[cfg(any(windows, test))]
+pub(crate) fn system32_openssh_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let openssh = root.join("System32").join("OpenSSH").join(name);
+    if openssh.is_file() {
+        openssh
+    } else {
+        root.join("System32").join(name)
+    }
+}
 
 /// A NUL-terminated UTF-16 string, the shape every call below wants.
 pub(crate) fn wide(s: &str) -> Vec<u16> {
@@ -86,6 +117,8 @@ unsafe extern "system" {
     fn FreeConsole() -> i32;
     fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
     fn GetStdHandle(std_handle: u32) -> *mut c_void;
     fn SetHandleInformation(object: *mut c_void, mask: u32, flags: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
@@ -105,6 +138,45 @@ unsafe extern "system" {
     fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
     fn CloseHandle(object: *mut c_void) -> i32;
+    fn CreateFileW(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: *const SecurityAttributes,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: *mut c_void,
+    ) -> *mut c_void;
+    fn WriteFile(
+        file: *mut c_void,
+        buffer: *const u8,
+        bytes_to_write: u32,
+        bytes_written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn FlushFileBuffers(file: *mut c_void) -> i32;
+    fn MoveFileExW(existing_file: *const u16, new_file: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
 }
 
 #[cfg(windows)]
@@ -135,6 +207,25 @@ unsafe extern "system" {
         descriptor: *mut *mut c_void,
     ) -> u32;
     fn GetSecurityDescriptorLength(descriptor: *mut c_void) -> u32;
+    fn OpenProcessToken(
+        process_handle: *mut c_void,
+        desired_access: u32,
+        token_handle: *mut *mut c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut c_void,
+        token_info_class: u32,
+        token_info: *mut c_void,
+        token_info_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_sd: *const u16,
+        sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
 }
 
 /// Fill `bytes` from the system generator, the `/dev/urandom` of
@@ -385,8 +476,9 @@ pub(crate) fn register_windows_uninstall_entry(prefix: &Path, version: &str) {
         ("NoModify", "REG_DWORD", "1"),
         ("NoRepair", "REG_DWORD", "1"),
     ];
+    let reg_exe = system32_exe("reg.exe");
     for (name, kind, val) in entries {
-        let _ = std::process::Command::new("reg.exe")
+        let _ = std::process::Command::new(&reg_exe)
             .args(["add", KEY, "/v", name, "/t", kind, "/d", val, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
@@ -402,7 +494,7 @@ pub(crate) fn unregister_windows_uninstall_entry() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd";
-    let _ = std::process::Command::new("reg.exe")
+    let _ = std::process::Command::new(system32_exe("reg.exe"))
         .args(["delete", KEY, "/f"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -411,33 +503,202 @@ pub(crate) fn unregister_windows_uninstall_entry() {
         .status();
 }
 
-/// Lock a newly written token file's DACL to the current user only
-/// (matching `token_file_private`) so the interactive installer can
-/// save a pasted token on Windows without leaving inherited Users/
-/// Everyone read permissions behind.
+/// Return the current process token's user SID string (`S-1-5-21-...`) via
+/// Win32 APIs without spawning `whoami.exe`.
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String, String> {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    let mut tok: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) } == 0 {
+        return Err(format!(
+            "token-file-permissions: OpenProcessToken failed ({})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let res = (|| -> Result<String, String> {
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(tok, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 64 * 1024 {
+            return Err("token-file-permissions: GetTokenInformation size invalid".into());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                tok,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "token-file-permissions: GetTokenInformation failed ({})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        let mut str_ptr: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(user.user.sid, &mut str_ptr) } == 0 || str_ptr.is_null()
+        {
+            return Err(format!(
+                "token-file-permissions: ConvertSidToStringSidW failed ({})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut len = 0usize;
+        while unsafe { *str_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(str_ptr, len) });
+        unsafe { LocalFree(str_ptr.cast()) };
+        if !sid.starts_with("S-1-") {
+            return Err("token-file-permissions: unexpected SID format".into());
+        }
+        Ok(sid)
+    })();
+    unsafe { CloseHandle(tok) };
+    res
+}
+
+/// Atomically create a file with an owner-only protected DACL from the instant
+/// of creation (zero plaintext ACL race window, zero external `whoami`/`icacls`
+/// subprocesses — HIGH-6), write `bytes`, verify the DACL, and replace `path`.
+#[cfg(windows)]
+pub(crate) fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    const SDDL_REVISION_1: u32 = 1;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    let sid = current_user_sid_string()?;
+    let sddl = wide(&format!("D:P(A;;FA;;;{sid})"));
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(format!(
+            "token-file-permissions: failed to build owner-only security descriptor ({})",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("client.token"),
+        std::process::id()
+    );
+    let tmp = path.with_file_name(tmp_name);
+    let tmp_w = wide_os(tmp.as_os_str());
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd,
+        b_inherit_handle: 0,
+    };
+
+    let write_res = (|| -> Result<(), String> {
+        let handle = unsafe {
+            CreateFileW(
+                tmp_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "token write {}: CreateFileW failed ({})",
+                tmp.display(),
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let chunk = &bytes[offset..bytes.len().min(offset + 65536)];
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe { CloseHandle(handle) };
+                return Err(format!(
+                    "token write {}: WriteFile failed ({err})",
+                    tmp.display()
+                ));
+            }
+            offset += written as usize;
+        }
+        let flushed = unsafe { FlushFileBuffers(handle) };
+        let flush_err = unsafe { GetLastError() };
+        unsafe { CloseHandle(handle) };
+        if flushed == 0 {
+            return Err(format!(
+                "token write {}: FlushFileBuffers failed ({flush_err})",
+                tmp.display()
+            ));
+        }
+        token_file_private(&tmp)?;
+        let dst_w = wide_os(path.as_os_str());
+        if unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "token rename {}: MoveFileExW failed ({})",
+                path.display(),
+                unsafe { GetLastError() }
+            ));
+        }
+        token_file_private(path)
+    })();
+    unsafe { LocalFree(sd) };
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Lock an existing private key file's DACL to the current user only
+/// (matching `token_file_private`), invoking `%SystemRoot%\System32\icacls.exe`
+/// explicitly to prevent binary planting (HIGH-6).
 #[cfg(windows)]
 pub(crate) fn lock_token_file_to_owner(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let who = std::process::Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("token-file-permissions: whoami failed: {e}"))?;
-    if !who.status.success() {
-        return Err("token-file-permissions: whoami did not return the current user SID".into());
-    }
-    let line = String::from_utf8_lossy(&who.stdout);
-    let sid = line
-        .trim()
-        .rsplit(',')
-        .next()
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| s.starts_with("S-1-"))
-        .ok_or_else(|| "token-file-permissions: could not parse current user SID".to_string())?;
+    let sid = current_user_sid_string()?;
     let owner_arg = format!("*{sid}");
     let grant_arg = format!("*{sid}:(F)");
-    let set_owner = std::process::Command::new("icacls")
+    let icacls_exe = system32_exe("icacls.exe");
+    let set_owner = std::process::Command::new(&icacls_exe)
         .arg(path)
         .args(["/setowner", &owner_arg])
         .creation_flags(CREATE_NO_WINDOW)
@@ -449,7 +710,7 @@ pub(crate) fn lock_token_file_to_owner(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let lock = std::process::Command::new("icacls")
+    let lock = std::process::Command::new(&icacls_exe)
         .arg(path)
         .args(["/inheritance:r", "/grant:r", &grant_arg])
         .creation_flags(CREATE_NO_WINDOW)

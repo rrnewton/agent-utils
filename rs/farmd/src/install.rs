@@ -458,7 +458,7 @@ pub(crate) fn load_client(path: &Path) -> Result<ClientConfig, String> {
 }
 
 #[cfg(not(windows))]
-fn systemd_word(s: &str) -> String {
+pub(crate) fn systemd_word(s: &str) -> String {
     format!(
         "\"{}\"",
         s.replace('\\', "\\\\")
@@ -487,7 +487,7 @@ fn tray_unit(binary: &Path, client: &Path) -> Vec<u8> {
 /// path refuses by name instead. A path that isn't Unicode refuses
 /// for the plainer reason that UTF-8 bytes can't name it faithfully.
 #[cfg(any(windows, test))]
-fn batch_path(path: &Path, what: &str) -> Result<(), String> {
+pub(crate) fn batch_path(path: &Path, what: &str) -> Result<(), String> {
     let Some(text) = path.to_str() else {
         return Err(format!(
             "install-batch-path: {what} isn't valid Unicode, and a batch file can't name it faithfully; install the tray under a plainer path, or turn tray autostart off"
