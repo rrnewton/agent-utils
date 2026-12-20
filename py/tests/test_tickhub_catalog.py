@@ -151,3 +151,27 @@ def test_wrapper_constants_match_across_editions() -> None:
         right = re.search(rf'const CATALOG_{name}: &str = r#"(.*?)"#;', rust, re.S)
         assert left and right, name
         assert left.group(1) == right.group(1), name
+
+
+def test_setup_template_loads_as_shipped_and_uncommented() -> None:
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    template = (root / "skills/agent-utils-setup/templates/tick-hub/ops.yaml").read_text(
+        encoding="utf-8"
+    ).replace("{{HARNESS}}", "/tmp/harness")
+    assert "/mnt/data" not in template and "mount: /data" in template
+    shipped = config_from_yaml(template)
+    assert [r.name for r in shipped.reminders] == ["owner_status"]
+    # Follow the template's own instruction literally: uncomment every
+    # entry under checks:, and nothing else.
+    lines = template.splitlines()
+    start = lines.index("checks:")
+    uncommented = lines[: start + 1] + [
+        re.sub(r"^(\s*)# ?", r"\1", line) for line in lines[start + 1 :]
+    ]
+    loaded = config_from_yaml("\n".join(uncommented) + "\n")
+    assert [r.name for r in loaded.reminders] == [
+        "owner_status", "btrfs-metadata", "eden-checkouts", "bridge-health",
+        "agent-watch", "slot-orphans", "disk-nested-images",
+    ]
