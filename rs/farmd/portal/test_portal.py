@@ -150,6 +150,15 @@ if len(args) >= 2 and args[0] == "token" and args[1] == "mint":
         sys.exit(4)
     print({token!r})
     sys.exit(0)
+if len(args) >= 2 and args[0] == "token" and args[1] == "mint-pairing":
+    if "--role" not in args or args[args.index("--role") + 1] not in ("client", "worker"):
+        print("refused invalid pairing role", file=sys.stderr)
+        sys.exit(3)
+    if "--state" not in args or "--id" not in args:
+        print("missing state or id", file=sys.stderr)
+        sys.exit(4)
+    print(json.dumps({{"pairing_token": "pair_tok_secret_1234567890", "expires_ms": 2000000000000}}))
+    sys.exit(0)
 if len(args) >= 1 and args[0] == "ping":
     if "--token-file" not in args or "--server-key" not in args:
         print("missing ping args", file=sys.stderr)
@@ -769,3 +778,60 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> None:
+    base = portal_env.base_url
+    bob_jwt = _sign_cf_jwt(portal_env.priv_key, email="bob@example.com")
+    alice_jwt = _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")
+
+    # 1. Unauthenticated POST /api/connection-code must return 403 (never 500 or 200).
+    st_unauth, _, _ = _http_request(
+        base,
+        "/api/connection-code",
+        method="POST",
+        json_body={"worker_name": "bob-desktop"},
+    )
+    assert st_unauth == 403
+
+    # 2. Authenticated bob@example.com can mint a connection code for bob-desktop.
+    st_bob, _, body_bob = _http_request(
+        base,
+        "/api/connection-code",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": bob_jwt},
+        json_body={"worker_name": "bob-desktop", "role": "client"},
+    )
+    assert st_bob == 200
+    assert json.loads(body_bob.decode("utf-8"))["connection_code"].startswith("farmd1_")
+
+    # 3. Another allowlisted user (alice@example.com) MUST be rejected with 403
+    # on both /api/connection-code and /api/register for bob-desktop.
+    st_hijack_code, _, _ = _http_request(
+        base,
+        "/api/connection-code",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": alice_jwt},
+        json_body={"worker_name": "bob-desktop", "role": "client"},
+    )
+    assert st_hijack_code == 403
+
+    st_hijack_reg, _, _ = _http_request(
+        base,
+        "/api/register",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": alice_jwt},
+        json_body={"worker_name": "bob-desktop", "ssh_public_key": _make_ed25519_pubkey(12, "alice@evil")},
+    )
+    assert st_hijack_reg == 403
+    assert not portal_env.authz_path.exists()
+
+    # 4. Original owner bob@example.com can still re-issue / register bob-desktop.
+    st_bob2, _, _ = _http_request(
+        base,
+        "/api/register",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": bob_jwt},
+        json_body={"worker_name": "bob-desktop", "ssh_public_key": _make_ed25519_pubkey(13, "bob@ok")},
+    )
+    assert st_bob2 == 200

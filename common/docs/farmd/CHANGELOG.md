@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.1] - 2026-12-20
+
+### Security
+
+- Fixed `portal/server.py` `do_POST` authentication ordering so `_require_auth()` executes before any route dispatch (including `/api/connection-code`), and bound registered machine IDs durably to their owning account under `portal-owners/machines/` so one allowlisted user cannot hijack or rotate another user's worker or client credentials (CRIT-1).
+
 ## [0.49.0] - 2026-12-20
 
 ### Added

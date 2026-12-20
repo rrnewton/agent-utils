@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import html
 import json
@@ -71,9 +72,13 @@ class PortalConfig:
     farmd_windows_download_path: Optional[Path] = None
     dashboards_dir: Optional[Path] = None
     api_url: str = ""
+    owners_dir: Optional[Path] = None
     install_sh_path: Path = HERE / "install-worker.sh"
     install_ps1_path: Path = HERE / "install-worker.ps1"
     ui_html_path: Path = HERE / "ui.html"
+
+    def effective_owners_dir(self) -> Path:
+        return self.owners_dir or (self.authorized_keys_path.parent / "portal-owners")
 
     def effective_api_url(self) -> str:
         return (self.api_url or f"{self.portal_url.rstrip('/')}/farm-api/v1").rstrip("/")
@@ -249,6 +254,62 @@ def mint_pairing_token(
             tmp_dir.rmdir()
         except OSError:
             pass
+
+
+class OwnershipError(Exception):
+    """Raised when an account attempts to modify another account's machine ID."""
+
+
+def claim_or_verify_owner(owners_dir: Path, worker_name: str, owner_email: str) -> None:
+    """Bind `worker_name` to `owner_email` durably under an exclusive lock.
+
+    Raises OwnershipError if `worker_name` is already registered to a different
+    email address, preventing cross-user credential or SSH-key hijacking.
+    """
+    validate_worker_name(worker_name)
+    normalized_owner = owner_email.strip().lower()
+    if not normalized_owner:
+        raise OwnershipError("Authenticated owner email is required.")
+    owners_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(owners_dir, 0o700)
+    records_dir = owners_dir / "machines"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(records_dir, 0o700)
+    lock_path = owners_dir / ".owners.lock"
+    rec_path = records_dir / f"{worker_name}.json"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if rec_path.exists():
+                raw = json.loads(rec_path.read_text(encoding="utf-8"))
+                existing = str(raw.get("owner", "")).strip().lower()
+                if not existing or existing != normalized_owner:
+                    raise OwnershipError(
+                        f"Machine name '{worker_name}' is already registered to another account."
+                    )
+                return
+            payload = json.dumps(
+                {
+                    "worker_name": worker_name,
+                    "owner": normalized_owner,
+                    "registered_ms": int(time.time() * 1000),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            tmp_path = records_dir / f".{worker_name}.tmp.{os.getpid()}"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as out_fh:
+                    out_fh.write(payload)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+                os.replace(tmp_path, rec_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def encode_connection_code(
@@ -556,16 +617,17 @@ class _PortalHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
     def do_POST(self) -> None:  # noqa: N802
+        # Authenticate BEFORE any route branching (CRIT-1).
+        user_email = self._require_auth()
+        if user_email is None:
+            return
+
         path = urlsplit(self.path).path
         if path == "/api/connection-code":
             self._handle_connection_code(user_email)
             return
         if path != "/api/register":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
-            return
-
-        user_email = self._require_auth()
-        if user_email is None:
             return
 
         try:
@@ -595,6 +657,12 @@ class _PortalHandler(BaseHTTPRequestHandler):
             return
 
         cfg = self.server.config
+        try:
+            claim_or_verify_owner(cfg.effective_owners_dir(), worker_name, user_email)
+        except OwnershipError as exc:
+            LOGGER.warning("owner conflict user=%s worker=%s", user_email, worker_name)
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+            return
         try:
             authz_status = upsert_authorized_key(cfg.authorized_keys_path, ssh_key, worker_name)
             token = mint_worker_token(cfg.farmd_bin, cfg.farmd_state_dir, worker_name)
@@ -692,6 +760,12 @@ class _PortalHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "role must be 'client' or 'worker'."})
             return
         cfg = self.server.config
+        try:
+            claim_or_verify_owner(cfg.effective_owners_dir(), worker_name, user_email)
+        except OwnershipError as exc:
+            LOGGER.warning("owner conflict user=%s worker=%s", user_email, worker_name)
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+            return
         try:
             pair_tok, pair_exp = mint_pairing_token(
                 cfg.farmd_bin, cfg.farmd_state_dir, worker_name, role=role
