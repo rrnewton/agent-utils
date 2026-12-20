@@ -3771,21 +3771,87 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         crate::tab_order::bring_forward(socket, workspace, tab, &keys)
     }
 
-    /// Atomic coordinator handover (#747): verify the new coordinator is alive (reviving
-    /// its record first when it is dead), designate it, and only then stop the old one.
-    /// Any failure before designation leaves the old coordinator running and designated.
+    /// Whether the old lane of a handover can stop, judged before
+    /// anything moves (#3328 review), with the options its stop takes.
+    ///
+    /// Designating first left a taken-over, turning-over or
+    /// unjudgeable old coordinator running with its designation gone,
+    /// which is the one state a handover exists to avoid. A headless
+    /// lane answers through the stop's own guards, so the two can't
+    /// drift; another lane gets the record and slot refusals its stop
+    /// makes before any side effect. A pane's live identity proof
+    /// stays with the stop itself, because it races the pane either
+    /// way and re-proving it here would only stale it. The lifecycle
+    /// lock stands for the judging and drops before the designation,
+    /// whose report rewire takes that lock itself.
+    fn handover_stop_preflight(&self, old_name: &str) -> Result<StopOptions> {
+        let record = self.load(old_name)?;
+        // A slotted old coordinator keeps its slot (#3328): a plain
+        // stop would refuse on the lane's own live harness. The slot
+        // awaits a coordinator decision, as it does for any keep-slot
+        // teardown.
+        let options = StopOptions {
+            keep_slot: record.slot.as_deref().is_some_and(|slot| !slot.is_empty()),
+            ..StopOptions::default()
+        };
+        self.stop_preflight(old_name, &options)?;
+        Ok(options)
+    }
+
+    /// [`Self::handover_stop_preflight`]'s judging, for a stop whose
+    /// caller already chose its options: `stop --handover-to` asks it
+    /// before it designates, for the same reason.
+    pub(crate) fn stop_preflight(&self, old_name: &str, options: &StopOptions) -> Result<()> {
+        let _lock = self.lock(old_name)?;
+        let record = self.load(old_name)?;
+        let options = options.clone();
+        if options.keep_slot && (record.adapter == turn_runner::ADAPTER || record.is_cloud()) {
+            return Err(fail(
+                "--keep-slot applies only to interactive herdr or tmux records and headless wrapper records, whose stop the slot gate covers (#3328); a turn-runner or agentcloud stop never consults wrkslots, so there is no slot judgement to set aside",
+            ));
+        }
+        if record.is_headless() {
+            self.headless_stop_guards(&record, &options)?;
+            return Ok(());
+        }
+        if record.adapter != turn_runner::ADAPTER && !record.is_cloud() {
+            record.supported()?;
+            if self.pending_move_destination_for_stop(&record)?.is_some() {
+                return Err(fail(format!(
+                    "refusing to stop {old_name:?}: move is incomplete"
+                )));
+            }
+            self.slot_stop_plan(old_name, &record, options.keep_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Atomic coordinator handover (#747): judge whether the old lane can stop, verify
+    /// the new coordinator is alive (reviving its record first when it is dead), designate
+    /// it, and only then stop the old one. Any failure before designation leaves the old
+    /// coordinator running and designated.
     pub fn handover(&self, old_name: &str, new_name: &str) -> Result<Value> {
         if old_name == new_name {
             return Err(fail("handover needs two different agent names"));
         }
         let record = self.load(new_name)?;
+        // The old lane's stop is judged first (#3328 review), before a
+        // revive or a designation can move anything.
+        let stop_options = self.handover_stop_preflight(old_name)?;
+        // A headless lane has no anchor, so the identity reading below
+        // called every dead wrapper alive and never reached the revive
+        // that now works (#3328). Its wrapper is the liveness: a blocked
+        // one still isn't back, and revive reports the remedy.
         let alive = record.lifecycle != "launch_failed"
-            && record
-                .harness_anchor()
-                .or(record.custom_process_identity.as_ref())
-                .is_none_or(|identity| {
-                    self.client.process_liveness(identity) != ProcessLiveness::Dead
-                });
+            && match self.check_headless_wrapper(new_name) {
+                Some(answer) => answer.is_ok(),
+                None => record
+                    .harness_anchor()
+                    .or(record.custom_process_identity.as_ref())
+                    .is_none_or(|identity| {
+                        self.client.process_liveness(identity) != ProcessLiveness::Dead
+                    }),
+            };
         let revived = if alive {
             false
         } else {
@@ -3793,7 +3859,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             true
         };
         let designation = self.coordinator_set(new_name)?;
-        let stopped = self.stop(old_name)?;
+        let stopped = self.stop_with_options(old_name, stop_options)?;
         Ok(json!({
             "old": old_name,
             "new": new_name,

@@ -1,7 +1,7 @@
 """Differential: wrkslotsd shell-command against Python.
 
 #562 rust-primary-wrkslots soak slice: the Python `shell-command`
-printed line (text form) and its {command, slot_path, isolation}
+printed line (text form) and its {command, argv, slot_path, isolation}
 JSON envelope, plus the box form and the refusal cases, at parity,
 so the soak launcher can run the command in Rust. The printed line
 names the Python `run`/`box` entry in both editions: `run` and `box`
@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -88,6 +89,18 @@ def test_shell_command_json_and_text_match_python(tmp_path: Path) -> None:
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
     assert rust_document == python_document
     assert str(python_document["command"]).endswith(" -i")
+    # Nothing new was asked, so no new word stands in the line: the
+    # words are exactly the ones this call always printed (#3328).
+    # argv drops only the shell's leading exec, and the line is those
+    # words quoted, which is what keeps the two forms one command.
+    argv = cast(list[str], python_document["argv"])
+    assert python_document["command"] == "exec " + shlex.join(argv)
+    assert argv[1:] == [
+        "-I", argv[2], "--project-root", str(root), "run", "slot-a",
+        "--slot-type", "agent", "--cwd", str(python_document["cwd"]),
+        "--", argv[-2], "-i",
+    ]
+    assert Path(argv[0]).is_absolute() and argv[2].endswith("/wrkslots/__main__.py")
     python_text, rust_text = _both(root, "slot-a")
     assert rust_text.returncode == 0, rust_text.stderr
     assert rust_text.stdout == python_text.stdout
@@ -107,6 +120,55 @@ def test_shell_command_with_command_matches_python(tmp_path: Path) -> None:
     assert rust_document == python_document
     assert python_document["isolation"] == "root"
     assert str(python_document["command"]).endswith("--isolation root -- /bin/echo 'a b'")
+
+
+def test_shell_command_argv_carries_require_in_place_and_read_write(tmp_path: Path) -> None:
+    # #3328 headless-slot-box: a caller that spawns the process itself
+    # takes argv, so it neither parses a shell line nor rebuilds run's
+    # words and loses the real interpreter. The command stays last,
+    # behind the one separator, words with spaces and empty ones
+    # included, so the caller can append its launch arguments after it.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    handoffs = tmp_path / "hand offs"
+    other = tmp_path / "other"
+    args = (
+        "slot-a", "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--read-write", str(other),
+        "--format", "json", "--", "/bin/echo", "a b", "", "--flag",
+    )
+    python_result, rust_result = _both(root, *args)
+    if python_result.returncode != 0:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    argv = cast(list[str], document["argv"])
+    assert document["command"] == "exec " + shlex.join(argv)
+    assert argv[1:] == [
+        "-I", argv[2], "--project-root", str(root), "run", "slot-a",
+        "--slot-type", "agent", "--cwd", str(document["cwd"]),
+        "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--read-write", str(other),
+        "--", "/bin/echo", "a b", "", "--flag",
+    ]
+    # A coordinator box takes --read-write, since box does, and refuses
+    # --require-in-place by name in both editions.
+    python_result, rust_result = _both(
+        root, "--box", "--read-write", str(other), "--format", "json", "--", "/bin/echo", "x"
+    )
+    assert python_result.returncode == 0, python_result.stderr
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    assert cast(list[str], document["argv"])[-5:] == [
+        "--read-write", str(other), "--", "/bin/echo", "x",
+    ]
+    for result in _both(root, "--box", "--require-in-place", "--format", "json"):
+        assert result.returncode != 0
+        assert "shell-command --require-in-place applies to a slot's box, not --box" in result.stderr
 
 
 def test_shell_command_box_matches_python(tmp_path: Path) -> None:
@@ -219,7 +281,7 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
     assert rust_result.returncode == 0, rust_result.stderr
     document = cast(dict[str, object], json.loads(python_result.stdout))
     assert json.loads(rust_result.stdout) == document
-    assert {key: document[key] for key in document if key != "command"} == {
+    assert {key: document[key] for key in document if key not in ("command", "argv")} == {
         "slot_path": str(root / "worktrees" / "eden-a"),
         "isolation": "userns",
         "cwd": str(alias),
@@ -230,6 +292,12 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
         f" run eden-a --slot-type agent --cwd {alias} --checkout-alias {alias} -- /bin/echo x"
         in str(document["command"])
     )
+    eden_argv = cast(list[str], document["argv"])
+    assert document["command"] == "exec " + shlex.join(eden_argv)
+    assert eden_argv[eden_argv.index("run"):] == [
+        "run", "eden-a", "--slot-type", "agent", "--cwd", str(alias),
+        "--checkout-alias", str(alias), "--", "/bin/echo", "x",
+    ]
     # A spelling Python's Path collapses is the same alias in both
     # editions, a leading // included. Rust's copied validator used to
     # refuse these, and would have taken others the pane then refused.

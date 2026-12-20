@@ -1,0 +1,1032 @@
+//! `#3328 headless-slot-box`: a headless lane takes a proper wrkslots
+//! slot, and only its harness child enters the box.
+//!
+//! The fake slot manager here does what the pane fixtures' never had to:
+//! its `shell-command` renders the whole boxed argv the way wrkslots
+//! does, interpreter first and the command last, and its `run` records
+//! the argv and then execs what follows `--`, in the
+//! cwd it was given and with the box environment a real run sets. That
+//! difference is the whole point of these tests — they prove the harness
+//! landed in the box and still spoke its protocol over the wrapper's
+//! pipes, not merely that agentctl asked for one. The confined view
+//! itself is wrkslots' to prove, and its suite does.
+
+use super::*;
+
+/// The interpreter itself, not the `python3` on PATH: on this host that
+/// one is a launcher that forks, and these tests are about the pid the
+/// wrapper spawned being the pid that stands in the box.
+fn real_python() -> String {
+    static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PYTHON
+        .get_or_init(|| {
+            let out = std::process::Command::new("python3")
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+                .expect("python3");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        })
+        .clone()
+}
+
+/// A project with one slot, and a slot manager that answers for it.
+struct SlotProject {
+    project: PathBuf,
+    slot_path: PathBuf,
+    script: PathBuf,
+    calls: PathBuf,
+}
+
+impl SlotProject {
+    /// `isolation` is what the project configures; an explicit
+    /// `--isolation` on a call wins, as it does for real.
+    fn new(fixture: &Fixture, isolation: &str) -> Self {
+        let project = fixture.root.join("project");
+        let slot_path = project.join("worktrees/slots/lane1");
+        fs::create_dir_all(&slot_path).unwrap();
+        fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
+        let calls = fixture.root.join("wrkslots-calls.jsonl");
+        let script = fixture.root.join("fake-wrkslots-slot");
+        write_executable(
+            &script,
+            &format!(
+                r#"#!{python}
+import json, os, shlex, sys
+argv = sys.argv[1:]
+with open({calls:?}, "a") as log:
+    log.write(json.dumps(argv) + "\n")
+def value(flag, default=None):
+    return argv[argv.index(flag) + 1] if flag in argv else default
+if "shell-command" in argv:
+    if os.path.exists({gone:?}):
+        print("REFUSED: slot lane1 is not active", file=sys.stderr); sys.exit(3)
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    command = argv[argv.index("--") + 1:] if "--" in argv else ["/bin/bash", "-i"]
+    rendered = [sys.executable, "-I", os.path.abspath(__file__),
+                "--project-root", value("--project-root"), "run", "lane1",
+                "--slot-type", "agent", "--cwd", {slot:?}]
+    for flag in ("--checkout-alias", "--isolation"):
+        if flag in head: rendered += [flag, head[head.index(flag) + 1]]
+    if "--require-in-place" in head: rendered.append("--require-in-place")
+    for at, word in enumerate(head):
+        if word == "--read-write": rendered += [word, head[at + 1]]
+    rendered += ["--", *command]
+    print(json.dumps({{"command": "exec " + shlex.join(rendered), "argv": rendered,
+                       "slot_path": {slot:?}, "cwd": {slot:?}, "isolation": value("--isolation", {isolation:?})}}))
+elif "status" in argv:
+    print(json.dumps({{"active": [{{"slot": value("--slot"), "generation": 3,
+                                    "agent": "lane1", "purpose": "the slot purpose"}}]}}))
+elif "transfer-owner" in argv:
+    if os.path.exists({refuse:?}):
+        print("REFUSED: slot lane1 owner is live", file=sys.stderr); sys.exit(3)
+    print("transferred")
+elif "run" in argv:
+    command = argv[argv.index("--") + 1:]
+    os.chdir(value("--cwd"))
+    os.environ["WRKSLOTS_SLOT"] = "lane1"
+    os.environ["WRKSLOTS_SLOT_PATH"] = {slot:?}
+    os.environ["WRKSLOTS_SANDBOX"] = value("--isolation", {isolation:?})
+    os.environ["WRKSLOTS_BUILD_CACHE_ROOT"] = {cache:?}
+    os.environ["CARGO_TARGET_DIR"] = {cache:?} + "/cargo"
+    os.makedirs({cache:?} + "/cargo", exist_ok=True)
+    os.execvp(command[0], command)
+else:
+    print("unknown", file=sys.stderr); sys.exit(3)
+"#,
+                python = real_python(),
+                calls = calls.display().to_string(),
+                slot = slot_path.display().to_string(),
+                isolation = isolation,
+                refuse = fixture.root.join("owner-refuse").display().to_string(),
+                gone = fixture.root.join("slot-gone").display().to_string(),
+                cache = fixture
+                    .root
+                    .join("cachebase/project-x/lane1")
+                    .display()
+                    .to_string(),
+            ),
+        );
+        Self {
+            project,
+            slot_path,
+            script,
+            calls,
+        }
+    }
+
+    fn launch(&self) -> SlotLaunch {
+        SlotLaunch {
+            slot: "lane1".to_owned(),
+            project: Some(self.project.clone()),
+            executable: Some(self.script.clone()),
+            ..SlotLaunch::default()
+        }
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn calls_named(&self, name: &str) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.iter().any(|word| word == name))
+            .collect()
+    }
+}
+
+fn claude_start(slot: Option<SlotLaunch>) -> HeadlessStart {
+    HeadlessStart {
+        harness: "claude".to_owned(),
+        arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+        reasoning_effort: Some("high".to_owned()),
+        launch: false,
+        slot,
+        ..HeadlessStart::default()
+    }
+}
+
+#[test]
+fn a_headless_slot_start_records_the_slot_and_works_in_it() {
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let manager = fixture.manager();
+    // The caller stands in the project root, which is exactly where a
+    // headless lane used to stay.
+    let status = manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.slot.as_deref(), Some("lane1"));
+    assert_eq!(record.slot_isolation.as_deref(), Some("cgroup"));
+    assert_eq!(
+        record.slot_project.as_deref(),
+        Some(project.project.display().to_string().as_str())
+    );
+    assert_eq!(
+        record.slot_path.as_deref(),
+        Some(project.slot_path.display().to_string().as_str())
+    );
+    assert_eq!(record.cwd, project.slot_path.display().to_string());
+    assert_eq!(status["slot"], "lane1", "{status}");
+    // The slot manager answered for it before the record stood.
+    assert_eq!(project.calls_named("shell-command").len(), 1);
+}
+
+#[test]
+fn headless_root_and_claude_userns_refuse_before_any_record() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    // Explicit root: sudo would stay the wrapper's child.
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut launch = project.launch();
+    launch.isolation = Some("root".to_owned());
+    let error = manager
+        .start_headless("lead", &project.project, claude_start(Some(launch)))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("root slot isolation doesn't support a headless lane"),
+        "{error}"
+    );
+    assert!(error.contains("cgroup"), "{error}");
+    assert!(manager.load("lead").is_err(), "no record stands");
+
+    // A project configured for userns: Claude's binary can't enter one.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "userns");
+    let error = fixture
+        .manager()
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't run under userns"), "{error}");
+    assert!(fixture.manager().load("lead").is_err());
+
+    // A coordinator box is not a headless form, and it isn't dropped
+    // silently any more either.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut launch = project.launch();
+    launch.project_box = true;
+    let error = fixture
+        .manager()
+        .start_headless("lead", &project.project, claude_start(Some(launch)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--project-box doesn't apply"), "{error}");
+    assert!(fixture.manager().load("lead").is_err());
+    assert!(project.calls().is_empty(), "wrkslots wasn't even asked");
+}
+
+#[test]
+fn a_write_sandbox_headless_launch_configured_for_root_runs_under_userns() {
+    // #1205's coercion, headless: no relay stands here, so Muse coerces
+    // too rather than refusing a profile that only asked for a sandbox.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "root");
+    let manager = fixture.manager();
+    let mut launch = project.launch();
+    launch.write_sandbox = true;
+    manager
+        .start_headless(
+            "lead",
+            &project.slot_path,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                slot: Some(launch),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().slot_isolation.as_deref(),
+        Some("userns")
+    );
+    // The slot manager was asked again under the coerced isolation.
+    let calls = project.calls_named("shell-command");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[1]
+            .windows(2)
+            .any(|pair| pair == ["--isolation", "userns"]),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn headless_isolation_policy_names_each_harness_form() {
+    use crate::subagents::resolve_headless_box_isolation as resolve;
+    assert_eq!(resolve("muse", "userns", false, false).unwrap(), "userns");
+    assert_eq!(resolve("claude", "cgroup", false, false).unwrap(), "cgroup");
+    assert_eq!(resolve("pi", "cgroup", false, false).unwrap(), "cgroup");
+    // Write-sandbox coercion needs the opt-in and no explicit root.
+    assert_eq!(resolve("muse", "root", false, true).unwrap(), "userns");
+    assert!(resolve("muse", "root", true, true).is_err());
+    assert!(resolve("muse", "root", false, false).is_err());
+    assert!(resolve("claude", "root", false, true).is_err());
+    assert!(resolve("claude", "userns", false, true).is_err());
+}
+
+/// A fake Claude that records where it ran, then answers one turn in the
+/// observed stream-json shape and reads until EOF.
+fn fake_harness(fixture: &Fixture) -> PathBuf {
+    let fake = fixture.root.join("fake-boxed-harness");
+    write_executable(
+        &fake,
+        &format!(
+            r#"#!{python}
+import json, os, sys
+with open({log:?}, "a") as handle:
+    handle.write(json.dumps({{
+        "pid": os.getpid(), "pgid": os.getpgid(0), "cwd": os.getcwd(),
+        "argv": sys.argv[1:],
+        "slot": os.environ.get("WRKSLOTS_SLOT"),
+        "sandbox": os.environ.get("WRKSLOTS_SANDBOX"),
+        "cache": os.environ.get("WRKSLOTS_BUILD_CACHE_ROOT"),
+        "agent": os.environ.get("AGENTCTL_AGENT"),
+    }}) + "\n")
+if os.path.exists({crash:?}):
+    os.unlink({crash:?}); sys.exit(3)
+args = sys.argv[1:]
+session = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
+def out(value):
+    sys.stdout.write(json.dumps(value) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("type") == "control_request":
+        out({{"type": "control_response", "response": {{"subtype": "success",
+              "request_id": message["request_id"], "response": {{"still_queued": []}}}}}})
+        continue
+    uuid = message["uuid"]
+    with open({inputs:?}, "a") as handle:
+        handle.write(uuid + "\n")
+    out({{"type": "command_lifecycle", "command_uuid": uuid, "state": "queued"}})
+    out({{"type": "command_lifecycle", "command_uuid": uuid, "state": "started"}})
+    out({{"type": "system", "subtype": "init", "claude_code_version": "9.9.9",
+          "model": "fake", "permissionMode": "dontAsk", "session_id": session,
+          "tools": ["Bash"]}})
+    out({{"type": "assistant", "parent_tool_use_id": None, "message": {{"content": [
+          {{"type": "text", "text": "echo"}}]}}}})
+    out({{"type": "result", "subtype": "success", "duration_ms": 5,
+          "usage": {{"input_tokens": 1, "output_tokens": 2}}, "permission_denials": []}})
+    out({{"type": "command_lifecycle", "command_uuid": uuid, "state": "completed"}})
+"#,
+            python = real_python(),
+            log = fixture
+                .root
+                .join("harness-spawns.jsonl")
+                .display()
+                .to_string(),
+            inputs = fixture.root.join("harness-inputs").display().to_string(),
+            crash = fixture.root.join("crash-once").display().to_string(),
+        ),
+    );
+    fake
+}
+
+#[test]
+fn the_wrapper_boxes_only_its_harness_and_binds_it_as_owner() {
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    let mut start = claude_start(Some(project.launch()));
+    start.brief = Some("do the thing".to_owned());
+    manager
+        .start_headless("lead", &project.project, start)
+        .unwrap();
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    let fake = fake_harness(&fixture);
+
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    // Nothing asserts inside the scope before the flag is set, as the
+    // launcher-identity test documents: a panic there would leave a
+    // wrapper running forever and mask the failure as a hang.
+    let (code, spawns, inputs, transfers) = std::thread::scope(|scope| {
+        let run = scope.spawn(|| manager.run_headless("lead", Some(&fake), None, None, terminate));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+        // Wait for the turn and for the owner bind, which runs on its own
+        // thread and asks wrkslots once the slice has had its chance.
+        while std::time::Instant::now() < deadline {
+            if !read(fixture.root.join("harness-inputs")).is_empty()
+                && !project.calls_named("transfer-owner").is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Give a duplicate delivery its chance to show up before judging
+        // exactly-once.
+        std::thread::sleep(Duration::from_millis(500));
+        let spawns = read(fixture.root.join("harness-spawns.jsonl"));
+        let inputs = read(fixture.root.join("harness-inputs"));
+        let transfers = project.calls_named("transfer-owner");
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        (run.join().unwrap(), spawns, inputs, transfers)
+    });
+    assert_eq!(code.unwrap(), 0);
+    let spawns: Vec<Value> = spawns
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(spawns.len(), 1, "{spawns:?}");
+    let spawn = &spawns[0];
+    // The harness ran in the slot, in the box, with its build cache.
+    assert_eq!(spawn["cwd"], project.slot_path.display().to_string());
+    assert_eq!(spawn["slot"], "lane1");
+    assert_eq!(spawn["sandbox"], "cgroup");
+    assert!(
+        spawn["cache"]
+            .as_str()
+            .is_some_and(|cache| cache.ends_with("/lane1")),
+        "{spawn}"
+    );
+    assert_eq!(spawn["agent"], "lead");
+    // Exec at every step: the harness is its own process group, which is
+    // what the wrapper's stop ends.
+    assert_eq!(spawn["pid"], spawn["pgid"]);
+    // The adapter's launch arguments arrived after the box, session included.
+    let argv: Vec<&str> = spawn["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(argv.contains(&session.as_str()), "{argv:?}");
+    // The brief was delivered exactly once, over the same pipes.
+    assert_eq!(inputs.lines().count(), 1, "{inputs:?}");
+    // And the harness, not the wrapper, is the slot's owner.
+    assert_eq!(transfers.len(), 1, "{transfers:?}");
+    let pid = spawn["pid"].as_u64().unwrap().to_string();
+    assert!(
+        transfers[0]
+            .windows(2)
+            .any(|pair| pair == ["--owner-pid", pid.as_str()]),
+        "{transfers:?}"
+    );
+    assert!(manager.load("lead").unwrap().slot_owner_owed().is_none());
+}
+
+#[test]
+fn a_slot_that_changed_refuses_the_wrapper_before_it_spawns() {
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    // The record now names a landing directory the slot manager won't
+    // answer for, as a moved mount would leave it.
+    let mut record = manager.load("lead").unwrap();
+    record.cwd = project.project.display().to_string();
+    manager.save(&record).unwrap();
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless(
+            "lead",
+            Some(Path::new("/nonexistent/claude")),
+            None,
+            None,
+            terminate,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("recorded slot"), "{error}");
+    assert!(error.contains("changed"), "{error}");
+}
+
+#[test]
+fn a_recorded_root_slot_refuses_the_wrapper_by_name() {
+    // A hand-edited or newer record: start would never write this, and
+    // the wrapper must not run it unboxed or behind sudo.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.slot_isolation = Some("root".to_owned());
+    manager.save(&record).unwrap();
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless(
+            "lead",
+            Some(Path::new("/nonexistent/claude")),
+            None,
+            None,
+            terminate,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("root slot isolation doesn't support a headless lane"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_harness_restart_resumes_the_same_session_in_the_same_slot() {
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    let mut start = claude_start(Some(project.launch()));
+    start.brief = Some("do the thing".to_owned());
+    manager
+        .start_headless("lead", &project.project, start)
+        .unwrap();
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    let fake = fake_harness(&fixture);
+    // The first spawn dies at once; the wrapper restarts it with backoff.
+    fs::write(fixture.root.join("crash-once"), "").unwrap();
+
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    let (code, spawns, inputs, transfers) = std::thread::scope(|scope| {
+        let run = scope.spawn(|| manager.run_headless("lead", Some(&fake), None, None, terminate));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+        while std::time::Instant::now() < deadline {
+            if read(fixture.root.join("harness-spawns.jsonl"))
+                .lines()
+                .count()
+                >= 2
+                && !read(fixture.root.join("harness-inputs")).is_empty()
+                && !project.calls_named("transfer-owner").is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let spawns = read(fixture.root.join("harness-spawns.jsonl"));
+        let inputs = read(fixture.root.join("harness-inputs"));
+        let transfers = project.calls_named("transfer-owner");
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        (run.join().unwrap(), spawns, inputs, transfers)
+    });
+    assert_eq!(code.unwrap(), 0);
+    let spawns: Vec<Value> = spawns
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    for spawn in &spawns {
+        assert_eq!(spawn["slot"], "lane1");
+        assert_eq!(spawn["cwd"], project.slot_path.display().to_string());
+        let argv: Vec<&str> = spawn["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(argv.contains(&session.as_str()), "{argv:?}");
+    }
+    // One brief, delivered once, to the harness that lived.
+    assert_eq!(inputs.lines().count(), 1, "{inputs:?}");
+    // Ownership followed the restart: the live harness is the owner.
+    let pid = spawns[1]["pid"].as_u64().unwrap().to_string();
+    assert!(
+        transfers.iter().any(|call| call
+            .windows(2)
+            .any(|pair| pair == ["--owner-pid", pid.as_str()])),
+        "{transfers:?}"
+    );
+}
+
+#[test]
+fn a_userns_wrapper_spawns_the_rendered_argv_with_its_handoffs_writable() {
+    // #3328: agentctl doesn't build `run`'s words any more. It asks
+    // shell-command for the harness command with --require-in-place
+    // and the turnover handoffs path, spawns the argv that comes back,
+    // and the wrapper's launch arguments land after the harness.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "userns");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                slot: Some(project.launch()),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let log = fixture.root.join("userns-harness.json");
+    let fake = fixture.root.join("fake-userns-harness");
+    write_executable(
+        &fake,
+        &format!(
+            r#"#!{python}
+import json, os, sys
+json.dump({{"pid": os.getpid(), "pgid": os.getpgid(0), "cwd": os.getcwd(),
+            "argv": sys.argv[1:], "slot": os.environ.get("WRKSLOTS_SLOT"),
+            "sandbox": os.environ.get("WRKSLOTS_SANDBOX")}}, open({log:?}, "w"))
+for _line in sys.stdin:
+    pass
+"#,
+            python = real_python(),
+            log = log.display().to_string(),
+        ),
+    );
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    let code = std::thread::scope(|scope| {
+        let run = scope.spawn(|| manager.run_headless("lead", Some(&fake), None, None, terminate));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline && !log.exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        run.join().unwrap()
+    });
+    assert_eq!(code.unwrap(), 0);
+    let spawn: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    assert_eq!(spawn["pid"], spawn["pgid"], "{spawn}");
+    assert_eq!(spawn["slot"], "lane1");
+    assert_eq!(spawn["sandbox"], "userns");
+    let handoffs =
+        crate::lineage::handoffs_directory(&fixture.root.join("registry"), "lead").unwrap();
+    let words = |argv: &[&str]| -> Vec<String> { argv.iter().map(|w| (*w).to_owned()).collect() };
+    let (project_root, slot_path, fake_path, handoffs) = (
+        project.project.display().to_string(),
+        project.slot_path.display().to_string(),
+        fake.display().to_string(),
+        handoffs.display().to_string(),
+    );
+    // The proof at start, the proof this launch ran, and then the one
+    // call that rendered the boxed command.
+    let shell = project.calls_named("shell-command");
+    assert_eq!(
+        shell.last().unwrap(),
+        &words(&[
+            "--project-root",
+            &project_root,
+            "shell-command",
+            "lane1",
+            "--isolation",
+            "userns",
+            "--require-in-place",
+            "--read-write",
+            &handoffs,
+            "--format",
+            "json",
+            "--",
+            &fake_path,
+        ]),
+        "{shell:?}"
+    );
+    let runs = project.calls_named("run");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let mut expected = words(&[
+        "--project-root",
+        &project_root,
+        "run",
+        "lane1",
+        "--slot-type",
+        "agent",
+        "--cwd",
+        &slot_path,
+        "--isolation",
+        "userns",
+        "--require-in-place",
+        "--read-write",
+        &handoffs,
+        "--",
+        &fake_path,
+    ]);
+    // Whatever the adapter appends comes after the harness, and the
+    // box handed it through untouched.
+    expected.extend(
+        spawn["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    assert!(!spawn["argv"].as_array().unwrap().is_empty(), "{spawn}");
+    assert_eq!(runs[0], expected);
+}
+
+/// Replace a project's slot manager with one from before #3328.
+fn old_slot_manager(project: &SlotProject, answers_argv: bool) {
+    write_executable(
+        &project.script,
+        &format!(
+            r#"#!{python}
+import json, sys
+argv = sys.argv[1:]
+if "--require-in-place" in argv:
+    print("usage: wrkslots shell-command [-h] [slot] [command ...]", file=sys.stderr)
+    print("wrkslots shell-command: error: unrecognized arguments: --require-in-place",
+          file=sys.stderr)
+    sys.exit(2)
+payload = {{"command": "exec boxed", "slot_path": {slot:?}, "cwd": {slot:?},
+            "isolation": "cgroup"}}
+if {answers_argv}:
+    payload["argv"] = ["boxed", "--", "/bin/bash", "-i"]
+print(json.dumps(payload))
+"#,
+            python = real_python(),
+            slot = project.slot_path.display().to_string(),
+            answers_argv = if answers_argv { "True" } else { "False" },
+        ),
+    );
+}
+
+#[test]
+fn an_old_slot_manager_refuses_by_name_instead_of_a_rebuilt_command() {
+    // No argv at all: the start refuses before a record stands, since
+    // a pane's line is all that manager can render.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    old_slot_manager(&project, false);
+    let error = fixture
+        .manager()
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rendered no argv"), "{error}");
+    assert!(error.contains("0.19.0 or later"), "{error}");
+    assert!(fixture.manager().load("lead").is_err(), "no record stands");
+
+    // An argv, but a parser that doesn't know --require-in-place (its
+    // `run` wouldn't either): the launch refuses by name rather than
+    // spawning a command whose pid nothing guarantees.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    old_slot_manager(&project, true);
+    let fake = fake_harness(&fixture);
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless("lead", Some(&fake), None, None, terminate)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("doesn't know --require-in-place"), "{error}");
+    assert!(error.contains("0.19.0 or later"), "{error}");
+}
+
+/// A slotted Muse lane under `isolation`, registered with no wrapper.
+fn muse_lane<'f>(fixture: &'f Fixture, isolation: &str) -> (SlotProject, ManagedAgents<'f, Fake>) {
+    let project = SlotProject::new(fixture, isolation);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                slot: Some(project.launch()),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    (project, manager)
+}
+
+/// The one control request a relaunch sends, captured off the socket.
+fn captured_relaunch(manager: &ManagedAgents<'_, Fake>) -> Value {
+    let directory = manager.directory("lead").unwrap();
+    let (sender, receiver) = crate::headless::control::channel();
+    crate::headless::control::serve(
+        &crate::headless::control::socket_path(&directory),
+        sender,
+        |request| request,
+    )
+    .unwrap();
+    let (seen, seen_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for request in receiver {
+            let _ = seen.send(request.body.clone());
+            let _ = request.reply.send(json!({"ok": true, "pending": false}));
+        }
+    });
+    manager.relaunch_headless("lead").unwrap();
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+#[test]
+fn a_console_override_keeps_the_boxs_sandbox_decision() {
+    // #3328 review: /model and /effort render fresh arguments for a
+    // running wrapper, and the rendering used to drop the
+    // --disable-sandbox run-headless had added, putting Muse's own
+    // shell sandbox back on inside the namespace that replaced it.
+    let fixture = Fixture::new();
+    let (_project, manager) = muse_lane(&fixture, "userns");
+    let body = captured_relaunch(&manager);
+    assert_eq!(body["op"], "relaunch", "{body}");
+    let arguments: Vec<&str> = body["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(arguments.contains(&"--disable-sandbox"), "{arguments:?}");
+
+    // Cgroup builds no view, so nothing disables the harness sandbox.
+    let fixture = Fixture::new();
+    let (_project, manager) = muse_lane(&fixture, "cgroup");
+    let body = captured_relaunch(&manager);
+    let arguments: Vec<&str> = body["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!arguments.contains(&"--disable-sandbox"), "{arguments:?}");
+}
+
+#[test]
+fn a_harness_override_joins_the_exec_relay_and_a_wrong_one_refuses() {
+    // #3328 review: --claude-bin replaced the command wholesale, relay
+    // included, and a unit that pinned Claude Code ran it under a Muse
+    // adapter.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                transport: Some("exec".to_owned()),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    let bin = fixture.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["muse", "muse.real", "claude"] {
+        write_executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let command = manager
+        .headless_harness_command(&record, &bin.join("muse").display().to_string(), true)
+        .unwrap();
+    assert_eq!(command[1], "headless-muse-exec-relay", "{command:?}");
+    assert_eq!(command[2], "--muse-bin", "{command:?}");
+    assert_eq!(
+        command[3],
+        bin.join("muse.real").display().to_string(),
+        "{command:?}"
+    );
+    assert_eq!(command[4], "--disable-sandbox", "{command:?}");
+    // Outside a namespace the launcher itself rides the relay.
+    let command = manager
+        .headless_harness_command(&record, &bin.join("muse").display().to_string(), false)
+        .unwrap();
+    assert_eq!(
+        command[3],
+        bin.join("muse").display().to_string(),
+        "{command:?}"
+    );
+    assert_eq!(command.len(), 4, "{command:?}");
+
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless("lead", Some(&bin.join("claude")), None, None, terminate)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("claude binary"), "{error}");
+    assert!(error.contains("records the muse"), "{error}");
+}
+
+#[test]
+fn masked_paths_refuse_a_claude_slot_before_any_record_or_wrapper() {
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let secret = fixture.root.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    let mut start = claude_start(Some(project.launch()));
+    start.masked_paths = vec![secret.display().to_string()];
+    let error = fixture
+        .manager()
+        .start_headless("lead", &project.project, start)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("masked paths don't combine"), "{error}");
+    assert!(fixture.manager().load("lead").is_err(), "no record stands");
+    assert!(project.calls().is_empty(), "wrkslots wasn't even asked");
+
+    // Masks that arrive later, through a profile or a hand edit, meet
+    // the same refusal at the wrapper instead of a crash loop.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    let secret = fixture.root.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.masked_paths = vec![secret.display().to_string()];
+    manager.save(&record).unwrap();
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless("lead", None, None, None, terminate)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("masked paths don't combine"), "{error}");
+}
+
+#[test]
+fn a_gone_slot_refuses_a_turnover_before_a_journal_or_a_stop() {
+    // #3328 review: turnover never re-proved the slot, so it could ask
+    // for a handoff, stop the wrapper and switch the session on its
+    // way to a relaunch that was always going to refuse.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    fs::write(fixture.root.join("slot-gone"), "").unwrap();
+    let options = crate::subagents::headless::TurnoverOptions {
+        handoff_timeout: Duration::from_secs(1),
+        wait: Duration::from_secs(1),
+        interrupt: false,
+        handoff_file: None,
+        no_ask: true,
+        abort: false,
+    };
+    let error = manager
+        .turnover_headless("lead", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot lane1 is not active"), "{error}");
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.headless_session().unwrap(), session);
+    assert!(
+        record.extra["headless"].get("takeover").is_none(),
+        "{record:?}"
+    );
+    assert!(
+        !crate::lineage::turnover_path(&manager.registry, "lead").exists(),
+        "a journal stands"
+    );
+}
+
+#[test]
+fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
+    // #3328 review: a clean verdict beside a live wrapper means the
+    // harness stood in restart backoff, and the backoff can end while
+    // the stop is being asked. The removal must consume a verdict
+    // about the slot as it stands once nothing can respawn.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    // The team folder's slot manager, which is where a stop looks:
+    // clean first, then the work a respawn left behind.
+    let bin = fixture.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_executable(
+        &bin.join("wrkslots"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\nif [ -e {:?} ]; then\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":4,\"removable\":false,\"blockers\":[{{\"kind\":\"dirty-checkout\",\"detail\":\"the respawn left work\"}}]}}'\nelse\n  touch {:?}\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":3,\"removable\":true,\"blockers\":[]}}'\nfi\n",
+            fixture.root.join("stop-calls").display().to_string(),
+            fixture.root.join("judged").display().to_string(),
+            fixture.root.join("judged").display().to_string(),
+        ),
+    );
+    // A wrapper in backoff: it answers, with no harness.
+    let directory = manager.directory("lead").unwrap();
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    let (sender, receiver) = crate::headless::control::channel();
+    crate::headless::control::serve(
+        &crate::headless::control::socket_path(&directory),
+        sender,
+        |request| request,
+    )
+    .unwrap();
+    std::thread::spawn(move || {
+        for request in receiver {
+            let answer = if request.body["op"] == "status" {
+                json!({"ok": true, "status": "unreachable", "busy": false,
+                       "session": session, "wrapper_pid": 111, "harness_pid": null})
+            } else {
+                json!({"ok": true, "stopping": true})
+            };
+            let _ = request.reply.send(answer);
+        }
+    });
+
+    let error = manager.stop("lead").unwrap_err().to_string();
+    assert!(error.contains("dirty-checkout"), "{error}");
+    assert!(error.contains("has stopped"), "{error}");
+    assert!(error.contains("--keep-slot"), "{error}");
+    assert_eq!(manager.load("lead").unwrap().lifecycle, "running");
+    let calls = fs::read_to_string(fixture.root.join("stop-calls")).unwrap();
+    assert_eq!(calls.matches("slot-blockers").count(), 2, "{calls}");
+    assert!(!calls.contains(" remove "), "{calls}");
+}

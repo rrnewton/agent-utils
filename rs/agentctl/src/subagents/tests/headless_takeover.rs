@@ -584,3 +584,579 @@ fn a_stop_the_wrapper_does_not_answer_is_retried_within_its_deadline() {
         "the stop was asked again after each non-answer"
     );
 }
+
+/// Set in the child process a holder test starts, naming the test it is.
+const HOLDER_CHILD: &str = "AGENTCTL_TAKEOVER_HOLDER_CHILD";
+
+/// Run `test` in a child of this one, saying whether this process is that child.
+///
+/// A holder ignores the job signals and takes the terminal for its child, which is process
+/// state no parallel test may share: children other tests spawn meanwhile would inherit an
+/// ignored SIGTERM, and a foreground cargo run would lose its terminal for the session. The
+/// child gets no terminal at all, and no `AGENTCTL_WRKSLOTS_BIN` either, so a slot manager
+/// it finds is the registry's rather than the developer's shell's.
+fn holder_child(test: &str) -> bool {
+    if std::env::var(HOLDER_CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("subagents::tests::headless_takeover::{test}"),
+            "--test-threads=1",
+        ])
+        .env(HOLDER_CHILD, test)
+        .env_remove("AGENTCTL_WRKSLOTS_BIN")
+        // Nor the box this test may itself be running in, or an unslotted
+        // child would appear to hold the developer's slot.
+        .env_remove("WRKSLOTS_SLOT")
+        .env_remove("WRKSLOTS_SLOT_PATH")
+        .env_remove("WRKSLOTS_SANDBOX")
+        .env_remove("WRKSLOTS_BUILD_CACHE_ROOT")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the holder in a child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// A project with one slot, and the fake slot manager at the team folder's `bin/wrkslots`.
+///
+/// Its `shell-command` renders the whole boxed argv, and its `run` records that argv
+/// and then execs what follows `--` in the cwd it was given, with
+/// the box environment a real run sets, so a test proves where the harness landed rather
+/// than merely that agentctl asked for a box. Touching `slot-gone` makes `shell-command`
+/// refuse the slot, as one that's been retired or hasn't mounted does.
+struct TakeoverSlot {
+    project: PathBuf,
+    slot_path: PathBuf,
+    script: PathBuf,
+    calls: PathBuf,
+    transferred: PathBuf,
+}
+
+impl TakeoverSlot {
+    fn new(fixture: &Fixture) -> Self {
+        let project = fixture.root.join("project");
+        let slot_path = project.join("worktrees/slots/lane1");
+        fs::create_dir_all(&slot_path).unwrap();
+        fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("wrkslots");
+        let calls = fixture.root.join("wrkslots-calls.jsonl");
+        let transferred = fixture.root.join("transferred.json");
+        // A shell script, not a Python one: this host's python3 is a launcher that forks,
+        // and the pid the holder spawned has to be the pid that stands in the box.
+        write_executable(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+python3 -c 'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\n")' {calls:?} "$0" "$@"
+cmd=; cwd=; isolation=cgroup; slot=lane1; owner=; prev=
+for a in "$@"; do
+  case "$prev" in
+    --cwd) cwd=$a ;; --isolation) isolation=$a ;;
+    --slot) slot=$a ;; --owner-pid) owner=$a ;;
+  esac
+  case "$a" in shell-command|status|transfer-owner|run) [ -z "$cmd" ] && cmd=$a ;; esac
+  prev=$a
+done
+case "$cmd" in
+  shell-command)
+    if [ -e {gone:?} ]; then echo "REFUSED: slot lane1 is not active" >&2; exit 3; fi
+    python3 -c '
+import json, shlex, sys
+script, slot, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+def value(flag, default=None):
+    return argv[argv.index(flag) + 1] if flag in argv else default
+head = argv[:argv.index("--")] if "--" in argv else argv
+command = argv[argv.index("--") + 1:] if "--" in argv else ["/bin/bash", "-i"]
+rendered = ["/bin/sh", script, "--project-root", value("--project-root"), "run", "lane1",
+            "--slot-type", "agent", "--cwd", slot]
+for flag in ("--checkout-alias", "--isolation"):
+    if flag in head: rendered += [flag, head[head.index(flag) + 1]]
+if "--require-in-place" in head: rendered.append("--require-in-place")
+for at, word in enumerate(head):
+    if word == "--read-write": rendered += [word, head[at + 1]]
+rendered += ["--", *command]
+print(json.dumps({{"command": "exec " + shlex.join(rendered), "argv": rendered,
+                   "slot_path": slot, "cwd": slot,
+                   "isolation": value("--isolation", "cgroup")}}))
+' "$0" {slot:?} "$@" ;;
+  status)
+    printf '{{"active":[{{"slot":"%s","generation":7,"agent":"slot-lane"}}]}}\n' "$slot" ;;
+  transfer-owner)
+    if [ -e {slow:?} ]; then rm {slow:?}; touch {started:?}; sleep 4; fi
+    kill -0 "$owner" || exit 3
+    python3 -c 'import json,os,sys; pid=int(sys.argv[2]); json.dump({{"pid":pid,"cmdline":[w.decode() for w in open(f"/proc/{{pid}}/cmdline","rb").read().split(b"\0") if w],"cwd":os.readlink(f"/proc/{{pid}}/cwd")}},open(sys.argv[1],"w"))' {transferred:?} "$owner"
+    echo transferred ;;
+  run)
+    while [ "$1" != -- ]; do shift; done; shift
+    cd "$cwd" || exit 3
+    WRKSLOTS_SLOT=lane1 WRKSLOTS_SLOT_PATH={slot:?} WRKSLOTS_SANDBOX=$isolation
+    export WRKSLOTS_SLOT WRKSLOTS_SLOT_PATH WRKSLOTS_SANDBOX
+    exec "$@" ;;
+  *) echo unknown >&2; exit 3 ;;
+esac
+"#,
+                calls = calls.display().to_string(),
+                gone = fixture.root.join("slot-gone").display().to_string(),
+                slot = slot_path.display().to_string(),
+                transferred = transferred.display().to_string(),
+                slow = fixture.root.join("transfer-slow").display().to_string(),
+                started = fixture.root.join("transfer-started").display().to_string(),
+            ),
+        );
+        Self {
+            project,
+            slot_path,
+            script,
+            calls,
+            transferred,
+        }
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn calls_named(&self, name: &str) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.iter().any(|word| word == name))
+            .collect()
+    }
+}
+
+/// A slotted Claude Code lane, started the way a real one is, with no wrapper launched.
+fn slotted_lane<'f>(fixture: &'f Fixture, slot: &TakeoverSlot) -> ManagedAgents<'f, Fake> {
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &slot.project,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                slot: Some(SlotLaunch {
+                    slot: "lane1".to_owned(),
+                    project: Some(slot.project.clone()),
+                    executable: Some(slot.script.clone()),
+                    ..SlotLaunch::default()
+                }),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager
+}
+
+/// A fake interactive Claude Code that records where and how it ran, then exits 7, waiting
+/// for `wait_for` first when it's named.
+fn fake_interactive(fixture: &Fixture, wait_for: Option<&Path>) -> (PathBuf, PathBuf) {
+    let fake = fixture.root.join("fake-interactive-claude");
+    let log = fixture.root.join("interactive.json");
+    write_executable(
+        &fake,
+        &format!(
+            r#"#!/bin/sh
+python3 -c 'import json,os,sys; pid=int(sys.argv[2]); json.dump({{"pid":pid,"pgid":os.getpgid(pid),"cwd":os.getcwd(),"argv":sys.argv[3:],"agent":os.environ.get("AGENTCTL_AGENT"),"slot":os.environ.get("WRKSLOTS_SLOT"),"sandbox":os.environ.get("WRKSLOTS_SANDBOX")}},open(sys.argv[1],"w"))' {log:?} $$ "$@"
+wait_for={wait_for:?}
+if [ -n "$wait_for" ]; then
+  i=0
+  while [ ! -e "$wait_for" ]; do
+    i=$((i+1)); [ $i -gt 1200 ] && exit 9; sleep 0.05
+  done
+fi
+exit 7
+"#,
+            log = log.display().to_string(),
+            wait_for = wait_for.map_or_else(String::new, |path| path.display().to_string()),
+        ),
+    );
+    (fake, log)
+}
+
+/// The slot fields a record carries, with the directory they land the lane in.
+fn slot_fields(record: &AgentRecord) -> Value {
+    json!({
+        "slot": record.slot, "slot_project": record.slot_project,
+        "slot_isolation": record.slot_isolation, "slot_path": record.slot_path,
+        "slot_checkout_alias": record.slot_checkout_alias, "cwd": record.cwd,
+    })
+}
+
+#[test]
+fn a_takeover_holder_boxes_its_interactive_child_and_binds_it_as_the_owner() {
+    // #3328 headless-slot-box: the holder keeps the lock and the record, and the session a
+    // human drives gets the slot's limits, slice and build cache instead of Herdr's cgroup.
+    if !holder_child("a_takeover_holder_boxes_its_interactive_child_and_binds_it_as_the_owner") {
+        return;
+    }
+    let fixture = Fixture::new();
+    // Handback closes the takeover tab whole, which the Fake's tripwire
+    // otherwise panics on.
+    fixture
+        .client
+        .allow_close_tab
+        .store(true, Ordering::Relaxed);
+    let slot = TakeoverSlot::new(&fixture);
+    let manager = slotted_lane(&fixture, &slot);
+    let record = manager.load("lead").unwrap();
+    let recorded = slot_fields(&record);
+    assert_eq!(recorded["slot"], "lane1", "{recorded}");
+    assert_eq!(recorded["slot_isolation"], "cgroup", "{recorded}");
+    let session = record.headless_session().unwrap();
+    // The child stands until the transfer has been asked and answered, so the bind it waits
+    // for is the one that happens while a human works, not one racing its exit.
+    let (claude, interactive_log) = fake_interactive(&fixture, Some(&slot.transferred));
+    mark_taken_over(&manager);
+
+    assert_eq!(
+        manager
+            .run_takeover_hold("lead", "t-1", Some(&claude))
+            .unwrap(),
+        7
+    );
+
+    // The registry's slot manager answered every call, in its own spelling: the holder
+    // re-proved the recorded slot under its recorded isolation, asked it to render the
+    // boxed child with --require-in-place, spawned exactly the argv it returned, then
+    // read the row and transferred it.
+    let calls = slot.calls();
+    let words =
+        |argv: &[&str]| -> Vec<String> { argv.iter().map(|word| (*word).to_owned()).collect() };
+    let (script, project, slot_path, claude) = (
+        slot.script.display().to_string(),
+        slot.project.display().to_string(),
+        slot.slot_path.display().to_string(),
+        claude.display().to_string(),
+    );
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        words(&[
+            &script,
+            "--project-root",
+            &project,
+            "shell-command",
+            "lane1",
+            "--isolation",
+            "cgroup",
+            "--format",
+            "json",
+        ])
+    );
+    assert_eq!(
+        calls[2],
+        words(&[
+            &script,
+            "--project-root",
+            &project,
+            "shell-command",
+            "lane1",
+            "--isolation",
+            "cgroup",
+            "--require-in-place",
+            "--format",
+            "json",
+            "--",
+            &claude,
+            "--resume",
+            &session,
+            "--permission-mode=bypassPermissions",
+        ])
+    );
+    assert_eq!(
+        calls[3],
+        words(&[
+            &script,
+            "--project-root",
+            &project,
+            "run",
+            "lane1",
+            "--slot-type",
+            "agent",
+            "--cwd",
+            &slot_path,
+            "--isolation",
+            "cgroup",
+            "--require-in-place",
+            "--",
+            &claude,
+            "--resume",
+            &session,
+            "--permission-mode=bypassPermissions",
+        ])
+    );
+    assert_eq!(
+        calls[4],
+        words(&[
+            &script,
+            "--project-root",
+            &project,
+            "--wait-lock",
+            "30",
+            "status",
+            "--slot",
+            "lane1",
+            "--format",
+            "json",
+        ])
+    );
+    let child: Value = serde_json::from_slice(&fs::read(&interactive_log).unwrap()).unwrap();
+    assert_eq!(
+        calls[5],
+        words(&[
+            &script,
+            "--project-root",
+            &project,
+            "--wait-lock",
+            "30",
+            "transfer-owner",
+            "lane1",
+            "--agent",
+            "slot-lane",
+            "--owner-pid",
+            &child["pid"].as_u64().unwrap().to_string(),
+            "--expected-generation",
+            "7",
+        ])
+    );
+    // The child really stood in the box, in the group the holder made for it: the fake's
+    // exec kept both, as a real run's does, and the transfer named that live process.
+    assert_eq!(child["pgid"], child["pid"], "{child}");
+    assert_eq!(child["cwd"], slot_path, "{child}");
+    assert_eq!(child["slot"], "lane1", "{child}");
+    assert_eq!(child["sandbox"], "cgroup", "{child}");
+    assert_eq!(child["agent"], "lead", "{child}");
+    assert_eq!(
+        child["argv"],
+        json!(["--resume", session, "--permission-mode=bypassPermissions"]),
+        "{child}"
+    );
+    let transferred: Value = serde_json::from_slice(&fs::read(&slot.transferred).unwrap()).unwrap();
+    assert_eq!(transferred["pid"], child["pid"], "{transferred}");
+    assert_eq!(transferred["cwd"], slot_path, "{transferred}");
+    assert!(
+        transferred["cmdline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|word| word == &json!(session)),
+        "{transferred}"
+    );
+
+    let held = manager.load("lead").unwrap();
+    assert_eq!(slot_fields(&held), recorded, "the takeover moved the slot");
+    assert_eq!(held.slot_owner_owed(), None);
+    assert_eq!(held.extra["headless"]["takeover"]["state"], "ended");
+    assert_eq!(held.extra["headless"]["takeover"]["code"], 7);
+
+    // Handback takes out the mark and nothing else, so the wrapper it launches reads the
+    // same slot and rebinds it to the harness it spawns.
+    let launches = crate::subagents::headless::pretend_wrapper_launch(
+        crate::subagents::headless::FakeWrapperLaunch::default(),
+    );
+    let answer = manager
+        .handback_headless("lead", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(answer["handed_back"], true, "{answer}");
+    assert_eq!(answer["wrapper"]["pid"], 4242, "{answer}");
+    assert_eq!(launches.calls(), ["lead"]);
+    let back = manager.load("lead").unwrap();
+    assert!(back.extra["headless"].get("takeover").is_none(), "{back:?}");
+    assert_eq!(slot_fields(&back), recorded, "the handback moved the slot");
+}
+
+#[test]
+fn an_unslotted_holder_still_runs_its_child_directly() {
+    if !holder_child("an_unslotted_holder_still_runs_its_child_directly") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let record = manager.load("lead").unwrap();
+    let session = record.headless_session().unwrap();
+    let (claude, log) = fake_interactive(&fixture, None);
+    mark_taken_over(&manager);
+    assert_eq!(
+        manager
+            .run_takeover_hold("lead", "t-1", Some(&claude))
+            .unwrap(),
+        7
+    );
+    let child: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    assert_eq!(child["pgid"], child["pid"], "{child}");
+    assert_eq!(child["cwd"], record.cwd, "{child}");
+    assert!(child["slot"].is_null(), "{child}");
+    assert_eq!(
+        child["argv"],
+        json!(["--resume", session, "--permission-mode=bypassPermissions"]),
+        "{child}"
+    );
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["takeover"]["state"],
+        "ended"
+    );
+}
+
+#[test]
+fn an_unprovable_slot_refuses_the_takeover_and_the_holder_before_a_child_stands() {
+    // #3328: there's no unboxed form of a slotted session to fall back to, at either step.
+    // The holder refuses before it ignores a signal or opens the event log, so this one
+    // needs no child process of its own.
+    let fixture = Fixture::new();
+    let slot = TakeoverSlot::new(&fixture);
+    let mut manager = slotted_lane(&fixture, &slot);
+    manager.revive_wrkslots_executable = Some(slot.script.clone());
+    let recorded = slot_fields(&manager.load("lead").unwrap());
+    let (claude, log) = fake_interactive(&fixture, None);
+    fs::write(fixture.root.join("slot-gone"), "").unwrap();
+
+    // Takeover asks before it marks or stops anything, so the wrapper keeps serving.
+    let options = TakeoverOptions {
+        workspace: Some("w9".to_owned()),
+        interrupt: false,
+        wait: Duration::from_secs(1),
+        claude_bin: None,
+    };
+    let error = manager
+        .takeover_headless("lead", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot lane1 is not active"), "{error}");
+    let record = manager.load("lead").unwrap();
+    assert!(
+        record.extra["headless"].get("takeover").is_none(),
+        "{record:?}"
+    );
+    assert_eq!(slot_fields(&record), recorded);
+
+    mark_taken_over(&manager);
+    let error = manager
+        .run_takeover_hold("lead", "t-1", Some(&claude))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot lane1 is not active"), "{error}");
+    assert!(
+        error.contains("refusing to run the interactive session") && error.contains("unboxed"),
+        "{error}"
+    );
+    assert!(!log.exists(), "an interactive child stood unboxed");
+    assert_eq!(
+        slot.calls_named("shell-command").len(),
+        3,
+        "{:?}",
+        slot.calls()
+    );
+    for name in ["run", "status", "transfer-owner"] {
+        assert!(
+            slot.calls_named(name).is_empty(),
+            "{name}: {:?}",
+            slot.calls()
+        );
+    }
+    let record = manager.load("lead").unwrap();
+    assert_eq!(slot_fields(&record), recorded);
+    assert_eq!(record.extra["headless"]["takeover"]["state"], "failed");
+    assert!(
+        record.extra["headless"]["takeover"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("unboxed"),
+        "{record:?}"
+    );
+    let directory = manager.directory("lead").unwrap();
+    assert!(
+        wrapper::try_lock(&directory).unwrap().is_some(),
+        "the holder kept the lock it refused under"
+    );
+    assert!(!directory.join("harness.json").exists());
+    assert!(
+        !events::directory(&directory).exists(),
+        "a refused holder opened a generation"
+    );
+}
+
+#[test]
+fn a_holder_releases_the_lock_before_it_joins_a_slow_bind() {
+    // #3328 review: the scope joined the bind while the holder still
+    // held headless.lock, so a transfer wrkslots took minutes to
+    // answer made handback time out on a session that had already
+    // ended cleanly. The end is recorded and the lock dropped first.
+    if !holder_child("a_holder_releases_the_lock_before_it_joins_a_slow_bind") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let slot = TakeoverSlot::new(&fixture);
+    let manager = slotted_lane(&fixture, &slot);
+    fs::write(fixture.root.join("transfer-slow"), "").unwrap();
+    // The child stands until the transfer has been asked, then exits
+    // while wrkslots is still answering it.
+    let (claude, _log) = fake_interactive(&fixture, Some(&fixture.root.join("transfer-started")));
+    mark_taken_over(&manager);
+    let directory = manager.directory("lead").unwrap();
+    let (code, lock_free_while_joining, state_while_joining) = std::thread::scope(|scope| {
+        let hold = scope.spawn(|| manager.run_takeover_hold("lead", "t-1", Some(&claude)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut free = false;
+        while Instant::now() < deadline {
+            if fixture.root.join("transfer-started").exists()
+                && wrapper::try_lock(&directory).unwrap().is_some()
+            {
+                free = !hold.is_finished();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let state = manager.load("lead").unwrap().extra["headless"]["takeover"]["state"].clone();
+        (hold.join().unwrap(), free, state)
+    });
+    assert_eq!(code.unwrap(), 7);
+    assert!(
+        lock_free_while_joining,
+        "the lock stood held through the bind join"
+    );
+    assert_eq!(state_while_joining, "ended");
+}
+
+#[test]
+fn a_gone_slot_refuses_handback_before_the_interactive_session_ends() {
+    // #3328 review: handback killed the writers, closed the tab and
+    // cleared the mark on its way to a wrapper launch that was always
+    // going to refuse the slot.
+    let fixture = Fixture::new();
+    let slot = TakeoverSlot::new(&fixture);
+    let mut manager = slotted_lane(&fixture, &slot);
+    manager.revive_wrkslots_executable = Some(slot.script.clone());
+    mark_taken_over(&manager);
+    // A live writer of the session: handback must not signal it.
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    let mut writer = session_writer(&session, false);
+    fs::write(fixture.root.join("slot-gone"), "").unwrap();
+
+    let error = manager
+        .handback_headless("lead", Duration::from_secs(1))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot lane1 is not active"), "{error}");
+    assert!(
+        writer.try_wait().unwrap().is_none(),
+        "the interactive writer was ended anyway"
+    );
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.extra["headless"]["takeover"]["state"], "interactive");
+    reap(vec![writer]);
+}

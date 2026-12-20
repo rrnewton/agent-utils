@@ -4833,9 +4833,16 @@ user. What each mode leaves open is listed under "Limits of the box" below.
   one budget. When the caller is already inside a slice (a harness's own sandbox slice, for
   example), the slot's slices are created inside it: wrkslots never moves a process out of an
   enclosing slice.
-- **Process identity.** Every step execs, so COMMAND keeps the caller's PID and stays a child of
+- **Process identity.** The calling process joins its scope through the user manager's D-Bus
+  API and every step after that execs, so COMMAND keeps the caller's PID and stays a child of
   the caller. A terminal multiplexer that only starts agents in a pane whose own shell is at its
-  prompt keeps working (except with `root` isolation; see below).
+  prompt keeps working (except with `root` isolation; see below). That placement can fail or
+  time out, though, and the default then falls back to `systemd-run --scope`, whose monitor
+  never execs COMMAND, so the PID changes. `--require-in-place` refuses by name instead. The
+  check runs at spawn rather than trusting an earlier proof that D-Bus was up, which matters to
+  a caller that pinned the PID it spawned, such as a headless agent wrapper restarting a harness
+  days after it proved the slot. The promise covers the scope placement: `root` still execs
+  `sudo` in front of COMMAND.
 - **Isolation** (`--isolation`, `configuration.sandbox.isolation`):
 
   | Mode | Limits | File-system view | Needs |
@@ -5110,11 +5117,20 @@ Per-run options override it: `--isolation`, `--home`, `--tmp-size`, `--env NAME=
 
 ### Starting an agent in a slot
 
-`wrkslots shell-command SLOT [--isolation MODE] [--format json] [-- COMMAND...]` prints one
-exec-only command line that replaces an interactive shell with `wrkslots run SLOT -- $SHELL -i`
-(or, with a COMMAND, with that program boxed; the pane then closes when it exits). It uses
-absolute interpreter paths and adds nothing to the shell's environment. With `--format json` it
-also prints the slot directory and the effective isolation. An agent launcher runs it in a fresh terminal pane,
+`wrkslots shell-command SLOT [--isolation MODE] [--require-in-place] [--read-write PATH]
+[--format json] [-- COMMAND...]` prints one exec-only command line that replaces an interactive
+shell with `wrkslots run SLOT -- $SHELL -i` (or, with a COMMAND, with that program boxed; the
+pane then closes when it exits). It uses the real interpreter's absolute path, because a wrapper
+that forks would change the PID, and it adds nothing to the shell's environment.
+`--require-in-place` and each `--read-write` path are passed through to `run` only when asked
+for, so a caller that asks for nothing new gets the line it always got.
+
+With `--format json` it also prints the slot directory, the effective isolation, and `argv`: the
+same command as words, without the shell's leading `exec`, since that's a builtin rather than a
+program. A launcher that spawns a process itself should spawn `argv` rather than parsing the
+line or rebuilding `run`'s words, because rebuilding loses the interpreter the line was careful
+to name. The command stays last, behind the one `--`, so the launcher can append its own launch
+arguments after it at every spawn. An agent launcher runs it in a fresh terminal pane,
 waits until the pane's own shell PID is again the foreground shell inside a wrkslots slice,
 registers the slot directory as the agent's working directory, and then starts the harness. The
 agent and everything it runs stay in the slot's box. Under `root` isolation the launcher instead

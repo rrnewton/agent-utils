@@ -1155,3 +1155,38 @@ def test_nested_resume_persists_and_duplicate_migrates(
     assert warning is not None and "already bound" in warning
     document = record.to_document()
     assert document["schema"] == 1 and document["resume"] is None
+
+
+def test_a_slotted_wrapper_record_refuses_before_any_slot_judgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3328: the Rust wrapper records a slot in the same five flat fields
+    # a pane lane uses, so this edition already refuses the record class
+    # at load. That refusal is the whole safety story here — stop can't
+    # archive the record or leave a slot judgement half-made, and the
+    # slot fields round-trip untouched for the edition that owns them.
+    from agentctl.errors import AgentDeliveryError
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "slot": "lane1", "slot_project": str(tmp_path),
+        "slot_isolation": "cgroup",
+        "slot_path": str(tmp_path / "worktrees" / "slots" / "lane1"),
+        "slot_checkout_alias": None,
+        "headless": {"schema": "agentctl-headless/v1", "harness": "claude",
+                     "session": _X},
+    })
+    path.write_text(json.dumps(document))
+    before = path.read_bytes()
+    for act in (
+        lambda: manager.status("worker"),
+        lambda: manager.stop("worker"),
+        lambda: manager.revive("worker"),
+    ):
+        with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+            act()
+    assert path.read_bytes() == before

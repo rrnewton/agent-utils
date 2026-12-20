@@ -3904,6 +3904,23 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     let lifecycle = status
         .as_ref()
         .and_then(|value| value["lifecycle"].as_str().map(str::to_owned));
+    // A headless lane comes back through the same revive plan as every
+    // other lane (#3328), and the plan is where the resemblance ends:
+    // nothing below that exists for a pane — the promote of a launch
+    // Herdr timed out, the dead-tab sweep, a fresh start in place of a
+    // conversation — has anything to act on, and two of the three would
+    // do real harm guessed at. Its console viewer is the wrapper's own
+    // to ensure, and `headless_viewers` proves it later in this run.
+    let headless = record_is_headless(manager.registry(), name);
+    if headless && lifecycle.as_deref() == Some("launch_failed") {
+        // No headless launch writes this lifecycle, and promote proves
+        // a harness in a recorded pane. Naming it beats a skipped row
+        // nobody would look at twice.
+        return json!({"name": name, "action": "refused", "headless": true,
+            "reason": "the headless record stands launch_failed, which no wrapper launch \
+                       writes and no promote can prove without a pane; inspect it with \
+                       `agentctl status` and stop or start it by hand"});
+    }
     if lifecycle.as_deref() == Some("launch_failed") {
         if options.dry_run {
             return json!({"name": name, "action": "promote", "dry_run": true});
@@ -3925,7 +3942,11 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     // A conversation that cannot be resumed never blocks a restore: the agent starts fresh,
     // and the report, the coordinator's notice and the agent's first prompt say so loudly
     // (owner decision, #686 agent-turnover). A pending revive journal finishes as it began.
-    let unresumable = if plan["action"] == "revive" {
+    // A headless lane is never offered the fresh start (#3328): its
+    // wrapper resumes or recovers the recorded session on its own terms,
+    // and a fresh session there is a turnover carrying a handoff, not a
+    // decision a boot restore makes for it.
+    let unresumable = if plan["action"] == "revive" && !headless {
         manager.revive_unresumable_reason(name).ok().flatten()
     } else {
         None
@@ -3933,8 +3954,12 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     // #2882: a plan that will launch first replaces the dead
     // same-named tabs Herdr auto-restored, so the launch never opens
     // a second tab beside a dead one. Promote and skip open nothing
-    // and run no sweep; a dry run previews the sweep's rows.
-    let sweep = if matches!(plan["action"].as_str(), Some("revive" | "recover")) {
+    // and run no sweep; a dry run previews the sweep's rows. A headless
+    // launch opens no tab either — the same-named tab Herdr restored is
+    // its console viewer, which the wrapper ensures and the viewer
+    // proof below judges, so sweeping it here would close a view of a
+    // lane that's about to run.
+    let sweep = if !headless && matches!(plan["action"].as_str(), Some("revive" | "recover")) {
         Some(replace_dead_named_tabs(
             client,
             manager,
@@ -3980,6 +4005,18 @@ fn recover_agent<A: ManagedApi + ?Sized>(
         "skip" => json!({"name": name, "action": "skipped", "reason": plan["reason"]}),
         _ => json!({"name": name, "action": "refused", "reason": plan["reason"]}),
     };
+    // A live slotted lane's plan already read who owns its slot
+    // (#1130), and dropping that here left the report saying a lane
+    // was skipped with nothing about the slot it stands in — including
+    // when the answer was owed, with the rebind remedy in it.
+    if row["action"] == "skipped" {
+        if let Some(owner) = plan.get("slot_owner") {
+            row["slot_owner"] = owner.clone();
+        }
+    }
+    if headless {
+        row["headless"] = json!(true);
+    }
     if let Some((mut rows, reason)) = sweep {
         // A `reused` row counts as replaced only when the launch
         // actually reused the candidate (#2882): the new pane is
@@ -4219,6 +4256,10 @@ struct SlotAgent {
     slot_path: Option<PathBuf>,
     /// A running record whose harness may have died; a failed launch is not held.
     running: bool,
+    /// Only the harness child sits in the box (#3328): the wrapper can
+    /// be asked whether the lane is there before Herdr is up, and a
+    /// transfer has to wait for a harness the socket doesn't name yet.
+    headless: bool,
 }
 
 /// The hold restore places on a dead agent's slot until the agent is back and owns it again.
@@ -4230,6 +4271,17 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
     names
         .iter()
         .filter(|name| !config.exclude.contains(name))
+        // A pinned desired set bounds the slot work too (#3328): a
+        // lane this restore won't bring back mustn't be remounted,
+        // Eden-restarted or held, since a hold on it has no lane loop
+        // left to drop it. The coordinator is always desired.
+        .filter(|name| {
+            config.coordinator.as_deref() == Some(name.as_str())
+                || config
+                    .agents
+                    .as_ref()
+                    .is_none_or(|desired| desired.iter().any(|wanted| wanted == *name))
+        })
         .filter_map(|name| {
             let bytes = fs::read(record_path(registry, name)?).ok()?;
             let record: Value = serde_json::from_slice(&bytes).ok()?;
@@ -4258,6 +4310,7 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
                 cwd: record["cwd"].as_str().map(PathBuf::from),
                 slot_path: record["slot_path"].as_str().map(PathBuf::from),
                 running: lifecycle == "running",
+                headless: record["adapter"] == crate::headless::ADAPTER,
             })
         })
         .collect()
@@ -4381,6 +4434,19 @@ fn slot_status_json(stdout: &str) -> Result<Value> {
 /// the slot's status row read before the transfer. Each command's non-zero
 /// refusal is retried twice with backoff (#1604); what still refuses is
 /// returned as an error carrying wrkslots' own last reason, never overridden.
+///
+/// A transfer that lands also drops restore's own reboot hold for
+/// `agent` (#3328), because this is the one bind every route shares.
+/// Restore's transfer can time out on a wrapper still starting or a
+/// harness in backoff, and its report completes anyway, so the
+/// wrapper's later spawn bind is the only thing that ever learns the
+/// lane came back; a blocked lane revived by hand, a pane revive, a
+/// fresh start and `rebind-slot` all arrive here too. Only the exact
+/// reason restore held this lane for goes — a hold somebody else
+/// placed stands, since nothing here can judge it — and an unhold
+/// that still refuses is an error rather than a quiet success, so the
+/// caller records the bind owed instead of nobody looking again. The
+/// returned row says the hold went, so no caller unholds twice.
 pub(crate) fn bind_slot_owner(
     host: &dyn Host,
     wrkslots: &Path,
@@ -4389,7 +4455,7 @@ pub(crate) fn bind_slot_owner(
     agent: &str,
     pid: u64,
 ) -> Result<Value> {
-    let row = slot_row(host, wrkslots, project, slot)?;
+    let mut row = slot_row(host, wrkslots, project, slot)?;
     let generation = row["generation"]
         .as_u64()
         .ok_or_else(|| fail("wrkslots status gave no generation"))?
@@ -4422,6 +4488,32 @@ pub(crate) fn bind_slot_owner(
             Duration::from_secs(120),
         );
         if moved.status == Some(0) {
+            // The agentctl name decides the hold, not the name wrkslots
+            // registered for the slot: restore held it for this lane.
+            if row["hold_reason"] == reboot_hold_reason(agent).as_str() {
+                let mut last_error = String::new();
+                let mut unheld = false;
+                for unhold_attempt in 0..3 {
+                    let outcome = unhold(host, wrkslots, project, slot);
+                    if outcome.status == Some(0) {
+                        unheld = true;
+                        break;
+                    }
+                    last_error = outcome.stderr.trim().to_owned();
+                    if unhold_attempt == 2 || outcome.status.is_none() {
+                        break;
+                    }
+                    host.sleep(bind_retry_delay(unhold_attempt, &last_error));
+                }
+                if !unheld {
+                    return Err(fail(format!(
+                        "slot {slot} is bound to pid {pid}, but restore's reboot hold \
+                         could not be dropped: {last_error}"
+                    )));
+                }
+                row["hold_reason"] = Value::Null;
+                row["agentctl_reboot_hold_unheld"] = json!(true);
+            }
             return Ok(row);
         }
         let reason = moved.stderr.trim().to_owned();
@@ -4453,38 +4545,118 @@ fn hold_slot(host: &dyn Host, wrkslots: &Path, agent: &SlotAgent) -> Value {
     })
 }
 
+/// Drop the hold on `slot` in `project`, as one host command.
+fn unhold(host: &dyn Host, wrkslots: &Path, project: &Path, slot: &str) -> CommandOutcome {
+    host.run(
+        &wrkslots_argv(wrkslots, project, &["unhold", slot]),
+        Some(project),
+        Duration::from_secs(120),
+    )
+}
+
+/// Drop the hold on `agent`'s slot.
+fn unhold_slot(host: &dyn Host, wrkslots: &Path, agent: &SlotAgent) -> CommandOutcome {
+    unhold(host, wrkslots, &agent.project, &agent.slot)
+}
+
+/// Bind a relaunched wrapper's harness as its slot's owner, waiting
+/// bounded for a harness from this boot to exist and to be in the box
+/// (#3328). Returns the pid bound and the slot row read before it.
+///
+/// A wrapper launch returns when the control socket answers, and the
+/// socket serves before the first harness spawns, so the record at
+/// that instant can still pin the previous boot's harness — a pid a
+/// transfer must never be asked for, however plausible it looks. The
+/// pinned pid also arrives before the box does: at spawn the child is
+/// still `wrkslots run` placing itself in the slot's scope, and entry
+/// under load is exactly when it takes longest (#1403), so a refused
+/// transfer is asked again inside the same startup budget rather than
+/// read as a lane that couldn't be bound. The clock and the sleep are
+/// the host's, as every other restore wait's are. What doesn't arrive
+/// is a lane still starting, or one whose harness keeps dying into
+/// backoff, and the caller records the bind owed rather than
+/// transferring a ghost.
+fn bind_headless_slot_owner<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    host: &dyn Host,
+    wrkslots: &Path,
+    agent: &SlotAgent,
+    boot_id: &str,
+    timeout: Duration,
+) -> Result<(u64, Value)> {
+    let started = host.now();
+    let mut refused = None;
+    loop {
+        if let Some(pid) = manager.current_boot_harness_pid(&agent.name, boot_id) {
+            match bind_slot_owner(
+                host,
+                wrkslots,
+                &agent.project,
+                &agent.slot,
+                &agent.name,
+                pid,
+            ) {
+                Ok(row) => return Ok((pid, row)),
+                Err(error) => refused = Some(error),
+            }
+        }
+        if host.now() - started >= timeout.as_secs_f64() {
+            return Err(refused.unwrap_or_else(|| {
+                fail(format!(
+                    "the relaunched wrapper of {} is still starting: no current-boot harness \
+                     pid arrived within {timeout:?}, so the slot owner bind is owed and \
+                     restore's reboot hold stands until the wrapper binds a harness it spawns",
+                    agent.name
+                ))
+            }));
+        }
+        host.sleep(if refused.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
+        });
+    }
+}
+
 /// Make the revived harness the slot's owner, then drop restore's own reboot hold.
+///
+/// For a headless lane the wrapper binds its own spawns on a thread of
+/// its own, so this transfer is verification rather than the only bind
+/// there is: `transfer-owner` treats the identity that already owns
+/// the slot as already owned, and whichever of the two lands second
+/// changes nothing. Either one drops the reboot hold, which is what
+/// gives a transfer that timed out here an exit later.
 fn transfer_slot<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     host: &dyn Host,
     wrkslots: &Path,
     agent: &SlotAgent,
+    boot_id: &str,
+    startup_timeout: Duration,
 ) -> Value {
     let mut token = None;
     let result = (|| -> Result<Value> {
         let status = manager.status(&agent.name)?;
         token = status["token"].as_str().map(str::to_owned);
-        let pid = ["harness_identity", "custom_process_identity"]
-            .iter()
-            .find_map(|key| status[*key]["pid"].as_u64())
-            .ok_or_else(|| fail("the revived harness has no pinned process"))?;
-        let row = bind_slot_owner(
-            host,
-            wrkslots,
-            &agent.project,
-            &agent.slot,
-            &agent.name,
-            pid,
-        )?;
-        let mut unheld = false;
-        if row["hold_reason"] == reboot_hold_reason(&agent.name).as_str() {
-            let released = host.run(
-                &wrkslots_argv(wrkslots, &agent.project, &["unhold", &agent.slot]),
-                Some(&agent.project),
-                Duration::from_secs(120),
-            );
-            unheld = released.status == Some(0);
-        }
+        let (pid, row) = if agent.headless {
+            bind_headless_slot_owner(manager, host, wrkslots, agent, boot_id, startup_timeout)?
+        } else {
+            let pid = ["harness_identity", "custom_process_identity"]
+                .iter()
+                .find_map(|key| status[*key]["pid"].as_u64())
+                .ok_or_else(|| fail("the revived harness has no pinned process"))?;
+            let row = bind_slot_owner(
+                host,
+                wrkslots,
+                &agent.project,
+                &agent.slot,
+                &agent.name,
+                pid,
+            )?;
+            (pid, row)
+        };
+        // The bind dropped the hold, as every bind now does.
+        let unheld = row["agentctl_reboot_hold_unheld"] == true;
         Ok(json!({
             "action": "transferred",
             "slot": agent.slot,
@@ -4534,6 +4706,8 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
     host: &dyn Host,
     wrkslots: Option<&Path>,
     boxed: &[SlotAgent],
+    boot_id: &str,
+    startup_timeout: Duration,
 ) {
     if !lane_revived(row) {
         return;
@@ -4545,12 +4719,77 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
         return;
     };
     row["slot_owner"] = match wrkslots {
-        Some(wrkslots) => transfer_slot(manager, host, wrkslots, agent),
+        Some(wrkslots) => transfer_slot(manager, host, wrkslots, agent, boot_id, startup_timeout),
         None => json!({
             "action": "skipped",
             "slot": agent.slot,
             "reason": "no wrkslots configured; the slot owner was not transferred",
             "remedy": format!("agentctl rebind-slot {}", agent.name),
+        }),
+    };
+}
+
+/// Drop restore's reboot hold from a boxed lane this run found alive
+/// (#3328).
+///
+/// The hold exists so no cleanup retires a slot before its agent is
+/// back, and until now the transfer was its only exit — which made it
+/// a trap for every lane that didn't need a transfer. A headless
+/// wrapper its unit restarted before restore reached it, a pane that
+/// survived a user-manager restart, and a lane a killed attempt
+/// already revived all stand in their slots with a reboot hold nobody
+/// would ever drop. Only restore's own reason is released: a hold
+/// somebody else placed, for a reason this run can't judge, stands.
+///
+/// A successful bind drops the hold wherever it happens, but a lane
+/// that's already back has no bind coming, and the bind check can
+/// refuse such a lane before its row ever says skipped. That row is
+/// asked about directly here, so the short-circuit doesn't strand the
+/// hold the skipped row would have lost.
+fn release_reboot_hold<A: ManagedApi + ?Sized>(
+    row: &mut Value,
+    manager: &ManagedAgents<'_, A>,
+    host: &dyn Host,
+    wrkslots: Option<&Path>,
+    boxed: &[SlotAgent],
+) {
+    let Some(name) = row["name"].as_str() else {
+        return;
+    };
+    let alive = row["resumed"] == true
+        || (row["action"] == "skipped"
+            && row["reason"].as_str() == Some("recorded harness process is alive"))
+        || (row["slot_bind"]["action"] == "refused" && manager.lane_provably_alive(name));
+    if !alive {
+        return;
+    }
+    let Some(agent) = boxed.iter().find(|agent| agent.name == name) else {
+        return;
+    };
+    let Some(wrkslots) = wrkslots else {
+        row["slot_hold"] = json!({
+            "action": "skipped",
+            "slot": agent.slot,
+            "reason": "no wrkslots configured; a reboot hold on the slot was not checked",
+        });
+        return;
+    };
+    row["slot_hold"] = match slot_row(host, wrkslots, &agent.project, &agent.slot) {
+        Ok(slot) if slot["hold_reason"] == reboot_hold_reason(&agent.name).as_str() => {
+            let outcome = unhold_slot(host, wrkslots, agent);
+            if outcome.status == Some(0) {
+                json!({"action": "unheld", "slot": agent.slot,
+                       "reason": "the lane is alive in its slot, so the reboot hold had nothing left to protect"})
+            } else {
+                json!({"action": "failed", "slot": agent.slot,
+                       "reason": outcome.stderr.trim()})
+            }
+        }
+        Ok(_) => json!({"action": "none", "slot": agent.slot}),
+        Err(error) => json!({
+            "action": "failed",
+            "slot": agent.slot,
+            "reason": format!("the slot's hold could not be read: {error}"),
         }),
     };
 }
@@ -4734,6 +4973,18 @@ fn record_path(registry: &Path, name: &str) -> Option<PathBuf> {
         .map(|directory| directory.join("agent.json"))
 }
 
+/// Whether the record of `name` names the headless wrapper, read from
+/// the record file alone: restore asks it before Herdr is up and for
+/// lanes whose status won't read, where the answer still decides
+/// whether a pane is owed anything (#3328). An unreadable record isn't
+/// headless here, so a down Herdr leaves it exactly as it always has.
+fn record_is_headless(registry: &Path, name: &str) -> bool {
+    record_path(registry, name)
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|record| record["adapter"] == crate::headless::ADAPTER)
+}
+
 /// Every boot id the registry's anchors were pinned under.
 ///
 /// Only running records count, and only the process each pinned (a native harness, or a custom
@@ -4830,7 +5081,13 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
             items.join("; ")
         }
     };
-    let pane = |row: &Value| format!("-> {}", row["pane_id"].as_str().unwrap_or("?"));
+    let pane = |row: &Value| {
+        if row["headless"] == true {
+            "(headless)".to_owned()
+        } else {
+            format!("-> {}", row["pane_id"].as_str().unwrap_or("?"))
+        }
+    };
     let reason = |row: &Value| {
         format!(
             "({})",
@@ -5601,7 +5858,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
     };
     report["slot_images"] = slot_images;
     report["slot_images_by_project"] = json!(images_by_project);
-    // After a restart, every running agent boxed to a slot is dead: hold its slot so no
+    // After a restart, a running agent boxed to a slot is usually dead: hold its slot so no
     // cleanup can retire it before the agent is revived and owns it again.
     // #1977, #2089: restart the covered projects' slots' Eden daemons
     // after the image remount and before the holds, one verb run per
@@ -5625,11 +5882,49 @@ pub fn restore<A: ManagedApi + ?Sized>(
         .filter(|row| row["status"] == "refused")
         .count());
     report["eden_daemons"] = json!(eden_rows);
+    // The manager stands before the holds (#3328), because a headless
+    // lane can be asked whether its wrapper is there without Herdr,
+    // and that answer decides whether its slot needs holding at all.
+    let manager = match ManagedAgents::new(client, registry) {
+        Ok(manager) => manager,
+        Err(error) => {
+            if !options.dry_run {
+                write_partial_report(&path, &report, host.now(), &error.to_string());
+            }
+            return Err(error);
+        }
+    };
+    // A restart isn't proof every lane died (#3328). A headless unit
+    // has no ordering against restore and may have relaunched its
+    // wrapper already, and a user-manager restart leaves panes and
+    // wrappers alike standing. Holding a live lane's slot strands the
+    // hold, since the transfer that used to be its only exit runs for
+    // lanes this run revived — so a wrapper that answers isn't held
+    // here, and a lane the lane loop finds alive has any standing
+    // reboot hold dropped there. A blocked wrapper still gets its
+    // hold: the lane isn't back, and its slot is exactly what cleanup
+    // must not retire meanwhile.
     report["slot_holds"] = match options.wrkslots.as_deref() {
         Some(wrkslots) if report["restart_detected"] == true && !options.dry_run => json!(boxed
             .iter()
             .filter(|agent| agent.running)
-            .map(|agent| hold_slot(host, wrkslots, agent))
+            .map(|agent| {
+                if agent.headless
+                    && manager
+                        .check_headless_wrapper(&agent.name)
+                        .is_some_and(|state| state.is_ok())
+                {
+                    json!({
+                        "slot": agent.slot,
+                        "agent": agent.name,
+                        "action": "not-held",
+                        "detail": "the headless wrapper already answers, so the lane is back \
+                                   in its slot and a reboot hold would only strand there",
+                    })
+                } else {
+                    hold_slot(host, wrkslots, agent)
+                }
+            })
             .collect::<Vec<_>>()),
         _ => json!([]),
     };
@@ -5686,27 +5981,31 @@ pub fn restore<A: ManagedApi + ?Sized>(
             }
         }
     }
-    let herdr_ready = certificate_ok && report["herdr"]["ready"] == true;
-    let manager = match ManagedAgents::new(client, registry) {
-        Ok(manager) => manager,
-        Err(error) => {
-            if !options.dry_run {
-                write_partial_report(&path, &report, host.now(), &error.to_string());
-            }
-            return Err(error);
-        }
-    };
+    let herdr_up = report["herdr"]["ready"] == true;
+    let herdr_ready = certificate_ok && herdr_up;
     // Early units (#1975), right after the Herdr wait and any
     // `herdr_unit` start and before every revive, so an owner-facing
     // bridge does not wait for each serial lane. Not gated on
     // `herdr_ready`: late units start when Herdr or the certificate
     // failed, and an early unit keeps that attempt. A manager
-    // failure above still starts nothing, as does a replay.
+    // failure earlier still starts nothing here, as does a replay.
     report["early_units"] = json!(start_units(host, &config.early_units, options.dry_run));
     write_progress(&report);
     let mut coordinator_ok = config.coordinator.is_none();
-    if herdr_ready {
-        if let Some(name) = config.coordinator.as_deref() {
+    // The certificate gates every lane, since every harness needs it;
+    // Herdr gates only the lanes that live in it (#3328). A headless
+    // wrapper needs no pane, so a down Herdr brings the headless lanes
+    // back and leaves the pane lanes unrowed, exactly as a down Herdr
+    // always left every lane. The boot still doesn't complete —
+    // `complete` and the notices keep `herdr_ready` — so the bounded
+    // retry runs again, carries the headless rows forward as resumed
+    // after re-proving them alive, and briefs them then.
+    if certificate_ok {
+        if let Some(name) = config
+            .coordinator
+            .as_deref()
+            .filter(|name| herdr_up || record_is_headless(registry, name))
+        {
             // #1130 D3: a slotted coordinator gets the same bind check and
             // slot-owner transfer as every other lane.
             let bind = match boxed.iter().find(|agent| agent.name == name) {
@@ -5735,7 +6034,18 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 host,
                 options.wrkslots.as_deref(),
                 &boxed,
+                &boot_id,
+                options.startup_timeout,
             );
+            if !options.dry_run {
+                release_reboot_hold(
+                    &mut row,
+                    &manager,
+                    host,
+                    options.wrkslots.as_deref(),
+                    &boxed,
+                );
+            }
             coordinator_ok = matches!(
                 row["action"].as_str(),
                 Some("revived" | "promoted" | "skipped" | "revive" | "promote")
@@ -5743,11 +6053,17 @@ pub fn restore<A: ManagedApi + ?Sized>(
             report["coordinator"] = row;
             if coordinator_ok {
                 let live = manager.status(name).unwrap_or(Value::Null);
-                report["also_registered"] = json!(config
-                    .also_registered
-                    .iter()
-                    .map(|other| register_elsewhere(client, other, &live, options.dry_run))
-                    .collect::<Vec<_>>());
+                // Another registry's record points at a live pane, so a
+                // headless coordinator has nothing to register
+                // elsewhere (#3328): registering its absent pane would
+                // retire and re-adopt the other record around nothing.
+                if live["pane_id"].is_string() {
+                    report["also_registered"] = json!(config
+                        .also_registered
+                        .iter()
+                        .map(|other| register_elsewhere(client, other, &live, options.dry_run))
+                        .collect::<Vec<_>>());
+                }
             }
             write_progress(&report);
         }
@@ -5767,6 +6083,11 @@ pub fn restore<A: ManagedApi + ?Sized>(
             .iter()
             .filter(|name| config.coordinator.as_deref() != Some(name.as_str()))
         {
+            // A down Herdr leaves its own lanes unrowed, as it always
+            // has; only the lanes that don't live in it run (#3328).
+            if !herdr_up && !record_is_headless(registry, name) {
+                continue;
+            }
             if config.exclude.contains(name) {
                 agents.push(json!({"name": name, "action": "excluded", "reason": "listed in restore.json exclude"}));
                 report["agents"] = json!(agents.clone());
@@ -5814,6 +6135,9 @@ pub fn restore<A: ManagedApi + ?Sized>(
             }
             // #1130 D3: never revive a slot lane into a slot whose bind
             // mount is missing; refuse that lane and carry on with the rest.
+            // A headless lane keeps the whole order (#3328) — remount,
+            // Eden restart, this proof, then the wrapper launch — even
+            // though `run-headless` asks the slot manager again itself.
             let bind = match boxed.iter().find(|agent| agent.name == *name) {
                 Some(agent) if options.wrkslots.is_some() && !options.dry_run => {
                     Some(verify_slot_bind(
@@ -5825,12 +6149,22 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 _ => None,
             };
             if let Some(Err(reason)) = &bind {
-                agents.push(json!({
+                let mut row = json!({
                     "name": name,
                     "action": "refused",
                     "reason": reason,
                     "slot_bind": {"action": "refused"},
-                }));
+                });
+                // A lane that came back on its own has no bind coming,
+                // so refusing it here mustn't strand the hold (#3328).
+                release_reboot_hold(
+                    &mut row,
+                    &manager,
+                    host,
+                    options.wrkslots.as_deref(),
+                    &boxed,
+                );
+                agents.push(row);
                 report["agents"] = json!(agents.clone());
                 write_progress(&report);
                 continue;
@@ -5851,6 +6185,16 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 if alive {
                     let mut row = prior.clone();
                     row["resumed"] = json!(true);
+                    // This run may have held the slot before it knew the
+                    // lane was back, and a carried row meets no transfer
+                    // to drop it (#3328).
+                    release_reboot_hold(
+                        &mut row,
+                        &manager,
+                        host,
+                        options.wrkslots.as_deref(),
+                        &boxed,
+                    );
                     agents.push(row);
                     report["agents"] = json!(agents.clone());
                     write_progress(&report);
@@ -5869,7 +6213,18 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 host,
                 options.wrkslots.as_deref(),
                 &boxed,
+                &boot_id,
+                options.startup_timeout,
             );
+            if !options.dry_run {
+                release_reboot_hold(
+                    &mut row,
+                    &manager,
+                    host,
+                    options.wrkslots.as_deref(),
+                    &boxed,
+                );
+            }
             agents.push(row);
             report["agents"] = json!(agents.clone());
             write_progress(&report);
@@ -5887,7 +6242,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // the bounded unit retry attempts it again instead of a later run
     // reading already-restored.
     let mut launched_survived = true;
-    if !options.dry_run && herdr_ready {
+    if !options.dry_run && certificate_ok {
         fn launched(row: &Value) -> bool {
             matches!(
                 row["action"].as_str(),
@@ -5901,7 +6256,23 @@ pub fn restore<A: ManagedApi + ?Sized>(
             let Some(name) = row["name"].as_str().map(str::to_owned) else {
                 return;
             };
-            if let Err(error) = manager.pane_info(&name) {
+            // Each lane is asked about the runtime it has (#3328): a
+            // headless record has no pane, so `pane_info` failed for
+            // every one of them and a wrapper that came back perfectly
+            // read as died-after-launch, keeping the boot incomplete
+            // for a lane that was running. The wrapper's socket is the
+            // proof, backoff included — a harness that died into a
+            // restart the wrapper already scheduled hasn't taken the
+            // lane with it.
+            let gone = match manager.check_headless_wrapper(&name) {
+                Some(Ok(_)) => None,
+                Some(Err(reason)) => Some(reason),
+                None => manager
+                    .pane_info(&name)
+                    .err()
+                    .map(|error| error.to_string()),
+            };
+            if let Some(error) = gone {
                 row["action"] = json!("died-after-launch");
                 row["reason"] = json!(format!("launched but its runtime did not survive: {error}"));
                 launched_survived = false;
@@ -8495,7 +8866,14 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
         }
     }
 
-    if let (Some(name), true) = (config.coordinator.as_deref(), herdr_up) {
+    // A headless coordinator answers for itself (#3328), so a down
+    // Herdr doesn't silence the one finding that says whether the team
+    // still has a coordinator.
+    if let Some(name) = config
+        .coordinator
+        .as_deref()
+        .filter(|name| herdr_up || record_is_headless(registry, name))
+    {
         if let Ok(manager) = ManagedAgents::new(client, registry) {
             let plan = manager.revive(name, true, None, Duration::from_secs(30));
             let alive = plan.as_ref().is_ok_and(|plan| {
@@ -13741,6 +14119,7 @@ mod tests {
             cwd: None,
             slot_path: None,
             running: true,
+            headless: false,
         };
         let missing = verify_slot_bind(&host, &agent, None).unwrap_err();
         assert!(
@@ -13869,6 +14248,7 @@ mod tests {
             cwd: None,
             slot_path: None,
             running: true,
+            headless: false,
         };
         let covered =
             vec![json!({"action": "ran", "project": "/projects/a", "slots": [], "warnings": []})];
@@ -13911,6 +14291,9 @@ mod tests {
         transfer_failures: RefCell<Vec<(Option<i32>, String)>>,
         calls: RefCell<(u32, u32)>,
         sleeps: RefCell<Vec<Duration>>,
+        hold_reason: Option<String>,
+        unhold_failure: Option<String>,
+        commands: RefCell<Vec<String>>,
     }
     impl BindHost {
         fn new(status: &[(Option<i32>, &str)], transfer: &[(Option<i32>, &str)]) -> Self {
@@ -13924,7 +14307,18 @@ mod tests {
                 transfer_failures: RefCell::new(owned(transfer)),
                 calls: RefCell::new((0, 0)),
                 sleeps: RefCell::new(Vec::new()),
+                hold_reason: None,
+                unhold_failure: None,
+                commands: RefCell::new(Vec::new()),
             }
+        }
+        fn held(mut self, reason: &str) -> Self {
+            self.hold_reason = Some(reason.to_owned());
+            self
+        }
+        fn unhold_refuses(mut self, reason: &str) -> Self {
+            self.unhold_failure = Some(reason.to_owned());
+            self
         }
         fn bind(&self) -> Result<Value> {
             bind_slot_owner(
@@ -13951,7 +14345,23 @@ mod tests {
             self.sleeps.borrow_mut().push(duration);
         }
         fn run(&self, argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
-            let status = argv.join(" ").contains(" status ");
+            let joined = argv.join(" ");
+            self.commands.borrow_mut().push(joined.clone());
+            if joined.contains(" unhold ") {
+                return match &self.unhold_failure {
+                    Some(reason) => CommandOutcome {
+                        status: Some(3),
+                        stdout: String::new(),
+                        stderr: reason.clone(),
+                    },
+                    None => CommandOutcome {
+                        status: Some(0),
+                        stdout: "unheld".to_owned(),
+                        stderr: String::new(),
+                    },
+                };
+            }
+            let status = joined.contains(" status ");
             let failures = if status {
                 self.calls.borrow_mut().0 += 1;
                 &self.status_failures
@@ -13970,8 +14380,9 @@ mod tests {
             CommandOutcome {
                 status: Some(0),
                 stdout: if status {
-                    "{\"active\":[{\"slot\":\"s1\",\"generation\":3,\"agent\":\"slot-agent\"}]}"
-                        .to_owned()
+                    json!({"active": [{"slot": "s1", "generation": 3, "agent": "slot-agent",
+                                       "hold_reason": self.hold_reason}]})
+                    .to_string()
                 } else {
                     "transferred".to_owned()
                 },
@@ -14027,6 +14438,65 @@ mod tests {
         assert!(host.bind().is_err());
         assert_eq!(*host.calls.borrow(), (1, 0));
         assert!(host.sleeps.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_successful_bind_drops_restores_reboot_hold_and_no_one_elses() {
+        // #3328: this is the one bind every route shares — a wrapper
+        // binding a harness it spawned after restore's transfer timed
+        // out, `rebind-slot` after a blocked lane is revived by hand, a
+        // pane revive's rebind, a fresh start, and restore's own
+        // transfer. The slot row names slot-agent, so this also proves
+        // the hold is judged by the agentctl name restore held it for.
+        let verbs = |host: &BindHost| {
+            host.commands
+                .borrow()
+                .iter()
+                .map(|command| {
+                    ["status", "transfer-owner", "unhold"]
+                        .into_iter()
+                        .find(|verb| command.contains(&format!(" {verb} ")))
+                        .unwrap_or("?")
+                })
+                .collect::<Vec<_>>()
+        };
+        let host = BindHost::new(&[], &[]).held(&reboot_hold_reason("worker"));
+        let row = host.bind().unwrap();
+        assert_eq!(verbs(&host), ["status", "transfer-owner", "unhold"]);
+        assert_eq!(row["agentctl_reboot_hold_unheld"], true, "{row}");
+        assert!(
+            row["hold_reason"].is_null(),
+            "the returned row doesn't invite a second unhold: {row}"
+        );
+
+        // A hold somebody else placed, and restore's hold for another
+        // lane, aren't this bind's to drop.
+        for reason in [
+            "operator: keep this slot for the investigation".to_owned(),
+            reboot_hold_reason("someone-else"),
+        ] {
+            let host = BindHost::new(&[], &[]).held(&reason);
+            assert_eq!(host.bind().unwrap()["hold_reason"], reason);
+            assert_eq!(verbs(&host), ["status", "transfer-owner"], "{reason}");
+        }
+
+        // A transfer that refused drops nothing: the lane isn't back.
+        let host = BindHost::new(&[], &[(Some(3), "REFUSED: owner is live"); 3])
+            .held(&reboot_hold_reason("worker"));
+        assert!(host.bind().is_err());
+        assert!(!verbs(&host).contains(&"unhold"), "{:?}", host.commands);
+
+        // An unhold that refused is a bind owed rather than a success
+        // nobody looks at again, because the callers record an error
+        // owed on the record and a success nowhere.
+        let host = BindHost::new(&[], &[])
+            .held(&reboot_hold_reason("worker"))
+            .unhold_refuses("REFUSED: state lock is busy");
+        let error = host.bind().unwrap_err().to_string();
+        assert!(
+            error.contains("reboot hold") && error.contains("state lock is busy"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

@@ -84,6 +84,15 @@ pub use stop_advice::{RecoveryAction, StopFailure};
 /// A `stop.json` as (device, inode, bytes), or `None` when absent (#3000).
 type StopRecordState = Option<(u64, u64, Vec<u8>)>;
 
+/// wrkslots' clean verdict on a lane's slot (#2945): the slot, its
+/// project, the executable that judged it, and the generation the
+/// removal must still match.
+type SlotJudgement = (String, PathBuf, PathBuf, i64);
+
+/// A `--keep-slot` stop's slot document beside the `stop.json` state
+/// captured before any retirement side effect (#3000).
+type KeptSlot = (Value, StopRecordState);
+
 const BRACKETED_PASTE_START: &str = "\u{1b}[200~";
 const BRACKETED_PASTE_END: &str = "\u{1b}[201~";
 const MAX_AGENT_RECORD_BYTES: usize = 1024 * 1024;
@@ -8896,6 +8905,13 @@ pub struct SlotLaunch {
 pub struct SlotShell {
     /// The exec-only line that enters the box.
     pub line: String,
+    /// That line as words, without the shell's leading `exec`, when
+    /// the slot manager is new enough to render them (#3328). It ends
+    /// in `--` and the command that was asked for, so a caller that
+    /// spawns a process itself can append its launch arguments after
+    /// it. A pane types the line and needs none of this, which is why
+    /// an older manager's answer still serves one.
+    pub argv: Option<Vec<String>>,
     /// The slot directory.
     pub slot_path: PathBuf,
     /// The effective isolation.
@@ -9082,6 +9098,32 @@ fn wrkslots_slot_blockers_skew(code: Option<i32>, stderr: &str) -> bool {
                 && stderr.contains("Usage: wrkslotsd <COMMAND>")))
 }
 
+/// The wrkslots a headless slot needs: the first whose
+/// `shell-command` renders an `argv` and takes `--require-in-place`
+/// and `--read-write`, and whose `run` knows `--require-in-place`
+/// (#3328).
+pub(crate) const WRKSLOTS_BOXED_ARGV_VERSION: &str = "0.19.0";
+
+/// The boxed argv a headless launch spawns, or a refusal naming the
+/// slot manager it needs.
+///
+/// There's deliberately no fallback here. Rebuilding `run`'s words in
+/// agentctl is the bug this replaces: the printed line names the real
+/// interpreter precisely because a wrapper forks, while a rebuilt
+/// argv invokes whatever executable was configured, and a script
+/// under a forking launcher changes the pid the wrapper pinned.
+pub(crate) fn boxed_slot_argv(shell: &SlotShell, slot: &str) -> Result<Vec<String>> {
+    shell.argv.clone().ok_or_else(|| {
+        fail(format!(
+            "wrkslots shell-command '{slot}' rendered no argv; that slot manager predates \
+             wrkslots {WRKSLOTS_BOXED_ARGV_VERSION}, and a headless slot won't rebuild the \
+             boxed command itself, since a forking launcher would change the harness pid \
+             the wrapper pinned. Update wrkslots to {WRKSLOTS_BOXED_ARGV_VERSION} or later \
+             and retry"
+        ))
+    })
+}
+
 /// Ask the slot manager for the exec-only command line that boxes a pane shell.
 ///
 /// Returns the command line, the slot directory (the agent's working directory), and the
@@ -9094,6 +9136,26 @@ pub fn slot_shell_command(
     launch: &SlotLaunch,
     project: &Path,
     command_argv: &[String],
+) -> Result<SlotShell> {
+    slot_shell_command_request(launch, project, command_argv, false, &[])
+}
+
+/// [`slot_shell_command`] for a caller that spawns the boxed process
+/// itself (#3328): the slot manager renders `--require-in-place` and
+/// every `read_write` path into the argv it returns, along with the
+/// real interpreter its line has always named. Asking for those here,
+/// rather than splicing them into an argv agentctl shouldn't touch, is
+/// what keeps the words the slot manager's own.
+///
+/// A slot manager too old for either flag refuses by name, with the
+/// version a headless slot needs, instead of leaving an argparse or
+/// clap complaint for an operator to decode.
+pub(crate) fn slot_shell_command_request(
+    launch: &SlotLaunch,
+    project: &Path,
+    command_argv: &[String],
+    require_in_place: bool,
+    read_write: &[PathBuf],
 ) -> Result<SlotShell> {
     let flag = if launch.project_box {
         "--box-isolation"
@@ -9143,6 +9205,13 @@ pub fn slot_shell_command(
     if let Some(isolation) = launch.isolation.as_deref() {
         command.args(["--isolation", isolation]);
     }
+    // Only when asked, so a pane's call is the call it always made.
+    if require_in_place {
+        command.arg("--require-in-place");
+    }
+    for path in read_write {
+        command.arg("--read-write").arg(path);
+    }
     command.args(["--format", "json"]);
     if !command_argv.is_empty() {
         command.arg("--").args(command_argv);
@@ -9190,6 +9259,36 @@ pub fn slot_shell_command(
         } else {
             detail.to_owned()
         };
+        // A parser refusal (exit 2 in both editions) naming a flag
+        // this call asked for is a slot manager from before the flag
+        // existed, not a bad value: Python's argparse says
+        // "unrecognized arguments: --require-in-place", Rust's clap
+        // "unexpected argument '--require-in-place' found". Its `run`
+        // wouldn't know --require-in-place either, so spawning
+        // anything would only move the refusal into a harness's
+        // stderr tail.
+        let asked: Vec<&str> = [
+            require_in_place.then_some("--require-in-place"),
+            (!read_write.is_empty()).then_some("--read-write"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let unknown = asked.iter().find(|flag| {
+            detail.contains("unrecognized arguments:") && detail.contains(**flag)
+                || detail.contains(&format!("unexpected argument '{flag}'"))
+        });
+        if output.status.code() == Some(2) {
+            if let Some(flag) = unknown {
+                return Err(fail(format!(
+                    "wrkslots shell-command '{slot}' doesn't know {flag}; that slot manager \
+                     predates wrkslots {WRKSLOTS_BOXED_ARGV_VERSION}, whose shell-command \
+                     renders the boxed argv and whose run refuses rather than falling back to \
+                     a monitor that changes the harness pid. Update wrkslots to \
+                     {WRKSLOTS_BOXED_ARGV_VERSION} or later and retry"
+                )));
+            }
+        }
         return Err(fail(format!(
             "wrkslots shell-command '{slot}' failed: {detail}"
         )));
@@ -9220,6 +9319,24 @@ pub fn slot_shell_command(
     if !SLOT_ISOLATIONS.contains(&effective) {
         return Err(invalid(&format!("unknown isolation {effective:?}")));
     }
+    // Absent on a slot manager from before #3328, which a pane still
+    // runs happily; a headless launch refuses it where it needs it.
+    // Present but malformed is invalid JSON either way. Words after
+    // the first may be empty, since a command's own arguments may be.
+    let argv = match object.get("argv") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(words)) => {
+            let words: Option<Vec<String>> = words
+                .iter()
+                .map(|word| word.as_str().map(str::to_owned))
+                .collect();
+            match words {
+                Some(words) if words.first().is_some_and(|word| !word.is_empty()) => Some(words),
+                _ => return Err(invalid("argv is not a nonempty list of words")),
+            }
+        }
+        Some(_) => return Err(invalid("argv is not a list of words")),
+    };
     // #3195: a slot manager that doesn't name the landing directory
     // would quietly put an Eden lane in its slot directory, which is
     // the bug itself, so it refuses here rather than falling back.
@@ -9293,10 +9410,201 @@ pub fn slot_shell_command(
     }
     Ok(SlotShell {
         line: line.to_owned(),
+        argv,
         slot_path: PathBuf::from(slot_path),
         isolation: effective.to_owned(),
         cwd,
         eden_checkout,
+    })
+}
+
+/// The isolation a headless boxed launch may use (#3328
+/// headless-slot-box), given the effective isolation the slot manager
+/// reported.
+///
+/// Root isolation keeps sudo as the process the caller started, with the
+/// harness below a monitor. A pane solves that with the relay, which
+/// finds the program below sudo; the headless wrapper's identity pin,
+/// process-group stop, previous-harness guard and session-writer scan all
+/// assume its child is the harness itself, so root refuses by name here
+/// rather than running a lane those guards can't see. An opt-in
+/// `write_sandbox` launch whose project config says root runs under
+/// userns instead, as a pane harness with no relay already does (#1205);
+/// Muse's runtime works there. Claude Code doesn't: its native binary
+/// performs the seteuid step a user namespace refuses, so userns refuses
+/// for it however it was reached, and cgroup — a real slot, owner, limits
+/// and build cache, with no file-system view — is its headless form.
+pub(crate) fn resolve_headless_box_isolation(
+    harness: &str,
+    effective: &str,
+    explicit_root: bool,
+    write_sandbox: bool,
+) -> Result<String> {
+    if effective == "userns" && harness == "claude" {
+        return Err(fail(
+            "a headless Claude Code lane can't run under userns slot isolation (#3328): \
+             its native binary performs the seteuid step a user namespace refuses, so the \
+             harness would die on every spawn. Use --slot-isolation cgroup, which gives it \
+             the slot, its limits and its build cache with no file-system view",
+        ));
+    }
+    if effective != "root" {
+        return Ok(effective.to_owned());
+    }
+    if write_sandbox && !explicit_root && harness != "claude" {
+        return Ok("userns".to_owned());
+    }
+    Err(fail(format!(
+        "root slot isolation doesn't support a headless lane (#3328): sudo would stay the \
+         wrapper's child with the {harness} harness below a monitor, and the wrapper's \
+         identity pin, stop and session-writer guard all need its child to be the harness. \
+         {}",
+        if harness == "claude" {
+            "Claude Code can't enter a user namespace either, so use --slot-isolation cgroup"
+        } else {
+            "Use --slot-isolation userns for the confined view, or cgroup for limits only"
+        }
+    )))
+}
+
+/// One slot launch after the slot manager has answered for it: what a
+/// pane start and a headless start both record, and where the lane lands.
+pub(crate) struct ResolvedSlot {
+    /// The launch as asked, with the configured wrkslots filled in.
+    pub(crate) launch: SlotLaunch,
+    /// The slot manager's answer for the effective isolation.
+    pub(crate) shell: SlotShell,
+    /// The effective isolation, after any coercion.
+    pub(crate) isolation: String,
+    /// Where the lane works: the slot, an Eden mount, or its alias.
+    pub(crate) cwd: PathBuf,
+    /// The slot directory itself.
+    pub(crate) slot_path: PathBuf,
+    /// The project the slot manager was asked in.
+    pub(crate) project: PathBuf,
+    /// The project root the record names (#1140).
+    pub(crate) recorded_project: PathBuf,
+}
+
+/// Resolve a slot launch through the slot manager, refusing everything a
+/// record must never name: an unknown slot, a `/tmp` checkout alias, an
+/// Eden slot under root, a landing directory or mount that isn't there,
+/// and a project root that's the slot itself. `headless` chooses the
+/// isolation policy ([`resolve_headless_box_isolation`] against
+/// [`resolve_box_isolation`]); the rest is one path, so a headless lane
+/// can't drift from what a pane would have been given (#3328).
+pub(crate) fn resolve_slot_launch(
+    registry: &Path,
+    launch: &SlotLaunch,
+    cwd: &Path,
+    harness: &str,
+    headless: bool,
+) -> Result<ResolvedSlot> {
+    if !valid_metadata_text(&launch.slot) {
+        return Err(fail("slot must be nonempty and contain no NUL"));
+    }
+    let project = launch.project.clone().unwrap_or_else(|| cwd.to_path_buf());
+    let project = fs::canonicalize(&project).map_err(|_| {
+        fail(format!(
+            "slot project is not a directory: {}",
+            project.display()
+        ))
+    })?;
+    let mut launch = launch.clone();
+    if launch.executable.is_none() {
+        launch.executable = revive::configured_wrkslots(registry)?;
+    }
+    if launch.project_box && launch.box_cwd.is_none() {
+        // A coordinator box starts where the agent was asked to work.
+        launch.box_cwd = Some(cwd.to_path_buf());
+    }
+    if launch
+        .checkout_alias
+        .as_deref()
+        .is_some_and(alias_below_tmp)
+    {
+        return Err(fail(
+            "--slot-checkout-alias below /tmp isn't supported for an agent lane (#3195): the box creates that mount point in its own tmpfs, while the lane, revive and restart need the recorded directory on the host. Use an existing empty host directory",
+        ));
+    }
+    let shell = slot_shell_command(&launch, &project, &[])?;
+    let isolation = shell.isolation.clone();
+    // #1205: an opt-in write-sandbox launch of a harness with no
+    // root relay, whose project config says root, runs under
+    // userns. A relay harness such as Muse keeps root in a pane;
+    // headless, where no relay stands, it coerces too (#3328).
+    let explicit_root = launch.isolation.as_deref() == Some("root");
+    let resolved = if headless {
+        resolve_headless_box_isolation(harness, &isolation, explicit_root, launch.write_sandbox)
+    } else {
+        resolve_box_isolation(harness, &isolation, explicit_root, launch.write_sandbox)
+    }?;
+    let (shell, isolation) = if resolved != isolation {
+        let mut coerced = launch.clone();
+        coerced.isolation = Some(resolved.clone());
+        (slot_shell_command(&coerced, &project, &[])?, resolved)
+    } else {
+        (shell, resolved)
+    };
+    if headless {
+        // Before a record stands or a wrapper spawns: an old slot
+        // manager can't render a boxed argv, and finding that out at
+        // harness spawn, days after a revive planned itself around
+        // the slot, helps nobody (#3328).
+        boxed_slot_argv(&shell, &launch.slot)?;
+    }
+    // Root refuses here, after coercion and before a record or
+    // pane exists (#3195): wrkslots keeps root printable, since a
+    // write-sandbox launch configured for root becomes userns
+    // above, and refusing there would break it.
+    if shell.eden_checkout.is_some() && isolation == "root" {
+        return Err(fail(format!(
+            "--slot {:?} is an Eden slot, and root isolation can't enter one (#3195): the relay can't reach the checkout through the root view, and Sapling's shared store isn't bound. Use --slot-isolation cgroup for monorepo work, or userns for the confined view",
+            launch.slot
+        )));
+    }
+    // A landing directory, slot or Eden mount that isn't
+    // there -- a dead FUSE mount, or a regular file where a
+    // directory should be -- refuses here, before a record
+    // or a tab exists (#3195). The mount gets its own check,
+    // as in Python, because an alias can stand empty on the
+    // host while the checkout behind it is gone.
+    let slot_cwd = existing_slot_directory(&shell.cwd, "the slot's landing directory", "")?;
+    let slot_path = existing_slot_directory(&shell.slot_path, "slot directory", "")?;
+    if let Some(checkout) = shell.eden_checkout.as_deref() {
+        existing_slot_directory(
+            checkout,
+            "the Eden checkout",
+            "; its mount is missing or dead, so restore the mount and retry",
+        )?;
+    }
+    // The recorded project must be the root holding the slot, never
+    // the slot directory itself (#1140): revive forces the recorded
+    // root, so a self-referential record reads the slot's own config
+    // copy and double-nests. An explicit --slot-project is recorded
+    // as given; a defaulted one records the discovered root.
+    let recorded_project = if launch.project.is_some() {
+        project.clone()
+    } else {
+        discovered_slot_project(&slot_path).unwrap_or_else(|| project.clone())
+    };
+    if !launch.project_box && recorded_project == slot_path {
+        return Err(fail(format!(
+            "--slot-project must name the project root holding slot {:?}, not \
+             the slot directory itself ({}); pass --slot-project with the \
+             directory holding .wrkslots.yml",
+            launch.slot,
+            slot_path.display()
+        )));
+    }
+    Ok(ResolvedSlot {
+        launch,
+        shell,
+        isolation,
+        cwd: slot_cwd,
+        slot_path,
+        project,
+        recorded_project,
     })
 }
 
@@ -15311,99 +15619,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         let (cwd, slot_command) = match options.slot.as_ref() {
             Some(launch) => {
-                if !valid_metadata_text(&launch.slot) {
-                    return Err(fail("slot must be nonempty and contain no NUL"));
-                }
-                let project = launch.project.clone().unwrap_or_else(|| cwd.clone());
-                let project = fs::canonicalize(&project).map_err(|_| {
-                    fail(format!(
-                        "slot project is not a directory: {}",
-                        project.display()
-                    ))
-                })?;
-                let mut launch = launch.clone();
-                if launch.executable.is_none() {
-                    launch.executable = revive::configured_wrkslots(&self.registry)?;
-                }
-                if launch.project_box && launch.box_cwd.is_none() {
-                    // A coordinator box starts where the agent was asked to work.
-                    launch.box_cwd = Some(cwd.clone());
-                }
+                let ResolvedSlot {
+                    launch,
+                    shell,
+                    isolation,
+                    cwd: slot_cwd,
+                    slot_path,
+                    project,
+                    recorded_project,
+                } = resolve_slot_launch(&self.registry, launch, &cwd, &options.harness, false)?;
                 let launch = &launch;
-                if launch
-                    .checkout_alias
-                    .as_deref()
-                    .is_some_and(alias_below_tmp)
-                {
-                    return Err(fail(
-                        "--slot-checkout-alias below /tmp isn't supported for an agent lane (#3195): the box creates that mount point in its own tmpfs, while the pane, revive and restart need the recorded directory on the host. Use an existing empty host directory",
-                    ));
-                }
-                let shell = slot_shell_command(launch, &project, &[])?;
-                let isolation = shell.isolation.clone();
-                // #1205: an opt-in write-sandbox launch of a harness with no
-                // root relay, whose project config says root, runs under
-                // userns. A relay harness such as Muse keeps root.
-                let (shell, isolation) = match resolve_box_isolation(
-                    &options.harness,
-                    &isolation,
-                    launch.isolation.as_deref() == Some("root"),
-                    launch.write_sandbox,
-                ) {
-                    Ok(resolved) if resolved != isolation => {
-                        let mut coerced = launch.clone();
-                        coerced.isolation = Some(resolved.clone());
-                        (slot_shell_command(&coerced, &project, &[])?, resolved)
-                    }
-                    Ok(resolved) => (shell, resolved),
-                    Err(error) => return Err(error),
-                };
-                // Root refuses here, after coercion and before a record or
-                // pane exists (#3195): wrkslots keeps root printable, since a
-                // write-sandbox launch configured for root becomes userns
-                // above, and refusing there would break it.
-                if shell.eden_checkout.is_some() && isolation == "root" {
-                    return Err(fail(format!(
-                        "--slot {:?} is an Eden slot, and root isolation can't enter one (#3195): the relay can't reach the checkout through the root view, and Sapling's shared store isn't bound. Use --slot-isolation cgroup for monorepo work, or userns for the confined view",
-                        launch.slot
-                    )));
-                }
                 let line = shell.line.clone();
-                // A landing directory, slot or Eden mount that isn't
-                // there -- a dead FUSE mount, or a regular file where a
-                // directory should be -- refuses here, before a record
-                // or a tab exists (#3195). The mount gets its own check,
-                // as in Python, because an alias can stand empty on the
-                // host while the checkout behind it is gone.
-                let slot_cwd =
-                    existing_slot_directory(&shell.cwd, "the slot's landing directory", "")?;
-                let slot_path = existing_slot_directory(&shell.slot_path, "slot directory", "")?;
-                if let Some(checkout) = shell.eden_checkout.as_deref() {
-                    existing_slot_directory(
-                        checkout,
-                        "the Eden checkout",
-                        "; its mount is missing or dead, so restore the mount and retry",
-                    )?;
-                }
-                // The recorded project must be the root holding the slot, never
-                // the slot directory itself (#1140): revive forces the recorded
-                // root, so a self-referential record reads the slot's own config
-                // copy and double-nests. An explicit --slot-project is recorded
-                // as given; a defaulted one records the discovered root.
-                let recorded_project = if launch.project.is_some() {
-                    project.clone()
-                } else {
-                    discovered_slot_project(&slot_path).unwrap_or_else(|| project.clone())
-                };
-                if !launch.project_box && recorded_project == slot_path {
-                    return Err(fail(format!(
-                        "--slot-project must name the project root holding slot {:?}, not \
-                         the slot directory itself ({}); pass --slot-project with the \
-                         directory holding .wrkslots.yml",
-                        launch.slot,
-                        slot_path.display()
-                    )));
-                }
                 if launch.project_box {
                     launch_extra.insert(
                         "project_box".to_owned(),
@@ -15880,16 +16106,45 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// minutes never writes its stale copy back, and a generation that
     /// changed under it is left alone. Best-effort with a warning: the
     /// bind's own outcome must not be masked by the note about it. No
-    /// lifecycle lock, which revive already holds when it rebinds.
+    /// lifecycle lock, which revive already holds when it rebinds, but
+    /// the identity lock stands: a bind thread that lands minutes late
+    /// (#3328) must not read a record, lose a race with a session
+    /// switch, and write the old session back.
     pub(crate) fn note_slot_owner_bind(
         &self,
         agent_name: &str,
         token: Option<&str>,
         reason: Option<&str>,
     ) {
+        self.note_slot_owner_bind_for(agent_name, token, None, reason);
+    }
+
+    /// [`Self::note_slot_owner_bind`] for a bind that belongs to one
+    /// headless session (#3328). Turnover keeps the token on purpose, so
+    /// a token alone can't tell a late bind for the old session from the
+    /// new lane's own; a session that moved on gets no note at all,
+    /// since the wrapper that owns it binds its own spawns.
+    pub(crate) fn note_slot_owner_bind_for(
+        &self,
+        agent_name: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+        reason: Option<&str>,
+    ) {
         let outcome = (|| -> Result<()> {
+            let _identity = self.identity_lock()?;
             let record = self.read_record(agent_name)?;
             if token.is_some_and(|token| token != record.token) {
+                return Ok(());
+            }
+            if session.is_some_and(|session| {
+                record
+                    .extra
+                    .get("headless")
+                    .and_then(|headless| headless.get("session"))
+                    .and_then(Value::as_str)
+                    != Some(session)
+            }) {
                 return Ok(());
             }
             let mut updated = record.clone();
@@ -25139,10 +25394,7 @@ its drain would also type, so it was not queued",
     /// judgement is wrkslots' own (`slot-blockers`), never a second
     /// implementation here; when it cannot be made, stopping refuses
     /// rather than retiring the lane and stranding the slot.
-    fn assert_slot_retireable(
-        &self,
-        record: &AgentRecord,
-    ) -> Result<Option<(String, PathBuf, PathBuf, i64)>> {
+    fn assert_slot_retireable(&self, record: &AgentRecord) -> Result<Option<SlotJudgement>> {
         let Some(slot) = record.slot.as_deref().filter(|slot| !slot.is_empty()) else {
             return Ok(None);
         };
@@ -25320,6 +25572,60 @@ its drain would also type, so it was not queued",
         )))
     }
 
+    /// Judge a stopping lane's slot, or capture what keeping it records
+    /// (#2945, #3000, #3328 headless-slot-box): at most one half of the
+    /// pair is ever present, and [`Self::remove_slot_after_retire`]
+    /// consumes both once the lane itself is archived.
+    ///
+    /// One path covers a pane and a headless wrapper, so a boxed
+    /// headless lane can't retire under a weaker rule than the pane
+    /// beside it. Callers run their own cheap identity guards first —
+    /// a replaced token or a takeover shouldn't wait behind a judgement
+    /// that may take minutes — but no retirement side effect may precede
+    /// this call, and a kept stop captures `stop.json` here, so an
+    /// unusable one refuses while the pane or the wrapper still stands
+    /// and a stale one is recognisable afterwards.
+    ///
+    /// `--keep-slot` is the coordinator's explicit assertion that the
+    /// slot stays, so wrkslots isn't consulted at all: no judgement and
+    /// no removal, while every agentctl guard still applies. That gate
+    /// counts the lane's own live harness as `live-processes` — the
+    /// pane's, or the boxed child the wrapper runs — tests only the
+    /// structured finish handoff, so write-handoff+release still reads
+    /// no-handoff, and hard-blocks a successor's branch-changed
+    /// checkout. The awkward default that follows is parity rather
+    /// than an oversight: a plain stop of a live slotted lane usually
+    /// refuses, which makes `--keep-slot` the ordinary teardown of one,
+    /// headless exactly as interactive.
+    fn slot_stop_plan(
+        &self,
+        agent_name: &str,
+        record: &AgentRecord,
+        keep_slot: bool,
+    ) -> Result<(Option<SlotJudgement>, Option<KeptSlot>)> {
+        if keep_slot && record.slot.as_deref().is_none_or(str::is_empty) {
+            return Err(fail(format!(
+                "--keep-slot applies only to an agent that holds a wrkslots slot; {agent_name:?} holds none"
+            )));
+        }
+        if keep_slot {
+            return Ok((
+                None,
+                Some((
+                    json!({
+                        "slot": record.slot,
+                        "project": record.slot_project.clone().map(PathBuf::from)
+                            .or_else(|| discovered_slot_project(Path::new(record.slot_path.as_deref().unwrap_or(&record.cwd)))),
+                        "kept": true,
+                        "awaiting": "coordinator",
+                    }),
+                    Self::stop_record_state(&self.directory(&record.name)?.join("stop.json"))?,
+                )),
+            ));
+        }
+        Ok((self.assert_slot_retireable(record)?, None))
+    }
+
     /// Remove the retired lane's slot (#2945 Slice 2).
     ///
     /// Runs only after the lane's own retirement succeeded and the
@@ -25329,9 +25635,9 @@ its drain would also type, so it was not queued",
     fn remove_slot_after_retire(
         &self,
         lane: &str,
-        judgement: Option<(String, PathBuf, PathBuf, i64)>,
+        judgement: Option<SlotJudgement>,
         mut result: Value,
-        kept_slot: Option<(Value, StopRecordState)>,
+        kept_slot: Option<KeptSlot>,
     ) -> Result<Value> {
         if let Some((kept, before)) = kept_slot {
             // The existing records carry this, with no parallel state: the
@@ -25351,8 +25657,8 @@ its drain would also type, so it was not queued",
                 // archive back without clearing it -- so its stopped_at,
                 // source, detail and pane must not ride beside the new
                 // slot_kept, and a malformed stale record is replaced
-                // rather than losing slot_kept after the pane closed
-                // (#3000).
+                // rather than losing slot_kept after the pane closed or
+                // the wrapper exited (#3000).
                 let after = Self::stop_record_state(&stop_record)?;
                 let mut existing = match &after {
                     Some((_, _, content)) if after != before => {
@@ -25509,11 +25815,9 @@ its drain would also type, so it was not queued",
                 "--retire-dead-native excludes --retire-dead-adoption and --recover-legacy-adoption",
             ));
         }
-        if options.keep_slot
-            && (record.adapter == turn_runner::ADAPTER || record.is_headless() || record.is_cloud())
-        {
+        if options.keep_slot && (record.adapter == turn_runner::ADAPTER || record.is_cloud()) {
             return Err(fail(
-                "--keep-slot applies only to interactive herdr or tmux records, whose stop the slot gate covers; this runtime's stop never consults wrkslots, so there is no slot judgement to set aside",
+                "--keep-slot applies only to interactive herdr or tmux records and headless wrapper records, whose stop the slot gate covers (#3328); a turn-runner or agentcloud stop never consults wrkslots, so there is no slot judgement to set aside",
             ));
         }
         if record.adapter == turn_runner::ADAPTER {
@@ -25584,40 +25888,12 @@ its drain would also type, so it was not queued",
                 "refusing to stop {agent_name:?}: move is incomplete"
             )));
         }
-        if options.keep_slot && record.slot.as_deref().is_none_or(str::is_empty) {
-            return Err(fail(format!(
-                "--keep-slot applies only to an agent that holds a wrkslots slot; {agent_name:?} holds none"
-            )));
-        }
-        // --keep-slot (#3000) is the coordinator's explicit assertion that
-        // the slot stays, so wrkslots is not consulted at all: no
-        // slot-blockers judgement (which counts this lane's own pane as
-        // live-processes, tests only the structured finish handoff so
-        // write-handoff+release still reads no-handoff, and hard-blocks a
-        // successor's branch-changed checkout) and no removal. Every
-        // agentctl guard below still applies.
-        // Captured before any retirement side effect, so an unusable
-        // stop.json refuses while the pane still stands and a stale one
-        // is recognisable afterwards (#3000).
-        let kept_slot = if options.keep_slot {
-            Some((
-                json!({
-                    "slot": record.slot,
-                    "project": record.slot_project.clone().map(PathBuf::from)
-                        .or_else(|| discovered_slot_project(Path::new(record.slot_path.as_deref().unwrap_or(&record.cwd)))),
-                    "kept": true,
-                    "awaiting": "coordinator",
-                }),
-                Self::stop_record_state(&self.directory(&record.name)?.join("stop.json"))?,
-            ))
-        } else {
-            None
-        };
-        let slot_judgement = if options.keep_slot {
-            None
-        } else {
-            self.assert_slot_retireable(&record)?
-        };
+        // Judged or captured before any retirement side effect, while
+        // the pane still stands; every agentctl guard below still
+        // applies to a kept stop (#3000). `retire_headless` takes the
+        // same plan at the matching point of its own guards (#3328).
+        let (slot_judgement, kept_slot) =
+            self.slot_stop_plan(agent_name, &record, options.keep_slot)?;
         let retirement = if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
             let queue = self.retirement_queue_locks(&pinned)?;
@@ -29319,12 +29595,12 @@ pub(crate) mod tests {
         let script = root.join(format!("fake-wrkslots-{behaviour}"));
         let body = match behaviour {
             "ok" => format!(
-                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\"}}\\n'",
+                "printf '{{\"command\": \"exec boxed-shell\", \"argv\": [\"boxed-shell\"], \"slot_path\": \"{0}\", \"cwd\": \"{0}\"}}\\n'",
                 slot_path.display()
             ),
             "fail" => "echo 'unknown slot s9' >&2; exit 3".to_owned(),
             "root" => format!(
-                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\", \"isolation\": \"root\"}}\\n'",
+                "printf '{{\"command\": \"exec boxed-shell\", \"argv\": [\"boxed-shell\"], \"slot_path\": \"{0}\", \"cwd\": \"{0}\", \"isolation\": \"root\"}}\\n'",
                 slot_path.display()
             ),
             _ => "echo 'not json'".to_owned(),
@@ -29463,9 +29739,9 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-cwd='@MOUNT@'; alias_json=null; extra=
-if [ -n "$alias" ]; then cwd=$alias; alias_json="\"$alias\""; extra=" --checkout-alias $alias"; fi
-printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":"@SLOT@","cwd":"%s","isolation":"%s","checkout":{"kind":"eden","path":"@MOUNT@"},"checkout_alias":%s}\n' "$cwd" "$mode" "$extra" "$cwd" "$mode" "$alias_json"
+cwd='@MOUNT@'; alias_json=null; extra=; extra_argv=
+if [ -n "$alias" ]; then cwd=$alias; alias_json="\"$alias\""; extra=" --checkout-alias $alias"; extra_argv=",\"--checkout-alias\",\"$alias\""; fi
+printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","argv":["wrkslots","run","s1","--cwd","%s","--isolation","%s"%s],"slot_path":"@SLOT@","cwd":"%s","isolation":"%s","checkout":{"kind":"eden","path":"@MOUNT@"},"checkout_alias":%s}\n' "$cwd" "$mode" "$extra" "$cwd" "$mode" "$extra_argv" "$cwd" "$mode" "$alias_json"
 "#
             .replace("@CALLS@", &calls.display().to_string())
             .replace("@DEFAULT@", configured_isolation)
@@ -31882,6 +32158,52 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
         fs::read_to_string(fixture.root.join("fake-wrkslots.log")).unwrap_or_default()
     }
 
+    /// Turn the fixture's `worker` into the record a headless start
+    /// writes (#3328), slot fields included when it holds one. No
+    /// wrapper runs: a missing control socket is the between-generations
+    /// case `retire_headless` already handles by recording the stop, so
+    /// the marker's absence is what proves a refusal asked it nothing.
+    fn make_headless_worker(fixture: &Fixture) {
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.adapter = "harness-wrapper".to_owned();
+        record.mode = "headless".to_owned();
+        record.backend = "none".to_owned();
+        record.custom_process_identity = None;
+        record.foreign_shell_identity = None;
+        record.terminal_id = None;
+        record.harness_identity = None;
+        record.anchor_rule = None;
+        record.native_session = None;
+        record.launch_spec = None;
+        record.workspace_id = None;
+        record.tab_id = None;
+        record.pane_id = None;
+        record.session_agent = None;
+        record.session_value = None;
+        record.resume = None;
+        record.goal_session_id = None;
+        if record.slot.is_some() {
+            record.slot_isolation = Some("userns".to_owned());
+            record.slot_path = Some(fixture.root.join("slot-a").to_string_lossy().into_owned());
+        }
+        record.extra.insert(
+            "headless".to_owned(),
+            json!({
+                "schema": "agentctl-headless/v1",
+                "harness": record.harness,
+                "session": "11111111-1111-1111-1111-111111111111",
+            }),
+        );
+        manager.save(&record).unwrap();
+    }
+
+    fn stop_marker(fixture: &Fixture) -> PathBuf {
+        fixture
+            .root
+            .join("registry/agents/worker/stop-requested.json")
+    }
+
     #[test]
     fn stop_refuses_by_name_when_wrkslots_is_too_old() {
         // #3004: only this call's two real stale shapes, behind the
@@ -32086,7 +32408,7 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
     }
 
     #[test]
-    fn keep_slot_refuses_no_slot_and_non_interactive_and_guards_hold() {
+    fn keep_slot_refuses_no_slot_and_ungated_runtimes_and_guards_hold() {
         let fixture = Fixture::new();
         fixture.start(None);
         let manager = fixture.manager();
@@ -32095,15 +32417,34 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
             .unwrap_err()
             .to_string()
             .contains("holds none"));
+        // A headless wrapper stop is gated now (#3328); the runtimes
+        // whose stop still never consults wrkslots refuse in words that
+        // say so, slotted record or not.
         let mut record = manager.load("worker").unwrap();
         record.slot = Some("slot-a".to_owned());
-        record.adapter = "harness-wrapper".to_owned();
+        record.adapter = "turn-runner".to_owned();
+        manager.save(&record).unwrap();
+        let error = manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("headless wrapper records")
+                && error.contains("turn-runner or agentcloud stop never consults wrkslots"),
+            "{error}"
+        );
+        let fixture = Fixture::new();
+        fixture.start(None);
+        fixture.make_cloud();
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.slot = Some("slot-a".to_owned());
         manager.save(&record).unwrap();
         assert!(manager
             .stop_with_options("worker", keep_options())
             .unwrap_err()
             .to_string()
-            .contains("only to interactive"));
+            .contains("turn-runner or agentcloud stop never consults wrkslots"));
 
         let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
         let manager = fixture.manager();
@@ -32134,6 +32475,172 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
         assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
         assert!(fixture.client.closed.lock().unwrap().is_empty());
         assert_eq!(fake_calls(&fixture), "");
+    }
+
+    #[test]
+    fn keep_slot_headless_blocked_plain_stop_asks_the_wrapper_nothing() {
+        // #3328: the interactive contract, wrapper edition. The cheap
+        // record guards refuse before wrkslots is consulted at all, and
+        // the blockers — a live lane's own boxed harness among them —
+        // refuse before the wrapper is asked to stop, which the missing
+        // stop marker proves: asking a wrapper that isn't listening is
+        // what writes one.
+        let fixture = keep_slot_fixture(&blocked_json(&["live-processes", "no-handoff"]));
+        make_headless_worker(&fixture);
+        let manager = fixture.manager();
+        let error = manager
+            .stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: Some("1-1".to_owned()),
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was replaced"), "{error}");
+        let mut record = manager.load("worker").unwrap();
+        record.extra.get_mut("headless").unwrap()["takeover"] = json!({
+            "schema": "agentctl-headless-takeover/v1",
+            "state": "interactive",
+            "tab": "tab-1",
+        });
+        manager.save(&record).unwrap();
+        let error = manager.stop("worker").unwrap_err().to_string();
+        assert!(error.contains("taken over"), "{error}");
+        record.extra.get_mut("headless").unwrap()["takeover"]["state"] = json!("turnover");
+        manager.save(&record).unwrap();
+        let error = manager.stop("worker").unwrap_err().to_string();
+        assert!(error.contains("turning over"), "{error}");
+        assert_eq!(fake_calls(&fixture), "", "a guard waited behind the gate");
+        record
+            .extra
+            .get_mut("headless")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("takeover");
+        manager.save(&record).unwrap();
+
+        let path = fixture.root.join("registry/agents/worker/agent.json");
+        let before = fs::read(&path).unwrap();
+        let error = manager.stop("worker").unwrap_err().to_string();
+        assert!(
+            error.contains("live-processes") && error.contains("slot-a"),
+            "{error}"
+        );
+        let calls = fake_calls(&fixture);
+        assert!(calls.contains("slot-blockers slot-a"), "{calls}");
+        assert!(!calls.contains(" remove "), "{calls}");
+        assert!(!stop_marker(&fixture).exists(), "the wrapper was asked");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+    }
+
+    #[test]
+    fn keep_slot_headless_archives_and_records_awaiting_without_wrkslots() {
+        let fixture = keep_slot_fixture(&blocked_json(&["live-processes", "dirty-checkout"]));
+        make_headless_worker(&fixture);
+        let manager = fixture.manager();
+        // An unusable stop.json refuses while the wrapper still stands,
+        // because the capture precedes every side effect (#3000).
+        let stop_record = fixture.root.join("registry/agents/worker/stop.json");
+        fs::create_dir(&stop_record).unwrap();
+        let error = manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!stop_marker(&fixture).exists(), "the wrapper was asked");
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+        fs::remove_dir(&stop_record).unwrap();
+        // A stale record a revive left behind is replaced, not merged:
+        // this retirement writes no stop.json of its own.
+        fs::write(
+            &stop_record,
+            br#"{"source":"pane-missing","detail":"old","stopped_at":1}"#,
+        )
+        .unwrap();
+
+        let stopped = manager.stop_with_options("worker", keep_options()).unwrap();
+        assert_eq!(
+            stopped["slot_kept"],
+            json!({"slot": "slot-a", "project": fixture.root, "kept": true,
+                   "awaiting": "coordinator"})
+        );
+        assert!(stopped.get("slot_removal").is_none(), "{stopped}");
+        assert_eq!(stopped["stop_recorded"], true, "{stopped}");
+        assert_eq!(stopped["wrapper_asked_to_stop"], false);
+        assert_eq!(stopped["pane_closed"], false);
+        assert_eq!(fake_calls(&fixture), "", "a kept stop consulted wrkslots");
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        let record = agent::read_private_json(&archive.join("stop.json")).unwrap();
+        assert_eq!(record["slot_kept"], stopped["slot_kept"]);
+        assert_eq!(record.as_object().unwrap().len(), 2, "{record}");
+        assert!(
+            record["stopped_at"].as_f64().is_some_and(|at| at > 1.0),
+            "{record}"
+        );
+        let archived = agent::read_private_json(&archive.join("agent.json")).unwrap();
+        assert_eq!(archived["lifecycle"], "stopped");
+        assert_eq!(archived["slot"], "slot-a");
+        assert_eq!(archived["slot_isolation"], "userns");
+        assert!(manager.stop_with_options("worker", keep_options()).is_err());
+    }
+
+    #[test]
+    fn keep_slot_headless_without_a_slot_holds_none_and_plain_stop_still_works() {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        make_headless_worker(&fixture);
+        let manager = fixture.manager();
+        let error = manager
+            .stop_with_options("worker", keep_options())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "--keep-slot applies only to an agent that holds a wrkslots slot; \
+             \"worker\" holds none"
+        );
+        assert!(!stop_marker(&fixture).exists(), "the wrapper was asked");
+        // No slot, no gate: the plain stop needs no wrkslots anywhere.
+        let stopped = manager.stop("worker").unwrap();
+        assert!(stopped.get("slot_kept").is_none(), "{stopped}");
+        assert!(stopped.get("slot_removal").is_none(), "{stopped}");
+        assert_eq!(stopped["stop_recorded"], true);
+    }
+
+    #[test]
+    fn keep_slot_headless_clean_judgement_removes_the_slot_after_archival() {
+        // The fake removal refuses while the live record still stands,
+        // so a success proves the order rather than assuming it. A
+        // clean verdict is the dead-or-released lane's case; a live
+        // harness would have read live-processes above.
+        let fixture = slot_wrkslots_fixture(
+            "case \" $* \" in *\" remove \"*) \
+             if [ -e registry/agents/worker/agent.json ]; then \
+             echo 'record still live at remove' >&2; exit 3; fi; \
+             echo removed; exit 0;; esac\n\
+             printf '%s' '{\"slot\":\"slot-a\",\"generation\":7,\
+             \"removable\":true,\"blockers\":[]}'\n",
+        );
+        make_headless_worker(&fixture);
+        let manager = fixture.manager();
+        let stopped = manager.stop("worker").unwrap();
+        assert_eq!(
+            stopped["slot_removal"],
+            json!({"slot": "slot-a", "removed": true})
+        );
+        assert!(stopped.get("slot_kept").is_none(), "{stopped}");
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        assert!(archive.join("agent.json").is_file());
+        assert!(!archive.join("stop.json").exists());
+        let calls = fake_calls(&fixture);
+        let judged = calls.find("slot-blockers slot-a").unwrap();
+        let removed = calls.find("remove slot-a").unwrap();
+        assert!(judged < removed, "{calls}");
+        assert!(calls.contains("--expected-generation 7"), "{calls}");
     }
 
     #[test]
@@ -37835,6 +38342,8 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
     mod headless_exit;
     /// Doctor diagnoses a wrapper record from its wrapper, not a pane (#3091).
     mod headless_honesty;
+    /// A headless lane's wrkslots slot: only its harness child enters the box (#3328).
+    mod headless_slot;
     /// Takeover and handback of a headless agent: one writer per session.
     mod headless_takeover;
     /// The one console-viewer path every headless start goes through (#1973).

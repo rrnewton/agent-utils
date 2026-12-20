@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.0] - 2026-12-19
+
+### Added
+
+- `shell-command --format json` renders the boxed `argv` beside the
+  line in both editions, and `run --require-in-place` refuses rather
+  than changing the process ID (#3328 headless-slot-box). The words
+  are built once and the line is quoted from them, so they can't
+  drift: `argv` drops only the shell's leading `exec`, keeps the real
+  interpreter a forking wrapper would have hidden, and leaves the
+  command last behind the one `--`, which lets a caller that spawns
+  the process itself append its launch arguments at every spawn
+  instead of parsing a shell line or rebuilding `run`'s words.
+  `shell-command` also takes `--require-in-place` and a repeatable
+  `--read-write`, passed through only when asked for, so a caller that
+  asks for nothing new gets the line it always got, byte for byte. The
+  placement check runs at spawn, since a user manager that stops
+  answering days after an earlier proof found D-Bus up is exactly the
+  case a headless wrapper meets when it restarts a harness; the
+  default still falls back to `systemd-run --scope`, `--place-only`
+  and `--in-scope` refuse the flag by name, and root isolation still
+  execs sudo in front of the command. `run` and `box` stay with the
+  Python edition at dispatch, so the Rust edition renders the same
+  Python entry it always did, with its unwired scope plans carrying
+  the same refusal.
+
 ## [0.18.0] - 2026-12-18
 
 ### Changed

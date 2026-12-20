@@ -76,9 +76,6 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// named as truncated. The subprocess itself is captured under
 /// `client::bounded_output`'s own byte bound.
 const GIT_QUOTED_BYTES: usize = 32 * 1024;
-/// How long `systemctl --user start` may run: generous beside a unit start,
-/// finite beside a wedged user manager.
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Options of `agentctl turnover`.
 #[derive(Clone, Debug)]
@@ -328,7 +325,7 @@ fn remove_journal(path: &Path) -> Result<()> {
 
 /// A systemd unit a headless wrapper plausibly ran in: the one shape
 /// `install-units --headless` renders, for this agent or a name it ran
-/// under, and nothing a damaged journal could aim `systemctl start` at.
+/// under, and nothing a damaged journal could aim a unit restart at.
 fn plausible_unit(unit: &str) -> bool {
     unit.strip_prefix("agentctl-headless-")
         .and_then(|rest| rest.strip_suffix(".service"))
@@ -1395,6 +1392,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &profiles,
             )?;
         }
+        // A slot that's gone refuses while the old session still
+        // serves the lane (#3328 review), not after a handoff was
+        // asked for or the wrapper stopped. Past the switch the proof
+        // isn't repeated here: the wrapper launch re-proves it, and a
+        // `starting` turnover whose wrapper already runs the new
+        // session must still be able to finish.
+        if journal
+            .as_ref()
+            .is_none_or(|journal| matches!(field(journal, "phase"), "asking" | "captured"))
+        {
+            self.prove_recorded_headless_slot(&record)?;
+        }
         let mut journal = match journal {
             Some(journal) => {
                 prove_record(&record, &journal)?;
@@ -1832,6 +1841,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let new_session = field(journal, "new_session").to_owned();
         let nonce = field(journal, "nonce").to_owned();
         if session == old_session {
+            // The last proof before the mark and the stop (#3328
+            // review): asking for a handoff can take the whole timeout,
+            // and a slot that went away meanwhile must refuse here,
+            // with the old wrapper still serving, rather than at the
+            // relaunch after the session already switched.
+            self.prove_recorded_headless_slot(&record)?;
             let directory = self.directory(name)?;
             let socket = hcontrol::socket_path(&directory);
             // Judged as feeding and starting judge it (#3041): a refusing
@@ -2038,7 +2053,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         self.save(&record)
     }
 
-    /// Start the wrapper again: its systemd unit when it ran in one, otherwise detached.
+    /// Start the wrapper again: its systemd unit restarted when it ran in one, otherwise
+    /// the ordinary relaunch. Restart is the load-bearing word (#3328 review): the stopped
+    /// wrapper dropped its lock inside `wrapper::run`, so this turnover could switch the
+    /// session while the unit's main process still joins a slot-owner bind wrkslots hasn't
+    /// answered. A start would no-op beside that active unit, and its clean exit would
+    /// leave nothing for `Restart=on-failure` to revive.
     fn start_wrapper_again(&self, agent_name: &str, unit: Option<&str>) -> Result<Value> {
         // A turnover is an explicit relaunch: clear any recorded stop first, or the
         // unit-started wrapper would honor it and exit at once (#2695). (A wrapper
@@ -2048,17 +2068,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         let mut unit_error = None;
         if let Some(unit) = unit {
-            let mut command = std::process::Command::new(crate::restore::systemctl_program());
-            command.args(["--user", "start", unit]);
-            match crate::client::bounded_output(command, SYSTEMCTL_TIMEOUT) {
-                Ok(output) if output.status.success() => {
+            match restart_headless_unit(unit) {
+                Ok(()) => {
                     self.wait_for_unit_wrapper(agent_name, unit)?;
                     return Ok(json!({"systemd_unit": unit}));
                 }
-                Ok(output) => {
-                    unit_error = Some(quoted(&output.stderr, 2048));
-                }
-                Err(error) => unit_error = Some(error.to_string()),
+                Err(error) => unit_error = Some(error),
             }
         }
         let pid = self.launch_wrapper(agent_name)?;
