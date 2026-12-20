@@ -120,6 +120,9 @@ def _epilog(c: Palette) -> str:
     )
 
 
+CATALOG = 'Common health checks. Activate one line by name under `checks:`; the\nloader expands it into an ordinary reminder, so cadence, deadlines, and\nfired-state stay in tick-hub. A check that couldn\'t check exits 75 and\nreads as NO_RESULT, never healthy. The wrappers ship inside tick-hub\nitself. Only disk-nested-images needs a path, because its checker lives\nwith the strict-disk-usage skill.\n\n  btrfs-metadata     hourly   mount=/data warn_pct=75\n  eden-checkouts     hourly   max=5, counted from the mount table\n  bridge-health      5m       registry, bridge_state, agentctl=agentctl\n  agent-watch        15m      registry, agentctl=agentctl\n  slot-orphans       6h       project_root, wrkslots=wrkslots\n  vibe-talk-ready    5m       url (readyz, never healthz)\n  disk-nested-images 6h       checker, teams; reporter only (#3330)\n\nCopy, then fill the paths:\n\nchecks:\n  - {use: btrfs-metadata, mount: /data}\n  - {use: eden-checkouts, max: 5}\n  - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}\n  - {use: agent-watch, registry: ~/work/team/.agentctl}\n  - {use: slot-orphans, project_root: ~/work/team}\n  - {use: vibe-talk-ready, url: "https://host.example:8422/readyz"}\n  - use: disk-nested-images\n    checker: ~/work/tools/skills/strict-disk-usage/scripts/check.py\n    teams: {team: ~/work/team}\n\nAny entry may override name or cadence_secs. Unknown names, unknown\nparameters, and bad thresholds refuse by name. The disk check reports\ngaps as a note because deleted cgroup scopes vanish between samples and\ndirect writes include loop writeback.\n'
+
+
 # --------------------------------------------------------------------------- quickstart
 def _quickstart(c: Palette) -> str:
     h = c.bold
@@ -393,6 +396,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     sub.add_parser(
+        "catalog", allow_abbrev=False, help="list the common health checks you can activate by name",
+        description="list the common health checks you can activate by name",
+    )
+    sub.add_parser(
         "quickstart", allow_abbrev=False, help="print a self-contained getting-started guide",
         description="print a self-contained getting-started guide",
     )
@@ -550,6 +557,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     command = ns.command if isinstance(ns.command, str) else None
     if command is None:
         parser.print_help()
+        return 0
+    if command == "catalog":
+        sys.stdout.write(CATALOG)
         return 0
     if command == "quickstart":
         print(_quickstart(c))
