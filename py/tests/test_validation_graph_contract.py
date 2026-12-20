@@ -71,17 +71,22 @@ def _flag_values(command: str, flag: str) -> list[str]:
     return [tokens[index + 1] for index, token in enumerate(tokens[:-1]) if token == flag]
 
 
-def _workspace_crates() -> set[str]:
+def _workspace_members() -> dict[str, str]:
+    """Each workspace member's directory under `rs/`, by package name."""
     workspace = (REPO_ROOT / "rs/Cargo.toml").read_text(encoding="utf-8")
     members_text = workspace.split("members = [", 1)[1].split("]", 1)[0]
     members = [line.strip().strip('",') for line in members_text.splitlines() if '"' in line]
-    names: set[str] = set()
+    directories: dict[str, str] = {}
     for member in members:
         manifest = (REPO_ROOT / "rs" / member / "Cargo.toml").read_text(encoding="utf-8")
         package = manifest.split("[package]", 1)[1].split("[", 1)[0]
         name_line = next(line for line in package.splitlines() if line.startswith("name = "))
-        names.add(name_line.split('"', 2)[1])
-    return names
+        directories[name_line.split('"', 2)[1]] = member
+    return directories
+
+
+def _workspace_crates() -> set[str]:
+    return set(_workspace_members())
 
 
 def test_package_nodes_cover_every_artifact_once_after_generated_docs() -> None:
@@ -1279,9 +1284,27 @@ def _lock_diff(after: dict[str, str], **kw: int) -> dict[str, FileDiff]:
     return {"rs/Cargo.lock": FileDiff(_lock_text(_lock_base()), _lock_text(after, **kw))}
 
 
-def _selection(paths: list[str], diffs: dict[str, FileDiff] | None = None) -> tuple[set[str], set[str]]:
-    groups, _because, components, _cb = selection_for(paths, diffs=diffs)
+def _selection(
+    paths: list[str],
+    diffs: dict[str, FileDiff] | None = None,
+    lock_text: str | None = None,
+) -> tuple[set[str], set[str]]:
+    if lock_text is None:
+        groups, _because, components, _cb = selection_for(paths, diffs=diffs)
+    else:
+        groups, _because, components, _cb = selection_for(
+            paths, diffs=diffs, lock_text=lock_text)
     return set(groups), set(components)
+
+
+def _real_lock_bump(crate: str) -> dict[str, FileDiff]:
+    """The real lock with only `crate`'s version line moved."""
+    text = (REPO_ROOT / "rs/Cargo.lock").read_text(encoding="utf-8")
+    lines = text.split("\n")
+    at = lines.index(f'name = "{crate}"')
+    assert lines[at + 1].startswith('version = "')
+    lines[at + 1] = 'version = "999.0.0"'
+    return {"rs/Cargo.lock": FileDiff(text, "\n".join(lines))}
 
 
 BROAD_LOCK = {"hygiene", "rust", "rust-workspace-tests", "cross", "rust-packages"}
@@ -1314,12 +1337,7 @@ def test_a_real_library_version_line_brings_the_users_the_manifest_forgot() -> N
     earned it, so trusting the manifest here would let an agent-harness
     behaviour change skip wrkviz's tests in the local gate. The lock graph
     is the map that can't drift, and this uses the real one."""
-    text = (REPO_ROOT / "rs" / "Cargo.lock").read_text(encoding="utf-8")
-    lines = text.split("\n")
-    at = lines.index('name = "agent-harness"')
-    assert lines[at + 1].startswith('version = "')
-    lines[at + 1] = 'version = "999.0.0"'
-    diffs = {"rs/Cargo.lock": FileDiff(text, "\n".join(lines))}
+    diffs = _real_lock_bump("agent-harness")
     assert _selection(["rs/Cargo.lock"], diffs) == (
         {"hygiene", "rust"}, {"agentctl", "agent-teams", "wrkviz"})
     # Not just the Rust test workspace clippy would have compiled anyway:
@@ -1327,6 +1345,179 @@ def test_a_real_library_version_line_brings_the_users_the_manifest_forgot() -> N
     tags = _tags_for(["rs/Cargo.lock"], diffs)
     assert {"rust.wrkviz.test", "python.wrkviz.shard-0",
             "packages.python.wrkviz"} <= tags
+
+
+def test_harness_source_brings_wrkviz_even_when_agentctl_takes_the_bump() -> None:
+    """#3054 review, the realistic shape this time. `agent-harness` has sat
+    at 0.1.0 since it was created, so its behaviour changes never move its
+    own lock line: `a96fac3ef6` changed the harness and moved agentctl's
+    line alone, and the broad lock rule was the only thing covering wrkviz
+    before #3054 narrowed that rule. The source path itself has to ask the
+    current lock who uses the crate."""
+    paths = ["rs/agent-harness/src/lib.rs", "rs/Cargo.lock", "rs/agentctl/Cargo.toml"]
+    diffs = _real_lock_bump("agentctl")  # note whose line moved
+    assert _selection(paths, diffs) == (
+        {"hygiene", "rust"}, {"agentctl", "agent-teams", "wrkviz"})
+    tags = _tags_for(paths, diffs)
+    assert {"rust.wrkviz.test", "python.wrkviz.shard-0",
+            "packages.python.wrkviz"} <= tags
+    # A source-only change was already exposed before #3054, since no lock
+    # rode along to mask the gap. It gets the same answer, and the plan says
+    # where wrkviz came from.
+    _groups, _because, components, component_because = selection_for(paths[:1])
+    assert components == {"agentctl", "agent-teams", "wrkviz"}
+    assert component_because["wrkviz"].endswith("(current lock graph)")
+    # Precision is the other half: adding wrkviz to agentctl's manifest
+    # dependents would have fixed the harness by taxing every agentctl lane.
+    assert "wrkviz" not in _selection(["rs/agentctl/src/lib.rs"])[1]
+
+
+def test_every_crates_source_covers_the_owners_of_its_lock_dependents() -> None:
+    """#3054 review: the contract that would have caught the drift first.
+
+    This reads the workspace members, the lock and the component manifest
+    itself rather than borrowing the selector's parser, because a check
+    built from the code it's checking proves nothing. Member directories
+    come from `rs/Cargo.toml`, so a crate whose directory stops matching
+    its package name fails here by name too, where the selector's own
+    `rs/<crate>/` ownership lookup would only go unproved.
+    """
+    text = (REPO_ROOT / "rs/Cargo.lock").read_text(encoding="utf-8")
+    workspace: set[str] = set()
+    dependents: dict[str, set[str]] = {}
+    for block in text.split("\n[[package]]\n")[1:]:
+        lines = block.splitlines()
+        name = next(line.split('"', 2)[1] for line in lines
+                    if line.startswith('name = "'))
+        if not any(line.startswith("source = ") for line in lines):
+            workspace.add(name)
+        if "dependencies = [" in lines:
+            for line in lines[lines.index("dependencies = [") + 1:]:
+                if line == "]":
+                    break
+                dependents.setdefault(line.strip().strip('",').split(" ", 1)[0],
+                                      set()).add(name)
+    members = _workspace_members()
+    assert workspace == set(members)
+
+    manifest: dict[str, object] = json.loads(
+        (REPO_ROOT / "validation/components.json").read_text(encoding="utf-8"))
+
+    def owners(crate: str) -> set[str]:
+        path = f"rs/{members[crate]}/Cargo.toml"
+        found = {component
+                 for component in _manifest_parts(manifest, "components")
+                 if any(path.startswith(prefix) if prefix.endswith("/")
+                        else path == prefix
+                        for prefix in _entry_list(manifest, component,
+                                                  "source_prefixes"))}
+        assert found, crate
+        pending = list(found)  # the manifest's own dependents ride along
+        while pending:
+            for dependent in _entry_list(manifest, pending.pop(),
+                                         "reverse_dependencies"):
+                if dependent not in found:
+                    found.add(dependent)
+                    pending.append(dependent)
+        return found
+
+    for crate, directory in sorted(members.items()):
+        reached, pending = {crate}, [crate]
+        while pending:
+            for user in dependents.get(pending.pop(), set()):
+                if user not in reached:
+                    reached.add(user)
+                    pending.append(user)
+        wanted: set[str] = set()
+        for user in reached & workspace:
+            wanted |= owners(user)
+        source = sorted((REPO_ROOT / "rs" / directory).rglob("*.rs"))[0]
+        path = source.relative_to(REPO_ROOT).as_posix()
+        groups, components = _selection([path])  # the working tree lock, as main() reads it
+        assert groups != set(ALL_GROUPS), (crate, path)  # proved, not flooded
+        assert wanted <= components, (crate, path, sorted(wanted - components))
+
+
+def test_a_current_lock_that_cant_prove_dependents_runs_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3054 review: the manifest's answer is the one shown to be wrong, so
+    an unproved current lock can't fall back to it. The broad lock groups
+    wouldn't do either — they carry no Python component tests, and
+    wrkviz's shards are the hole — so unknown means everything here, the
+    same way an unclassified path does."""
+    validate = _validate_module()
+    harness = ["rs/agent-harness/src/lib.rs"]
+    real = (REPO_ROOT / "rs/Cargo.lock").read_text(encoding="utf-8")
+    for why, lock_text in (
+        ("unreadable TOML", "version = ["),
+        ("empty", ""),
+        # Parses fine, but it isn't Cargo's generated shape, and the lock
+        # parser refuses it whole for the package checker as much as here.
+        ("the generated header stripped", real.split("\n", 2)[2]),
+        ("CRLF line endings", real.replace("\n", "\r\n")),
+    ):
+        assert _selection(harness, lock_text=lock_text)[0] == set(ALL_GROUPS), why
+    # A deleted lock stays deleted rather than falling back to the file on
+    # disk, and a working tree with no lock at all reads the same way.
+    deleted = {"rs/Cargo.lock": FileDiff(real, None)}
+    assert _selection([*harness, "rs/Cargo.lock"], deleted)[0] == set(ALL_GROUPS)
+    monkeypatch.setattr(validate, "REPO_ROOT", tmp_path)
+    assert _selection(harness)[0] == set(ALL_GROUPS)
+    monkeypatch.undo()
+
+    # A directory under rs/ that the current lock doesn't hold as a crate,
+    # whether it's new or the crate just left.
+    assert _selection(["rs/something_new/src/lib.rs"])[0] == set(ALL_GROUPS)
+    assert _selection(["rs/farmd/src/lib.rs"],
+                      lock_text=_lock_text(
+                          {k: v for k, v in _lock_base().items() if k != "farmd"}
+                      ))[0] == set(ALL_GROUPS)
+    # A dependent nobody owns, and a workspace name a registry package
+    # shadows: neither closure names components the selector can trust.
+    packages = _lock_base()
+    packages["mystery"] = _lock_package("mystery", deps=("farmd",))
+    assert _selection(["rs/farmd/src/lib.rs"],
+                      lock_text=_lock_text(packages))[0] == set(ALL_GROUPS)
+    shadowed = (_lock_text(_lock_base()) + "\n"
+                + _lock_package("farmd", "9.9.9", external=True))
+    assert _selection(["rs/farmd/src/lib.rs"],
+                      lock_text=shadowed)[0] == set(ALL_GROUPS)
+
+    # Nothing here taxes a change with no crate source in it, and the
+    # launchers under rs/bin/ keep their own rules.
+    assert _selection(["py/tick_hub/cli.py"], lock_text="?")[0] != set(ALL_GROUPS)
+    assert _selection(["rs/bin/dirsize"], lock_text="?") == (
+        {"hygiene", "rust"}, {"dirsize"})
+
+
+def test_all_cross_filter_judges_the_diffs_it_is_handed() -> None:
+    """#3054 review: the `--all` half had no test with diffs passed in, and
+    it's the half a later edit could silently unwire. A proved lock is
+    narrow, the same lock unproved is a shared trigger, and crate source
+    filters on the lock graph's components rather than the manifest's."""
+    validate = _validate_module()
+    after = _lock_base()
+    after["farmd"] = _lock_package("farmd", "0.38.10", ("libc", "serde"))
+    diffs = _lock_diff(after)
+    proved, note = validate.cross_filter_for_all(["rs/Cargo.lock"], diffs=diffs)
+    assert proved == {"farmd"} and "path-filtered" in note
+    assert validate.cross_filter_for_all(["rs/Cargo.lock"])[0] is None
+    # `_cross_shared_trigger` skips the proved path: a cross-group trigger
+    # from another tool's own cross files still filters, while a genuinely
+    # shared input beside the same proved lock keeps all five.
+    beside, _note = validate.cross_filter_for_all(
+        ["rs/Cargo.lock", "cross/dagrun/cli.py"], diffs=diffs)
+    assert beside is not None and "farmd" in beside
+    assert validate.cross_filter_for_all(
+        ["rs/Cargo.lock", "examples/demo.py"], diffs=diffs)[0] is None
+    # The harness reaches wrkviz here too, and a current lock that can't
+    # prove its dependents keeps everything instead of filtering on the
+    # manifest's components.
+    harness, _note = validate.cross_filter_for_all(["rs/agent-harness/src/lib.rs"])
+    assert harness is not None and "wrkviz" in harness
+    assert validate.cross_filter_for_all(
+        ["rs/agent-harness/src/lib.rs"], lock_text="?")[0] is None
 
 
 def test_a_dependency_change_reaches_only_the_crates_that_use_it() -> None:
@@ -1627,6 +1818,29 @@ def test_list_judges_the_lock_diff_the_change_actually_holds(
     assert "STEP  rust.farmd.test" in listed
     assert "STEP  vibe-talk." not in listed
     assert "STEP  rust.tick-hub.test" not in listed
+
+
+def test_list_brings_wrkviz_for_harness_source_beside_an_agentctl_bump(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3054 review: main() hands the selector the working tree's lock, so
+    the plan itself carries wrkviz's Python shards for the realistic
+    range — harness source, agentctl's manifest, agentctl's lock line."""
+    validate = _validate_module()
+    monkeypatch.setattr(
+        validate, "changed_paths",
+        lambda _base: ["rs/agent-harness/src/lib.rs", "rs/Cargo.lock",
+                       "rs/agentctl/Cargo.toml"])
+    monkeypatch.setattr(
+        validate, "changed_file_diffs",
+        lambda _base, _paths: _real_lock_bump("agentctl"))
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    listed = capsys.readouterr().out
+    assert "component:wrkviz" in listed and "(current lock graph)" in listed
+    assert "STEP  python.wrkviz.shard-0" in listed
+    assert "STEP  rust.wrkviz.test" in listed
+    assert "STEP  vibe-talk." not in listed
+
 
 def test_all_list_names_skipped_cross_steps_and_cross_all_forces_them(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

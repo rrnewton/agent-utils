@@ -59,10 +59,25 @@ infrastructure tests on purpose.
   isn't forgotten. Schema and inventory are already hygiene's, but
   repository-infrastructure stays on any edit that changed an entry, because
   the graph contract that judges manifests is that component's.
+- A crate's own paths close over the current lock's dependents too. The
+  lock diff alone couldn't cover the realistic library change, because
+  `agent-harness` has sat at 0.1.0 since it was created and its behaviour
+  changes move agentctl's line instead (`a96fac3ef6`), while a source-only
+  change was exposed even before this fix. `selection_for` takes the
+  current lock text — main passes the working tree, a lock diff's after
+  side stands in without one — and a missing, unreadable or unprovable
+  lock, a directory under `rs/` that isn't a workspace crate, and a
+  dependent nobody owns all run everything, the same way an unclassified
+  path does. The broad lock groups wouldn't do there, since they carry no
+  Python component tests. Adding wrkviz to agentctl's manifest dependents
+  wasn't the fix either: it would tax every agentctl lane for a harness
+  gap.
 - Anything unproved keeps the old rule whole. That covers a caller with no
-  diffs, an added or deleted file, a parse failure, a workspace member
-  arriving or leaving, a package no crate reaches, a crate nobody owns, a
-  structural manifest change, and any move in `separate_test_files`.
+  diffs for the diff-routed files, an added or deleted file, a parse
+  failure, a workspace member arriving or leaving, a package no crate
+  reaches, a crate nobody owns, a structural manifest change, and any move
+  in `separate_test_files`. Crate source is the deliberate exception to
+  "no diffs means the old answer", and it only ever widens.
 - Toolchains and the contract itself don't narrow. `rs/Cargo.toml`,
   `py/pyproject.toml`, `rustfmt.toml`, the Makefile, `setup`, the graph
   fragments, `common/bin/`, the shared Cargo launcher and `scripts/validate.py`
@@ -89,8 +104,11 @@ None of those wants a guess; each wants its own evidence.
 
 - The five ranges above select the new counts, with no step added to any of
   them and every owning rust, cross and package step still standing.
-- Every unproved case in the tests keeps the broad rule, and a caller that
-  passes no diffs gets the old answer for every path.
+- Every unproved case in the tests keeps the broad rule or runs everything,
+  and a caller that passes no diffs gets the old answer for the diff-routed
+  files. Every workspace crate's source selection covers the owners of the
+  crates the lock says use it, pinned by a contract test that reads the
+  members, the lock and the manifest itself.
 - `validate.py --list` judges the diffs the change actually holds, pinned by
   a test rather than assumed from the library.
 - No broad validation in this lane, so the change doesn't land on this
@@ -120,3 +138,21 @@ remeasured all five ranges with the shared-cross trigger included this time,
 and nothing moved: 78, 53, 71, 103 and 52 steps, with exactly the same step
 sets as `6f96617729`. The contract suite passed 85 tests, the self-test
 passed, and strict mypy stayed clean.
+
+[galaxy mu-condor] The delta review found hole 1's realistic shape still open:
+harness source beside an agentctl bump skipped wrkviz, because the harness
+never moves its own line. Crate paths now close over the current lock graph,
+so that range and a source-only change both bring wrkviz, while an ordinary
+agentctl lane doesn't. I remeasured all five ranges against the current lock
+and graph, with the shared-cross trigger included, and none of them moved at
+all: 78, 53, 71, 103 and 52 steps in detector, Windows, catalog, Eden and
+installer order, with exactly the same step sets as `4a54bddb64`. The
+realistic harness range is the one that changed. In miniature it's 70 steps
+against 58 without wrkviz, and the actual `a96fac3ef6` change selects 90
+against 78; the twelve extra steps are wrkviz's Rust test, Python shards,
+package and browser checks, which is the coverage that was missing rather
+than a saving given back. `agent-harness` is the only one of 27 crates whose
+answer changes today. The `--all` cross filter also has its missing test now,
+with diffs passed in, and it keeps everything whenever selection itself came
+back running everything — otherwise a crate whose dependents couldn't be
+proved would still filter on the manifest's components.
