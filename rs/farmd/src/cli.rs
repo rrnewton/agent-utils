@@ -860,10 +860,11 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         return tray::run_loop_opening(
             adapter.as_mut(),
             move || match &source {
-                TraySource::Fixture(h) => Ok(tray::state(h)),
+                TraySource::Fixture(h) => Ok((tray::state(h), dashboard::health_busy(h))),
                 TraySource::Live(live) => {
                     let (timeout, cfg, choice) = &**live;
-                    fetch_health(choice, cfg.as_ref(), *timeout).map(|(h, _)| tray::state(&h))
+                    fetch_health(choice, cfg.as_ref(), *timeout)
+                        .map(|(h, _)| (tray::state(&h), dashboard::health_busy(&h)))
                 }
             },
             None,

@@ -454,13 +454,16 @@ impl Provider {
 /// A busy or timed-out backend earns a longer floor each time it
 /// answers that way, up to a minute, because the dashboard is the
 /// thing that mustn't make a sick backend sicker.
-fn backend_busy(d: &Dashboard) -> bool {
-    d.health.problems.iter().any(|p| {
+pub(crate) fn health_busy(h: &health::Health) -> bool {
+    h.problems.iter().any(|p| {
         matches!(
             p.code.as_str(),
             "backend-busy" | "backend-timeout" | "scheduler-timeout"
         )
     })
+}
+fn backend_busy(d: &Dashboard) -> bool {
+    health_busy(&d.health)
 }
 
 /// `sick_before` counts the consecutive busy answers and failed
@@ -468,7 +471,7 @@ fn backend_busy(d: &Dashboard) -> bool {
 /// turns resetting each other's backoff, and only a healthy answer
 /// clears it. A busy backend has said outright that it's sick, so
 /// a busy answer starts one doubling further along than a failure.
-fn poll_floor(d: &Dashboard, sick_before: u32) -> Duration {
+pub(crate) fn poll_floor(d: &Dashboard, sick_before: u32) -> Duration {
     if !backend_busy(d) {
         return POLL_FLOOR;
     }

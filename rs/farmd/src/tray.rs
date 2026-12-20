@@ -190,14 +190,14 @@ pub(crate) use crate::dashboard::POLL_FLOOR;
 /// process. `polls` bounds tests, `None` runs until quit.
 pub(crate) fn run_loop(
     adapter: &mut dyn Adapter,
-    mut poll: impl FnMut() -> Result<TrayState, String>,
+    mut poll: impl FnMut() -> Result<(TrayState, bool), String>,
     polls: Option<usize>,
 ) -> Result<(), String> {
     run_loop_opening(adapter, poll, polls, &mut || {})
 }
 pub(crate) fn run_loop_opening(
     adapter: &mut dyn Adapter,
-    mut poll: impl FnMut() -> Result<TrayState, String>,
+    mut poll: impl FnMut() -> Result<(TrayState, bool), String>,
     polls: Option<usize>,
     open: &mut dyn FnMut(),
 ) -> Result<(), String> {
@@ -205,10 +205,10 @@ pub(crate) fn run_loop_opening(
     let mut done = 0;
     loop {
         let (state, ok) = match poll() {
-            Ok(s) => (s, true),
+            Ok((s, busy)) => (s, Some(busy)),
             Err(_) => (
                 unavailable(crate::dashboard::SNAPSHOT_FAILED, crate::now_ms()),
-                false,
+                None,
             ),
         };
         adapter.apply(&state)?;
@@ -216,13 +216,21 @@ pub(crate) fn run_loop_opening(
         if polls.is_some_and(|n| done >= n) {
             return Ok(());
         }
-        let delay = if ok {
-            sick = 0;
-            POLL_FLOOR
-        } else {
-            let d = crate::dashboard::failure_floor(sick);
-            sick += 1;
-            d
+        let delay = match ok {
+            Some(false) => {
+                sick = 0;
+                POLL_FLOOR
+            }
+            Some(true) => {
+                let d = crate::dashboard::scaled_floor(sick + 1);
+                sick += 1;
+                d
+            }
+            None => {
+                let d = crate::dashboard::failure_floor(sick);
+                sick += 1;
+                d
+            }
         };
         match adapter.wait(delay).as_deref() {
             Some("quit-tray") => return Ok(()),
@@ -317,7 +325,7 @@ mod tests {
             || {
                 n += 1;
                 if n == 3 {
-                    Ok(tray("busy"))
+                    Ok((tray("busy"), false))
                 } else {
                     Err("x".into())
                 }
@@ -340,7 +348,7 @@ mod tests {
             quit: true,
             ..Default::default()
         };
-        run_loop(&mut a, || Ok(tray("idle")), None).unwrap();
+        run_loop(&mut a, || Ok((tray("idle"), false)), None).unwrap();
         assert_eq!(a.applied.len(), 1);
     }
 }

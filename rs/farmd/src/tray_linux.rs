@@ -250,6 +250,9 @@ impl LinuxTray {
         body
     }
     fn answer(&mut self, m: &Message) -> Result<(), String> {
+        if !matches!(m.path.as_deref(), Some("/StatusNotifierItem" | "/MenuBar")) {
+            return self.reply(m, "", &[]);
+        }
         match (m.interface.as_deref(), m.member.as_deref()) {
             (Some("org.freedesktop.DBus.Properties"), Some("GetAll")) => {
                 let body = self.properties();
@@ -290,7 +293,10 @@ impl LinuxTray {
             (Some("com.canonical.dbusmenu"), Some("Event")) => {
                 if m.body.len() >= 4 {
                     let id = i32::from_le_bytes(m.body[..4].try_into().unwrap());
-                    if let Some(item) = self.state.menu.get((id - 1).max(0) as usize) {
+                    if let Some(item) = usize::try_from(id - 1)
+                        .ok()
+                        .and_then(|i| self.state.menu.get(i))
+                    {
                         self.action = Some(item.id.clone());
                     }
                 }
@@ -305,10 +311,9 @@ impl LinuxTray {
     fn wait_inner(&mut self, delay: std::time::Duration) -> Option<String> {
         let end = std::time::Instant::now() + delay;
         loop {
-            if let Some(a) = self.take_action() {
-                return Some(a);
-            }
-            let left = end.checked_duration_since(std::time::Instant::now())?;
+            let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
+                return self.take_action();
+            };
             self.stream
                 .set_read_timeout(Some(left.min(std::time::Duration::from_millis(200))))
                 .ok();
@@ -335,12 +340,25 @@ impl Adapter for LinuxTray {
                 put_str(b, "org.kde.StatusNotifierItem")
             });
             f(&mut fields, 3, "s", &|b| put_str(b, signal));
+            let mut body = Vec::new();
+            if signal == "NewStatus" {
+                f(&mut fields, 8, "g", &|b| put_sig(b, "s"));
+                put_str(
+                    &mut body,
+                    if self.state.color == "red" {
+                        "NeedsAttention"
+                    } else {
+                        "Active"
+                    },
+                );
+            }
             let mut out = vec![b'l', 4, 0, 1];
-            out.extend(0u32.to_le_bytes());
+            out.extend((body.len() as u32).to_le_bytes());
             out.extend(self.serial.to_le_bytes());
             out.extend((fields.len() as u32).to_le_bytes());
             out.extend(fields);
             align(&mut out, 8);
+            out.extend(body);
             self.stream
                 .write_all(&out)
                 .map_err(|e| format!("tray-bus: {e}"))?;
@@ -412,6 +430,8 @@ mod tests {
                     }
                 }
             }
+            let mut sink = [0u8; 4096];
+            let _ = s.read(&mut sink);
             replied
         });
         unsafe {
