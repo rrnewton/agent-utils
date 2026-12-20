@@ -238,3 +238,24 @@ def test_a_skipped_dependent_is_not_a_regression(tmp_path: Path) -> None:
     second = nightly_report.report([f"lane={night('b', ['g.b'])}"], str(saved))
     assert second["new_red"] == []
     assert second["red_after_failed_lane"] == ["lane/g.b"]
+
+
+def test_a_real_regression_still_reads_as_new(tmp_path: Path) -> None:
+    """The gate works per lane: one lane passed, the other didn't."""
+    def night(name: str, failed: list[str]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
+        (root / "records.json").write_text(json.dumps(
+            {"verdict": "failed" if failed else "pass",
+             "exit_code": 1 if failed else 0, "failed_steps": failed}))
+        return root
+
+    first = nightly_report.report(
+        [f"good={night('g1', [])}", f"bad={night('b1', ['g.a'])}"], None)
+    saved = tmp_path / "first.json"
+    saved.write_text(json.dumps(first))
+    second = nightly_report.report(
+        [f"good={night('g2', ['g.b'])}", f"bad={night('b2', ['g.b'])}"], str(saved))
+    assert second["new_red"] == ["good/g.b"]
+    assert second["red_after_failed_lane"] == ["bad/g.b"]
