@@ -150,6 +150,8 @@ fn write_failed_file(result: &crate::model::RunResult) {
         "not_launched": not_launched,
         "aborted": result.outcomes.iter().filter(|o| o.aborted)
             .map(|o| &o.tag).collect::<Vec<_>>(),
+        "runtime_skips": result.runtime_skips.iter()
+            .map(|(t, r)| serde_json::json!({"tag": t, "reason": r})).collect::<Vec<_>>(),
     })).unwrap_or_else(|_| "{}".to_string());
     if let Err(error) = std::fs::write(&path, body + "\n") {
         eprintln!("{PROG}: cannot write failed file {path}: {error}");
