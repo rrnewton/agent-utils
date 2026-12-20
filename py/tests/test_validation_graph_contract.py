@@ -1868,7 +1868,8 @@ def test_all_list_names_skipped_cross_steps_and_cross_all_forces_them(
         assert f"STEP  {tag}" in listed, tag  # re-enabled in the main phase
     assert validate.main(["--all", "--cross-all", "--list"]) == 0
     forced = capsys.readouterr().out
-    assert "cross differentials disabled by default" in forced
+    # The plan must not call steps disabled that it is about to run (#3336).
+    assert "cross differentials disabled by default" not in forced
     assert "STEP  cross.agentctl.differential-0" in forced
     assert "STEP  cross.herdr-run.differential" in forced
     assert validate.main(["--all", "--cross-differentials", "--list"]) == 0
@@ -1881,6 +1882,37 @@ def test_all_list_names_skipped_cross_steps_and_cross_all_forces_them(
         "cross.herdr-run.differential",
     ):
         assert f"STEP  {tag}" in opted, tag
+
+
+def test_a_shared_cross_input_plans_every_differential_through_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3336: the five differentials came back to the main phase carrying
+    only component labels, so the shared-trigger path that forced in
+    `gate-exclusive` steps forced nothing. Editing the runner they all
+    execute through, or the workspace manifest, planned none of them."""
+    validate = _validate_module()
+    differentials = (
+        "cross.agentctl.differential-0",
+        "cross.agentctl.differential-1",
+        "cross.agentctl.differential-2",
+        "cross.agentctl.herdr-agent-differential",
+        "cross.herdr-run.differential",
+    )
+    for path in ("cross/differential.py", "rs/Cargo.toml"):
+        monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        listed = capsys.readouterr().out
+        for tag in differentials:
+            assert f"STEP  {tag}" in listed, (path, tag)
+    # One tool's own differential file still buys only that tool's.
+    monkeypatch.setattr(
+        validate, "changed_paths", lambda _base: ["cross/herdr_differential.py"])
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    listed = capsys.readouterr().out
+    assert "STEP  cross.herdr-run.differential" in listed
+    assert "STEP  cross.agentctl.differential-0" not in listed
 
 
 def test_the_keep_going_flag_reaches_the_graph_run(
@@ -2049,6 +2081,40 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
                for run in _runs(validate_job))
     nightly = _job(_workflow("nightly-all.yml"), "contract")
     assert "python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going" in _runs(nightly)
+
+
+def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() -> None:
+    """#3336: hygiene builds the pinned `mb` from `ext/minibeads`, and a
+    hosted runner has no sibling clone to recover it from, so a checkout
+    without submodules failed both issue-parse steps on every hosted run
+    — including a push that changed only issue files. Mypy floated the
+    same way: the hosted install took a release that reports errors in
+    untouched files where the version lanes gate with is clean."""
+    for name, job_name in (("cross-dagrun.yml", "validate"),
+                           ("nightly-all.yml", "contract")):
+        job = _job(_workflow(name), job_name)
+        checkouts = [step for step in _steps(job)
+                     if str(step.get("uses", "")).startswith("actions/checkout@")]
+        assert checkouts, name
+        for step in checkouts:
+            options = step.get("with")
+            assert isinstance(options, dict) and options.get("submodules") is True, name
+        installs = [run for run in _runs(job) if "pip install" in run and "mypy" in run]
+        assert installs and all("'mypy==" in run for run in installs), name
+
+
+def test_the_farmd_target_lanes_see_pull_requests() -> None:
+    """#3336: Windows and musl breakage was found after landing because
+    both focused lanes triggered on push only. A pull request tests its
+    own commits, on the same paths the push lane uses."""
+    for name in ("farmd-windows.yml", "farmd-static.yml"):
+        workflow = _workflow(name)
+        # YAML 1.1 reads the bare key `on` as True, so find it by shape.
+        triggers = next(
+            value for key, value in workflow.items()
+            if key == "on" or not isinstance(key, str))
+        assert isinstance(triggers, dict), name
+        assert triggers["pull_request"]["paths"] == triggers["push"]["paths"], name
 
 
 def test_the_nightly_matrix_covers_the_whole_contract() -> None:
