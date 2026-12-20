@@ -319,6 +319,7 @@ fn shell_launch(
                 )
                 .is_ok_and(|b| crate::active_state::configured_eden_backing_root(cfg, &b).is_some())
             }),
+            eden_cache: None,
             eden_hidden: if eden.is_empty() {
                 Vec::new()
             } else {

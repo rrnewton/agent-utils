@@ -2575,6 +2575,26 @@ def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | 
     return held
 
 
+def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None]:
+    """One answer: a configured backing with no symlink escape, plus its cache."""
+    from wrkslots import cli, worktreesimage
+    if backing is None:
+        return False, None
+    root = cli._configured_eden_backing_root(config, backing)
+    if root is None:
+        return False, None
+    try:
+        cli._ensure_no_symlink_components(root.parent, backing, "Eden backing")
+    except Exception:
+        return False, None
+    if backing.resolve() != backing or root.resolve() not in backing.resolve().parents:
+        return False, None
+    cache = worktreesimage.hgcache_path(root.parent)
+    if cache.is_symlink() or (cache.exists() and cache.resolve().parent != root.parent.resolve()):
+        return True, None
+    return True, cache
+
+
 def slot_view(
     config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False
 ) -> sandbox.SlotView:
@@ -2615,7 +2635,7 @@ def slot_view(
             # (<slot>/.eden-state, whose socket reaches the per-slot
             # daemon outside the box) and the checkout at its recorded
             # mount path (outside the slot since #1730). The backing
-            # repo is deliberately not bound (#1569).
+            # repo binds writable only when configured in-image (#1567).
             eden_checkout = path
             eden_backing = repository
             continue
@@ -2628,6 +2648,7 @@ def slot_view(
         cli._assert_kache_mode(config, slot)
         (build_cache_root / "cargo").mkdir(parents=True, exist_ok=True)
         kache_store = cli._active_kache_store(config)
+    backing_writable, eden_cache = _writable_eden(config, eden_backing)
     return sandbox.SlotView(
         slot=slot,
         slot_type=slot_type,
@@ -2649,10 +2670,11 @@ def slot_view(
             + ((kache_store,) if kache_store is not None else ())
             if build_cache_root is not None
             else ()
-        ) + ((eden_backing,) if eden_backing is not None and cli._configured_eden_backing_root(config, eden_backing) is not None else ()),
+        ),
         eden_checkout=eden_checkout,
         eden_backing=eden_backing,
-        eden_backing_writable=eden_backing is not None and cli._configured_eden_backing_root(config, eden_backing) is not None,
+        eden_backing_writable=backing_writable,
+        eden_cache=eden_cache,
         eden_hidden=_other_eden_state_dirs(config, slot_path) if eden_checkout is not None else (),
     )
 
@@ -3132,7 +3154,9 @@ def _shell_launch(config: object, record: object, isolation: str, alias: str | N
             control_directory=config.control,  # type: ignore[attr-defined]
             representation="shell-command",
             eden_checkout=checkout,
-            eden_backing=cli._eden_backing_repository(eden[0].repository) if eden else None,
+            eden_backing=(b := cli._eden_backing_repository(eden[0].repository) if eden else None),
+            eden_backing_writable=_writable_eden(config, b)[0],
+            eden_cache=_writable_eden(config, b)[1],
             eden_hidden=_other_eden_state_dirs(config, slot_path) if eden else (),  # type: ignore[arg-type]
             checkout_alias=Path(alias),
         )

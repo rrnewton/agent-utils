@@ -589,6 +589,7 @@ class SlotView:
     #: True only for a configured in-image backing (#1567): bound
     #: writable so Sapling works; a host backing stays masked.
     eden_backing_writable: bool = False
+    eden_cache: Path | None = None
     #: Other slots' ``.eden-state`` directories, masked in the view.
     eden_hidden: tuple[Path, ...] = ()
     #: Absolute path at which the Eden checkout is also bound inside the
@@ -1201,6 +1202,8 @@ def checkout_alias_bind(
     target: Path | None,
     isolation: str,
     masks: Sequence[str],
+    eden_backing: Path | None = None,
+    eden_cache: Path | None = None,
 ) -> tuple[Path, Path] | None:
     """Validate ``view.checkout_alias``; return its (checkout, target) bind.
 
@@ -1258,6 +1261,9 @@ def checkout_alias_bind(
         )
     if overlaps(slot_path):
         raise SandboxError(f"--checkout-alias {target}{detail} must not overlap the slot {slot_path}")
+    for root, what in ((eden_backing, "the Eden backing"), (eden_cache, "the Eden cache")):
+        if root is not None and overlaps(root):
+            raise SandboxError(f"--checkout-alias {target}{detail} must not overlap {what} {root}")
     for mask in masks:
         if overlaps(mask):
             raise SandboxError(
@@ -1361,7 +1367,7 @@ def preflight_checkout_alias(
     _check_home(home)
     masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy)
     return checkout_alias_bind(
-        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
+        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks, view.eden_backing, view.eden_cache
     )
 
 
@@ -1415,10 +1421,14 @@ def build_spec(
             # An Eden mount outside the slot (#1730) is not under the
             # slot bind; bind it at its own recorded path.
             add(view.eden_checkout, view.eden_checkout)
+        if view.eden_backing_writable and view.eden_backing is not None:
+            add(view.eden_backing, view.eden_backing)
+            if view.eden_cache is not None and view.eden_cache.is_dir():
+                add(view.eden_cache, view.eden_cache)
         for directory in (*view.git_directories, *view.writable):
             add(directory, directory)
     alias = checkout_alias_bind(
-        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
+        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks, view.eden_backing, view.eden_cache
     )
     if alias is not None:
         if not slot_writable:
@@ -2950,9 +2960,7 @@ def build_view(spec: Mapping[str, object], *, strict_fd: bool = False, strict_ro
             # arrived from the host while the view was being built.
             _drop_strict_mount_ids()
         keep = [*(target for _source, target in binds), "/tmp", *_ALWAYS_WRITABLE_PREFIXES]
-        if isinstance(spec.get("eden_backing"), str):
-            # The backing skeleton stays writable for Sapling's shared-dir
-            # write check; it is a per-launch tmpfs, never the host store.
+        if spec.get("eden_backing") in strings("masks"):
             keep.append(str(spec["eden_backing"]))
         failures = _remount_tree_read_only("/", keep, keep_exact=[home], strict_fd=strict_fd, strict_roots=strict_roots)
         if failures:
@@ -2968,7 +2976,7 @@ def build_view(spec: Mapping[str, object], *, strict_fd: bool = False, strict_ro
         _confirm_strict_masks(_STRICT_MASK_RECORDS, strict_roots)
         if spec.get("protect_system", True):
             audit_keep = [*(target for _source, target in binds), "/tmp", *_ALWAYS_WRITABLE_PREFIXES]
-            if isinstance(spec.get("eden_backing"), str):
+            if spec.get("eden_backing") in strings("masks"):
                 audit_keep.append(str(spec["eden_backing"]))
             _audit_strict_view_read_only(audit_keep, [home], strict_roots)
     for descriptor in pinned.values():

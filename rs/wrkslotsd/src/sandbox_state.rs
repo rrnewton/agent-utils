@@ -1165,6 +1165,7 @@ pub(crate) struct SlotView {
     pub(crate) eden_checkout: Option<PathBuf>,
     pub(crate) eden_backing: Option<PathBuf>,
     pub(crate) eden_backing_writable: bool,
+    pub(crate) eden_cache: Option<PathBuf>,
     pub(crate) eden_hidden: Vec<PathBuf>,
     pub(crate) checkout_alias: Option<PathBuf>,
 }
@@ -1493,6 +1494,19 @@ pub(crate) fn checkout_alias_bind(
             view.slot_path.display()
         ));
     }
+    for (root, what) in [
+        (&view.eden_backing, "the Eden backing"),
+        (&view.eden_cache, "the Eden cache"),
+    ] {
+        if let Some(root) = root {
+            if overlaps(root) {
+                return Err(format!(
+                    "--checkout-alias {target_text}{detail} must not overlap {what} {}",
+                    root.display()
+                ));
+            }
+        }
+    }
     for mask in masks {
         if overlaps(Path::new(mask)) {
             return Err(format!(
@@ -1701,6 +1715,16 @@ pub(crate) fn build_spec(
                 // the slot bind; bind it at its own recorded path, as
                 // Python does.
                 add(checkout, checkout);
+            }
+        }
+        if view.eden_backing_writable {
+            if let Some(b) = &view.eden_backing {
+                add(b, b);
+            }
+            if let Some(c) = &view.eden_cache {
+                if c.is_dir() {
+                    add(c, c);
+                }
             }
         }
         for directory in view.git_directories.iter().chain(view.writable.iter()) {
@@ -2731,6 +2755,7 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 eden_checkout: None,
                 eden_backing: None,
                 eden_backing_writable: false,
+                eden_cache: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -2950,6 +2975,7 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             eden_checkout: None,
             eden_backing: None,
             eden_backing_writable: false,
+            eden_cache: None,
             eden_hidden: Vec::new(),
             checkout_alias: None,
         }
