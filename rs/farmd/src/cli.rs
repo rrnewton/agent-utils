@@ -1531,18 +1531,22 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Open the dashboard for real, once: spawn this binary's loopback
+/// Open the dashboard afresh (clicks within five seconds coalesce).
 /// page, then hand the system opener a private redirect file. The
 /// token never rides argv, where any local user could read it.
 fn open_dashboard(args: &[String]) {
-    static OPEN: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+    static OPEN: std::sync::Mutex<Option<(std::process::Child, Instant)>> =
+        std::sync::Mutex::new(None);
     {
         let mut held = OPEN.lock().unwrap();
-        if held
-            .as_mut()
-            .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
-        {
-            return;
+        if let Some((child, at)) = held.as_mut() {
+            if child.try_wait().is_ok_and(|s| s.is_none()) {
+                if at.elapsed() < Duration::from_secs(5) {
+                    return;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         *held = None;
     }
@@ -1564,6 +1568,7 @@ fn open_dashboard(args: &[String]) {
     };
     let Some(out) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1575,22 +1580,31 @@ fn open_dashboard(args: &[String]) {
     });
     let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
     let Some(url) = v["dashboard"].as_str() else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
-    if std::process::Command::new("xdg-open")
-        .arg(url)
-        .spawn()
-        .is_err()
-    {
-        eprintln!("farmd tray: couldn't open the dashboard");
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
+        Ok(mut opener) => {
+            std::thread::spawn(move || {
+                let _ = opener.wait();
+            });
+        }
+        Err(_) => {
+            eprintln!("farmd tray: couldn't open the dashboard");
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
     }
-    *OPEN.lock().unwrap() = Some(child);
+    *OPEN.lock().unwrap() = Some((child, Instant::now()));
 }
