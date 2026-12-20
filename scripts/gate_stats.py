@@ -31,6 +31,7 @@ Definitions (kept stable so days are comparable):
 
 Usage:
     python3 scripts/gate_stats.py --day 2026-11-09
+    python3 scripts/gate_stats.py --range 2026-11-01 2026-11-09
     python3 scripts/gate_stats.py --day 2026-11-09 --json
     python3 scripts/gate_stats.py --day 2026-11-09 --markdown --output /tmp/report.md
 """
@@ -41,6 +42,7 @@ import argparse
 import json
 import math
 import os
+import platform
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -423,9 +425,123 @@ def render_markdown(report: Report) -> str:
     return "\n".join(lines)
 
 
+def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, object]:
+    """Timing over a range, from the ledger alone (#3246).
+
+    Every number carries its denominator, and the report names the host
+    it describes beside what it can't see. Journals would add per-step
+    timing, and that's the next slice rather than a guess here: a step's
+    failed count is in the ledger, its duration isn't.
+    """
+    start, _ = day_window(first)
+    _, end = day_window(last)
+
+    def inside(row: Row) -> bool:
+        ts = ledger_queued_ts(row) or parse_iso(row.get("started_utc"))
+        return ts is not None and start <= ts < end
+
+    rows = [r for r in ledger if inside(r)]
+    gates = [r for r in rows if r.get("kind") == "gate"
+             and r.get("verdict") != "aborted"]
+
+    def duration(row: Row) -> float | None:
+        begin, finish = parse_iso(row.get("started_utc")), parse_iso(row.get("finished_utc"))
+        return finish - begin if begin is not None and finish is not None \
+            and finish >= begin else None
+
+    buckets: list[dict[str, object]] = []
+    for label, low, high in (("1-50", 1, 50), ("51-150", 51, 150),
+                             ("151-300", 151, 300), ("301+", 301, 10**9)):
+        chosen = [r for r in gates if (n := r.get("steps")) is not None
+                  and isinstance(n, int) and low <= n <= high]
+        buckets.append({
+            "steps": label, "gates": len(chosen),
+            "duration": dist([d for r in chosen if (d := duration(r)) is not None]),
+            "wait": dist(_nums(chosen, "wait_s")),
+            "verdicts": dict(Counter(str(r.get("verdict")) for r in chosen)),
+        })
+    unknown = [r for r in gates if not isinstance(r.get("steps"), int)
+               or r["steps"] < 1]  # type: ignore[operator]
+    if unknown:
+        buckets.append({
+            "steps": "unknown", "gates": len(unknown),
+            "duration": dist([d for r in unknown if (d := duration(r)) is not None]),
+            "wait": dist(_nums(unknown, "wait_s")),
+            "verdicts": dict(Counter(str(r.get("verdict")) for r in unknown)),
+        })
+    failed: Counter[str] = Counter()
+    for row in gates:
+        steps = row.get("failed_steps")
+        failed.update(str(x) for x in steps if isinstance(x, str)) \
+            if isinstance(steps, list) else None
+    waivers = [r for r in gates if isinstance(r.get("local_preflight"), str)
+               and str(r["local_preflight"]).startswith("skipped: --no-local-preflight")]
+    return {
+        "schema": "agent-utils-gate-timing/v1",
+        "host": host, "first_day": first, "last_day": last,
+        "timezone": "America/New_York",
+        "ledger_records": len(ledger), "records_in_range": len(rows),
+        "gates": len(gates),
+        "by_size": buckets,
+        "queue": {"wait": dist(_nums(gates, "wait_s")),
+                  "defer_wait": dist(_nums(gates, "defer_wait_s")),
+                  "memory_wait": dist(_nums(gates, "memory_wait_s"))},
+        "preflight": dict(Counter(str(r.get("preflight")) for r in rows)),
+        "preflight_refused": sum(r.get("kind") == "preflight-refused" for r in rows),
+        "local_preflight_waivers": {"gates": len(waivers), "of": len(gates),
+                                    "rate": rate(len(waivers), len(gates))},
+        "reruns": sum(r.get("kind") == "exclusive-rerun" for r in rows),
+        "most_failed_steps": [{"step": step, "gates": count, "of": len(gates)}
+                              for step, count in failed.most_common(15)],
+        "load1_median": dist(_nums(gates, "load1_median")),
+        "missing": [
+            "other gate hosts and the farm keep their own ledgers",
+            "GitHub CI isn't in this ledger",
+            "local validate records passes only, without duration",
+            "cache warmth and toolchain versions aren't recorded",
+            "per-step duration lives in journals, not here",
+        ],
+    }
+
+
+def render_timing(report: dict[str, object]) -> str:
+    lines = [f"# Gate timing — {report['first_day']} to {report['last_day']} (ET)", "",
+             f"Host `{report['host']}` alone: {report['gates']} gates from "
+             f"{report['records_in_range']} ledger records in range, "
+             f"{report['ledger_records']} in the file.", "",
+             "| Steps | Gates | Duration p50 | p90 | Wait p50 | p90 |",
+             "|---|---:|---:|---:|---:|---:|"]
+    buckets = report["by_size"]
+    assert isinstance(buckets, list)
+    for bucket in buckets:
+        d, w = bucket["duration"], bucket["wait"]
+        lines.append(f"| {bucket['steps']} | {bucket['gates']} | "
+                     f"{_fmt(d['p50_s'], 's')} | {_fmt(d['p90_s'], 's')} | "
+                     f"{_fmt(w['p50_s'], 's')} | {_fmt(w['p90_s'], 's')} |")
+    waivers = report["local_preflight_waivers"]
+    assert isinstance(waivers, dict)
+    lines += ["", f"Preflight refusals: {report['preflight_refused']}. "
+              f"Local-preflight waivers: {waivers['gates']}/{waivers['of']} gates. "
+              f"Exclusive reruns: {report['reruns']}.", "",
+              "## Most failed steps", "", "| Step | Gates |", "|---|---:|"]
+    failed = report["most_failed_steps"]
+    assert isinstance(failed, list)
+    lines += [f"| `{x['step']}` | {x['gates']}/{x['of']} |" for x in failed] or ["| — | 0 |"]
+    lines += ["", "## What this can't see", ""]
+    missing = report["missing"]
+    assert isinstance(missing, list)
+    lines += [f"- {item}." for item in missing] + [""]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Daily gate success-rate report for one ET day.")
-    parser.add_argument("--day", required=True, help="ET day to report, YYYY-MM-DD (by queued time)")
+    when = parser.add_mutually_exclusive_group(required=True)
+    when.add_argument("--day", help="ET day to report, YYYY-MM-DD (by queued time)")
+    when.add_argument("--range", nargs=2, metavar=("FIRST", "LAST"),
+                      help="timing report over ET days FIRST through LAST, inclusive")
+    parser.add_argument("--host", default=platform.node(),
+                        help="host the ledger describes (default this host)")
     fmt = parser.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
     fmt.add_argument("--markdown", action="store_true", help="emit Markdown (the default)")
@@ -435,13 +551,28 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"gate ledger JSONL path (default {DEFAULT_LEDGER}, or $GATE_LEDGER)")
     parser.add_argument("--output", default=None, help="write to this file instead of stdout")
     args = parser.parse_args(argv)
+    days = args.range or [args.day]
     try:
-        datetime.strptime(args.day, "%Y-%m-%d")
+        parsed = [datetime.strptime(day, "%Y-%m-%d") for day in days]
     except ValueError:
-        parser.error("--day must be YYYY-MM-DD")
-    report = compute(load_jsonl(Path(args.history).expanduser()),
-                     load_jsonl(Path(args.ledger).expanduser()), args.day)
-    text = json.dumps(report, indent=1, sort_keys=True) + "\n" if args.json else render_markdown(report)
+        parser.error("days must be YYYY-MM-DD")
+    if len(parsed) == 2 and parsed[1] < parsed[0]:
+        parser.error("--range LAST must not precede FIRST")
+    ledger = load_jsonl(Path(args.ledger).expanduser())
+    if args.range:
+        report_t = timing(ledger, days[0], days[1], args.host)
+        text = json.dumps(report_t, indent=1, sort_keys=True) + "\n" \
+            if args.json else render_timing(report_t)
+    else:
+        report = compute(load_jsonl(Path(args.history).expanduser()), ledger, args.day)
+        # A zero page beside a ledger with rows that day is a delivery
+        # failure, not a quiet day (#3246): a host move once published
+        # zeros for weeks because nothing compared the two sources.
+        if report["overall"]["tickets"] == 0 and report["sources"]["ledger_records_day"]:
+            parser.exit(1, "gate_stats: no admission tickets but the ledger has "
+                           f"{report['sources']['ledger_records_day']} records that day; "
+                           "the history path or host is wrong\n")
+        text = json.dumps(report, indent=1, sort_keys=True) + "\n" if args.json else render_markdown(report)
     if args.output:
         Path(args.output).expanduser().write_text(text)
     else:
