@@ -44,14 +44,21 @@ infrastructure tests on purpose.
   The authoritative gate and the nightly stay global, since the first
   consumes this selector's plan outputs to decide its own compatibility
   jobs. An unrouted workflow still selects everything.
-- `rs/Cargo.lock` is judged on its diff. When only workspace versions moved,
-  the graph didn't move, so those crates' components and dependents run. A
-  dependency change closes over both locks' dependency graphs and keeps the
-  workspace crates it reaches. RUST stays either way, because workspace
-  clippy over every target is what proves the lock still compiles.
+- `rs/Cargo.lock` is judged on its diff, and both cases close over both
+  locks' dependency graphs. A version line can't trust the manifest's
+  reverse dependencies instead, because the source change that earned the
+  bump travels with it and the manifest already forgets a real user: wrkviz
+  depends on agent-harness, while `rs/agent-harness/` resolves to agentctl
+  and agent-teams only. The text also has to stand in Cargo's generated
+  shape, since the package checker reads it as text and its nodes aren't in
+  the RUST group, and only identical texts select nothing. RUST stays either
+  way, though it proves less than it first seemed: workspace clippy isn't
+  `--locked`, and the launcher builds that are exclude farmd.
 - `validation/components.json` is judged on its entries. Changed entries and
   their dependents run, closing through both sides so a removed dependent
-  isn't forgotten. Schema and inventory are already hygiene's.
+  isn't forgotten. Schema and inventory are already hygiene's, but
+  repository-infrastructure stays on any edit that changed an entry, because
+  the graph contract that judges manifests is that component's.
 - Anything unproved keeps the old rule whole. That covers a caller with no
   diffs, an added or deleted file, a parse failure, a workspace member
   arriving or leaving, a package no crate reaches, a crate nobody owns, a
@@ -100,3 +107,16 @@ range counts come from `selection_for` plus the real graph, the disabled-step
 drop and the gate-exclusive partition, which is the same arithmetic `--list`
 prints; the Windows tree isn't in this base, so its paths and contents came
 from `43af512ab` by `git show` rather than a checkout.
+
+[galaxy mu-condor] A cold review then found three holes, and each one now has
+a test that was red against `6f96617729` before the fix. The version-only
+case closes over the lock graph, so a real agent-harness version line brings
+wrkviz and its Python shards. A proved manifest diff keeps
+repository-infrastructure, so rerouting `py/tick_hub/` to farmd keeps the
+graph-contract node in the plan. The lock parser renders its records back
+the way Cargo writes them and refuses anything that doesn't round-trip, and
+packages that didn't move while the text did keep the broad rule. I
+remeasured all five ranges with the shared-cross trigger included this time,
+and nothing moved: 78, 53, 71, 103 and 52 steps, with exactly the same step
+sets as `6f96617729`. The contract suite passed 85 tests, the self-test
+passed, and strict mypy stayed clean.
