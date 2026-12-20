@@ -4676,7 +4676,7 @@ def _validate_script_index(command: list[str]) -> int | None:
                 index += 1; break
             if word == "--check-hash-based-pycs":
                 index += 2; continue
-            cluster = re.fullmatch(r"-[bBdEiILOPqsSuvx]*([WX].*)?", word)
+            cluster = re.fullmatch(r"-[bBdEiILOPqsSRtuvx]*([WX].*)?", word)
             if not cluster or word == "-":
                 break
             index += 2 if cluster.group(1) in ("W", "X") else 1
