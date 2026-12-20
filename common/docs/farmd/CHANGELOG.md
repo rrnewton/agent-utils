@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.16] - 2026-12-19
+
+### Fixed
+
+- The tests learn the tray exists — a bare tray now needs a bus rather than refusing as unimplemented — and the wire's alignment no longer loops a byte at a time.
+
 ## [0.37.15] - 2026-12-19
 
 ### Fixed
