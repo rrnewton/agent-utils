@@ -205,3 +205,19 @@ def test_a_slash_in_a_lane_name_refuses(tmp_path: Path) -> None:
         nightly_report.report([f"hosted/portable={tmp_path}"], None)
     (tmp_path / "plan.json").write_bytes(b'{"phases": {"main": ["caf\xc3')
     assert nightly_report._read_json(tmp_path / "plan.json") == {}
+
+
+def test_validates_real_shape_measures_a_pass_and_not_a_failure(tmp_path: Path) -> None:
+    """Records carry no failed_steps yet, and a clean pass already proves it."""
+    def lane(name: str, verdict: str, code: int) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps(
+            {"mode": "path", "phases": {"main": ["rust.a"], "gate_exclusive": []}}))
+        (root / "records.json").write_text(json.dumps(
+            {"verdict": verdict, "exit_code": code, "dag_exit_code": code, "files": []}))
+        return root
+
+    assert nightly_report.report([f"gate={lane('ok', 'pass', 0)}"], None)["measured"] is True
+    failed = nightly_report.report([f"gate={lane('bad', 'failed', 1)}"], None)
+    assert failed["measured"] is False and failed["unmeasured_lanes"] == ["gate"]
