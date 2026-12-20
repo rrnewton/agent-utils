@@ -482,6 +482,8 @@ enum Commands {
     /// Report strict disk violations in this registry, provable and inferred apart. Report only: pausing is default off and agentctl pause only holds automation input (#3334)
     #[command(after_help = "Example: agentctl --registry ~/project/.agentctl strict-check")]
     StrictCheck,
+    /// Serve the spawn trampoline socket, or ask it for a child (#3334)
+    Trampoline(TrampolineArgs),
     /// Reset an idle headless turn-runner worker's conversation context
     #[command(after_help = "Example: agentctl reset worker")]
     Reset(Named),
@@ -524,6 +526,30 @@ struct Requests {
     json: bool,
 }
 
+#[derive(clap::Args)]
+struct TrampolineArgs {
+    #[command(subcommand)]
+    command: TrampolineCommand,
+}
+#[derive(clap::Subcommand)]
+enum TrampolineCommand {
+    /// Run the host-side validator and spawner
+    Serve {
+        #[arg(long)] socket: std::path::PathBuf,
+        #[arg(long)] profile: Vec<String>,
+        #[arg(long, default_value_t = 8)] cap: usize,
+        #[arg(long)] dry_run: bool,
+        #[arg(long)] once: bool,
+    },
+    /// Ask infrastructure for a properly provisioned sibling
+    Spawn {
+        #[arg(long)] socket: std::path::PathBuf,
+        #[arg(long)] parent: String,
+        #[arg(long)] child: String,
+        #[arg(long)] profile: String,
+        #[arg(long)] slot: String,
+    },
+}
 #[derive(Args)]
 struct Named {
     /// Registered agent name (1-32 lowercase letters, digits, and hyphens)
@@ -7521,6 +7547,27 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             write_json(&report).map_err(Failure::Output)?;
             return Ok(if report["ok"] == true { 0 } else { 1 });
         }
+        Commands::Trampoline(value) => {
+            use std::io::{BufRead, Write};
+            match value.command {
+                TrampolineCommand::Serve { socket, profile, cap, dry_run, once } => {
+                    crate::trampoline::serve(&args.registry, &socket, &profile, cap, dry_run, once)?;
+                }
+                TrampolineCommand::Spawn { socket, parent, child, profile, slot } => {
+                    let mut stream = std::os::unix::net::UnixStream::connect(&socket)
+                        .map_err(|e| Failure::Agent(AgentError::Delivery(e.to_string())))?;
+                    writeln!(stream, "{}", serde_json::json!({"parent": parent, "child": child,
+                        "profile": profile, "slot": slot})).map_err(Failure::Output)?;
+                    let mut line = String::new();
+                    std::io::BufReader::new(stream).read_line(&mut line).map_err(Failure::Output)?;
+                    print!("{line}");
+                    if !line.contains("\"ok\":true") && !line.contains("\"ok\": true") {
+                        return Ok(1);
+                    }
+                }
+            }
+            return Ok(0);
+        }
         Commands::StrictCheck => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -10003,6 +10050,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         | Commands::Tabs(_)
         | Commands::Health(_)
         | Commands::StrictCheck
+        | Commands::Trampoline(_)
         | Commands::Hold(_)
         | Commands::Tail(_)
         | Commands::History(_)
