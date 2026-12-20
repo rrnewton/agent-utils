@@ -130270,7 +130270,7 @@ every default into the configuration's sandbox section; inspect it with `sandbox
 
      wrkslots run slot01 -- make test
      wrkslots run slot01 --isolation root -- HARNESS ...   # root-built view, no setuid gain (no_new_privs)
-     wrkslots shell-command slot01 --format json            # for agent launchers
+     wrkslots shell-command slot01 --format json            # for agent launchers: line + argv
      wrkslots sandbox write-defaults                        # older projects: add missing keys
 
 Box a (sub)coordinator that creates slots and launches subagents into them: the same view,

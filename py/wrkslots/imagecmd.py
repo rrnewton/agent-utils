@@ -445,7 +445,9 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         description=(
             "Run COMMAND boxed to one slot. The calling process joins a transient systemd user "
             "scope in the slot's own slice (limits shared by everything run against the slot) "
-            "and then execs, so the PID never changes. With isolation userns or root, COMMAND "
+            "and then execs, so the PID never changes; when the user manager's D-Bus API can't "
+            "place it in place, run falls back to `systemd-run --scope` and the PID does change, "
+            "unless --require-in-place makes that a refusal instead. With isolation userns or root, COMMAND "
             "also sees a confined file-system view (an accident boundary for cooperative agents, "
             "not containment of a hostile process; see the user guide's \"Limits of the box\"): "
             "a fresh /tmp per launch; $HOME as the slot's "
@@ -479,6 +481,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "  wrkslots run slot01 --memory-max 32G --cpu-quota 800% -- claude\n"
             "  wrkslots run slot01 --isolation root -- claude\n"
             "  wrkslots run slot01 --home hidden --home-expose .gitconfig -- bash\n"
+            "  wrkslots run slot01 --require-in-place -- /usr/local/bin/HARNESS\n"
             "  wrkslots run slot01 --print -- bash\n"
             "  wrkslots run slot01 --place-only --format json\n"
             "  wrkslots run slot01 --in-scope run-1.scope --expect-slices "
@@ -521,6 +524,19 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         ),
     )
     run.add_argument("--print", action="store_true", dest="print_only", help="print the scope, slice limits, environment additions, and helper command or view; run nothing")
+    run.add_argument(
+        "--require-in-place",
+        action="store_true",
+        help=(
+            "refuse by name when this process can't be placed in its scope in place through "
+            "the systemd user manager's D-Bus API (busctl --user), instead of falling back to "
+            "`systemd-run --scope`, whose monitor never execs COMMAND and so changes the "
+            "process ID. The check runs at spawn, so it holds however long ago a caller proved "
+            "D-Bus was up; it's for a caller that pinned the PID it spawned, such as a headless "
+            "agent wrapper. The promise covers the scope placement: root isolation still execs "
+            "sudo in front of COMMAND. Takes no --place-only or --in-scope"
+        ),
+    )
     run.add_argument(
         "--place-only",
         action="store_true",
@@ -757,12 +773,16 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "isolation, where sudo stays in front of the program and the multiplexer cannot start "
             "an agent in the pane itself). The box is the same for plain-worktree and image-backed "
             "slots. With --box and no SLOT, the line enters a coordinator box (`wrkslots box`) "
-            "instead, starting in --cwd."
+            "instead, starting in --cwd. A caller that spawns a process itself, rather than "
+            "typing a line into a pane, takes the JSON form's argv instead: it's the same command "
+            "as words, without the shell's leading exec, ending in `--` and the COMMAND it asked "
+            "for, so more words can be appended after it."
         ),
         epilog=(
             "Examples:\n"
             "  wrkslots shell-command slot01 --format json\n"
             "  wrkslots shell-command slot01 --isolation root --format json -- /usr/local/bin/HARNESS ARGS\n"
+            "  wrkslots shell-command slot01 --require-in-place --read-write /registry/handoffs --format json -- /usr/local/bin/HARNESS\n"
             "  wrkslots shell-command --box --cwd worktrees --format json\n"
             "  wrkslots shell-command --box --isolation root --format json -- /usr/local/bin/HARNESS ARGS"
         ),
@@ -806,10 +826,21 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="passed to run: also bind an Eden slot's checkout at this absolute path inside the box (see `wrkslots run --help`)",
     )
     shell_command.add_argument(
+        "--require-in-place",
+        action="store_true",
+        help="passed to run: refuse by name when the spawned process can't be placed in its scope in place, instead of falling back to `systemd-run --scope` and changing the process ID (see `wrkslots run --help`). A slot's box only, not --box",
+    )
+    shell_command.add_argument(
+        "--read-write",
+        action="append",
+        metavar="PATH",
+        help="passed to run (or box): extra absolute or ~/ path left writable, skipped if missing; $USER and $HOME are expanded (repeatable; added to configuration.sandbox.read_write)",
+    )
+    shell_command.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
-        help="text prints the command line; json for a slot prints {command, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory (default: text)",
+        help="text prints the command line; json for a slot prints {command, argv, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, argv, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory. argv is the command line as words, without the shell's leading exec, so a caller can spawn it directly and append more words after the COMMAND it ends with (default: text)",
     )
     shell_command.add_argument(
         "command",
@@ -2882,6 +2913,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 ("--git-config-policy", git_config_policy is not None),
                 ("--expect-masks", expect_masks is not None),
                 ("--closed-set", closed_set),
+                ("--require-in-place", bool(getattr(args, "require_in_place", False))),
             ):
                 if given:
                     raise _refuse(f"--place-only runs nothing and takes no {option}")
@@ -2889,6 +2921,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if output_format is not None:
             raise _refuse("--format applies only with --place-only")
         if in_scope is not None or expect_slices is not None:
+            if getattr(args, "require_in_place", False):
+                raise _refuse(
+                    "--require-in-place doesn't apply with --in-scope: that entry creates no "
+                    "scope, since the caller already stands in its own, so there's no "
+                    "`systemd-run --scope` fallback to refuse"
+                )
             return _in_scope(args, view, settings, in_scope, expect_slices, closed_set, deadline_ns)
         if expect_writable is not None:
             raise _refuse("--expect-writable applies only with --in-scope")
@@ -2913,6 +2951,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             command,
             cwd=Path(args.cwd).absolute() if args.cwd else None,
             print_only=args.print_only,
+            require_in_place=bool(getattr(args, "require_in_place", False)),
         )
     except sandbox.SandboxError as exc:
         raise _refuse(str(exc)) from exc
@@ -3157,6 +3196,8 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         raise _refuse("shell-command --checkout-alias applies to a slot's box, not --box")
     if args.box and args.slot_type is not None:
         raise _refuse("shell-command --slot-type applies to a slot's box, not --box")
+    if args.box and getattr(args, "require_in_place", False):
+        raise _refuse("shell-command --require-in-place applies to a slot's box, not --box")
     if args.box:
         if args.slot is not None:
             # With --box there is no SLOT: argparse hands the first word after -- to it.
@@ -3198,9 +3239,12 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
     shell = args.shell or os.environ.get("SHELL") or "/bin/bash"
     # The real interpreter (a wrapper script that forks would change the PID)
     # running the entry script in isolated mode: nothing is added to the
-    # environment the boxed shell inherits (no PYTHONPATH).
+    # environment the boxed shell inherits (no PYTHONPATH). The words are
+    # built once and the line is rendered from them, so the argv a caller
+    # spawns and the line a pane types can't drift. argv carries no leading
+    # "exec": that's the shell's builtin, not a program, and spawning argv
+    # directly is what the field is for (#3328).
     argv = [
-        "exec",
         os.path.realpath(sys.executable),
         "-I",
         str(Path(__file__).resolve().with_name("__main__.py")),
@@ -3218,20 +3262,28 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         argv += ["--checkout-alias", args.checkout_alias]
     if args.isolation is not None:
         argv += ["--isolation", args.isolation]
+    # Passed through only when asked, so a caller that asks for nothing
+    # new gets the line it always got, byte for byte.
+    if getattr(args, "require_in_place", False):
+        argv.append("--require-in-place")
+    for path in getattr(args, "read_write", None) or ():
+        argv += ["--read-write", path]
     if command:
         # A command given after -- replaces the interactive shell: the pane then
-        # runs that program boxed, and closes when it exits.
+        # runs that program boxed, and closes when it exits. It stays last,
+        # behind the one separator, so a caller spawning argv can append its
+        # own launch arguments after it and `run` still hands them to COMMAND.
         argv += ["--", *command]
     else:
         argv += ["--", os.path.realpath(shutil.which(shell) or shell), "-i"]
-    line = " ".join(shlex.quote(part) if index else part for index, part in enumerate(argv))
+    line = "exec " + " ".join(shlex.quote(part) for part in argv)
     if args.format == "json":
         isolation = args.isolation or config.sandbox_settings.isolation
         if args.box:
             # slot_path is where the pane lands: the box's working directory.
-            payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
+            payload = {"command": line, "argv": argv, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
         else:
-            payload = {"command": line, "slot_path": str(slot_path), "slot_type": slot_type, "isolation": isolation, "cwd": str(slot_cwd)}
+            payload = {"command": line, "argv": argv, "slot_path": str(slot_path), "slot_type": slot_type, "isolation": isolation, "cwd": str(slot_cwd)}
             if eden_checkout is not None:
                 payload["checkout"] = {"kind": "eden", "path": str(eden_checkout)}
                 payload["checkout_alias"] = getattr(args, "checkout_alias", None)

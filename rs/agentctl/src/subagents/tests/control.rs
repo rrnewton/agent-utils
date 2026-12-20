@@ -224,6 +224,58 @@ fn handover_designates_the_new_coordinator_before_stopping_the_old() {
 }
 
 #[test]
+fn handover_judges_the_old_stop_before_it_designates() {
+    // #3328 review: designating first left a taken-over old
+    // coordinator running with its designation gone, because the stop
+    // was the first thing to learn it couldn't stop.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "coord-old",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    register(&fixture, "coord-new", 99);
+    manager.coordinator_set("coord-old").unwrap();
+    let mut old = manager.load("coord-old").unwrap();
+    old.extra.get_mut("headless").unwrap()["takeover"] = json!({
+        "schema": "agentctl-headless-takeover/v1", "token": "t-1",
+        "state": "interactive", "tab": "w9:t9", "pane": "w9:p9",
+    });
+    manager.save(&old).unwrap();
+
+    let error = manager
+        .handover("coord-old", "coord-new")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("taken over"), "{error}");
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("coord-old"),
+        "the designation moved beside a lane that couldn't stop"
+    );
+    assert_eq!(manager.load("coord-old").unwrap().lifecycle, "running");
+
+    // A missing old lane is the same lesson, learned at the same time.
+    let error = manager
+        .handover("nobody", "coord-new")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nobody"), "{error}");
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("coord-old")
+    );
+}
+
+#[test]
 fn the_designation_names_one_generation_and_reports_what_became_of_it() {
     let fixture = Fixture::new();
     let manager = fixture.manager();

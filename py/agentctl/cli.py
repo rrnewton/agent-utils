@@ -221,7 +221,7 @@ def parser() -> argparse.ArgumentParser:
     first.add_argument("--brief", metavar="TEXT", help="initial task, submitted after launch")
     first.add_argument("--file", metavar="PATH", help="UTF-8 file containing the initial task")
     start.add_argument("--slot", metavar="SLOT",
-        help="interactive only: box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden); "
+        help="interactive only in this edition (a headless slot is the Rust edition's, #3328): box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden); "
              "the pane shell is replaced by the line `wrkslots shell-command SLOT` prints (per-slot "
              "slice limits and, except with cgroup isolation, a confined file-system view) before "
              "the harness starts, and the agent's cwd is the slot directory, or an Eden slot's mount "
@@ -569,7 +569,7 @@ def parser() -> argparse.ArgumentParser:
     stop.add_argument("--discard-queued-input", action="store_true",
         help="discard the harness's queued UI inputs that closing the pane would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the stop report) (#2045)")
     stop.add_argument("--keep-slot", action="store_true",
-        help="retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (interactive records holding a slot only) (#3000)")
+        help="retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (interactive records holding a slot only in this edition; a slotted headless lane is the Rust edition's, #3328) (#3000)")
     stop.epilog = keep_slot_teardown("agentctl") + "\n\n" + (stop.epilog or "")
     attach_self = command("attach-self",
         "Show the agentcloud session this process runs in through its viewer in a Herdr tab and "

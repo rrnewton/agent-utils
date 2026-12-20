@@ -5557,9 +5557,11 @@ fn no_sessions(record: &mut AgentRecord) {
 #[test]
 fn public_revive_stops_a_wrapper_without_naming_its_session() {
     // #2731: the census names headless.session when a disagreement
-    // check reads it, but the named-record revive stops a wrapper
-    // by mode and adapter before disagreement, sole or dissenting,
-    // and its generic refusal names no session.
+    // check reads it. A wrapper this build has no headless adapter
+    // for still stops before disagreement, sole or dissenting, and
+    // its refusal names the harness rather than any session (#3328:
+    // a supported wrapper revives, and its plan names the recorded
+    // session on purpose).
     let x = "11111111-1111-1111-1111-111111111111";
     for goal in [None, Some("22222222-2222-2222-2222-222222222222")] {
         let (fixture, mut old) = recoverable("codex", true);
@@ -5579,7 +5581,7 @@ fn public_revive_stops_a_wrapper_without_naming_its_session() {
             .unwrap_err()
             .to_string();
         assert!(
-            refused.contains("revive requires a local interactive"),
+            refused.contains("has no headless adapter"),
             "goal={goal:?}: {refused}"
         );
         assert!(!refused.contains("headless.session"), "{refused}");
@@ -7819,72 +7821,72 @@ fn restart_with_profile_environment_relaunches_in_a_fresh_tab_with_it() {
     assert_eq!(environments[1], ["RECOVERY_MODE=on"]);
 }
 
-/// Rewrite `record` as the headless record the wrapper writes (#1916): no
-/// pane, no custom identity, no anchor rule; the harness identity the
-/// wrapper recorded for its spawned process stays.
-fn as_harness_wrapper(record: &mut AgentRecord) {
-    record.adapter = "harness-wrapper".to_owned();
-    record.mode = "headless".to_owned();
-    record.backend = "none".to_owned();
-    record.custom_process_identity = None;
-    record.anchor_rule = None;
-    record.pane_id = None;
-    record.tab_id = None;
-    record.workspace_id = None;
-    record.terminal_id = None;
-}
-
 #[test]
-fn harness_wrapper_record_with_a_live_harness_identity_is_alive() {
-    // #1916: the notice check dry-runs a revive and trusts only a
-    // "skip ... alive" plan; a headless coordinator's recorded harness
-    // identity must answer Alive, not unverifiable.
-    let (fixture, mut old) = recoverable("claude", false);
-    as_harness_wrapper(&mut old);
-    fixture.manager().save(&old).unwrap();
-    fixture.client.dead_panes.lock().unwrap().clear();
-    fixture.client.started.store(true, Ordering::Relaxed);
-    let plan = fixture
-        .manager()
-        .revive("worker", true, None, TIMEOUT)
-        .unwrap();
+fn harness_wrapper_record_is_alive_only_when_its_wrapper_answers() {
+    // #1916, as #3328 re-judges it: the notice check dry-runs a revive
+    // and trusts only a "skip ... alive" plan, and for a headless
+    // coordinator the wrapper is that proof. A harness identity alone
+    // can't be, since it can outlive the wrapper that drains the queue
+    // a notice would land in — and it can also be missing while the
+    // wrapper holds the harness in restart backoff.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let mut record = manager.load("lead").unwrap();
+    record.harness_identity = Some(headless_identity(HEADLESS_NEW_BOOT, 777));
+    manager.save(&record).unwrap();
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(
+        plan["action"], "revive",
+        "no wrapper, no alive skip: {plan}"
+    );
+
+    super::headless::serve_fake_wrapper(
+        &manager.directory("lead").unwrap(),
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 777,
+               "session": record.headless_session().unwrap(), "wrapper_pid": 4242}),
+    );
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
     assert_eq!(plan["action"], "skip", "{plan}");
-    assert!(plan["reason"].as_str().unwrap().contains("alive"), "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
 }
 
 #[test]
 fn harness_wrapper_record_with_a_dead_or_reused_harness_identity_is_not_alive() {
-    // #1916: the loosened proof must never call a dead, stale or reused
-    // process Alive.
+    // #1916: the proof must never call a dead, stale or reused process
+    // Alive. Without a wrapper none of them skips; the lane plans as
+    // the revive it is.
     for case in ["dead", "stale-pid", "reused-pid"] {
-        let (fixture, mut old) = recoverable("claude", false);
-        as_harness_wrapper(&mut old);
-        if case != "dead" {
-            fixture.client.dead_panes.lock().unwrap().clear();
-            fixture.client.started.store(true, Ordering::Relaxed);
-        }
+        let fixture = Fixture::new();
+        dead_headless(&fixture);
+        let manager = fixture.manager();
+        let mut record = manager.load("lead").unwrap();
+        let mut identity = headless_identity(HEADLESS_OLD_BOOT, 111);
         match case {
-            "stale-pid" => old.harness_identity.as_mut().unwrap().pid += 1000,
-            "reused-pid" => old.harness_identity.as_mut().unwrap().starttime_ticks += 1,
+            "stale-pid" => identity.pid += 1000,
+            "reused-pid" => identity.starttime_ticks += 1,
             _ => {}
         }
-        fixture.manager().save(&old).unwrap();
-        let plan = fixture
-            .manager()
-            .revive("worker", true, None, TIMEOUT)
-            .unwrap();
-        assert_eq!(plan["action"], "blocked", "{case}: {plan}");
+        record.harness_identity = Some(identity);
+        manager.save(&record).unwrap();
+        let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+        assert_eq!(plan["action"], "revive", "{case}: {plan}");
     }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn harness_wrapper_liveness_tracks_a_real_child_process() {
-    // #1916: spawn a real child, record its real /proc identity the way
-    // the wrapper does, and watch the verdict follow the process: Alive
-    // while it runs, never Alive for a reused pid or after the kill.
-    // Liveness reads /proc only, so a real client over the fixture's
-    // registry needs no Herdr executable behind it.
+    // #1916, as #3328 re-judges it: spawn a real child and record its
+    // real /proc identity the way the wrapper does. While it runs
+    // without a wrapper it's an orphan a revive must not start a
+    // second writer beside, so the plan blocks; a reused pid and a
+    // killed child both plan as the dead lane they are. Liveness reads
+    // /proc only, so a real client over the fixture's registry needs
+    // no Herdr executable behind it.
     use std::os::fd::AsRawFd as _;
 
     struct Guard(std::process::Child);
@@ -7895,7 +7897,8 @@ fn harness_wrapper_liveness_tracks_a_real_child_process() {
         }
     }
 
-    let (fixture, mut old) = recoverable("claude", false);
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
     let executable = fs::canonicalize("/usr/bin/sleep").unwrap();
     let mut child = Guard(
         std::process::Command::new(&executable)
@@ -7917,22 +7920,27 @@ fn harness_wrapper_liveness_tracks_a_real_child_process() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let identity = crate::client::live_custom_process(pid).unwrap().identity;
-    as_harness_wrapper(&mut old);
+    let mut old = fixture.manager().load("lead").unwrap();
     old.harness_identity = Some(identity.clone());
     fixture.manager().save(&old).unwrap();
     let client = HerdrClient::with_executable("direct", &fixture.root.join("herdr")).unwrap();
     let manager = ManagedAgents::new(&client, &fixture.root.join("registry"))
         .unwrap()
         .with_inherited_workspace(None);
-    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
-    assert_eq!(plan["action"], "skip", "{plan}");
-    assert!(plan["reason"].as_str().unwrap().contains("alive"), "{plan}");
-    // A reused pid (same pid, another generation) is never Alive.
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("still running without its wrapper")),
+        "{plan}"
+    );
+    // A reused pid (same pid, another generation) is no orphan.
     let mut reused = old.clone();
     reused.harness_identity.as_mut().unwrap().starttime_ticks += 1;
     fixture.manager().save(&reused).unwrap();
-    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
-    assert_eq!(plan["action"], "blocked", "{plan}");
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
     fixture.manager().save(&old).unwrap();
     // Kill it and wait on the kernel's own exit indication, then re-check.
     let pinned = agent_queue::identity::open_pidfd(pid).unwrap();
@@ -7945,11 +7953,11 @@ fn harness_wrapper_liveness_tracks_a_real_child_process() {
     // SAFETY: descriptor is initialized and refers to the owned child's pidfd.
     assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 120_000) }, 1);
     assert_ne!(descriptor.revents & libc::POLLIN, 0);
-    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
-    assert_eq!(plan["action"], "blocked", "{plan}");
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
     child.0.wait().unwrap();
-    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
-    assert_eq!(plan["action"], "blocked", "{plan}");
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
 }
 
 #[test]
@@ -8484,4 +8492,716 @@ fn revive_keeps_the_operators_settings_beside_the_rendered_hooks() {
             "{rendered}"
         );
     }
+}
+
+// --- Headless revive (#3328 headless-slot-box) -------------------------------------------
+//
+// A headless lane has no pane to prove dead and no generation to mint:
+// revive judges the wrapper, then relaunches it against the same
+// record. The wrapper launch itself is the test seam in `headless.rs`,
+// because a real one starts a systemd unit or this binary; everything
+// around it — the slot proof through a fake slot manager, the control
+// socket, the lock, the stop marker — is the production path.
+
+const HEADLESS_OLD_BOOT: &str = "11111111-2222-3333-4444-555555555555";
+const HEADLESS_NEW_BOOT: &str = "22222222-3333-4444-5555-666666666666";
+
+fn headless_identity(boot: &str, pid: u64) -> CustomProcessIdentity {
+    CustomProcessIdentity {
+        version: 1,
+        boot_id: boot.to_owned(),
+        pid,
+        starttime_ticks: pid + 10,
+        executable_device: 5,
+        executable_inode: 6,
+    }
+}
+
+/// A fake `wrkslots` at the team folder's `bin/wrkslots`, where the
+/// production resolution finds it: it logs every call, answers
+/// `shell-command` for the one slot, and reads the slot's owner pid
+/// from a file beside it when a test wants a live owner. Returns the
+/// slot directory and the call log.
+fn headless_slot_project(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+    let project = fixture.root.join("project");
+    let slot_path = project.join("worktrees/slots/lane1");
+    fs::create_dir_all(&slot_path).unwrap();
+    fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
+    let calls = fixture.root.join("headless-wrkslots-calls");
+    let owner = fixture.root.join("headless-slot-owner");
+    let hold = fixture.root.join("headless-slot-hold");
+    let bin_directory = fixture.root.join("bin");
+    fs::create_dir_all(&bin_directory).unwrap();
+    write_executable(
+        &bin_directory.join("wrkslots"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, shlex, sys
+argv = sys.argv[1:]
+with open({calls:?}, "a") as log:
+    log.write(" ".join(argv) + "\n")
+def value(flag, default=None):
+    return argv[argv.index(flag) + 1] if flag in argv else default
+if "shell-command" in argv:
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    command = argv[argv.index("--") + 1:] if "--" in argv else ["/bin/bash", "-i"]
+    rendered = [sys.executable, "-I", os.path.abspath(__file__),
+                "--project-root", value("--project-root"), "run", "lane1",
+                "--slot-type", "agent", "--cwd", {slot:?}]
+    for flag in ("--checkout-alias", "--isolation"):
+        if flag in head: rendered += [flag, head[head.index(flag) + 1]]
+    if "--require-in-place" in head: rendered.append("--require-in-place")
+    for at, word in enumerate(head):
+        if word == "--read-write": rendered += [word, head[at + 1]]
+    rendered += ["--", *command]
+    print(json.dumps({{"command": "exec " + shlex.join(rendered), "argv": rendered,
+                       "slot_path": {slot:?}, "slot_type": "agent", "cwd": {slot:?}, "isolation": value("--isolation", "cgroup")}}))
+elif "status" in argv:
+    owner = int(open({owner:?}).read()) if os.path.exists({owner:?}) else None
+    hold = open({hold:?}).read() if os.path.exists({hold:?}) else None
+    print(json.dumps({{"active": [{{"slot": "lane1", "generation": 3, "agent": "lane1",
+                                    "hold_reason": hold,
+                                    "owner": {{"pid": owner}} if owner else None}}]}}))
+elif "transfer-owner" in argv:
+    print("transferred")
+elif "unhold" in argv:
+    os.unlink({hold:?}) if os.path.exists({hold:?}) else None
+    print("unheld")
+elif "run" in argv:
+    command = argv[argv.index("--") + 1:]
+    os.chdir(value("--cwd"))
+    os.environ["WRKSLOTS_SLOT"] = "lane1"
+    os.environ["WRKSLOTS_SANDBOX"] = value("--isolation", "cgroup")
+    os.execvp(command[0], command)
+else:
+    print("unknown", file=sys.stderr); sys.exit(3)
+"#,
+            calls = calls.display().to_string(),
+            slot = slot_path.display().to_string(),
+            owner = owner.display().to_string(),
+            hold = hold.display().to_string(),
+        ),
+    );
+    (project, slot_path, calls)
+}
+
+fn headless_start(slot: Option<SlotLaunch>) -> HeadlessStart {
+    HeadlessStart {
+        harness: "claude".to_owned(),
+        arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+        reasoning_effort: Some("high".to_owned()),
+        launch: false,
+        brief: Some("do the thing".to_owned()),
+        slot,
+        ..HeadlessStart::default()
+    }
+}
+
+/// One registered slotted headless lane whose wrapper never started,
+/// pinning the previous boot's harness as a lane a reboot killed
+/// would. Returns its slot directory and the wrkslots call log.
+fn dead_slotted_headless(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let (project, slot_path, calls) = headless_slot_project(fixture);
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &project,
+            headless_start(Some(SlotLaunch {
+                slot: "lane1".to_owned(),
+                project: Some(project.clone()),
+                executable: Some(fixture.root.join("bin/wrkslots")),
+                ..SlotLaunch::default()
+            })),
+        )
+        .unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.harness_identity = Some(headless_identity(HEADLESS_OLD_BOOT, 111));
+    manager.save(&record).unwrap();
+    (slot_path, calls)
+}
+
+fn dead_headless(fixture: &Fixture) {
+    fixture
+        .manager()
+        .start_headless("lead", &fixture.root, headless_start(None))
+        .unwrap();
+}
+
+/// The launch a test pretends: a wrapper that spawned pid 222 and
+/// pinned it, as the spawn hook would.
+fn spawned_wrapper() -> super::headless::FakeWrapperLaunch {
+    super::headless::FakeWrapperLaunch {
+        status: json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+                       "running_turn": null}),
+        harness_identity: Some(headless_identity(HEADLESS_NEW_BOOT, 222)),
+        ..super::headless::FakeWrapperLaunch::default()
+    }
+}
+
+#[test]
+fn a_dead_slotted_headless_lane_revives_in_place_on_its_slot_and_session() {
+    let fixture = Fixture::new();
+    let (slot_path, calls) = dead_slotted_headless(&fixture);
+    let manager = fixture.manager();
+    let old = manager.load("lead").unwrap();
+    let session = old.headless_session().unwrap();
+    let directory = manager.directory("lead").unwrap();
+    // A stop recorded while no wrapper listened, of the kind a boot
+    // leaves behind.
+    crate::headless::control::write_stop_marker(&directory, "stop-request").unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    let wrkslots_before = fs::read_to_string(&calls).unwrap_or_default();
+
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(plan["slot"], "lane1", "{plan}");
+    assert_eq!(plan["native_session"]["value"], session, "{plan}");
+    // A dry run launches nothing and clears nothing, though it does
+    // ask the slot manager whether the slot still stands where the
+    // record names it.
+    assert!(launches.calls().is_empty());
+    assert!(crate::headless::control::stop_marker_present(&directory).unwrap());
+    let wrkslots = fs::read_to_string(&calls).unwrap();
+    assert!(
+        wrkslots.len() > wrkslots_before.len() && wrkslots.contains("shell-command"),
+        "{wrkslots}"
+    );
+
+    let result = manager.revive("lead", false, None, TIMEOUT).unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(result["wrapper_launched_pid"], 4242, "{result}");
+    assert!(result.get("archive").is_none(), "{result}");
+    assert!(
+        result["slot_owner"]["starting"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("lane1")),
+        "the launch can't call a bind transferred before a harness spawns: {result}"
+    );
+    assert_eq!(launches.calls(), ["lead"]);
+    assert!(
+        !crate::headless::control::stop_marker_present(&directory).unwrap(),
+        "an explicit revive supersedes the recorded stop"
+    );
+
+    let new = manager.load("lead").unwrap();
+    // The same generation throughout: no token was minted, so nothing
+    // that names this lane has to be re-pointed at a successor.
+    assert_eq!(new.token, old.token);
+    assert_eq!(new.headless_session().unwrap(), session);
+    assert_eq!(new.slot, old.slot);
+    assert_eq!(new.slot_project, old.slot_project);
+    assert_eq!(new.slot_isolation, old.slot_isolation);
+    assert_eq!(new.slot_path, old.slot_path);
+    assert_eq!(new.slot_checkout_alias, old.slot_checkout_alias);
+    assert_eq!(new.cwd, slot_path.display().to_string());
+    assert_eq!(new.arguments, old.arguments);
+    assert_eq!(
+        new.harness_identity.as_ref().map(|identity| identity.pid),
+        Some(222)
+    );
+    // The queue never moved, so the brief is still the new wrapper's
+    // to drain rather than an archive somebody carried across.
+    assert_eq!(manager.status("lead").unwrap()["queue_state"]["pending"], 1);
+    assert!(!fixture.root.join("registry/.revives").exists());
+    assert!(!fixture.root.join("registry/archive").exists());
+}
+
+#[test]
+fn a_wrapper_in_restart_backoff_is_alive_and_its_slot_owner_is_reported() {
+    // The socket answers `unreachable` with no harness pid while the
+    // wrapper waits to restart its harness. Judging the harness would
+    // call this lane dead and launch a second wrapper beside the one
+    // already doing the job.
+    let fixture = Fixture::new();
+    dead_slotted_headless(&fixture);
+    let manager = fixture.manager();
+    let mut record = manager.load("lead").unwrap();
+    record.harness_identity = Some(headless_identity(HEADLESS_NEW_BOOT, 777));
+    manager.save(&record).unwrap();
+    fs::write(fixture.root.join("headless-slot-owner"), "777").unwrap();
+    super::headless::serve_fake_wrapper(
+        &manager.directory("lead").unwrap(),
+        json!({"ok": true, "status": "unreachable", "busy": false, "harness_pid": null,
+               "session": record.headless_session().unwrap(), "wrapper_pid": 4242}),
+    );
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    // Restore's resume proof and the watch pass match on this string.
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+    // The slot still names the pin, but only a spawn rewrites the pin
+    // and this wrapper names no child at all, so ownership isn't
+    // settled: pid 777 died into the backoff.
+    assert!(
+        plan["slot_owner"]["owed"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no harness child")),
+        "{plan}"
+    );
+
+    let error = manager
+        .revive("lead", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("recorded harness process is alive"),
+        "{error}"
+    );
+    assert!(error.contains("unreachable"), "{error}");
+    assert!(launches.calls().is_empty());
+}
+
+#[test]
+fn a_silent_socket_under_a_held_lock_blocks_instead_of_reading_dead() {
+    use fs2::FileExt as _;
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let directory = manager.directory("lead").unwrap();
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(crate::headless::wrapper::LOCK_FILE))
+        .unwrap();
+    lock.try_lock_exclusive().unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    // Something holds the one lock a wrapper takes before it serves
+    // anything: a wrapper still starting, one stuck in exit handling,
+    // or a takeover holder. None of them wants a second wrapper.
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("headless.lock is held")),
+        "{plan}"
+    );
+    assert!(manager.revive("lead", false, None, TIMEOUT).is_err());
+    assert!(launches.calls().is_empty());
+
+    // Once nothing holds it, the same silence is a dead lane. A child
+    // another test thread forked can carry the open description until
+    // it execs, so the check waits on the condition itself.
+    drop(lock);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+        if plan["action"] == "revive" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock never came free: {plan}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_takeover_or_turnover_marker_blocks_rather_than_launching() {
+    // `run-headless` exits 0 at once on a marker, so a launch here
+    // would read as a revive that did nothing and a restore would
+    // count the lane back.
+    for (state, remedy) in [
+        ("interactive", "agentctl handback lead"),
+        ("turnover", "agentctl turnover lead"),
+    ] {
+        let fixture = Fixture::new();
+        dead_headless(&fixture);
+        let manager = fixture.manager();
+        let mut record = manager.load("lead").unwrap();
+        record.extra.get_mut("headless").unwrap()["takeover"] = json!({
+            "schema": "agentctl-headless-takeover/v1", "state": state, "tab": "w1:t3",
+        });
+        manager.save(&record).unwrap();
+        let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+        let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+        assert_eq!(plan["action"], "blocked", "{state}: {plan}");
+        assert!(
+            plan["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(remedy)),
+            "{state}: {plan}"
+        );
+        assert!(
+            manager.revive("lead", false, None, TIMEOUT).is_err(),
+            "{state}"
+        );
+        assert!(launches.calls().is_empty(), "{state}");
+    }
+}
+
+#[test]
+fn a_headless_revive_without_a_slot_makes_no_wrkslots_calls() {
+    // The mirror of `revive_without_a_slot_makes_no_wrkslots_calls`:
+    // the slot manager stands exactly where resolution would find it,
+    // and a slotless lane never consults it on either run.
+    let fixture = Fixture::new();
+    let (_, _, calls) = headless_slot_project(&fixture);
+    dead_headless(&fixture);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(fixture.root.join("bin/wrkslots"));
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    assert_eq!(
+        manager.revive("lead", true, None, TIMEOUT).unwrap()["action"],
+        "revive"
+    );
+    let result = manager.revive("lead", false, None, TIMEOUT).unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert!(result.get("slot_owner").is_none(), "{result}");
+    assert_eq!(launches.calls(), ["lead"]);
+    assert!(
+        !calls.exists() || fs::read_to_string(&calls).unwrap().is_empty(),
+        "a slotless headless revive never consults wrkslots"
+    );
+}
+
+#[test]
+fn revive_all_and_a_recorded_only_revive_come_through_the_headless_branch() {
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    let report = manager.revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["revived"], 1, "{report}");
+    assert_eq!(report["blocked"], 0, "{report}");
+    assert_eq!(launches.calls(), ["lead"]);
+
+    // The wrapper session is the recorded conversation, so a
+    // recorded-only revive has one to resume and discovers nothing.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let session = manager.load("lead").unwrap().headless_session().unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    let result = manager.revive_recorded_only("lead", TIMEOUT).unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        manager.load("lead").unwrap().headless_session().unwrap(),
+        session
+    );
+    assert_eq!(launches.calls(), ["lead"]);
+}
+
+#[test]
+fn a_fresh_revive_never_marks_a_headless_record() {
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let error = manager
+        .mark_fresh_revive("lead", "the operator asked for a fresh revive (--fresh)")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("agentctl turnover lead"), "{error}");
+    assert!(
+        crate::subagents::revive::fresh_revive(&manager.load("lead").unwrap()).is_none(),
+        "the refusal lands before the mark exists"
+    );
+    assert_eq!(manager.revive_unresumable_reason("lead").unwrap(), None);
+}
+
+/// Move `lead`'s directory into the archive as a retire would, and
+/// return where it sits.
+fn archive_headless(fixture: &Fixture) -> PathBuf {
+    let manager = fixture.manager();
+    let mut record = manager.load("lead").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    manager.save(&record).unwrap();
+    let archive = fixture.root.join("registry/archive");
+    fs::create_dir_all(&archive).unwrap();
+    let archived = archive.join(format!("lead-{}", record.token));
+    fs::rename(manager.directory("lead").unwrap(), &archived).unwrap();
+    archived
+}
+
+#[test]
+fn an_archived_headless_lane_revives_and_a_blocked_one_refuses_before_the_rename() {
+    // This path used to rename the record back, mark it running, and
+    // only then learn that no headless revive existed, which left a
+    // dead running record behind the refusal.
+    let fixture = Fixture::new();
+    dead_slotted_headless(&fixture);
+    let manager = fixture.manager();
+    let old = manager.load("lead").unwrap();
+    let session = old.headless_session().unwrap();
+    let archived = archive_headless(&fixture);
+    crate::headless::control::write_stop_marker(&archived, "stop-request").unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    let plan = manager
+        .revive_archived("lead", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(plan["slot"], "lane1", "{plan}");
+    assert!(archived.exists() && launches.calls().is_empty(), "{plan}");
+
+    let result = manager
+        .revive_archived("lead", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let new = manager.load("lead").unwrap();
+    assert_eq!(new.lifecycle, "running");
+    assert_eq!(new.token, old.token);
+    assert_eq!(new.headless_session().unwrap(), session);
+    assert_eq!(new.slot.as_deref(), Some("lane1"));
+    assert_eq!(launches.calls(), ["lead"]);
+    assert!(
+        !crate::headless::control::stop_marker_present(&manager.directory("lead").unwrap())
+            .unwrap()
+    );
+
+    // A lane that can't come back stays archived, with no live record
+    // standing in its name.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let mut record = manager.load("lead").unwrap();
+    record.extra.get_mut("headless").unwrap()["takeover"] = json!({
+        "schema": "agentctl-headless-takeover/v1", "state": "interactive", "tab": "w1:t3",
+    });
+    manager.save(&record).unwrap();
+    let archived = archive_headless(&fixture);
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    assert_eq!(
+        manager
+            .revive_archived("lead", true, None, TIMEOUT)
+            .unwrap()["action"],
+        "blocked"
+    );
+    assert!(manager
+        .revive_archived("lead", false, None, TIMEOUT)
+        .is_err());
+    assert!(archived.exists(), "the record wasn't renamed back");
+    assert!(
+        manager.load("lead").is_err(),
+        "no dead running record stands"
+    );
+    assert!(launches.calls().is_empty());
+}
+
+#[test]
+fn slot_ownership_follows_the_child_the_wrapper_names_not_the_pin() {
+    // The pin is pid 777 in both cases, as it stays until a spawn
+    // rewrites it; the wrapper names pid 999 as its child. Only the
+    // slot's owner moves, and the answer has to move with it.
+    for (owner, settled) in [("999", true), ("777", false)] {
+        let fixture = Fixture::new();
+        dead_slotted_headless(&fixture);
+        let manager = fixture.manager();
+        let mut record = manager.load("lead").unwrap();
+        record.harness_identity = Some(headless_identity(HEADLESS_NEW_BOOT, 777));
+        manager.save(&record).unwrap();
+        fs::write(fixture.root.join("headless-slot-owner"), owner).unwrap();
+        super::headless::serve_fake_wrapper(
+            &manager.directory("lead").unwrap(),
+            json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 999,
+                   "session": record.headless_session().unwrap(), "wrapper_pid": 4242}),
+        );
+        let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+        if settled {
+            assert_eq!(plan["slot_owner"], "already-owned", "{plan}");
+        } else {
+            assert!(
+                plan["slot_owner"]["owed"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("999")),
+                "{plan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrapper_that_names_no_session_blocks_instead_of_reading_alive() {
+    // Only one side names a session here, so nothing ties the socket's
+    // answer to this record. A real wrapper always names its session;
+    // an answer without one can't prove the lane came back.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    super::headless::serve_fake_wrapper(
+        &manager.directory("lead").unwrap(),
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 999,
+               "wrapper_pid": 4242}),
+    );
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("session")),
+        "{plan}"
+    );
+    assert!(manager.revive("lead", false, None, TIMEOUT).is_err());
+    assert!(launches.calls().is_empty());
+}
+
+#[test]
+fn a_revive_after_a_block_drops_the_reboot_hold_when_it_rebinds() {
+    // Restore held this slot and then couldn't revive the lane at all,
+    // so no transfer ever ran. The operator clears the block and
+    // revives by hand; the bind that follows has to drop the hold,
+    // because nothing else knows it's there. The fake launch spawns no
+    // real harness, so the bind runs through `rebind_slot` — the
+    // wrapper's spawn bind and this one share `bind_slot_owner`.
+    let fixture = Fixture::new();
+    let (_, calls) = dead_slotted_headless(&fixture);
+    let manager = fixture.manager();
+    let hold = fixture.root.join("headless-slot-hold");
+    fs::write(&hold, "reboot: agent lead waits for agentctl restore").unwrap();
+    let mut record = manager.load("lead").unwrap();
+    record.extra.get_mut("headless").unwrap()["takeover"] = json!({
+        "schema": "agentctl-headless-takeover/v1", "state": "interactive", "tab": "w1:t3",
+    });
+    manager.save(&record).unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    assert_eq!(
+        manager.revive("lead", true, None, TIMEOUT).unwrap()["action"],
+        "blocked"
+    );
+    assert!(hold.exists(), "a blocked lane keeps its hold");
+
+    let mut record = manager.load("lead").unwrap();
+    record
+        .extra
+        .get_mut("headless")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("takeover");
+    manager.save(&record).unwrap();
+    assert_eq!(
+        manager.revive("lead", false, None, TIMEOUT).unwrap()["revived"],
+        true
+    );
+    assert_eq!(launches.calls(), ["lead"]);
+    let bound = manager.rebind_slot("lead").unwrap();
+    assert_eq!(bound["action"], "transferred", "{bound}");
+    assert!(!hold.exists(), "the reboot hold is gone");
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert!(calls.contains("unhold lane1"), "{calls}");
+}
+
+/// One pending pane revive journal for `name`, private as the journal
+/// scan requires. No launch this build makes writes one beside a
+/// headless record, which is exactly why it has to block.
+fn pane_journal(fixture: &Fixture, name: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = fixture.root.join("registry/.revives");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("oldtoken.json");
+    fs::write(
+        &path,
+        json!({
+            "schema": "agentctl-revive/v1", "name": name,
+            "old_token": "oldtoken", "new_token": "newtoken",
+            "phase": "launching", "started_at": 1.0,
+            "old_directory_device": 1, "old_directory_inode": 2,
+            "new_directory_device": 1, "new_directory_inode": 3,
+            "old_record_sha256": "a".repeat(64),
+            "stopped_record_sha256": "b".repeat(64),
+            "ready_record_sha256": null,
+            "proof": {"kind": "missing", "pane_id": "w1:p1", "tab_id": "w1:t1",
+                      "workspace_id": "w1", "cwd": fixture.root,
+                      "terminal_id": null, "reported_agent": null,
+                      "reported_session_agent": null, "reported_session_value": null,
+                      "shell": null, "shell_executable": null},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn an_archived_headless_lane_with_a_pane_journal_refuses_before_the_rename() {
+    // The journal check lived only in the live revive, so this path
+    // renamed the record back, marked it running, and only then met
+    // the refusal — the dead running record the archived judgement
+    // exists to prevent.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let archived = archive_headless(&fixture);
+    pane_journal(&fixture, "lead");
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    let plan = manager
+        .revive_archived("lead", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("pane revive")),
+        "{plan}"
+    );
+    let error = manager
+        .revive_archived("lead", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pane revive"), "{error}");
+    assert!(archived.exists(), "the record wasn't renamed back");
+    assert!(
+        manager.load("lead").is_err(),
+        "no dead running record stands"
+    );
+    assert!(launches.calls().is_empty());
+}
+
+#[test]
+fn a_refused_wrapper_launch_errors_and_leaves_the_lane_reviving() {
+    // The fake's error arm: a unit that won't start, a binary that
+    // isn't there. The revive has to error rather than report a lane
+    // back, and it must leave nothing behind that wedges the retry.
+    let fixture = Fixture::new();
+    dead_slotted_headless(&fixture);
+    let manager = fixture.manager();
+    let old = manager.load("lead").unwrap();
+    let directory = manager.directory("lead").unwrap();
+    {
+        let launches =
+            super::headless::pretend_wrapper_launch(super::headless::FakeWrapperLaunch {
+                error: Some("the headless wrapper unit failed to start".to_owned()),
+                ..super::headless::FakeWrapperLaunch::default()
+            });
+        let error = manager
+            .revive("lead", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed to start"), "{error}");
+        assert_eq!(launches.calls(), ["lead"]);
+    }
+    let record = manager.load("lead").unwrap();
+    assert_eq!(record.token, old.token);
+    assert_eq!(record.lifecycle, "running");
+    assert_eq!(record.harness_identity, old.harness_identity);
+    assert!(
+        !crate::headless::control::socket_path(&directory).exists(),
+        "no wrapper came up"
+    );
+    assert!(!fixture.root.join("registry/.revives").exists());
+    assert_eq!(
+        manager.revive("lead", true, None, TIMEOUT).unwrap()["action"],
+        "revive",
+        "the retry still plans a revive"
+    );
+
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    assert_eq!(
+        manager.revive("lead", false, None, TIMEOUT).unwrap()["revived"],
+        true
+    );
+    assert_eq!(launches.calls(), ["lead"]);
 }

@@ -543,7 +543,13 @@ pub(crate) enum Readers {
         /// Passed to run: also bind an Eden slot's checkout at this absolute path inside the box
         #[arg(long, value_name = "PATH")]
         checkout_alias: Option<String>,
-        /// Output format: text prints the command line; json for a slot prints {command, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory
+        /// Passed to run: refuse by name when the spawned process can't be placed in its scope in place, instead of falling back to `systemd-run --scope` and changing the process ID (see `wrkslots run --help`). A slot's box only, not --box
+        #[arg(long)]
+        require_in_place: bool,
+        /// Passed to run (or box): extra absolute or ~/ path left writable, skipped if missing; $USER and $HOME are expanded (repeatable; added to configuration.sandbox.read_write)
+        #[arg(long, value_name = "PATH")]
+        read_write: Vec<String>,
+        /// Output format: text prints the command line; json for a slot prints {command, argv, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, argv, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory. argv is the command line as words, without the shell's leading exec, so a caller can spawn it directly and append more words after the COMMAND it ends with
         #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
         format: String,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
@@ -1871,7 +1877,7 @@ every default into the configuration's sandbox section; inspect it with `sandbox
 
      wrkslots run slot01 -- make test
      wrkslots run slot01 --isolation root -- HARNESS ...   # root-built view, no setuid gain (no_new_privs)
-     wrkslots shell-command slot01 --format json            # for agent launchers
+     wrkslots shell-command slot01 --format json            # for agent launchers: line + argv
      wrkslots sandbox write-defaults                        # older projects: add missing keys
 
 Box a (sub)coordinator that creates slots and launches subagents into them: the same view,
@@ -3185,6 +3191,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 isolation,
                 shell,
                 checkout_alias,
+                require_in_place,
+                read_write,
                 format,
                 root,
                 machine,
@@ -3201,6 +3209,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 isolation.as_deref(),
                 shell.as_deref(),
                 checkout_alias.as_deref(),
+                require_in_place,
+                &read_write,
                 format == "json",
                 &command,
                 &after_separator(),
