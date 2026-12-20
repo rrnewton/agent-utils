@@ -505,5 +505,13 @@ mod tests {
         let mut r = Reader { b: &body, at: 0 };
         r.skip("a{sv}").unwrap();
         assert_eq!(r.at, body.len());
+        // Hover gets the state's own tooltip, spelled in the wire.
+        let tip = tray.state.tooltip.as_bytes();
+        assert!(
+            body.windows(tip.len()).any(|w| w == tip),
+            "ToolTip lacks {:?}",
+            tray.state.tooltip
+        );
+        assert!(body.windows(7).any(|w| w == b"ToolTip"));
     }
 }

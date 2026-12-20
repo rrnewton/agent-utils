@@ -273,8 +273,10 @@ fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
 /// journal can't turn recovery into a delete.
 fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
     let path = request.config_dir.join("install-journal.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(());
+    let bytes = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("install-journal: {e}")),
+        Ok(bytes) => bytes,
     };
     if bytes.len() > 65536 {
         return Err("install-journal: past 64 KiB".into());
