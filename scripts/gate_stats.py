@@ -546,9 +546,9 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
                 failed[step] += 1
             if ts is not None:
                 intervals.append((ts - wall, ts, step))
-        present.update({x[0] for x in buffered})
         if not complete or any(ts is None for _s, _w, ts, _ok in buffered):
             continue
+        present.update({x[0] for x in buffered})
         solo_runs += 1
         events = sorted({x for begin, finish, _s in intervals
                            for x in (begin, finish)})
@@ -720,16 +720,25 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             "runs": len(local_rows := [r for r in (local or []) if inside(r)]),
             "duration": dist(_nums(local_rows, "duration_s")),
             "verdicts": dict(Counter(str(r.get("verdict")) for r in local_rows)),
-            "steps": dist([float(r["steps"]) for r in local_rows  # type: ignore[arg-type]
-                           if isinstance(r.get("steps"), int)]),
+            "planned_steps": dist(
+                [float(r["planned_steps"]) for r in local_rows  # type: ignore[arg-type]
+                 if isinstance(r.get("planned_steps"), int)]),
         },
+        "target": {
+            name: {
+                "before_gib": dist([x / 2**30 for x in _nums(chosen, "target_bytes_before")]),
+                "prune_delta_gib": dist([
+                    (float(r["target_bytes_after"]) - float(r["target_bytes_before"])) / 2**30  # type: ignore[arg-type]
+                    for r in chosen if isinstance(r.get("target_bytes_before"), (int, float))
+                    and isinstance(r.get("target_bytes_after"), (int, float))]),
+            } for name, chosen in (("gates", gates), ("exclusive_rerun_kind", exclusive))},
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
             "GitHub CI isn't in this ledger",
             "local validate before this recording isn't in its ledger",
-            "cache warmth and pip itself aren't recorded, and older rows "
-            "haven't got toolchain versions",
+            "target bytes aren't cache warmth: a large target can still "
+            "miss, and pip itself isn't recorded",
             "per-step duration covers only gates that kept a journal",
             "hold wait and passing preflight aren't recorded; defer and "
             "memory waits mix time before enqueue with in-queue rechecks, "

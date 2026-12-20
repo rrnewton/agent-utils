@@ -2564,6 +2564,7 @@ def run(
     env[DAGRUN_NO_RESULT_FILE_ENV] = str(no_result_path)
     failed_path = no_result_dir / "failed-steps.json"
     env[DAGRUN_FAILED_FILE_ENV] = str(failed_path)
+    env["AGENT_UTILS_INSIDE_VALIDATE"] = "1"
     no_result_steps: list[str] = []
 
     # `main` computes the phase split from the canonical graph and passes it
@@ -4215,7 +4216,8 @@ def record_local_validate(
     ever recorded passes. Gated runs don't belong here, since the gate
     ledger already has them. Best effort throughout.
     """
-    if os.environ.get("GATE_ADMISSION_RUN_ID"):
+    if os.environ.get("GATE_ADMISSION_RUN_ID") \
+            or os.environ.get("AGENT_UTILS_INSIDE_VALIDATE"):
         return
     try:
         override = os.environ.get("AGENT_UTILS_LOCAL_VALIDATE_LEDGER")
@@ -4230,7 +4232,7 @@ def record_local_validate(
                 "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                               time.gmtime(finished)),
                 "duration_s": round(finished - started, 2),
-                "verdict": verdict, "exit_code": exit_code, "steps": steps,
+                "verdict": verdict, "exit_code": exit_code, "planned_steps": steps,
                 "failed_steps": failed, "mode": mode,
                 "tree": _working_tree_hash(REPO_ROOT),
                 "checkout": str(REPO_ROOT),
@@ -4301,6 +4303,7 @@ def _split_verb(argv: list[str] | None) -> tuple[str | None, str | None, list[st
 
 
 def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | None = None) -> int:
+    run_started = time.time()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default=None, help="compare against this ref (default: origin/main)")
     parser.add_argument(
@@ -4794,7 +4797,6 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
         failed_steps: list[list[dict[str, object]] | None] = []
         no_result_steps: list[str] = []
-        run_started = time.time()
         code = run(
             selected,
             components,
