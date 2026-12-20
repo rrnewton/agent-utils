@@ -1535,15 +1535,19 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
 /// page, then hand the system opener a private redirect file. The
 /// token never rides argv, where any local user could read it.
 fn open_dashboard(args: &[String]) {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    static OPEN: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap();
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        let mut held = OPEN.lock().unwrap();
+        if held
+            .as_mut()
+            .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
+        {
             return;
         }
-        *last = Some(Instant::now());
+        *held = None;
     }
-    // Each click spawns the page and hands the opener its single-use
+    // One dashboard serves; a click while it lives spawns nothing.
+    // Each fresh spawn spawns the page and hands the opener its single-use
     // code URL; the bearer token never leaves the dashboard process
     // except to the browser that exchanged the code.
     let Ok(exe) = std::env::current_exe() else {
@@ -1588,5 +1592,5 @@ fn open_dashboard(args: &[String]) {
     {
         eprintln!("farmd tray: couldn't open the dashboard");
     }
-    *OPEN.lock().unwrap() = Some((child, url.to_string()));
+    *OPEN.lock().unwrap() = Some(child);
 }
