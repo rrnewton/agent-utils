@@ -89,6 +89,9 @@ def _renders() -> tuple[Render, ...]:
                     "USER_GUIDE",
                     "rust",
                     f"common/docs/{tool}/rendered/rust/USER_GUIDE.md",
+                    # Catalog wrappers run under python3; that's a declared
+                    # runtime dependency, not a sibling reference.
+                    ("other implementation language",) if tool == "tick-hub" else (),
                 ),
             )
         )

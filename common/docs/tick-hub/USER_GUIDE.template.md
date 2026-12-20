@@ -62,7 +62,7 @@ checks:
     teams: {team: ~/work/team}
 ```
 
-`btrfs-metadata` warns at 75% by default, hourly, because a filesystem can
+`btrfs-metadata` requires an explicit mount and warns at 75% by default, hourly, because a filesystem can
 die of metadata exhaustion with data space to spare. `eden-checkouts` counts
 live `fuse.edenfs` mounts without touching the daemon, since asking Eden can
 start one. `bridge-health` treats only the documented down and degraded exits
@@ -72,7 +72,7 @@ because healthz is process liveness and passes while views answer 503.
 
 `disk-nested-images` is a reporter rather than an alarm. The checker always
 exits 0, so the wrapper judges its JSON; deleted cgroup scopes vanish between
-samples and direct writes include loop writeback, which the emitted note says
+samples and direct writes include loop writeback, which the emitted action says
 out loud (#3330). Unknown names, unknown parameters, and bad thresholds refuse
 by name, and `name` or `cadence_secs` may override the defaults on any entry.
 Agent queues, services-current, and file freshness wait: the watcher already

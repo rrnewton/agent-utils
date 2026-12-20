@@ -48,9 +48,9 @@ def test_one_line_by_name_expands_into_reminders() -> None:
     assert all(r.gate and r.gate.capture and r.max_duration_secs for r in config.reminders)
     # Disk is a reporter, never an alarm it can't support (#3330).
     disk = config.reminders[-1]
-    assert disk.emit.kind is EmitKind.NOTE
+    assert disk.emit.kind is EmitKind.ACTION  # notes never deliver
     assert "deleted scopes and loop writeback" in disk.emit.title
-    assert all(r.emit.kind is EmitKind.ACTION for r in config.reminders[:-1])
+    assert all(r.emit.kind is EmitKind.ACTION for r in config.reminders)
 
 
 @pytest.mark.parametrize(
@@ -58,7 +58,7 @@ def test_one_line_by_name_expands_into_reminders() -> None:
     [
         ('{"checks":[{"use":"nope"}]}', "unknown check"),
         ('{"checks":[{"use":"eden-checkouts","surprise":1}]}', "unknown field"),
-        ('{"checks":[{"use":"btrfs-metadata","warn_pct":100}]}', "warn_pct"),
+        ('{"checks":[{"use":"btrfs-metadata","mount":"/data","warn_pct":100}]}', "warn_pct"),
         ('{"checks":[{"use":"bridge-health"}]}', "registry"),
         ('{"checks":[{"use":"disk-nested-images","checker":"/c.py"}]}', "teams"),
         ('{"checks":[{"use":"eden-checkouts"},{"use":"eden-checkouts"}]}', "unique"),
@@ -113,3 +113,30 @@ def test_disk_reporter_judges_json_not_the_always_zero_exit(tmp_path: Path) -> N
     assert "gaps=1" in result.stdout
     checker.write_text("print('not json')\n", encoding="utf-8")
     assert _run(gate.cmd).returncode == 75
+
+@pytest.mark.parametrize("body", [
+    'import json; print(json.dumps({"teams":[]}))',
+    'import json; print(json.dumps({"teams":[{"team":"a"}]}))',
+    'import json,sys; print(json.dumps({"teams":[{"team":"a","gaps":[]}]})); sys.exit(3)',
+    'import json; print(json.dumps({"teams":[{"team":"other","gaps":[]}]}))',
+    'import json; print(json.dumps({"teams":"a"}))',
+])
+def test_malformed_disk_json_never_reads_compliant(tmp_path: Path, body: str) -> None:
+    checker = tmp_path / "check.py"; checker.write_text(body + "\n", encoding="utf-8")
+    config = config_from_json('{"checks":[{"use":"disk-nested-images","checker":"'
+        + str(checker) + '","teams":{"a":"~/work/a"}}]}')
+    gate = config.reminders[0].gate; assert gate
+    assert "~/work" not in gate.cmd
+    result = _run(gate.cmd)
+    assert result.returncode == 75 and "summary=could-not-check" in result.stdout
+
+
+def test_broken_dependencies_are_no_result(tmp_path: Path) -> None:
+    config = config_from_yaml(CONFIG)
+    for index in (3, 4):
+        gate = config.reminders[index].gate; assert gate
+        _fake(tmp_path, "tool", "echo broken; exit 2\n")
+        cmd = gate.cmd.replace("'agentctl'", f"'{tmp_path}/tool'", 1).replace(
+            "'wrkslots'", f"'{tmp_path}/tool'", 1)
+        result = _run(cmd)
+        assert result.returncode == 75 and "summary=could-not-check" in result.stdout
