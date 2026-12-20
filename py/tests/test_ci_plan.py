@@ -55,3 +55,14 @@ def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_plan_it_does_not_recognise_refuses() -> None:
     with pytest.raises(SystemExit):
         ci_plan.decide({})
+
+
+def test_a_pull_request_names_its_own_range() -> None:
+    """#3242: the merge commit isn't the target, and the verb comes first."""
+    workflow = (Path(__file__).resolve().parents[2]
+                / ".github" / "workflows" / "cross-dagrun.yml").read_text()
+    assert 'args="range $PULL_BASE...$PULL_HEAD"' in workflow
+    assert 'args="range $PUSH_BASE..$GITHUB_SHA"' in workflow
+    assert "ref: ${{ github.event.pull_request.head.sha }}" in workflow
+    assert "validate.py $VALIDATE_ARGS --keep-going" in workflow
+    assert "--base $PULL_BASE" not in workflow
