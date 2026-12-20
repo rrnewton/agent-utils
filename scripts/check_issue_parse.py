@@ -83,7 +83,8 @@ def _checkout_pinned(root: Path, source: Path) -> None:
         f"check-issue-parse: cannot check out the pinned minibeads at {PINNED} "
         f"without the network ({detail}).\n"
         "  Initialize it once, outside the gate: "
-        f"herdr-run run --cwd {root} \"git submodule update --init {PINNED}\""
+        f"git -C {root} submodule update --init {PINNED} "
+        "(through whatever network route this host needs for git)"
     )
 
 
