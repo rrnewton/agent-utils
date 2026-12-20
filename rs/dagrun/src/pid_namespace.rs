@@ -861,54 +861,59 @@ mod tests {
             eprintln!("SKIP bus_init_identity_refusal: pid namespaces unavailable here");
             return;
         }
-        let channel = StepEnvChannel::new().unwrap();
-        let mut cmd = Command::new("unshare");
-        cmd.args([
-            "--user",
-            "--map-root-user",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "--kill-child",
-            "--propagation",
-            "slave",
-            "--",
-        ])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "pid_namespace::tests::bus_init_identity_refusal",
-            "--nocapture",
-        ])
-        .env("BUS_INIT_TEST", "1")
-        .env("BUS_INIT_FD", channel.read_fd().to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        channel.inherit(&mut cmd);
-        let child = cmd.spawn().unwrap();
-        // A path sentinel: a disabled identity gate falls through to path.
-        channel.deliver(
-            encode_step_env(&[
-                (
-                    OsString::from("DAGRUN_BUS_MASK_RUNTIME"),
-                    OsString::from("/run//user"),
-                ),
-                (OsString::from("DAGRUN_BUS_JOB_UID"), OsString::from("1")),
-                (
-                    OsString::from("DAGRUN_BUS_JOB_GID"),
-                    OsString::from("4294967295"),
-                ),
+        // Path sentinel: valid identity falls through to path, bad names identity.
+        for (uid, gid, want) in [
+            (Some("1"), Some("4294967295"), "bus-masking-identity"),
+            (Some("0"), Some("0"), "bus-masking-identity"),
+            (None, Some("0"), "bus-masking-identity"),
+            (Some("4294967294"), Some("0"), "bus-masking-path:"),
+        ] {
+            let channel = StepEnvChannel::new().unwrap();
+            let mut cmd = Command::new("unshare");
+            cmd.args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--kill-child",
+                "--propagation",
+                "slave",
+                "--",
             ])
-            .unwrap(),
-        );
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("bus-masking-identity"),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pid_namespace::tests::bus_init_identity_refusal",
+                "--nocapture",
+            ])
+            .env("BUS_INIT_TEST", "1")
+            .env("BUS_INIT_FD", channel.read_fd().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            channel.inherit(&mut cmd);
+            let child = cmd.spawn().unwrap();
+            let mut env = vec![(
+                OsString::from("DAGRUN_BUS_MASK_RUNTIME"),
+                OsString::from("/run//user"),
+            )];
+            if let Some(uid) = uid {
+                env.push((OsString::from("DAGRUN_BUS_JOB_UID"), OsString::from(uid)));
+            }
+            if let Some(gid) = gid {
+                env.push((OsString::from("DAGRUN_BUS_JOB_GID"), OsString::from(gid)));
+            }
+            channel.deliver(encode_step_env(&env).unwrap());
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{uid:?} {gid:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(want),
+                "{uid:?} {gid:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(wrapper().argv("x", 7, true)[2], "--map-root-user");
     }
 
     #[test]
