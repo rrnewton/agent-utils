@@ -51,7 +51,7 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
                                                "complete": True, "verdict": "failed",
                                                "exit_code": 1, "no_result": [],
                                                "not_launched": [],
-                                               "failed_steps_known": True}]}))
+                                               "failed_steps_known": True, "unrun_known": True}]}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["lane/rust.a"]
@@ -107,7 +107,8 @@ def test_a_bad_night_does_not_poison_the_chain(tmp_path: Path) -> None:
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
     (evidence / "records.json").write_text(
-        json.dumps({"verdict": "pass", "exit_code": 0, "failed_steps": []}))
+        json.dumps({"verdict": "pass", "exit_code": 0, "failed_steps": [],
+                    "no_result_steps": [], "not_launched": []}))
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"red_steps": ["rust.a"], "measured": False,
                                "lanes": [{"name": "lane", "failed": ["rust.a", "python.b"]}]}))
@@ -145,7 +146,8 @@ def test_fresh_directories_still_compare_and_a_dropped_step_is_not_fixed(
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
             {"verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
-             "failed_steps": failed}))
+             "failed_steps": failed, "no_result_steps": [],
+             "not_launched": []}))
         return root
 
     first = nightly_report.report(
@@ -166,7 +168,8 @@ def test_overlapping_lanes_cannot_manufacture_a_fix(tmp_path: Path) -> None:
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
             {"verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
-             "failed_steps": failed}))
+             "failed_steps": failed, "no_result_steps": [],
+             "not_launched": []}))
         return root
 
     first = nightly_report.report(
@@ -188,7 +191,8 @@ def test_a_failed_lane_cannot_show_a_step_is_no_longer_red(tmp_path: Path) -> No
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
             {"verdict": "failed" if failed else "pass",
-             "exit_code": 1 if failed else 0, "failed_steps": failed}))
+             "exit_code": 1 if failed else 0, "failed_steps": failed, "no_result_steps": [],
+             "not_launched": []}))
         return root
 
     first = nightly_report.report([f"lane={night('a', ['g.a', 'g.b'], ['g.b'])}"], None)
@@ -231,7 +235,8 @@ def test_a_skipped_dependent_is_not_a_regression(tmp_path: Path) -> None:
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed", "exit_code": 1, "failed_steps": failed}))
+            {"verdict": "failed", "exit_code": 1, "failed_steps": failed, "no_result_steps": [],
+             "not_launched": []}))
         return root
 
     first = nightly_report.report([f"lane={night('a', ['g.a'])}"], None)
@@ -250,7 +255,8 @@ def test_a_real_regression_still_reads_as_new(tmp_path: Path) -> None:
         (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
         (root / "records.json").write_text(json.dumps(
             {"verdict": "failed" if failed else "pass",
-             "exit_code": 1 if failed else 0, "failed_steps": failed}))
+             "exit_code": 1 if failed else 0, "failed_steps": failed, "no_result_steps": [],
+             "not_launched": []}))
         return root
 
     first = nightly_report.report(
@@ -301,11 +307,12 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
         return root
 
     tonight = lane("tonight", {"verdict": "failed", "exit_code": 1,
-                                "failed_steps": ["g.x"], "not_launched": []})
+                                "failed_steps": ["g.x"], "no_result_steps": [],
+                                "not_launched": []})
     base: dict[str, object] = {
         "name": "lane", "planned": ["g.x"], "failed": [], "verdict": "pass",
         "exit_code": 0, "no_result": [], "not_launched": [],
-        "complete": True, "failed_steps_known": True}
+        "complete": True, "failed_steps_known": True, "unrun_known": True}
     variants: list[dict[str, object]] = [
         {**base, "not_launched": ["g.x"]},
         {**base, "no_result": ["g.x"]},
@@ -340,3 +347,30 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
              "not_launched": ["g.x"]})):
         bad = lane(f"bad-{index}", records)
         assert nightly_report.report([f"lane={bad}"], None)["measured"] is False, records
+
+
+def test_backfilled_old_evidence_cannot_invent_a_regression(tmp_path: Path) -> None:
+    """#3244: evidence that predates the unrun fields still measures its
+    own night, but its empty lists aren't evidence the next night can
+    compare against. The chain recovers a night later."""
+    def lane(name: str, records: dict[str, object]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.x"]}}))
+        (root / "records.json").write_text(json.dumps(records))
+        return root
+
+    old = nightly_report.report(
+        [f"lane={lane('old', {'verdict': 'pass', 'exit_code': 0})}"], None)
+    assert old["measured"] is True
+    assert old["lanes"][0]["unrun_known"] is False  # type: ignore[index]
+    saved = tmp_path / "old.json"
+    saved.write_text(json.dumps(old))
+    current = {"verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
+               "no_result_steps": [], "not_launched": []}
+    tonight = nightly_report.report([f"lane={lane('new', current)}"], str(saved))
+    assert tonight["measured"] is True and tonight["comparable"] is False
+    assert tonight["new_red"] is None
+    saved.write_text(json.dumps(tonight))
+    tomorrow = nightly_report.report([f"lane={lane('newer', current)}"], str(saved))
+    assert tomorrow["comparable"] is True and tomorrow["still_red"] == ["lane/g.x"]
