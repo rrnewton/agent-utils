@@ -240,7 +240,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                              and set(failed) <= set(tags)))
         failed_tags = sorted(failed) if well and isinstance(failed, list) else []
         # Older evidence hasn't got these fields; a present one that's
-        # malformed isn't evidence at all.
+        # malformed isn't evidence at all. Absence travels as its own
+        # flag, or this report would emit empty lists as if they were
+        # evidence and tomorrow could invent a regression from them.
+        unrun_known = "no_result_steps" in records and "not_launched" in records
         no_result = _string_list(records.get("no_result_steps", []))
         not_launched = _string_list(records.get("not_launched", []))
         red.update(failed_tags)
@@ -259,6 +262,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # says which, so that lane can't prove a fix (#3244).
             "no_result": no_result or [],
             "not_launched": not_launched or [],
+            "unrun_known": unrun_known,
             "complete": (well and isinstance(failed, list) and _lane_complete(
                 tags, records.get("verdict"), records.get("exit_code"),
                 failed_tags, no_result, not_launched)),
@@ -304,6 +308,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                 return (planned_old is not None and failed_old is not None
                         and x.get("complete") is True
                         and x.get("failed_steps_known") is True
+                        and x.get("unrun_known") is True
                         and _lane_complete(
                             planned_old, x.get("verdict"), x.get("exit_code"),
                             failed_old, _string_list(x.get("no_result")),
