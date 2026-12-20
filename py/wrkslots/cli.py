@@ -100460,10 +100460,12 @@ class _AgentRemoveBatchContext:
     item's removal with the disposable nested repositories it deleted.
     ``item_seconds`` is the budget of each item's work before deletion (see
     _AGENT_REMOVE_BATCH_ITEM_SECONDS), and ``last_seconds_before_deletion``
-    is how long the last item held the registry lock before it began
-    deleting, or None when it did not reach deletion.  ``unlocked_records``
-    maps the current item's slot path to the registry record its unlocked
-    pass read; the removal refuses under the locks when the record changed.
+    is the real wall time the last item took to reach its first deletion
+    where a finish ended its deadline there, or None where no finish did --
+    a pure-Eden item that removed its slot included (see _ItemDeadline).
+    ``unlocked_records`` maps the current item's slot path to the registry
+    record its unlocked pass read; the removal refuses under the locks when
+    the record changed.
 
     ``image_targets`` maps each image-backed target to its slot image file.
     The fence of such a slot unmounts the image and mounts it again at the
