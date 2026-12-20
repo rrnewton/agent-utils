@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn wrapper_argv_and_quoting_are_exact() {
         assert_eq!(
-            wrapper().argv("echo hi", 7, false),
+            wrapper().argv("echo hi", 11, false),
             vec![
                 "/usr/bin/unshare",
                 "--user",
@@ -955,7 +955,7 @@ mod tests {
                 "--cancellation-grace-seconds",
                 "7",
                 "--env-fd",
-                "7",
+                "11",
                 "--prefix-env",
                 "CARGO_BUILD_JOBS",
                 "--",
@@ -964,12 +964,16 @@ mod tests {
                 "echo hi",
             ]
         );
-        let mut masked = wrapper().argv("echo hi", 7, false);
+        let mut masked = wrapper().argv("echo hi", 11, false);
         masked[2] = "--map-root-user".to_string();
-        assert_eq!(wrapper().argv("echo hi", 7, true), masked);
+        assert_eq!(wrapper().argv("echo hi", 11, true), masked);
         assert_eq!(
-            wrapper().wrap("echo hi", 7, true),
-            "exec '/usr/bin/unshare' '--user' '--map-root-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '7' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
+            wrapper().wrap("echo hi", 11, true),
+            "exec '/usr/bin/unshare' '--user' '--map-root-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '11' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
+        );
+        assert_eq!(
+            wrapper().wrap("echo hi", 11, false),
+            "exec '/usr/bin/unshare' '--user' '--map-current-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '11' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
         );
         let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7, false);
         assert!(
