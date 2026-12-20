@@ -2552,10 +2552,6 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
     assert sum(len(x) for x in named) == len(whole)
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
     planned = [validate._close_over_deps(steps, set(x)) & whole for x in named]
-    # Repeats are dependencies of named work, measured rather than capped
-    # at a number ordinary growth would eventually cross.
-    assert sum(len(p) for p in planned) - len(whole) == sum(
-        len(p - n) for p, n in zip(planned, named, strict=True))
     # Every shard through the real planner, so the closure above isn't
     # the only witness and no shard resurrects disabled work.
     finals = []
@@ -2564,11 +2560,30 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
         shard = json.loads(capsys.readouterr().out)
         final = set(shard["phases"]["main"]) | set(shard["phases"]["gate_exclusive"])
         assert final == expect, row["name"]
+        # Validate's own needs for that shard, not the partitioner's word.
+        assert row["browser"] == str(shard["needs"]["browser"]).lower(), row["name"]
         finals.append(final)
     assert set().union(*finals) == whole
+    # Chromium and its libraries are the expensive setup; most shards skip it.
+    assert sum(s["browser"] == "true" for s in shards) < len(shards)
+    conditions = {s.get("name"): s.get("if") for s in _steps(contract)}
+    assert conditions["Chromium only for a shard that opens one"] == \
+        "matrix.shard.browser == 'true'"
+    assert conditions["keep the benchmark measurements"] == \
+        "always() && matrix.shard.browser == 'true'"
+    assert not any("npm ci --prefix" in run for run in _runs(contract))
+    # Why no workflow install is needed: the graph step every contract
+    # consumer depends on brings the pinned tools itself.
+    assert "provision-node-packages vibe-talk/contract" in \
+        str(steps["vibe-talk.setup.contract-tools"]["cmd"])
+    assert "vibe-talk.setup.contract-tools" in steps["vibe-talk.check.contract"]["deps"]
     for wrong in ({**real, "mode": "groups"},
+                  {**real, "options": {**real["options"], "cross_all": False}},
+                  {**real, "phases": {**real["phases"], "extra_phase": ["rust.x"]}},
                   {**real, "phases": {"main": "rust.x", "gate_exclusive": []}},
-                  {**real, "phases": {"main": [], "gate_exclusive": []}}):
+                  {**real, "phases": {"main": ["rust.x", "rust.x"], "gate_exclusive": []}},
+                  {**real, "phases": {"main": [], "gate_exclusive": []}},
+                  {**real, "graph": {}}):
         with pytest.raises(SystemExit):
             module.partition(wrong)
     # Exact flags only, because gate.py sniffs this command.

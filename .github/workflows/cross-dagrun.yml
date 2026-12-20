@@ -29,7 +29,6 @@ jobs:
       browser: ${{ steps.select.outputs.browser }}
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
-      contract: ${{ steps.select.outputs.contract }}
       msrv_shards: ${{ steps.select.outputs.msrv_shards }}
     steps:
       # Every job tests the pull request's head, not GitHub's merge commit.
@@ -156,11 +155,7 @@ jobs:
         # release that reports errors in untouched files. Nothing pins the local side
         # yet, so the two can still drift; one pin file for both is the follow-up. Bump it deliberately, with its new diagnostics fixed.
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
-      # vibe-talk's generated wire contract is checked for staleness and voice.js is type-checked
-      # against it, both with the generator's pinned, lockfile-installed tools (Ajv, TypeScript).
-      - name: install the vibe-talk contract tools
-        if: needs.plan.outputs.contract == 'true'
-        run: npm ci --prefix vibe-talk/contract --no-audit --no-fund
+      # No contract-tools install here: the graph brings and stamps them.
       - name: install Chromium only when the selected graph needs it
         if: needs.plan.outputs.browser == 'true'
         working-directory: py/tests/js/browser
