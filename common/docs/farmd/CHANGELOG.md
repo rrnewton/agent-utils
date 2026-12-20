@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.7] - 2026-12-20
+
+### Fixed
+
+- The smoke calls the Startup stub the way the Startup folder would run it, rather than letting cmd strip the quotes and split the path at the ampersand, and health may say backend-timeout where a runner's firewall drops a closed loopback port (#3105 farmd-tray-dashboard).
+
 ## [0.38.6] - 2026-12-20
 
 ### Fixed
