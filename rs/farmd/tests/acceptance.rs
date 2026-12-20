@@ -1944,6 +1944,18 @@ fn stub_verb(verb: &str, body: &Value, blob: &[u8]) -> Option<Result<(Value, Vec
             vec![],
         ),
         "upload" | "report" => (json!({}), vec![]),
+        // An idle worker checks for a signed self-update before its first
+        // claim (auto_update defaults on), so a stub that doesn't answer
+        // `releases` hands that check to the test's handler, whose
+        // fall-through treats it as the first claim and spends the grant
+        // the test is waiting on. Nothing published is the real server's
+        // answer for an empty releases directory, and the worker moves
+        // straight on to claiming.
+        "releases" => (
+            json!({"schema": farmd::self_update::RELEASE_SCHEMA,
+                   "server_version": env!("CARGO_PKG_VERSION"), "releases": []}),
+            vec![],
+        ),
         _ => return None,
     }))
 }
