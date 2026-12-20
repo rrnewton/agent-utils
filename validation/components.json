@@ -31,6 +31,10 @@
     },
     "agentctl": {
       "source_prefixes": [
+        "common/bin/agentctl",
+        "common/bin/herdr-agent",
+        "common/bin/herdr-chat",
+        "common/bin/herdr-subagents",
         "common/docs/agent-harness/",
         "common/docs/agent-queue/",
         "common/docs/agentctl/",
@@ -181,6 +185,7 @@
     },
     "dagrun": {
       "source_prefixes": [
+        "common/bin/cpuset-alloc",
         "common/docs/dagrun/",
         "common/docs/testrun-core/",
         "examples/",
@@ -271,6 +276,7 @@
     },
     "experiment-runner": {
       "source_prefixes": [
+        "common/bin/parallel-experiment-runner",
         "common/docs/parallel-experiment-runner/",
         "py/bin/parallel-experiment-runner",
         "py/parallel_experiment_runner/",
@@ -305,6 +311,7 @@
     },
     "herdr-run": {
       "source_prefixes": [
+        "common/bin/herdr-run",
         "common/docs/herdr-run/",
         "cross/herdr_differential.py",
         "cross/herdr_e2e/",
@@ -363,6 +370,7 @@
     },
     "planner": {
       "source_prefixes": [
+        "common/bin/pr-landing-planner",
         "common/docs/pr-landing-planner/",
         "py/bin/pr-landing-planner",
         "py/pr_landing_planner/",
@@ -501,6 +509,7 @@
     },
     "tick-hub": {
       "source_prefixes": [
+        "common/bin/tick-hub",
         "common/docs/tick-hub/",
         "py/bin/tick-hub",
         "py/tick_hub/",
@@ -544,6 +553,9 @@
     },
     "wrkslots": {
       "source_prefixes": [
+        "common/bin/wrkslots",
+        "common/bin/wrkslots-shadow",
+        "common/bin/wrkslots-soak",
         "common/docs/wrkslots/",
         "py/bin/wrkslots",
         "py/wrkslots.py",
@@ -779,6 +791,7 @@
     },
     "wrkviz": {
       "source_prefixes": [
+        "common/bin/wrkviz",
         "common/docs/wrkviz/",
         "py/bin/wrkviz",
         "py/tests/fixtures/claude/",
