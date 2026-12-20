@@ -5960,6 +5960,7 @@ fn run_pre_remove_hooks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_remove(
     root: Option<&Path>,
     cfg: &Cfg,

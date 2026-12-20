@@ -8,7 +8,6 @@
 //! bounded, so a red run reports the wedge instead of hanging.
 
 use super::*;
-use fs2::FileExt as _;
 use std::thread;
 
 /// When the delivery-then-pane competitor arrives.
