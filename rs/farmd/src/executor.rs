@@ -4691,13 +4691,11 @@ mod tests {
             seccomp: "unconfined".into(),
             ..ex.clone()
         };
-        let e = check(&unconfined, &job(1024), &a, None)
-            .err()
-            .expect("an unproven shape checked clean");
+        let e =
+            check(&unconfined, &job(1024), &a, None).expect_err("an unproven shape checked clean");
         assert!(e.starts_with("seccomp-executor-unproven:"), "{e}");
-        let e = check(&ex, &job(1024), &a, None)
-            .err()
-            .expect("an undeclared container checked clean");
+        let e =
+            check(&ex, &job(1024), &a, None).expect_err("an undeclared container checked clean");
         assert!(e.starts_with("container-limits-undeclared:"), "{e}");
         assert!(!log.exists(), "the check called the runtime");
         assert!(!a.join("container.json").exists());
@@ -4730,9 +4728,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let e = plan_preflight(checked)
-            .err()
-            .expect("a missing runtime preflighted clean");
+        let e = plan_preflight(checked).expect_err("a missing runtime preflighted clean");
         assert!(e.starts_with("runtime-absent:"), "{e}");
         assert!(
             !a.join("container.json").exists(),
@@ -4814,9 +4810,7 @@ mod tests {
             !a.join("container.json").exists(),
             "custody arrived with preflight"
         );
-        let e = plan_with(preflighted)
-            .err()
-            .expect("a missing work directory planned clean");
+        let e = plan_with(preflighted).expect_err("a missing work directory planned clean");
         assert!(e.starts_with("container-path-unmountable:"), "{e}");
         assert!(!a.join("container.json").exists());
 
