@@ -186,3 +186,12 @@ def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
     assert result["runs_with_journals"] == 1
     assert result["slowest_median"][0]["step"] == "a"
     assert result["slowest_median"][0]["executions"] == 2
+
+
+def test_toolchains_group_by_versions() -> None:
+    ledger = _ledger()
+    for row in ledger:
+        row["toolchain"] = {"python": "3.12.0", "mypy": "1.18.2"}
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    assert report["gates_without_toolchain"] == 0
+    assert report["toolchains"][0]["versions"]["mypy"] == "1.18.2"
