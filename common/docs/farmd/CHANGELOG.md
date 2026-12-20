@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.4] - 2026-12-19
+
+### Added
+
+- A headless-Chromium check meets the installer: it exchanges the single-use code, draws the plan at both widths, clicks Install against a disposable server, and has to reach done with real health beside it (#3105 farmd-tray-dashboard).
+
 ## [0.37.3] - 2026-12-19
 
 ### Fixed
