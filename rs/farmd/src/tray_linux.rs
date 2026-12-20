@@ -250,6 +250,21 @@ impl LinuxTray {
         body
     }
     fn answer(&mut self, m: &Message) -> Result<(), String> {
+        let want = match (m.interface.as_deref(), m.member.as_deref()) {
+            (Some("org.freedesktop.DBus.Properties"), Some("GetAll")) => {
+                ("/StatusNotifierItem", "s")
+            }
+            (Some("org.freedesktop.DBus.Introspectable"), Some("Introspect")) => {
+                ("/StatusNotifierItem", "")
+            }
+            (Some("org.kde.StatusNotifierItem"), Some("Activate")) => ("/StatusNotifierItem", "ii"),
+            (Some("com.canonical.dbusmenu"), Some("GetLayout")) => ("/MenuBar", "iias"),
+            (Some("com.canonical.dbusmenu"), Some("Event")) => ("/MenuBar", "isvu"),
+            _ => return self.reply(m, "", &[]),
+        };
+        if m.sender.is_none() || m.path.as_deref() != Some(want.0) || m.signature != want.1 {
+            return self.reply(m, "", &[]);
+        }
         match (m.interface.as_deref(), m.member.as_deref()) {
             (Some("org.freedesktop.DBus.Properties"), Some("GetAll")) => {
                 let body = self.properties();
@@ -290,8 +305,10 @@ impl LinuxTray {
             (Some("com.canonical.dbusmenu"), Some("Event")) => {
                 if m.body.len() >= 4 {
                     let id = i32::from_le_bytes(m.body[..4].try_into().unwrap());
-                    if let Some(item) = self.state.menu.get((id - 1).max(0) as usize) {
-                        self.action = Some(item.id.clone());
+                    if id >= 1 {
+                        if let Some(item) = self.state.menu.get((id - 1) as usize) {
+                            self.action = Some(item.id.clone());
+                        }
                     }
                 }
                 self.reply(m, "", &[])
@@ -303,12 +320,21 @@ impl LinuxTray {
         self.action.take()
     }
     fn wait_inner(&mut self, delay: std::time::Duration) -> Option<String> {
+        // The delay is a floor on polling, not a ceiling on waiting:
+        // actions queue here, so a spoofed Activate loop can't drive
+        // health fetches faster than the dashboard would.
         let end = std::time::Instant::now() + delay;
+        let mut action = None;
         loop {
-            if let Some(a) = self.take_action() {
-                return Some(a);
+            if action.is_none() {
+                action = self.take_action();
             }
-            let left = end.checked_duration_since(std::time::Instant::now())?;
+            if std::time::Instant::now() >= end {
+                return action;
+            }
+            let left = end
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_default();
             self.stream
                 .set_read_timeout(Some(left.min(std::time::Duration::from_millis(200))))
                 .ok();
@@ -335,12 +361,25 @@ impl Adapter for LinuxTray {
                 put_str(b, "org.kde.StatusNotifierItem")
             });
             f(&mut fields, 3, "s", &|b| put_str(b, signal));
+            let mut body = Vec::new();
+            if signal == "NewStatus" {
+                f(&mut fields, 8, "g", &|b| put_sig(b, "s"));
+                put_str(
+                    &mut body,
+                    if self.state.color == "red" {
+                        "NeedsAttention"
+                    } else {
+                        "Active"
+                    },
+                );
+            }
             let mut out = vec![b'l', 4, 0, 1];
-            out.extend(0u32.to_le_bytes());
+            out.extend((body.len() as u32).to_le_bytes());
             out.extend(self.serial.to_le_bytes());
             out.extend((fields.len() as u32).to_le_bytes());
             out.extend(fields);
             align(&mut out, 8);
+            out.extend(body);
             self.stream
                 .write_all(&out)
                 .map_err(|e| format!("tray-bus: {e}"))?;
@@ -412,6 +451,10 @@ mod tests {
                     }
                 }
             }
+            // Keep reading the signals apply() sends; closing here
+            // is what broke the tray's pipe.
+            let mut sink = [0u8; 4096];
+            while s.read(&mut sink).is_ok_and(|n| n > 0) {}
             replied
         });
         unsafe {
@@ -422,6 +465,7 @@ mod tests {
         };
         let mut tray = LinuxTray::new().unwrap();
         tray.apply(&crate::tray::unavailable("x", 1)).unwrap();
+        drop(tray);
         assert_eq!(server.join().unwrap(), 3);
         match old {
             Some(v) => unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v) },

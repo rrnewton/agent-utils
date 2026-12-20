@@ -15,7 +15,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
   user unit with its enabled link, transactionally and idempotently.
   Credentials stay out, status is read-only, and `tray --stream`
   prints one JSON line per real health poll under the dashboard's
-  poll contract. No tray adapter stands in this change.
+  poll contract. The Linux tray rides in beside it; Windows waits for its client-core port, and no unbuilt Windows file stands in the tree.
 
 ## [0.36.0] - 2026-12-18
 

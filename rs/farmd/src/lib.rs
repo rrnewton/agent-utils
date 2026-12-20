@@ -81,15 +81,13 @@ pub(crate) mod dashboard;
 pub(crate) mod doctor_storage;
 /// Bounded read-only health snapshot (`farmd/health/v1`).
 pub(crate) mod health;
+/// The typed installer backend a GUI calls (`farmd install`).
+pub(crate) mod install;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
 pub(crate) mod tray_dbus;
 #[cfg(unix)]
 pub(crate) mod tray_linux;
-#[cfg(windows)]
-pub(crate) mod tray_windows;
-/// The typed installer backend a GUI calls (`farmd install`).
-pub(crate) mod install;
 
 /// Wire schema name. v4 breaks v3 on purpose, as v3 broke v2 over
 /// strict-schema `peaks` and v2 broke v1 (millicores, network modes,
