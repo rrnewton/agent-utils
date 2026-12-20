@@ -2436,19 +2436,36 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
+    enum HttpListener {
+        Tcp(TcpListener),
+        Unix(std::os::unix::net::UnixListener),
+    }
     let http_listener = match &cfg.http_listen {
         Some(h) => {
-            let a: SocketAddr = h
-                .parse()
-                .map_err(|e| format!("bad-http-listen: {h}: {e}"))?;
-            if !a.ip().is_loopback() {
-                return Err(format!(
-                    "non-loopback-http-listen: {h} refused; bind loopback behind a TLS proxy"
-                ));
+            if let Some(upath) = h.strip_prefix("unix:") {
+                let path = PathBuf::from(upath);
+                if !path.is_absolute() {
+                    return Err(format!("bad-http-listen: unix:{upath} must be absolute"));
+                }
+                let _ = std::fs::remove_file(&path);
+                let l = std::os::unix::net::UnixListener::bind(&path)
+                    .map_err(|e| format!("bind http unix:{}: {e}", path.display()))?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
+                Some((HttpListener::Unix(l), format!("unix:{}", path.display())))
+            } else {
+                let a: SocketAddr = h
+                    .parse()
+                    .map_err(|e| format!("bad-http-listen: {h}: {e}"))?;
+                if !a.ip().is_loopback() {
+                    return Err(format!(
+                        "non-loopback-http-listen: {h} refused; bind loopback or unix: behind a TLS proxy"
+                    ));
+                }
+                let l = TcpListener::bind(a).map_err(|e| format!("bind http {a}: {e}"))?;
+                let shown_http = l.local_addr().unwrap().to_string();
+                Some((HttpListener::Tcp(l), shown_http))
             }
-            let l = TcpListener::bind(a).map_err(|e| format!("bind http {a}: {e}"))?;
-            let shown_http = l.local_addr().unwrap().to_string();
-            Some((l, shown_http))
         }
         None => None,
     };
@@ -2484,7 +2501,10 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
     });
     if let Some((http_l, _)) = http_listener {
         let (hcfg, hkey, hpreauth) = (cfg.clone(), key.clone(), preauth.clone());
-        std::thread::spawn(move || serve_http_api(http_l, hcfg, hkey, hpreauth));
+        std::thread::spawn(move || match http_l {
+            HttpListener::Tcp(l) => serve_http_api_tcp(l, hcfg, hkey, hpreauth),
+            HttpListener::Unix(l) => serve_http_api_unix(l, hcfg, hkey, hpreauth),
+        });
     }
     loop {
         let stream = match &listener {
@@ -2536,7 +2556,7 @@ struct HttpLimits {
     redeem: RateWindow,
 }
 
-fn serve_http_api(
+fn serve_http_api_tcp(
     listener: TcpListener,
     cfg: Arc<ServerConfig>,
     key: Arc<ed25519_dalek::SigningKey>,
@@ -2553,13 +2573,42 @@ fn serve_http_api(
         let Some(permit) = try_acquire(&preauth, 128) else {
             continue;
         };
+        let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
         let (cfg, key, limits) = (cfg.clone(), key.clone(), limits.clone());
         let _ = std::thread::Builder::new()
             .spawn(move || handle_http_conn(&cfg, &key, &limits, stream, permit));
     }
 }
 
-fn write_http_json(stream: &mut std::net::TcpStream, status: u16, body: &Value) {
+fn serve_http_api_unix(
+    listener: std::os::unix::net::UnixListener,
+    cfg: Arc<ServerConfig>,
+    key: Arc<ed25519_dalek::SigningKey>,
+    preauth: Sem,
+) {
+    let limits = Arc::new(HttpLimits {
+        challenge: RateWindow::new(120),
+        redeem: RateWindow::new(15),
+    });
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            continue;
+        };
+        let Some(permit) = try_acquire(&preauth, 128) else {
+            continue;
+        };
+        let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let (cfg, key, limits) = (cfg.clone(), key.clone(), limits.clone());
+        let _ = std::thread::Builder::new()
+            .spawn(move || handle_http_conn(&cfg, &key, &limits, stream, permit));
+    }
+}
+
+fn write_http_json<S: Write>(stream: &mut S, status: u16, body: &Value) {
     let bytes = serde_json::to_vec(body).unwrap();
     let reason = match status {
         200 => "OK",
@@ -2584,18 +2633,15 @@ fn write_http_json(stream: &mut std::net::TcpStream, status: u16, body: &Value) 
     let _ = stream.flush();
 }
 
-fn handle_http_conn(
+fn handle_http_conn<S: Read + Write>(
     cfg: &ServerConfig,
     key: &ed25519_dalek::SigningKey,
     limits: &HttpLimits,
-    mut stream: std::net::TcpStream,
+    mut stream: S,
     _permit: Permit,
 ) {
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;
-    let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut head_end = None;

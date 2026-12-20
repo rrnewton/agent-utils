@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.2] - 2026-12-20
+
+### Changed
+
+- Added `unix:/abs/path` support to `farmd serve --http-listen` (so reverse proxies like Caddy can connect over a Unix socket without lifting IP egress restrictions), added `theme: dark|light` to `farmd tray --dump-menu` plus `farmd tray --invoke <action>` for unattended GUI/tray testing, kept installer step 6 in `waiting (not connected)` when connection verification fails, and switched `tray_windows.rs` dynamic symbol names to `c""` literals for Windows clippy (#3105 farmd-tray-dashboard).
+
 ## [0.44.1] - 2026-12-20
 
 ### Fixed

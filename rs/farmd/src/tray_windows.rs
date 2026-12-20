@@ -458,6 +458,32 @@ fn preferred_app_mode_for_light_theme(apps_use_light_theme: Option<u32>) -> i32 
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn current_theme_name() -> &'static str {
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast::<c_void>(),
+            &mut size,
+        ) == 0
+    };
+    if ok && data == 0 {
+        "dark"
+    } else {
+        "light"
+    }
+}
+
 /// Enable Per-Monitor V2 DPI awareness before creating the tray window
 /// so native popup menus render crisp fonts on high-DPI displays
 /// (5120x2160, 4K, etc.) instead of bitmap-stretched text. Falls back
@@ -469,7 +495,12 @@ fn enable_dpi_awareness() {
     if module.is_null() {
         return;
     }
-    let set_ctx = unsafe { GetProcAddress(module, b"SetProcessDpiAwarenessContext\0".as_ptr()) };
+    let set_ctx = unsafe {
+        GetProcAddress(
+            module,
+            c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>(),
+        )
+    };
     if !set_ctx.is_null() {
         // SAFETY: `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT) -> BOOL`.
         // `-4` = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, `-3` = PER_MONITOR_AWARE.
@@ -487,7 +518,7 @@ fn enable_dpi_awareness() {
             return;
         }
     }
-    let set_aware = unsafe { GetProcAddress(module, b"SetProcessDPIAware\0".as_ptr()) };
+    let set_aware = unsafe { GetProcAddress(module, c"SetProcessDPIAware".as_ptr().cast::<u8>()) };
     if !set_aware.is_null() {
         // SAFETY: `SetProcessDPIAware() -> BOOL`.
         let func = unsafe {
@@ -505,8 +536,9 @@ fn small_icon_metric(hwnd: Hwnd) -> i32 {
     let dll = wide("user32.dll");
     let module = unsafe { GetModuleHandleW(dll.as_ptr()) };
     if !module.is_null() {
-        let get_dpi = unsafe { GetProcAddress(module, b"GetDpiForWindow\0".as_ptr()) };
-        let get_metric = unsafe { GetProcAddress(module, b"GetSystemMetricsForDpi\0".as_ptr()) };
+        let get_dpi = unsafe { GetProcAddress(module, c"GetDpiForWindow".as_ptr().cast::<u8>()) };
+        let get_metric =
+            unsafe { GetProcAddress(module, c"GetSystemMetricsForDpi".as_ptr().cast::<u8>()) };
         if !get_dpi.is_null() && !get_metric.is_null() {
             // SAFETY: documented Win32 signatures in user32.dll (Windows 10 1607+).
             let dpi_fn = unsafe {

@@ -1465,10 +1465,10 @@ fn toggle_autostart(launcher_dir: Option<&Path>) -> bool {
 fn tray_cli(rest: &[String]) -> Result<(), String> {
     let o = dashboard_opts(
         rest,
-        &["polls"],
+        &["polls", "invoke"],
         &["once", "dump-menu", "stream", "detach-console"],
     )?;
-    if o.flag("stream") && !o.flag("once") && !o.flag("dump-menu") {
+    if o.flag("stream") && !o.flag("once") && !o.flag("dump-menu") && o.get("invoke").is_none() {
         return tray_stream(&o);
     }
     if o.get("polls").is_some() && !o.flag("stream") {
@@ -1483,6 +1483,67 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         let p = autostart_stub_path();
         p.exists() || p.is_symlink()
     });
+    if let Some(invoked) = o.get("invoke") {
+        let norm = invoked.trim().to_ascii_lowercase();
+        let action = match norm.as_str() {
+            "open-dashboard" | "open farmd dashboard" => "open-dashboard",
+            "mode-full" | "mode: full" | "full" => "mode-full",
+            "mode-light" | "mode: light" | "light" => "mode-light",
+            "resume" | "resume farm jobs" => "resume",
+            "pause-1h" | "pause for 1 hour" => "pause-1h",
+            "pause-4h" | "pause for 4 hours" => "pause-4h",
+            "pause-forever" | "pause until resumed" => "pause-forever",
+            "autostart-toggle" | "start on login" => "autostart-toggle",
+            "uninstall" | "uninstall farmd..." => "uninstall",
+            "quit-tray" | "quit farmd" | "quit" => "quit-tray",
+            "refresh" | "refresh farm status" => "refresh",
+            other => {
+                return Err(format!("unknown-tray-action: {other:?}"));
+            }
+        };
+        let now = now_ms();
+        match action {
+            "open-dashboard" => {
+                let mut args = dashboard_args(rest);
+                if let Some(pos) = args.iter().position(|a| a == "--invoke") {
+                    args.drain(pos..(pos + 2).min(args.len()));
+                }
+                open_dashboard(&args);
+                println!("{}", json!({"invoked": action, "ok": true}));
+            }
+            "autostart-toggle" => {
+                let enabled = toggle_autostart(launcher_dir.as_deref());
+                println!(
+                    "{}",
+                    json!({"invoked": action, "autostart_enabled": enabled})
+                );
+            }
+            "quit-tray" => {
+                #[cfg(windows)]
+                crate::tray_windows::close_existing_tray();
+                println!("{}", json!({"invoked": action, "ok": true}));
+            }
+            "uninstall" => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["install", "gui", "--uninstall"])
+                        .spawn();
+                }
+                println!("{}", json!({"invoked": action, "ok": true}));
+            }
+            "refresh" => {
+                println!("{}", json!({"invoked": action, "ok": true}));
+            }
+            _ => {
+                control.apply_action(action, now);
+                if let Some(path) = &control_path {
+                    control.save(path)?;
+                }
+                println!("{}", json!({"invoked": action, "control": control}));
+            }
+        }
+        return Ok(());
+    }
     if !o.flag("once") && !o.flag("dump-menu") {
         let mut adapter = tray::platform()?;
         let source = tray_source(&o)?;
@@ -1597,6 +1658,11 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now),
     };
     if o.flag("dump-menu") {
+        #[cfg(windows)]
+        let theme = crate::tray_windows::current_theme_name();
+        #[cfg(not(windows))]
+        let theme = "system";
+        println!("theme: {theme}");
         println!("tooltip: {}", state.tooltip);
         println!("icon: {} ({})", state.icon, state.color);
         for m in &state.menu {
@@ -2811,6 +2877,8 @@ fn install_gui(
                                 s.health = Some(h.clone());
                                 s.steps[4].state = "done".into();
                                 s.steps[4].detail.clear();
+                                s.steps[5].state = "done".into();
+                                s.steps[5].detail = "ready".into();
                                 s.health_hint.clear();
                                 s.phase = "done".into();
                             }
@@ -3030,20 +3098,23 @@ fn install_gui(
                                             s.health_hint = hint;
                                         }
                                     }
-                                    if let Ok(status) =
-                                        install::run("status", &request, &self_bytes)
-                                    {
-                                        s.steps[5].detail =
-                                            status.status.tray_autostart.state.clone();
-                                        s.report = Some(status);
+                                    let reachable =
+                                        s.health.as_ref().is_some_and(|h| h.backend.reachable);
+                                    if reachable {
+                                        if let Ok(status) =
+                                            install::run("status", &request, &self_bytes)
+                                        {
+                                            s.steps[5].detail =
+                                                status.status.tray_autostart.state.clone();
+                                            s.report = Some(status);
+                                        }
+                                        s.steps[5].state = "done".into();
+                                        s.phase = "done".into();
+                                    } else {
+                                        s.steps[5].state = "waiting".into();
+                                        s.steps[5].detail = "not connected".into();
+                                        s.phase = "installed-health-failed".into();
                                     }
-                                    s.steps[5].state = "done".into();
-                                    s.phase =
-                                        if s.health.as_ref().is_some_and(|h| h.backend.reachable) {
-                                            "done".into()
-                                        } else {
-                                            "installed-health-failed".into()
-                                        };
                                 }
                             }
                         });
