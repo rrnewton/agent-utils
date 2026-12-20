@@ -3119,11 +3119,19 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
     for line in (REPO_ROOT / "validation/python-tools.txt").read_text().splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
-            name, _, rest = line.partition("==")
-            assert rest and normalise(name) not in pins, line
-            pins[normalise(name)] = rest
-    assert {"mypy", "playwright", "pytest", "pyyaml", "setuptools",
-            "types-pyyaml", "websockets"} <= set(pins)
+            # Exact and unmarked: a glob or an impossible marker would
+            # let the package float while reading as pinned.
+            match = re.fullmatch(
+                r"([A-Za-z0-9][A-Za-z0-9_.-]*)==([0-9][0-9A-Za-z.!+_-]*)", line)
+            assert match and "*" not in line, line
+            assert normalise(match.group(1)) not in pins, line
+            pins[normalise(match.group(1))] = match.group(2)
+    assert set(pins) == {
+        "mypy", "playwright", "pytest", "pyyaml", "setuptools", "types-pyyaml",
+        "websockets", "exceptiongroup", "greenlet", "iniconfig",
+        "mypy-extensions", "packaging", "pathspec", "pluggy", "pyee",
+        "pygments", "tomli", "typing-extensions"}
+    installs = 0
     import yaml
     paths = sorted([*(REPO_ROOT / ".github/workflows").glob("*.yml"),
                     *(REPO_ROOT / ".github/workflows").glob("*.yaml")])
@@ -3142,25 +3150,31 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
                 if "install" not in words or not any(
                         w.rsplit("/", 1)[-1] in ("pip", "pip3") for w in words):
                     continue
+                installs += 1
                 args = words[words.index("install") + 1:]
-                assert args[:2] != [] and "-c" in args, (path, part)
-                assert args[args.index("-c") + 1] == "validation/python-tools.txt"
-                requested, skip = [], False
+                # An allowlist, like the cargo guard: a requirement file,
+                # an editable URL or a second constraints file would each
+                # be a second answer, attached spelling included.
+                requested, skip, constraints = [], False, 0
                 for word in args:
                     if skip:
                         skip = False
-                    elif word in ("-c", "-r", "--constraint", "--requirement",
-                                  "-i", "--index-url", "--extra-index-url"):
+                        assert word == "validation/python-tools.txt", (path, part)
+                    elif word in ("-c", "--constraint"):
                         skip = True
-                        assert word in ("-c", "--constraint"), (path, part)
-                    elif word.startswith("-"):
+                        constraints += 1
+                    elif word in ("--upgrade", "-U"):
                         continue
+                    elif word.startswith("-"):
+                        raise AssertionError(f"{path}: unknown pip option {word}")
                     else:
                         requested.append(word)
+                assert constraints == 1, (path, part)
                 for package in requested:
                     # Plain names only: a specifier, extra or URL inline
                     # is a second pin, whatever the constraints say.
                     assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package), package
                     assert normalise(package) in pins, (path, package)
+    assert installs == 6, installs
     assert "python3 -m pip install -c validation/python-tools.txt" in \
         (REPO_ROOT / "setup").read_text()
