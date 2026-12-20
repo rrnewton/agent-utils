@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+
+import pytest
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -111,3 +113,26 @@ def test_cli_json_and_markdown(tmp_path: Path) -> None:
                         capture_output=True, text=True)
     assert md.returncode == 0, md.stderr
     assert "Top flaky steps" in md.stdout and "Red-batch rate" in md.stdout
+
+
+def test_timing_range_carries_denominators_and_missing_data() -> None:
+    ledger = _ledger()
+    for row in ledger:
+        row.setdefault("steps", 409)
+        row.setdefault("wait_s", 12.0)
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "host-a")
+    assert report["host"] == "host-a" and report["gates"] > 0
+    assert sum(b["gates"] for b in report["by_size"]) == report["gates"]
+    assert report["local_preflight_waivers"]["of"] == report["gates"]
+    assert any("farm" in item for item in report["missing"])
+    text = gate_stats.render_timing(report)
+    assert "host-a" in text and "What this can't see" in text
+
+
+def test_a_zero_page_beside_ledger_rows_refuses(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("\n".join(json.dumps(r) for r in _ledger()))
+    with pytest.raises(SystemExit) as caught:
+        gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
+                         "--ledger", str(ledger)])
+    assert caught.value.code == 1
