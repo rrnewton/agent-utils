@@ -953,7 +953,9 @@ pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
 }
 
 fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
-    let vetoed = cfg.veto_file.as_ref().is_some_and(|v| v.exists());
+    let presence_budget = worker::resolve_presence_budget(cfg, observed.saturating_mul(1000));
+    let vetoed = cfg.veto_file.as_ref().is_some_and(|v| v.exists())
+        || presence_budget.as_ref().is_some_and(|b| b.vetoed);
     let millicores = cfg.cpu_millicores.unwrap_or(cfg.cpus * 1000);
     let raw_fact = cfg
         .governor
@@ -1026,8 +1028,36 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
     // past the quotes around it. The ready list is what matching
     // judges; the unready one, `name:code` each, is the operator's.
     let (ready, unready, ready_observed) = readiness_ad(cfg, observed);
+    let budget_pct = presence_budget.as_ref().map_or(100, |b| b.percent);
+    let env_cpus = if vetoed {
+        0
+    } else {
+        (millicores.saturating_mul(budget_pct) / 100) / 1000
+    };
+    let env_mem_mib = if vetoed {
+        0
+    } else {
+        (cfg.memory_bytes.saturating_mul(budget_pct) / 100) >> 20
+    };
+    let mut extra = String::new();
+    if let Some(ref b) = presence_budget {
+        extra.push_str(&format!(
+            "FarmBudgetPercent = {}\nFarmBudgetReason = \"{}\"\n",
+            b.percent, b.reason
+        ));
+    }
+    if let Some(total_gpu) = cfg.gpu_memory_bytes {
+        let free_gpu = if vetoed {
+            0
+        } else {
+            total_gpu.saturating_mul(budget_pct) / 100
+        };
+        extra.push_str(&format!(
+            "FarmGpuMemoryBytes = {total_gpu}\nFarmFreeGpuMemoryBytes = {free_gpu}\n"
+        ));
+    }
     format!(
-        "{band}FarmDeclaredCpuMillicores = {}\nFarmDeclaredMemoryBytes = {}\nFarmDeclaredBackgroundBytes = {}\nFarmDeclaredDiskBytes = {}\nFarmDeclaredSlots = {}\nFarmDeclaredBackgroundSlots = {}\nFarmEnvelopeDiskBytes = {}\nFarmCapacityObserved = {capacity_observed}\n\
+        "{band}{extra}FarmDeclaredCpuMillicores = {}\nFarmDeclaredMemoryBytes = {}\nFarmDeclaredBackgroundBytes = {}\nFarmDeclaredDiskBytes = {}\nFarmDeclaredSlots = {}\nFarmDeclaredBackgroundSlots = {}\nFarmEnvelopeDiskBytes = {}\nFarmCapacityObserved = {capacity_observed}\n\
          FarmVetoed = {}\n\
          FarmEnvelopeCpus = {}\n\
          FarmEnvelopeMemoryMiB = {}\n\
@@ -1037,8 +1067,8 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
          FarmUnreadyProfiles = \"{}\"\n\
          FarmReadyObserved = {ready_observed}\n-\n",
         declared["cpu"].as_u64().unwrap_or(0), declared["memory"].as_u64().unwrap_or(0), declared["background"].as_u64().unwrap_or(0), declared["disk"].as_u64().unwrap_or(0), declared["slots"].as_u64().unwrap_or(0), declared["background_slots"].as_u64().unwrap_or(0), fact.as_ref().map(|f| f.base_disk_bytes).filter(|n| *n > 0).unwrap_or(cfg.disk_bytes), if vetoed { "True" } else { "False" },
-        millicores / 1000,
-        cfg.memory_bytes >> 20,
+        env_cpus,
+        env_mem_mib,
         cfg.disk_bytes >> 10,
         fact.as_ref().map(|f| f.foreground_slots).unwrap_or(cfg.slots),
         ready.join(","),
@@ -6015,5 +6045,109 @@ done < "$dir/names"
             "classad_eval: {} generated-expression cases evaluated as expected",
             cases.len()
         );
+    }
+
+    #[test]
+    fn capacity_ad_reflects_desktop_presence_and_gpu_budget() {
+        let dir = std::env::temp_dir().join(format!("farmd-pool-presence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("capacity")).unwrap();
+        let observed = 1_797_800_000u64;
+        std::fs::write(
+            state.join("capacity/declared.json"),
+            json!({
+                "cpu": 0, "memory": 0, "background": 0, "disk": 0,
+                "slots": 0, "background_slots": 0, "observed_secs": observed
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pfile = dir.join("presence.json");
+        let cfg_file = dir.join("worker.json");
+        let gpu_16g: u64 = 16 * 1024 * 1024 * 1024;
+        std::fs::write(
+            &cfg_file,
+            json!({
+                "state_dir": &state,
+                "slots": 16,
+                "cpus": 16,
+                "memory_bytes": 64u64 * 1024 * 1024 * 1024,
+                "disk_bytes": 100u64 * 1024 * 1024 * 1024,
+                "gpu_memory_bytes": gpu_16g,
+                "presence_files": [&pfile],
+                "profiles": {"p": {"argv": ["/bin/true"], "classes": ["ci"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = worker::load_config(&cfg_file).unwrap();
+
+        // Idle + Full -> 100% CPU, full 16 GiB GPU, not vetoed
+        let idle = tray::presence_snapshot_for(
+            Some(10 * 60 * 1000),
+            &tray::ControlState::default_full(),
+            observed * 1000,
+        );
+        std::fs::write(&pfile, serde_json::to_vec(&idle).unwrap()).unwrap();
+        let ad_idle = capacity_ad_from(&cfg, observed);
+        assert!(ad_idle.contains("FarmVetoed = False\n"), "{ad_idle}");
+        assert!(ad_idle.contains("FarmEnvelopeCpus = 16\n"), "{ad_idle}");
+        assert!(ad_idle.contains("FarmBudgetPercent = 100\n"), "{ad_idle}");
+        assert!(
+            ad_idle.contains("FarmBudgetReason = \"desktop-idle\"\n"),
+            "{ad_idle}"
+        );
+        assert!(
+            ad_idle.contains(&format!("FarmGpuMemoryBytes = {gpu_16g}\n")),
+            "{ad_idle}"
+        );
+        assert!(
+            ad_idle.contains(&format!("FarmFreeGpuMemoryBytes = {gpu_16g}\n")),
+            "{ad_idle}"
+        );
+
+        // Active + Full -> 50% CPU (8), 8 GiB GPU
+        let active = tray::presence_snapshot_for(
+            Some(5_000),
+            &tray::ControlState::default_full(),
+            observed * 1000,
+        );
+        std::fs::write(&pfile, serde_json::to_vec(&active).unwrap()).unwrap();
+        let ad_active = capacity_ad_from(&cfg, observed);
+        assert!(ad_active.contains("FarmVetoed = False\n"), "{ad_active}");
+        assert!(ad_active.contains("FarmEnvelopeCpus = 8\n"), "{ad_active}");
+        assert!(
+            ad_active.contains("FarmBudgetPercent = 50\n"),
+            "{ad_active}"
+        );
+        assert!(
+            ad_active.contains("FarmBudgetReason = \"desktop-active\"\n"),
+            "{ad_active}"
+        );
+        assert!(
+            ad_active.contains(&format!("FarmFreeGpuMemoryBytes = {}\n", gpu_16g / 2)),
+            "{ad_active}"
+        );
+
+        // Paused -> 0% CPU, 0 GPU, FarmVetoed = True
+        let mut paused_ctrl = tray::ControlState::default_full();
+        paused_ctrl.apply_action("pause-1h", observed * 1000);
+        let paused = tray::presence_snapshot_for(Some(0), &paused_ctrl, observed * 1000);
+        std::fs::write(&pfile, serde_json::to_vec(&paused).unwrap()).unwrap();
+        let ad_paused = capacity_ad_from(&cfg, observed);
+        assert!(ad_paused.contains("FarmVetoed = True\n"), "{ad_paused}");
+        assert!(ad_paused.contains("FarmEnvelopeCpus = 0\n"), "{ad_paused}");
+        assert!(ad_paused.contains("FarmBudgetPercent = 0\n"), "{ad_paused}");
+        assert!(
+            ad_paused.contains("FarmBudgetReason = \"paused\"\n"),
+            "{ad_paused}"
+        );
+        assert!(
+            ad_paused.contains("FarmFreeGpuMemoryBytes = 0\n"),
+            "{ad_paused}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

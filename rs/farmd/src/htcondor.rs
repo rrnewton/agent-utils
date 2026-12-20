@@ -1063,7 +1063,7 @@ impl HtCondorScheduler {
             &[
                 "-json".into(),
                 "-attributes".into(),
-                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
+                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
             ],
             bound,
             deadline,
@@ -1422,6 +1422,48 @@ impl HtCondorScheduler {
                     )
                 }
             };
+            let budget_percent = ad_num(fg, "FarmBudgetPercent").filter(|p| *p <= 100);
+            let budget_reason = fg["FarmBudgetReason"]
+                .as_str()
+                .filter(|r| crate::tray::valid_budget_reason(r))
+                .map(String::from);
+            let gpu_memory_bytes = ad_num(fg, "FarmGpuMemoryBytes").filter(|g| *g <= 1 << 50);
+            let free_gpu_memory_bytes = gpu_memory_bytes.map(|total_g| {
+                ad_num(fg, "FarmFreeGpuMemoryBytes")
+                    .unwrap_or_else(|| {
+                        let pct = budget_percent.unwrap_or(100);
+                        total_g.saturating_mul(pct) / 100
+                    })
+                    .min(total_g)
+            });
+            let (free_cpus, free_memory_bytes, cpu_millicores, free_cpu_millicores) =
+                if band.is_none() {
+                    if let Some(pct) = budget_percent {
+                        let cap_cpus = cpus.saturating_mul(pct) / 100;
+                        let cap_mem = memory_bytes.saturating_mul(pct) / 100;
+                        let fc = free_cpus.min(cap_cpus);
+                        (
+                            fc,
+                            free_memory_bytes.min(cap_mem),
+                            cpus.saturating_mul(1000),
+                            fc.saturating_mul(1000),
+                        )
+                    } else {
+                        (
+                            free_cpus,
+                            free_memory_bytes,
+                            cpu_millicores,
+                            free_cpu_millicores,
+                        )
+                    }
+                } else {
+                    (
+                        free_cpus,
+                        free_memory_bytes,
+                        cpu_millicores,
+                        free_cpu_millicores,
+                    )
+                };
             let running = running_fg.min(slots);
             let free_capacity = if band.is_some() {
                 free_cpu_millicores > 0
@@ -1469,10 +1511,10 @@ impl HtCondorScheduler {
                     governor,
                     data_tier: tier.map(String::from),
                     soak,
-                    gpu_memory_bytes: None,
-                    free_gpu_memory_bytes: None,
-                    budget_percent: None,
-                    budget_reason: None,
+                    gpu_memory_bytes,
+                    free_gpu_memory_bytes,
+                    budget_percent,
+                    budget_reason,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.

@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.47.0] - 2026-12-20
+
+### Added
+
+- Wired desktop presence and GPU budget scaling into the HTCondor backend (`#425 farmd-htcondor-primary`):
+  - `farmd htcondor capacity-ad` reads `presence_files` and `gpu_memory_bytes` via the shared `worker::resolve_presence_budget` rule, scaling `FarmEnvelopeCpus`, `FarmEnvelopeMemoryMiB`, and `FarmFreeGpuMemoryBytes` (100% desktop idle, 50% active or Light, 0% + `FarmVetoed = True` when Paused) and emitting `FarmBudgetPercent`, `FarmBudgetReason`, `FarmGpuMemoryBytes`, and `FarmFreeGpuMemoryBytes` ClassAd attributes for HTCondor `START` enforcement.
+  - `HtCondorScheduler::workers()` queries and parses those ClassAd attributes into `Advertisement` and `farmd/health/v1` `WorkerItem` so the tray and dashboard display identical CPU, GPU, and presence-reason rows on HTCondor pools.
+
 ## [0.46.0] - 2026-12-20
 
 ### Added

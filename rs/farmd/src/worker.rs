@@ -2014,13 +2014,13 @@ pub(crate) fn advertise(
 const PRESENCE_MAX_AGE_MS: u64 = 90_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedBudget {
-    percent: u64,
-    vetoed: bool,
-    reason: &'static str,
+pub(crate) struct ResolvedBudget {
+    pub(crate) percent: u64,
+    pub(crate) vetoed: bool,
+    pub(crate) reason: &'static str,
 }
 
-fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option<ResolvedBudget> {
+pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option<ResolvedBudget> {
     if cfg.presence_files.is_empty() {
         return None;
     }
