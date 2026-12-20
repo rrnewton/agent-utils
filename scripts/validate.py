@@ -1541,7 +1541,7 @@ def _read_no_result_steps(path: Path) -> list[str]:
     """
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     tags = [line.strip() for line in lines if line.strip()]
     try:
@@ -1563,6 +1563,15 @@ def _read_failed_steps(path: Path) -> list[dict[str, object]] | None:
         return None
     with contextlib.suppress(OSError):
         path.write_text("", encoding="utf-8")
+    if isinstance(raw, dict):
+        failed = raw.get("failed")
+        tags = [x for x in failed if isinstance(x, dict)] if isinstance(failed, list) else []
+        unrun: list[str] = []
+        for key in ("not_launched", "aborted"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                unrun.extend(x for x in value if isinstance(x, str))
+        return tags + ([{"tag": "", "not_launched": sorted(set(unrun))}] if unrun else [])
     if not isinstance(raw, list):
         return None
     return [x for x in raw if isinstance(x, dict) and isinstance(x.get("tag"), str)]
@@ -3003,11 +3012,17 @@ def _write_evidence_records(
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
-        "failed_steps": sorted(str(x["tag"]) for x in failed or []) if failed_reported else None,
-        "failed": failed if failed_reported else None,
+        "failed_steps": (sorted(str(x["tag"]) for x in failed or [] if x.get("tag"))
+                         if failed_reported else None),
+        "failed": ([x for x in failed if x.get("tag")] if failed else [])
+        if failed_reported else None,
         # A failure beats incompleteness for the exit code, so without
         # this a mixed lane hides its unmeasured steps (#3244).
         "no_result_steps": sorted(no_result or []),
+        "not_launched": sorted({
+            x for entry in failed or []
+            for x in (entry["not_launched"] if isinstance(entry.get("not_launched"), list) else [])  # type: ignore[attr-defined]
+            if isinstance(x, str)}),
         "cross_coverage": {
             "expected_nodes": expected_cross,
             "missing_nodes": coverage.missing,
