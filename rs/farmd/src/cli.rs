@@ -5,6 +5,7 @@ use crate::scheduler::{ReferenceScheduler, Scheduler};
 use crate::*;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const USAGE: &str = "\
 farmd -- trusted-machine pull-worker job farm prototype
