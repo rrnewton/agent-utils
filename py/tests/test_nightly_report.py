@@ -49,6 +49,8 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
                                     "lanes": [{"name": "lane", "failed": ["rust.a", "python.b"],
                                                "planned": ["rust.a", "python.b"],
                                                "complete": True, "verdict": "failed",
+                                               "exit_code": 1, "no_result": [],
+                                               "not_launched": [],
                                                "failed_steps_known": True}]}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
@@ -286,3 +288,55 @@ def test_a_passing_lane_with_stranded_steps_is_not_measured(tmp_path: Path) -> N
          "not_launched": ["g.x", "setup.node22"]}))
     result = nightly_report.report([f"gate={root}"], None)
     assert result["measured"] is False
+
+
+def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
+    """#3244: a pre-fix passing lane that stranded g.x can't make g.x a
+    new regression tonight, and neither can a pass that exited nonzero."""
+    def lane(name: str, records: dict[str, object]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.x"]}}))
+        (root / "records.json").write_text(json.dumps(records))
+        return root
+
+    tonight = lane("tonight", {"verdict": "failed", "exit_code": 1,
+                                "failed_steps": ["g.x"], "not_launched": []})
+    base: dict[str, object] = {
+        "name": "lane", "planned": ["g.x"], "failed": [], "verdict": "pass",
+        "exit_code": 0, "no_result": [], "not_launched": [],
+        "complete": True, "failed_steps_known": True}
+    variants: list[dict[str, object]] = [
+        {**base, "not_launched": ["g.x"]},
+        {**base, "no_result": ["g.x"]},
+        {**base, "exit_code": 1},
+        {**base, "exit_code": True},
+        {k: v for k, v in base.items() if k not in ("no_result", "not_launched")},
+        {**base, "verdict": "failed", "failed": ["g.x"], "exit_code": 0},
+        {**base, "verdict": "failed", "failed": ["g.x"], "exit_code": 1,
+         "not_launched": ["g.x"]},
+        {**base, "not_launched": ["g.elsewhere"]},
+    ]
+    for index, old_lane in enumerate(variants):
+        previous = tmp_path / f"previous-{index}.json"
+        previous.write_text(json.dumps({
+            "red_steps": old_lane["failed"], "measured": True, "lanes": [old_lane]}))
+        result = nightly_report.report([f"lane={tonight}"], str(previous))
+        assert result["comparable"] is False, old_lane
+        assert result["new_red"] is None, old_lane
+    # The honest previous pass still compares, regression and all.
+    previous = tmp_path / "honest.json"
+    previous.write_text(json.dumps(
+        {"red_steps": [], "measured": True, "lanes": [base]}))
+    result = nightly_report.report([f"lane={tonight}"], str(previous))
+    assert result["comparable"] is True and result["new_red"] == ["lane/g.x"]
+    # Tonight answers to it as well.
+    for index, records in enumerate((
+            {"verdict": "pass", "exit_code": 1, "failed_steps": []},
+            {"verdict": "failed", "exit_code": 0, "failed_steps": ["g.x"]},
+            {"verdict": "pass", "exit_code": 0, "failed_steps": [],
+             "not_launched": "g.x"},
+            {"verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
+             "not_launched": ["g.x"]})):
+        bad = lane(f"bad-{index}", records)
+        assert nightly_report.report([f"lane={bad}"], None)["measured"] is False, records
