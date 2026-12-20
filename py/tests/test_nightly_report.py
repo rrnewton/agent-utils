@@ -42,7 +42,9 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
     (evidence / "records.json").write_text(json.dumps(
         {"verdict": "FAILED", "exit_code": 1, "failed_steps": ["rust.a"]}))
     previous = tmp_path / "previous.json"
-    previous.write_text(json.dumps({"red_steps": ["rust.a", "python.b"]}))
+    previous.write_text(json.dumps({"red_steps": ["rust.a", "python.b"],
+                                    "measured": True,
+                                    "lanes": [{"evidence": str(evidence)}]}))
     result = nightly_report.report([str(evidence)], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["rust.a"]
@@ -90,3 +92,36 @@ def test_a_cache_that_is_a_file_is_not_cold(tmp_path: Path) -> None:
     path = tmp_path / "cache"
     path.write_text("not a directory")
     assert not nightly_report.cold_receipt([str(path)])["cold"]
+
+
+def test_a_bad_night_does_not_poison_the_chain(tmp_path: Path) -> None:
+    """Tonight's measured flag describes tonight, or the chain never recovers."""
+    evidence = tmp_path / "lane"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
+    (evidence / "records.json").write_text(
+        json.dumps({"verdict": "OK", "exit_code": 0, "failed_steps": []}))
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"red_steps": ["rust.a"], "measured": False,
+                               "lanes": [{"evidence": str(evidence)}]}))
+    tonight = nightly_report.report([str(evidence)], str(bad))
+    assert tonight["measured"] is True and tonight["comparable"] is False
+    assert tonight["fixed"] is None
+    saved = tmp_path / "tonight.json"
+    saved.write_text(json.dumps(tonight))
+    tomorrow = nightly_report.report([str(evidence)], str(saved))
+    assert tomorrow["comparable"] is True and tomorrow["fixed"] == []
+
+
+def test_a_lane_left_out_is_not_comparable(tmp_path: Path) -> None:
+    evidence = tmp_path / "lane"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text(json.dumps({"phases": {"main": []}}))
+    (evidence / "records.json").write_text(
+        json.dumps({"verdict": "OK", "exit_code": 0, "failed_steps": []}))
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True,
+                                    "lanes": [{"evidence": str(evidence)},
+                                              {"evidence": "gone"}]}))
+    result = nightly_report.report([str(evidence)], str(previous))
+    assert result["comparable"] is False and result["fixed"] is None

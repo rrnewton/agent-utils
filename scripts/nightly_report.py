@@ -189,13 +189,21 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             "complete": bool(records),
         })
     before: set[str] = set()
+    # Tonight only. Folding last night in here would poison every later
+    # report in the chain after one bad night.
     measured = all(bool(lane["complete"]) and bool(lane["failed_steps_recorded"])
                    for lane in lanes)
+    comparable = False
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
         before = {x for x in raw_red if isinstance(x, str)} if isinstance(raw_red, list) else set()
-        measured = measured and bool(old.get("measured", True))
+        old_lanes = old.get("lanes")
+        old_names = ({str(x.get("evidence")) for x in old_lanes if isinstance(x, dict)}
+                     if isinstance(old_lanes, list) else set())
+        comparable = (
+            measured and old.get("measured") is True and isinstance(raw_red, list)
+            and old_names == {str(lane["evidence"]) for lane in lanes})
     by_namespace: dict[str, list[str]] = {}
     for tag in sorted(red):
         by_namespace.setdefault(tag.split(".")[0], []).append(tag)
@@ -210,9 +218,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "measured": measured,
         "unmeasured_lanes": [lane["evidence"] for lane in lanes
                              if not (lane["complete"] and lane["failed_steps_recorded"])],
-        "new_red": sorted(red - before) if measured and previous else None,
-        "still_red": sorted(red & before) if measured and previous else None,
-        "fixed": sorted(before - red) if measured and previous else None,
+        "comparable": comparable,
+        "new_red": sorted(red - before) if comparable else None,
+        "still_red": sorted(red & before) if comparable else None,
+        "fixed": sorted(before - red) if comparable else None,
         # Classification needs a person or a lane: a namespace red on a
         # hosted runner is usually the runner, and saying so automatically
         # would hide the night it isn't.
@@ -252,12 +261,12 @@ def main(argv: list[str] | None = None) -> int:
         for cache in result["caches"]:  # type: ignore[attr-defined]
             print(f"  {cache['path']}: {'empty' if cache['empty'] else cache['entries']}")
     else:
-        if result["measured"] and result["new_red"] is not None:
+        if result["comparable"]:
             print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
                   f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
         else:
             print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
-                  f"unmeasured lanes: {result['unmeasured_lanes'] or 'no previous report'}")
+                  f"not comparable; unmeasured lanes: {result['unmeasured_lanes']}")
         for tag in result["red_steps"]:  # type: ignore[attr-defined]
             print(f"  {tag}")
     return 0
