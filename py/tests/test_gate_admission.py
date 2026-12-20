@@ -2535,6 +2535,7 @@ def test_sharding_modes_dont_gate_through_interpreter_flags() -> None:
                     [PY, "-uWignore", "-X", "dev", "-bbx", validate, "--steps", "x"],
                     [PY, "-Xdev", "--check-hash-based-pycs", "always",
                      validate, "--groups", "rust"],
+                    [PY, "-uRt", validate, "--steps", "x"],
                     [validate, "--steps", "x"]):
         assert gate._validate_script_index(command) is not None, command
         assert gate.run_admitted(argparse.Namespace(), command) == 2, command
