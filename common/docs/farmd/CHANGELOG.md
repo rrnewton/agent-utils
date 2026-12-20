@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.17] - 2026-12-19
+
+### Changed
+
+- The D-Bus array writer sits before its tests, so the module reads in the order it runs.
+
 ## [0.37.16] - 2026-12-19
 
 ### Fixed
