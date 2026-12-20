@@ -1868,7 +1868,7 @@ def test_all_list_names_skipped_cross_steps_and_cross_all_forces_them(
         assert f"STEP  {tag}" in listed, tag  # re-enabled in the main phase
     assert validate.main(["--all", "--cross-all", "--list"]) == 0
     forced = capsys.readouterr().out
-    # The plan must not call steps disabled that it is about to run (#3336).
+    # The plan must not call steps disabled that it is about to run (#3241).
     assert "cross differentials disabled by default" not in forced
     assert "STEP  cross.agentctl.differential-0" in forced
     assert "STEP  cross.herdr-run.differential" in forced
@@ -1887,7 +1887,7 @@ def test_all_list_names_skipped_cross_steps_and_cross_all_forces_them(
 def test_a_shared_cross_input_plans_every_differential_through_it(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#3336: the five differentials came back to the main phase carrying
+    """#3241: the five differentials came back to the main phase carrying
     only component labels, so the shared-trigger path that forced in
     `gate-exclusive` steps forced nothing. Editing the runner they all
     execute through, or the workspace manifest, planned none of them."""
@@ -1914,7 +1914,7 @@ def test_a_shared_cross_input_plans_every_differential_through_it(
     assert "STEP  cross.herdr-run.differential" in listed
     assert "STEP  cross.agentctl.differential-0" not in listed
     # The bare flags force the same fragment into a selected plan, and the
-    # plan must say so rather than calling cross skipped (#3336 review).
+    # plan must say so rather than calling cross skipped (#3241 review).
     monkeypatch.setattr(validate, "changed_paths", lambda _base: ["README.md"])
     for flag in ("--cross-all", "--cross-differentials"):
         assert validate.main(["--base", "pinned", flag, "--list"]) == 0
@@ -2093,7 +2093,7 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
 
 
 def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() -> None:
-    """#3336: hygiene builds the pinned `mb` from `ext/minibeads`, and a
+    """#3241: hygiene builds the pinned `mb` from `ext/minibeads`, and a
     hosted runner has no sibling clone to recover it from, so a checkout
     without submodules failed both issue-parse steps on every hosted run
     — including a push that changed only issue files. Mypy floated the
@@ -2117,7 +2117,7 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
 
 
 def test_the_farmd_target_lanes_see_pull_requests() -> None:
-    """#3336: Windows and musl breakage was found after landing because
+    """#3241: Windows and musl breakage was found after landing because
     both focused lanes triggered on push only. A pull request tests its
     own commits, on the same paths the push lane uses."""
     for name in ("farmd-windows.yml", "farmd-static.yml"):
