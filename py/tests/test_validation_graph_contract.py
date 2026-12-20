@@ -2523,7 +2523,7 @@ def test_the_farmd_target_lanes_see_pull_requests() -> None:
         assert triggers["pull_request"]["paths"] == triggers["push"]["paths"], name
 
 
-def test_the_nightly_matrix_covers_the_whole_contract() -> None:
+def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixture[str]) -> None:
     """#3244: the plan job generates namespaces from validate's own plan,
     so a new step can't be forgotten and named work runs once."""
     workflow = _workflow("nightly-all.yml")
@@ -2534,26 +2534,46 @@ def test_the_nightly_matrix_covers_the_whole_contract() -> None:
     assert shard == "${{ fromJSON(needs.plan.outputs.matrix) }}"
     assert contract["timeout-minutes"] == 90
     runs = " ".join(_runs(plan))
-    assert "validate.py --all --json" in runs and "nightly_partition.py" in runs
+    assert "validate.py --all --cross-all --json" in runs and "nightly_partition.py" in runs
     validate = _validate_module()
-    steps, whole = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    whole, _ = validate.drop_disabled_optin(steps, whole)
+    # The real plan, manifest and cross filter included: a hand-built one
+    # let an unsorted manifest crash the plan job while this test passed.
+    assert validate.main(["--all", "--cross-all", "--json"]) == 0
+    real = json.loads(capsys.readouterr().out)
+    whole = set(real["phases"]["main"]) | set(real["phases"]["gate_exclusive"])
     spec = importlib.util.spec_from_file_location(
         "nightly_partition", SCRIPTS / "nightly_partition.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    shards = module.partition({"all_contract": True,
-                                 "phases": {"main": sorted(whole), "gate_exclusive": []}})
+    shards = module.partition(real)
     named = [set(s["steps"].split(",")) for s in shards]
     assert set().union(*named) == whole
     assert sum(len(x) for x in named) == len(whole)
-    planned = [validate._close_over_deps(steps, set(x)) for x in named]
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    planned = [validate._close_over_deps(steps, set(x)) & whole for x in named]
     # Repeats are dependencies of named work, measured rather than capped
     # at a number ordinary growth would eventually cross.
-    assert all(p - n <= whole - n for p, n in zip(planned, named, strict=True))
     assert sum(len(p) for p in planned) - len(whole) == sum(
         len(p - n) for p, n in zip(planned, named, strict=True))
+    # Every shard through the real planner, so the closure above isn't
+    # the only witness and no shard resurrects disabled work.
+    finals = []
+    for row, expect in zip(shards, planned, strict=True):
+        assert validate.main(["--steps", row["steps"], "--json"]) == 0
+        shard = json.loads(capsys.readouterr().out)
+        final = set(shard["phases"]["main"]) | set(shard["phases"]["gate_exclusive"])
+        assert final == expect, row["name"]
+        finals.append(final)
+    assert set().union(*finals) == whole
+    for wrong in ({**real, "mode": "groups"},
+                  {**real, "phases": {"main": "rust.x", "gate_exclusive": []}},
+                  {**real, "phases": {"main": [], "gate_exclusive": []}}):
+        with pytest.raises(SystemExit):
+            module.partition(wrong)
+    # Exact flags only, because gate.py sniffs this command.
+    with pytest.raises(SystemExit):
+        validate.main(["--st", "rust.farmd.test", "--list"])
 
 
 def test_the_nightly_notifier_survives_a_job_timeout() -> None:
