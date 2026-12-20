@@ -504,8 +504,14 @@ def _close_over_deps(
 ) -> set[str]:
     pending = list(chosen)
     while pending:
-        deps = steps[pending.pop()].get("deps")
-        for dependency in deps if isinstance(deps, list) else []:
+        step = steps[pending.pop()]
+        deps = step.get("deps")
+        # Dagrun's --selected also pulls artifact producers, so a plan
+        # following deps alone could name less work than the run does.
+        artifacts = step.get("artifact_deps")
+        producers = [d.get("step") for d in artifacts if isinstance(d, dict)] \
+            if isinstance(artifacts, list) else []
+        for dependency in [*(deps if isinstance(deps, list) else []), *producers]:
             if isinstance(dependency, str) and dependency in steps \
                     and dependency not in chosen:
                 chosen.add(dependency)
@@ -2782,14 +2788,7 @@ def explicit_group_steps(
     chosen = set(chosen)
     if CROSS in selected:
         chosen |= {tag for tag in steps if tag.startswith("cross.")}
-    pending = list(chosen)
-    while pending:
-        deps = steps[pending.pop()].get("deps")
-        for dependency in deps if isinstance(deps, list) else []:
-            if isinstance(dependency, str) and dependency not in chosen:
-                chosen.add(dependency)
-                pending.append(dependency)
-    return chosen
+    return _close_over_deps(steps, chosen)
 
 def report(
     selected: frozenset[str],
@@ -4388,7 +4387,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         parser.error(f"unexpected argument(s): {' '.join(args.verb)}")
     change = change_range(verb, verb_value) if verb and verb_value else None
     if change is not None and (args.all or args.groups or args.steps or args.self_test or args.base):
-        parser.error(f"{verb} can't combine with --all, --groups, --self-test or --base")
+        parser.error(f"{verb} can't combine with --all, --groups, --steps, --self-test or --base")
     if args.json and args.self_test:
         parser.error("--json and --self-test cannot be combined")
     args.base = args.base or "origin/main"
@@ -4498,7 +4497,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     if args.groups:
         graph_chosen = explicit_group_steps(graph_steps, selected, graph_chosen)
     if args.steps:
-        wanted = {x for x in args.steps.split(",") if x}
+        wanted = {x.strip() for x in args.steps.split(",") if x.strip()}
         if not wanted or not wanted <= set(graph_steps):
             parser.error(f"unknown step(s): {sorted(wanted - set(graph_steps))}")
         graph_chosen = _close_over_deps(graph_steps, set(wanted))
@@ -4522,7 +4521,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
     plan_selected, plan_because = selected, because
     if (
         (cross_shared_trigger or args.cross_all or args.cross_differentials)
-        and not all_contract
+        and not all_contract and not args.steps
     ):
         graph_chosen = explicit_group_steps(
             graph_steps, frozenset({CROSS}), graph_chosen
@@ -4608,6 +4607,11 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         # call steps disabled that it's about to run.
         print(f"validate: {CROSS_DIFFERENTIALS_DISABLED_NOTE}", flush=True)
     final_chosen = set(phases[0]) | set(phases[1])
+    if args.steps:
+        wanted_final = {x.strip() for x in args.steps.split(",") if x.strip()}
+        if not wanted_final <= final_chosen:
+            parser.error("named step(s) won't run: "
+                         f"{sorted(wanted_final - final_chosen)}")
     if args.all:
         labelled_all = []
         for tag in sorted(graph_chosen):
@@ -4954,7 +4958,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             record_local_validate_pass()
         return finish(0, "partial")
     print("\nvalidate: OK")
-    if not args.groups:
+    if not args.groups and not args.steps:
         record_local_validate_pass()
     return finish(0, "pass")
 
