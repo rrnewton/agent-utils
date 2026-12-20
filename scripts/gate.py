@@ -5211,6 +5211,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
                        memory_waiting=memory_ever, memory_wait_s=memory_wait_s)
         return PREFLIGHT_EXIT
+    _toolchain()  # before queueing, so no slot waits on a hanging rustc
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
         nested_phase=nested_phase, phase_priority_source=phase_mark_source,
@@ -5354,7 +5355,6 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     rss_peak_gib = 0.0
     # #2311: the checkout this run tests, read again when it ends.
     admitted_root = Path.cwd()
-    _toolchain()  # before the payload, so a mid-gate upgrade isn't credited
     identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
         admitted_root, base_ref)
     spool_facts = _measure_effective_base(
@@ -6190,6 +6190,7 @@ def _record_ledger(
             "priority_reason": priority_reason,
             "defer_waiting": defer_waiting or [],
             "defer_wait_s": round(defer_wait_s, 2),
+            "waits_measured": True,
             "memory_waiting": memory_waiting,
             "memory_wait_s": round(memory_wait_s, 2),
             "memory_class": memory_class,
