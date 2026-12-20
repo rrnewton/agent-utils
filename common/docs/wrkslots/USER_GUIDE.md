@@ -1743,6 +1743,75 @@ and refuses while the retire freeze is set. A renamed home left by a crash
 between the rename and the deletion is listed as `quarantined-leftover` and
 deleted by `--apply` with the same bounded walk.
 
+## Declared outputs and teardown readiness
+
+A slot's code leaves as commits, which `finish` accounts for. Its other results — a report, a
+benchmark table, a built artifact — need a way out too, because a slot that still holds the only
+copy of its results can't be torn down, and a tar beside the registry doesn't survive the
+machine. `wrkslots outputs` follows the job farm's rule: an output is a file somebody declared
+and the infrastructure collected, with a receipt naming the bytes that left the slot. Everything
+else in the slot is internal state.
+
+Declare what the slot owes, during the work or at provisioning when you already know:
+
+```sh
+wrkslots outputs declare slot01 --output repo=out/report.json \
+  --output build-cache=bench.json --optional-output repo=out/extra.json
+wrkslots outputs declare slot01 --none
+```
+
+A root is a checkout name or `build-cache`, and a path is one regular file under it, so a
+directory of results gets archived under one fixed name first. At most 64 outputs, with no `..`,
+absolute path, Git directory, or handoff name. Declarations only grow: a later call adds outputs,
+and nothing removes one or turns a required output optional. `--none` records that the slot's
+commits are its only result, which is a different answer from nobody having said, so a slot that
+never declared anything isn't ready to tear down.
+
+The coordinator or the infrastructure collects, never the agent, because the store plugin holds
+the credential:
+
+```sh
+wrkslots outputs collect slot01 --store-plugin /opt/store/plugin \
+  --store-env HOME=/home/operator
+```
+
+Collection speaks farmd's host-store plugin protocol (`farmd/host-store-request/v1`), so the
+plugin a host writes for its object store serves farm jobs and slots alike, and no store or
+credential name enters wrkslots. The plugin runs with a cleared environment plus exactly the
+`--store-env` entries you name, it gets the verb as its final argument, and it sees content
+rather than work: a hash, a size, a content-derived key, and one staging path. Every output is
+staged into host custody before any transfer starts, which means a missing required output or an
+oversized one refuses with nothing uploaded. A symlinked output or parent refuses, an optional
+output that isn't there is recorded as missing, and a receipt naming other bytes refuses too.
+Stored objects are content-addressed, so a retry after a partial transfer finishes idempotently.
+
+Declarations and receipts live in the control directory under `outputs/<machine>/<slot>/`, one
+file per generation, outside the slot and outside the registry rows. Nothing here mutates
+registry state, and an earlier generation's receipt proves nothing about the lane that recycled
+into the slot.
+
+Ask whether the slot is ready to go:
+
+```sh
+wrkslots outputs check slot01 --json
+```
+
+`check` rehashes the declared outputs against the receipt, because a slot whose output changed
+after collection, or whose declaration grew since, holds bytes no store has. It reports those
+problems beside every blocker `remove` would raise for the commits, checkouts, handoff, and live
+processes, and the slot is ready only when both lists are empty. Exit 0 means ready, 1 means it
+isn't.
+
+Two limits are worth knowing before you rely on this. `remove` doesn't enforce outputs yet
+(#3344 output-removal-gate), so `check` is the only thing standing between an uncollected slot
+and deletion, and the report says so in `removal_enforces_outputs`. A declared output in a
+checkout will also usually be an ignored file, which `finish` still refuses unless you pass
+`--archive-ignored` or `--discard-ignored`; collecting it as well is redundant but safe until
+finish learns to record an output as collected. Validation slots refuse these commands by name,
+since their evidence already lives outside them. The design, including the warm-slot timer and a
+home for agents arriving from another machine, is in
+`ai_docs/plans/2026-12-19-ephemeral-agent-slots.md` (#3340 ephemeral-agent-slots).
+
 ## Handoffs and retirement
 
 Write a new handoff outside the checkout while its exact owner is still live:

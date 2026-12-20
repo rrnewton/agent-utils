@@ -308,6 +308,28 @@ stale, wrong-URL, or non-containing proof with the worktree preserved. The exact
 `worktrees/slots/ignored` rust-script cache uses
 `recover-ownerless-agent-cache`; it is relocated intact and is not a general directory exemption.
 
+## Declared outputs before teardown
+
+Finish accounts for a slot's commits, and `wrkslots outputs` does the same job for its other
+results (#3341 slot-output-collection). Declare the files a lane owes, with `--none` when its
+commits are the only result, because a slot that never declared anything isn't ready to tear down.
+A coordinator then collects them through the operator's host-store plugin, which holds the store
+credential, so the agent itself never needs one:
+
+```sh
+worktrees/wrkslots outputs declare slot01 --output repo=out/report.json
+worktrees/wrkslots outputs collect slot01 --store-plugin /opt/store/plugin
+worktrees/wrkslots outputs check slot01 --json
+```
+
+`check` rehashes the outputs against the generation-bound receipt and reports those problems beside
+every blocker remove would raise. Run it before removing a slot, since remove doesn't enforce
+outputs yet (#3344 output-removal-gate) and the check is the only thing standing between an
+uncollected slot and deletion. Treat anything undeclared as internal state rather than a result
+somebody meant to keep. The lifecycle, the warm-slot timer, and the home for agents arriving from
+another machine are designed in `ai_docs/plans/2026-12-19-ephemeral-agent-slots.md` (#3340
+ephemeral-agent-slots).
+
 ## Migrate an existing worktree manager
 
 Cut over only from a quiescent, green repository with all intended work landed. Keep prior active

@@ -67,7 +67,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, kachedoctor, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, outputs, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -53915,6 +53915,171 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
             where = f" [{checkout}]" if isinstance(checkout, str) else ""
             print(f"- {blocker['kind']}{where}: {blocker['detail']}")
     return 0
+
+
+def _outputs_record(
+    args: argparse.Namespace,
+) -> tuple[Config, ActiveRecord, outputs.SlotOutputs, dict[str, Path]]:
+    """The slot one outputs command names, with the roots it may declare.
+
+    Roots are the slot's checkouts and its build cache, since those are the
+    two places a slot's work lands. A checkout named like the reserved
+    build-cache root refuses by name rather than leaving a declaration
+    ambiguous.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    _validate_name(args.slot, "slot")
+    state = _load_active(config, require_repository=False)
+    record = next((item for item in state.slots if item.slot == args.slot), None)
+    if record is None:
+        raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+    if record.slot_type != "agent":
+        raise Refusal(
+            f"slot {record.slot} has type {record.slot_type}, and declared outputs "
+            "cover agent slots only for now; a validation slot's evidence already "
+            "lives outside it (#3341 slot-output-collection)"
+        )
+    expected = getattr(args, "expected_generation", None)
+    if expected is not None and record.generation != expected:
+        raise Refusal(
+            f"slot {args.slot} generation {record.generation} does not match "
+            f"--expected-generation {expected}"
+        )
+    roots: dict[str, Path] = {}
+    for checkout in record.checkouts:
+        if checkout.name == outputs.BUILD_CACHE_ROOT:
+            raise Refusal(
+                f"slot {record.slot} has a checkout named {outputs.BUILD_CACHE_ROOT!r}, "
+                "which outputs reserve for the build cache; rename the checkout"
+            )
+        roots[checkout.name] = _stored_path(config, checkout.path, "checkout path")
+    cache = _slot_build_cache_root(config, record.slot)
+    if cache is not None:
+        roots[outputs.BUILD_CACHE_ROOT] = cache
+    return (
+        config,
+        record,
+        outputs.slot_outputs(
+            config.control, record.machine, record.slot, record.generation, record.agent
+        ),
+        roots,
+    )
+
+
+def _outputs_still_current(config: Config, before: ActiveRecord) -> None:
+    """Refuse when the slot moved while outputs were being collected.
+
+    Collection runs a store plugin with no registry lock held, as slow work
+    here always does, so the generation it read has to be re-proved before
+    a receipt can name it.
+    """
+
+    state = _load_active(config, require_repository=False)
+    current = next((item for item in state.slots if item.slot == before.slot), None)
+    if current is None or (current.generation, current.agent) != (
+        before.generation,
+        before.agent,
+    ):
+        raise Refusal(
+            f"slot {before.slot} changed in the registry while its outputs were "
+            "being collected; the stored objects are harmless, but no receipt was "
+            "written for a generation that isn't current. Retry collect"
+        )
+
+
+def _cmd_outputs(args: argparse.Namespace) -> int:
+    """Declare, collect, or judge one slot's outputs (#3341).
+
+    ``check`` is the teardown readiness question in full: whether the
+    slot's declared outputs reached a durable store, beside every blocker
+    remove would raise for its commits, checkouts, handoff, and live
+    processes. The two lists stay apart, because remove doesn't enforce
+    outputs yet (#3344 output-removal-gate) and a report that merged them
+    would claim a gate that isn't there.
+    """
+
+    config, record, slot_outputs, roots = _outputs_record(args)
+    try:
+        if args.outputs_command == "declare":
+            added = [
+                outputs.parse_output(text, required=True) for text in args.output or ()
+            ] + [
+                outputs.parse_output(text, required=False)
+                for text in args.optional_output or ()
+            ]
+            with outputs.locked(slot_outputs):
+                declared = outputs.declare(
+                    slot_outputs, added, roots, none=bool(args.none)
+                )
+            document: dict[str, object] = {
+                "slot": record.slot,
+                "generation": record.generation,
+                "agent": record.agent,
+                "declaration": str(slot_outputs.declaration_path),
+                "outputs": [
+                    {"root": item.root, "path": item.path, "required": item.required}
+                    for item in declared
+                ],
+            }
+            print(json.dumps(document, indent=2, sort_keys=True))
+            return 0
+        if args.outputs_command == "collect":
+            environment: dict[str, str] = {}
+            for text in args.store_env or ():
+                key, separator, value = text.partition("=")
+                if not separator or not key:
+                    raise Refusal(f"invalid --store-env {text!r}: name one as KEY=VALUE")
+                environment[key] = value
+            plugin = outputs.StorePlugin(
+                [args.store_plugin, *(args.store_plugin_arg or ())],
+                environment,
+                timeout_seconds=args.store_timeout_seconds,
+            )
+            with outputs.locked(slot_outputs):
+                receipt = outputs.collect(
+                    slot_outputs,
+                    roots,
+                    plugin,
+                    collected_at=_utc_now(),
+                    before_write=lambda: _outputs_still_current(config, record),
+                )
+            print(json.dumps(receipt, indent=2, sort_keys=True))
+            return 0
+    except outputs.OutputError as exc:
+        raise Refusal(str(exc)) from exc
+    problems = outputs.check(slot_outputs, roots)
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    with _remote_containment_scope(mirror_root):
+        blockers = _slot_blockers(config, record, _GitVcs())
+    ready = not problems and not blockers
+    document = {
+        "slot": record.slot,
+        "generation": record.generation,
+        "agent": record.agent,
+        "ready_for_teardown": ready,
+        "output_problems": problems,
+        "remove_blockers": blockers,
+        "removal_enforces_outputs": False,
+    }
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+    elif ready:
+        print(
+            f"slot {record.slot}: ready for teardown; its commits are accounted "
+            "for and its declared outputs are in a durable store"
+        )
+    else:
+        print(f"slot {record.slot}: not ready for teardown")
+        for problem in problems:
+            print(f"- output {problem['kind']}: {problem['detail']}")
+        for blocker in blockers:
+            print(f"- remove {blocker['kind']}: {blocker['detail']}")
+        print(
+            "note: remove doesn't enforce outputs yet (#3344), so this check is "
+            "the only thing standing between an uncollected slot and deletion"
+        )
+    return 0 if ready else 1
 
 
 def _checkout_registration_gone(vcs: _GitVcs, repository: Path, path: Path) -> bool:
@@ -127058,6 +127223,9 @@ Storage and boxing: image (slot disk images), run and shell-command (box a comma
 or agent to a slot, for plain and image slots alike), box (a coordinator box: all slots
 and the registry writable, no slot), sandbox (show or complete the
 configuration's sandbox section), and limits (the machine-wide guard).
+Outputs: outputs declare and collect name a slot's results and store them durably
+outside it, without mutating registry state; outputs check is read-only and exits 1
+when the slot isn't ready to tear down.
 Each slot binds an agent identity, coordinator process generation, and one or more linked Git
 worktrees to durable machine-sharded state. Removal fails closed unless the time-to-live,
 registered running command, process evidence, Git state, salvage evidence, and recovery journal
@@ -130397,6 +130565,131 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="print {slot, generation, removable, blockers} as JSON (default: human list)",
     )
     slot_blockers.set_defaults(handler=_cmd_slot_blockers)
+
+    outputs_parser = subparsers.add_parser(
+        "outputs",
+        help="declare, collect, or judge one slot's outputs",
+        description=(
+            "A slot's outputs are the files somebody declared and the infrastructure "
+            "collected to a durable store, with a receipt naming the bytes that left "
+            "the slot; everything else in it is internal state (#3341 "
+            "slot-output-collection). Code still leaves as commits, which finish "
+            "accounts for. Collection speaks farmd's host-store plugin protocol, so one "
+            "operator plugin serves farm jobs and slots alike, and the plugin sees "
+            "content rather than the slot, the agent, or the declared path. Nothing "
+            "here deletes anything, and remove doesn't enforce outputs yet (#3344)."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs declare slot01 --output repo=out/report.json\n"
+            "  wrkslots outputs declare slot01 --none\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin\n"
+            "  wrkslots outputs check slot01 --json"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_actions = outputs_parser.add_subparsers(
+        dest="outputs_command", metavar="ACTION", required=True
+    )
+    outputs_declare = outputs_actions.add_parser(
+        "declare",
+        help="name the files this slot owes, or say it owes none",
+        description=(
+            "Grow one slot generation's declaration. ROOT is a checkout name or "
+            "build-cache, RELPATH is one regular file under it with no '..', and a "
+            "directory of results gets archived under one fixed name first. At most "
+            "64 outputs. A later call adds outputs; nothing removes one or turns a "
+            "required output optional. --none records that the slot's commits are "
+            "its only result, which is a different answer from nobody having said."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs declare slot01 --output repo=out/report.json \\\n"
+            "    --optional-output build-cache=bench.json\n"
+            "  wrkslots outputs declare slot01 --none"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_declare.add_argument("slot", help="active agent slot name")
+    outputs_declare.add_argument(
+        "--output", action="append", metavar="ROOT=RELPATH",
+        help="one required output, which collection refuses to find missing (repeatable)",
+    )
+    outputs_declare.add_argument(
+        "--optional-output", action="append", metavar="ROOT=RELPATH",
+        help="one optional output; a missing one is recorded as missing (repeatable)",
+    )
+    outputs_declare.add_argument(
+        "--none", action="store_true",
+        help="this slot produces no outputs beyond its commits",
+    )
+    outputs_collect = outputs_actions.add_parser(
+        "collect",
+        help="store every declared output and write the receipt",
+        description=(
+            "Stage every declared output into host custody, put it in the durable "
+            "store through the operator's host-store plugin, and write this "
+            "generation's receipt outside the slot. The coordinator or the "
+            "infrastructure runs this, never the agent, because the plugin holds the "
+            "store credential. A symlinked output or parent, a missing required "
+            "output, an output over the store's ceiling, and a receipt naming other "
+            "bytes all refuse, and a failed collection writes no receipt. Stored "
+            "objects are content-addressed, so a retry after a partial transfer "
+            "finishes idempotently. The plugin runs with a cleared environment plus "
+            "exactly the --store-env entries named here; nothing about the slot "
+            "reaches it."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin \\\n"
+            "    --store-env HOME=/home/operator --store-timeout-seconds 1800"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_collect.add_argument("slot", help="active agent slot name")
+    outputs_collect.add_argument(
+        "--store-plugin", required=True, metavar="PATH",
+        help="absolute path of the operator's host-store plugin program",
+    )
+    outputs_collect.add_argument(
+        "--store-plugin-arg", action="append", metavar="ARG",
+        help="one argument for the plugin, before the verb it always gets last (repeatable)",
+    )
+    outputs_collect.add_argument(
+        "--store-env", action="append", metavar="KEY=VALUE",
+        help="one environment entry the plugin gets; its environment is otherwise empty (repeatable)",
+    )
+    outputs_collect.add_argument(
+        "--store-timeout-seconds", type=float, default=600.0, metavar="SECONDS",
+        help="deadline for one transfer, after which the plugin's process group is killed (default: 600)",
+    )
+    outputs_check = outputs_actions.add_parser(
+        "check",
+        help="say whether this slot is ready to tear down",
+        description=(
+            "Rehash the slot's declared outputs against its receipt, then report "
+            "those problems beside every blocker remove would raise for its commits, "
+            "checkouts, handoff, and live processes. Ready means both lists are "
+            "empty. The lists stay apart because remove doesn't enforce outputs yet "
+            "(#3344 output-removal-gate), so an uncollected slot can still be removed "
+            "by a caller who skips this check. Read-only. Exit 0 when the slot is "
+            "ready and 1 when it isn't."
+        ),
+        epilog="examples:\n  wrkslots outputs check slot01\n  wrkslots outputs check slot01 --json",
+        formatter_class=_HelpFormatter,
+    )
+    outputs_check.add_argument("slot", help="active agent slot name")
+    outputs_check.add_argument(
+        "--json", action="store_true",
+        help="print {slot, generation, ready_for_teardown, output_problems, remove_blockers} as JSON (default: human list)",
+    )
+    for _outputs_action in (outputs_declare, outputs_collect, outputs_check):
+        _outputs_action.add_argument(
+            "--expected-generation", type=int, metavar="N",
+            help="refuse unless the slot is still at this generation",
+        )
+        _outputs_action.set_defaults(handler=_cmd_outputs)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",

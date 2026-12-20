@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.19.0] - 2026-12-19
+
+### Added
+
+- `wrkslots outputs declare|collect|check` gives a slot's results a way
+  out that isn't its working directory (#3341 slot-output-collection,
+  under #3340 ephemeral-agent-slots). A lane declares one regular file per
+  output under a checkout or the build cache, or says `--none` when its
+  commits are the only result, and declarations only grow.
+  Collection stages every output into host custody and stores it through
+  farmd's host-store plugin protocol, so one operator plugin serves farm
+  jobs and slots alike and the plugin sees content rather than the slot.
+  The generation-bound receipt lives outside the slot, and `check`
+  rehashes the outputs against it beside every blocker remove would
+  raise, which makes teardown readiness one question with one answer.
+  Remove doesn't enforce outputs yet, since that's #3344 in both
+  editions, and the check says so. Python edition; the soak leaves the
+  command there, as it does `slot-blockers` and `ttl-teardown`.
+
 ## [0.18.0] - 2026-12-18
 
 ### Changed
