@@ -224,3 +224,19 @@ def test_local_validate_runs_join_the_report() -> None:
                                local=local)
     assert report["local_validate"]["runs"] == 1
     assert report["local_validate"]["verdicts"] == {"failed": 1}
+
+
+def test_solo_sweep_distinguishes_overlap(tmp_path: Path) -> None:
+    live = tmp_path / "logs"
+    live.mkdir()
+    events = [{"event": "step_end", "step": "a", "wall_elapsed_s": "100", "ts": "100", "ok": True},
+              {"event": "step_end", "step": "b", "wall_elapsed_s": "60", "ts": "110", "ok": False}]
+    (live / "journal.jsonl").write_text("\n".join(json.dumps(e) for e in events))
+    result = gate_stats.journal_steps(tmp_path, [
+        {"run_id": "r", "log_path": str(live), "passed_steps": ["a", "b", "missing"]}])
+    # Incomplete: wall kept, solo skipped.
+    assert result["incomplete_journals"] == 1 and result["solo_time"] == []
+    result = gate_stats.journal_steps(tmp_path, [
+        {"run_id": "r", "log_path": str(live), "passed_steps": ["a", "b"]}])
+    solo = {x["step"]: x["solo"]["sum_s"] for x in result["solo_time"]}
+    assert solo == {"a": 50.0, "b": 10.0}
