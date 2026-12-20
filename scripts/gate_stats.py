@@ -446,77 +446,105 @@ def render_markdown(report: Report) -> str:
 
 
 def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
-    """Per-step wall time from the journals that exist (#3246).
+    """Per-step wall and solo time from the journals that exist (#3246).
 
     Recent runs keep theirs under gate-logs and only pruned ones reach
-    the archive, so the reader tries the row's log_path first. Nested
-    dagrun runs append fixture events to the same file, which is why
-    each journal is filtered to the steps its ledger row names; a
-    historical row without passed_steps can't be filtered honestly and
-    doesn't count. Failed and timed-out executions stay in, labelled.
+    the archive, so the reader tries the row's log_path first and falls
+    through when that copy is damaged or incomplete. Nested dagrun runs
+    append fixture events to the same file, which is why each journal
+    is filtered to the steps its ledger row names; a historical row
+    without passed_steps can't be filtered honestly and doesn't count.
+    Solo time comes from sweeping step intervals, because a slow step
+    nobody waits for costs cores while one running alone costs the lane
+    its wall clock, wherever it sits in the run.
     """
     durations: dict[str, list[float]] = defaultdict(list)
-    latest: Counter[str] = Counter()
-    tails: dict[str, list[float]] = defaultdict(list)
-    runs = 0
-    damaged = 0
+    failed: Counter[str] = Counter()
+    solo: dict[str, list[float]] = defaultdict(list)
+    runs = damaged = incomplete = eligible = 0
+    seen: set[str] = set()
     for row in gates:
         if not isinstance(row.get("passed_steps"), list):
             continue
-        named = {x for key in ("passed_steps", "failed_steps", "incomplete_steps")
-                 for x in (row.get(key) or []) if isinstance(x, str)}  # type: ignore[attr-defined]
+        eligible += 1
+        run_id = str(row.get("run_id") or "")
+        if run_id and run_id in seen:
+            continue
+        seen.add(run_id)
+        named: set[str] = set()
+        for key in ("passed_steps", "failed_steps", "incomplete_steps"):
+            raw = row.get(key)
+            if isinstance(raw, list):
+                named |= {x for x in raw if isinstance(x, str)}
         candidates = []
         if isinstance(row.get("log_path"), str):
             candidates.append(Path(str(row["log_path"])) / "journal.jsonl")
-        if row.get("run_id"):
-            candidates.append(directory / f"{row['run_id']}.jsonl.gz")
-        path = next((c for c in candidates if c.exists()), None)
-        if path is None:
-            continue
-        buffered: list[tuple[str, float, float | None]] = []
-        try:
-            opener = gzip.open if path.suffix == ".gz" else open
-            with opener(path, "rt", errors="replace") as handle:
-                for line in handle:
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(event, dict) or event.get("event") != "step_end":
-                        continue
-                    step, wall = event.get("step"), _as_float(event.get("wall_elapsed_s"))
-                    if isinstance(step, str) and step in named and wall is not None \
-                            and math.isfinite(wall) and wall >= 0:
-                        ts = _as_float(event.get("ts"))
-                        buffered.append((step, wall, ts if ts is not None
-                                         and math.isfinite(ts) else None))
-        except (OSError, EOFError, zlib.error):
-            damaged += 1
-            continue
+        if run_id:
+            candidates.append(directory / f"{run_id}.jsonl.gz")
+        buffered: list[tuple[str, float, float | None, bool]] = []
+        for path in candidates:
+            if not path.is_file():
+                continue
+            attempt: list[tuple[str, float, float | None, bool]] = []
+            try:
+                opener = gzip.open if path.suffix == ".gz" else open
+                with opener(path, "rt", errors="replace") as handle:
+                    for line in handle:
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(event, dict) \
+                                or event.get("event") != "step_end":
+                            continue
+                        step = event.get("step")
+                        wall = _as_float(event.get("wall_elapsed_s"))
+                        if isinstance(step, str) and step in named \
+                                and wall is not None and math.isfinite(wall) \
+                                and wall >= 0:
+                            ts = _as_float(event.get("ts"))
+                            attempt.append((step, wall,
+                                            ts if ts is not None
+                                            and math.isfinite(ts) else None,
+                                            event.get("ok") is True))
+            except (OSError, EOFError, zlib.error):
+                damaged += 1
+                continue
+            if {x[0] for x in attempt} >= named:
+                buffered = attempt
+                break
+            if attempt:
+                incomplete += 1
         if not buffered:
             continue
         runs += 1
-        ends = []
-        for step, wall, ts in buffered:
+        intervals: list[tuple[float, float, str]] = []
+        for step, wall, ts, ok in buffered:
             durations[step].append(wall)
+            if not ok:
+                failed[step] += 1
             if ts is not None:
-                ends.append((ts, step))
-        if ends:
-            ends.sort()
-            latest[ends[-1][1]] += 1
-            tails[ends[-1][1]].append(
-                ends[-1][0] - ends[-2][0] if len(ends) > 1 else 0.0)
-    slowest = sorted(
-        ({"step": step, "executions": len(values), "wall": dist(values)}
-         for step, values in durations.items()),
-        key=lambda x: -(x["wall"]["p50_s"] or 0.0))[:15]  # type: ignore[index]
-    total = sorted(
-        ({"step": step, "executions": len(values), "wall": dist(values)}
-         for step, values in durations.items()),
-        key=lambda x: -x["wall"]["sum_s"])[:15]  # type: ignore[index]
-    return {"runs_with_journals": runs, "of_gates": len(gates),
-            "damaged_journals": damaged, "slowest_median": slowest,
-            "most_total_time": total,
+                intervals.append((ts - wall, ts, step))
+        events = sorted({x for begin, finish, _s in intervals
+                           for x in (begin, finish)})
+        per_run: dict[str, float] = {}
+        for begin, finish in zip(events, events[1:]):
+            active = {s for a, b, s in intervals if a <= begin and finish <= b}
+            if len(active) == 1:
+                step = next(iter(active))
+                per_run[step] = per_run.get(step, 0.0) + finish - begin
+        for step, seconds in per_run.items():
+            if seconds:
+                solo[step].append(seconds)
+    def table(key: Callable[[dict[str, object]], float]) -> list[dict[str, object]]:
+        rows = [{"step": s, "executions": len(v), "failed": failed[s],
+                 "wall": dist(v)} for s, v in durations.items()]
+        return sorted(rows, key=key)[:15]
+    return {"runs_with_journals": runs, "of_gates": eligible,
+            "damaged_journals": damaged, "incomplete_journals": incomplete,
+            "slowest_median": table(
+                lambda x: -(x["wall"]["p50_s"] or 0.0)),  # type: ignore[index]
+            "most_total_time": table(lambda x: -x["wall"]["sum_s"]),  # type: ignore[index]
             "by_namespace": [
                 {"namespace": name, "steps": len(steps),
                  "executions": sum(len(v) for v in steps.values()),
@@ -526,9 +554,10 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
                             if s.split(".")[0] == name}
                      for name in {s.split(".")[0] for s in durations}}.items(),
                     key=lambda kv: -sum(sum(v) for v in kv[1].values()))],
-            "latest_ending": [{"step": step, "runs": count, "of": runs,
-                               "tail_alone": dist(tails[step])}
-                              for step, count in latest.most_common(15)]}
+            "solo_time": [{"step": step, "runs": len(values), "of": runs,
+                           "solo": dist(values)}
+                          for step, values in sorted(
+                              solo.items(), key=lambda kv: -sum(kv[1]))[:15]]}
 
 
 def timing(ledger: list[Row], first: str, last: str, host: str,
@@ -772,8 +801,8 @@ def render_timing(report: dict[str, object]) -> str:
     journals = report.get("journals")
     if isinstance(journals, dict):
         lines += [f"## Slowest steps ({journals['runs_with_journals']} of "
-                  f"{journals.get('of_gates')} gates kept a journal; exclusive "
-                  "reruns excluded, failed executions included)",
+                  f"{journals.get('of_gates')} eligible gates kept a journal; "
+                  "gate kind only, failed executions counted)",
                   "", "| Step | Executions | Wall p50 | p90 | Total |",
                   "|---|---:|---:|---:|---:|"]
         for x in journals["slowest_median"]:
@@ -781,13 +810,14 @@ def render_timing(report: dict[str, object]) -> str:
             lines.append(f"| `{x['step']}` | {x['executions']} | {_fmt(w['p50_s'], 's')} | "
                          f"{_fmt(w['p90_s'], 's')} | {_fmt(w['sum_s'], 's')} |")
         lines.append("")
-    if isinstance(journals, dict) and journals.get("latest_ending"):
-        lines += ["## Steps that end the run", "",
-                  "| Step | Runs | Tail alone p50 |", "|---|---:|---:|"]
-        latest_rows = journals["latest_ending"]
-        assert isinstance(latest_rows, list)
+    if isinstance(journals, dict) and journals.get("solo_time"):
+        lines += ["## Time running alone", "",
+                  "| Step | Runs | Solo p50 | Total |", "|---|---:|---:|---:|"]
+        solo_rows = journals["solo_time"]
+        assert isinstance(solo_rows, list)
         lines += [f"| `{x['step']}` | {x['runs']}/{x['of']} | "
-                  f"{_fmt(x['tail_alone']['p50_s'], 's')} |" for x in latest_rows]
+                  f"{_fmt(x['solo']['p50_s'], 's')} | {_fmt(x['solo']['sum_s'], 's')} |"
+                  for x in solo_rows]
         lines.append("")
     conc, queue = report.get("concurrency"), report.get("queue_depth")
     if isinstance(conc, dict) and isinstance(queue, dict):
