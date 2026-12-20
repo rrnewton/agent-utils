@@ -10,12 +10,96 @@ use crate::text::{is_whitespace, split_lines, trim};
 
 /// Namespace reserved for tick-hub's own persisted diagnostic state.
 pub const INTERNAL_STATE_PREFIX: &str = "__tick_hub_internal__.";
+/// Prefix for per-driver last-seen timestamps in the fired-state file.
+pub const DRIVER_STATE_PREFIX: &str = "__tick_hub_internal__.driver.";
+/// Default conflict window (seconds) for detecting two drivers on one fired-state.
+pub const DEFAULT_DRIVER_WINDOW_SECS: i64 = 7_200;
 /// Prefix for consecutive unresolved-render accounting.
 pub const UNRESOLVED_RENDER_STATE_PREFIX: &str = "__tick_hub_internal__.unresolved_render.";
 /// Suffix for the consecutive unresolved-render count.
 pub const UNRESOLVED_RENDER_COUNT_SUFFIX: &str = ".count";
 /// Suffix for the first unresolved-render epoch.
 pub const UNRESOLVED_RENDER_FIRST_SUFFIX: &str = ".first_failure_epoch";
+
+/// Another scheduler/driver that recently touched the same fired-state file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriverConflict {
+    /// Identity of the other driver.
+    pub driver: String,
+    /// Epoch when that driver last flushed this fired-state.
+    pub last_seen_epoch: i64,
+    /// Seconds elapsed since that flush (`0` if its timestamp is ahead of `now`).
+    pub age_secs: i64,
+}
+
+/// Return whether `driver` is a valid driver identity segment for fired-state keys.
+pub fn is_valid_driver_id(driver: &str) -> bool {
+    !driver.is_empty()
+        && !driver.starts_with('.')
+        && !driver.contains('=')
+        && !driver.chars().any(is_whitespace)
+}
+
+/// Return the reserved fired-state key for one driver identity.
+pub fn driver_state_key(driver: &str) -> String {
+    format!("{DRIVER_STATE_PREFIX}{driver}")
+}
+
+/// Check `state` for any other driver seen within `window_secs` of `now`, prune
+/// expired driver entries, and record `driver` at `now`.
+pub fn check_and_record_driver(
+    state: &mut BTreeMap<String, i64>,
+    driver: &str,
+    now: i64,
+    window_secs: i64,
+) -> Vec<DriverConflict> {
+    let cutoff = now.saturating_sub(window_secs.max(0));
+    let mut conflicts = Vec::new();
+    let mut expired_keys = Vec::new();
+    for (key, &last_seen) in state.iter() {
+        let Some(other) = key.strip_prefix(DRIVER_STATE_PREFIX) else {
+            continue;
+        };
+        if other.is_empty() || other == driver {
+            continue;
+        }
+        if last_seen >= cutoff {
+            conflicts.push(DriverConflict {
+                driver: other.to_string(),
+                last_seen_epoch: last_seen,
+                age_secs: now.saturating_sub(last_seen).max(0),
+            });
+        } else {
+            expired_keys.push(key.clone());
+        }
+    }
+    for key in expired_keys {
+        state.remove(&key);
+    }
+    state.insert(driver_state_key(driver), now.max(0));
+    conflicts
+}
+
+/// Format a human- and machine-readable error text for conflicting drivers.
+pub fn format_driver_conflict_detail(
+    driver: &str,
+    window_secs: i64,
+    conflicts: &[DriverConflict],
+) -> String {
+    let others = conflicts
+        .iter()
+        .map(|c| {
+            format!(
+                "'{}' (last seen {}s ago at epoch {})",
+                c.driver, c.age_secs, c.last_seen_epoch
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "multiple drivers on fired-state within {window_secs}s window: current driver '{driver}' conflicts with {others}; disable one scheduler to prevent double-flush of cadence state"
+    )
+}
 
 /// Return the reserved `(count, first-failure-epoch)` keys for one reminder.
 pub fn unresolved_render_state_keys(name: &str) -> (String, String) {
@@ -330,5 +414,40 @@ mod tests {
         assert!(!is_due("r", HOUR, HOUR + 960, &off, Some(HALF), Some(HALF)));
         assert!(is_due("r", HOUR, HOUR + HALF, &off, Some(HALF), Some(HALF)));
         assert!(!is_due("r", HOUR, HOUR + HALF, &off, None, None));
+    }
+
+    #[test]
+    fn second_driver_within_window_is_reported_and_expired_driver_is_pruned() {
+        let mut fired = BTreeMap::new();
+        assert!(check_and_record_driver(&mut fired, "systemd-timer", 10_000, 7_200).is_empty());
+        assert_eq!(fired.get(&driver_state_key("systemd-timer")), Some(&10_000));
+
+        // Same driver again: no conflict.
+        assert!(check_and_record_driver(&mut fired, "systemd-timer", 11_000, 7_200).is_empty());
+
+        // Second driver within window: reported!
+        let conflicts = check_and_record_driver(&mut fired, "cron", 12_000, 7_200);
+        assert_eq!(
+            conflicts,
+            vec![DriverConflict {
+                driver: "systemd-timer".into(),
+                last_seen_epoch: 11_000,
+                age_secs: 1_000,
+            }]
+        );
+        let detail = format_driver_conflict_detail("cron", 7_200, &conflicts);
+        assert!(detail.contains("'cron'") && detail.contains("'systemd-timer'"));
+
+        // After the window expires, the old driver is pruned and no conflict fires.
+        let later = check_and_record_driver(&mut fired, "cron", 20_000, 7_200);
+        assert!(later.is_empty());
+        assert!(!fired.contains_key(&driver_state_key("systemd-timer")));
+        assert_eq!(fired.get(&driver_state_key("cron")), Some(&20_000));
+
+        assert!(is_valid_driver_id("systemd-timer"));
+        assert!(!is_valid_driver_id(""));
+        assert!(!is_valid_driver_id("bad id"));
+        assert!(!is_valid_driver_id("bad=id"));
+        assert!(!is_valid_driver_id(".hidden"));
     }
 }

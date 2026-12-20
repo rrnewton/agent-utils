@@ -6,7 +6,11 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cadence::{load_fired_state, persist_fired_state};
+use crate::cadence::{
+    check_and_record_driver, format_driver_conflict_detail, is_valid_driver_id, load_fired_state,
+    persist_fired_state, DEFAULT_DRIVER_WINDOW_SECS,
+};
+use crate::emit::{format_error, format_tick_header};
 use crate::engine::{plan_due, run_tick_with_emit};
 use crate::io::{config_from_json, config_from_yaml, config_to_json, config_to_yaml};
 use crate::model::{TickConfig, EVERY_TICK};
@@ -16,6 +20,8 @@ use crate::{PROG, USER_GUIDE, VERSION};
 
 /// Environment variable overriding the fired-state path.
 pub const STATE_FILE_ENV: &str = "TICK_HUB_STATE";
+/// Environment variable naming the scheduler/driver invoking this tick.
+pub const DRIVER_ENV: &str = "TICK_HUB_DRIVER";
 /// Default fired-state path, relative to the current directory.
 pub const DEFAULT_FIRED_STATE: &str = ".tick-hub/state";
 
@@ -207,17 +213,21 @@ fn command_help(command: &str) -> String {
     match command {
         "tick" => format!(
             "usage: {PROG} tick --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\
-                    [--current-tick-min N] [--flush] [--report-pending] [--no-header]\n\n\
+                    [--current-tick-min N] [--driver NAME] [--driver-window-secs N]\n\
+                    [--flush] [--report-pending] [--no-header]\n\n\
 options:\n\
-  -h, --help            show this help message and exit\n\
-  --config FILE         reminder-set config; .yaml/.yml load as YAML, else JSON\n\
-  --state FILE          optional per-host ops-state YAML\n\
-  --fired-state FILE    cadence and reserved retry-diagnostic state file\n\
-  --now EPOCH           override the clock for deterministic runs\n\
-  --current-tick-min N  actually-running tick cadence in minutes\n\
-  --flush               persist the advanced fired-state\n\
-  --report-pending      print CLEAN/SUPPRESSED verdicts for due reminders\n\
-  --no-header           suppress the explanatory stderr banner"
+  -h, --help                 show this help message and exit\n\
+  --config FILE              reminder-set config; .yaml/.yml load as YAML, else JSON\n\
+  --state FILE               optional per-host ops-state YAML\n\
+  --fired-state FILE         cadence and reserved retry-diagnostic state file\n\
+  --now EPOCH                override the clock for deterministic runs\n\
+  --current-tick-min N       actually-running tick cadence in minutes\n\
+  --driver NAME              identify the scheduler driving this tick (or ${DRIVER_ENV});\n\
+                             emits ERROR if another driver touched the fired-state within window\n\
+  --driver-window-secs N     conflict window in seconds for --driver (default {DEFAULT_DRIVER_WINDOW_SECS})\n\
+  --flush                    persist the advanced fired-state\n\
+  --report-pending           print CLEAN/SUPPRESSED verdicts for due reminders\n\
+  --no-header                suppress the explanatory stderr banner"
         ),
         "plan" => format!(
             "usage: {PROG} plan --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\n\
@@ -261,6 +271,8 @@ struct TickArgs {
     fired_state: Option<String>,
     now: Option<i64>,
     current_tick_min: Option<i64>,
+    driver: Option<String>,
+    driver_window_secs: Option<i64>,
     flush: bool,
     report_pending: bool,
     no_header: bool,
@@ -349,6 +361,16 @@ fn parse_tick(args: &[String]) -> Result<TickArgs, String> {
             out.now = Some(parse_nonnegative_i64(value?, "--now")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--current-tick-min") {
             out.current_tick_min = Some(parse_positive_i64(value?, "--current-tick-min")?);
+        } else if let Some(value) = option_value(args, &mut index, arg, "--driver") {
+            let driver = value?;
+            if !is_valid_driver_id(&driver) {
+                return Err(format!(
+                    "argument --driver: invalid driver identity '{driver}' (must be non-empty, without whitespace, '=', or leading '.')"
+                ));
+            }
+            out.driver = Some(driver);
+        } else if let Some(value) = option_value(args, &mut index, arg, "--driver-window-secs") {
+            out.driver_window_secs = Some(parse_positive_i64(value?, "--driver-window-secs")?);
         } else if arg == "--flush" {
             out.flush = true;
         } else if arg == "--report-pending" {
@@ -385,6 +407,9 @@ fn parse_plan(args: &[String]) -> Result<TickArgs, String> {
     }
     if out.no_header {
         return Err("--no-header is not valid for plan: plan prints no banner".into());
+    }
+    if out.driver.is_some() || out.driver_window_secs.is_some() {
+        return Err("--driver is not valid for plan: plan never records or checks drivers".into());
     }
     Ok(out)
 }
@@ -559,10 +584,49 @@ fn run_tick_command(
     };
     let path = fired_path(args.fired_state.as_deref());
     let fired = load_fired_state(&path);
+    let effective_driver = match args.driver.clone() {
+        Some(driver) => Some(driver),
+        None => match env::var(DRIVER_ENV) {
+            Ok(value) if !value.is_empty() => {
+                if !is_valid_driver_id(&value) {
+                    let _ = writeln!(
+                        stderr,
+                        "{PROG}: invalid {DRIVER_ENV} value '{value}' (must be non-empty, without whitespace, '=', or leading '.')"
+                    );
+                    return 2;
+                }
+                Some(value)
+            }
+            _ => None,
+        },
+    };
+    let driver_window = args
+        .driver_window_secs
+        .unwrap_or(DEFAULT_DRIVER_WINDOW_SECS);
+    let now = args.now.unwrap_or_else(wall_clock_now);
     if !args.no_header {
         let _ = writeln!(stderr, "{}", banner(c));
         if let Some(note) = state_note {
             let _ = writeln!(stderr, "{PROG}: {note}");
+        }
+    }
+    if let Some(driver) = effective_driver.as_deref() {
+        let mut probe = fired.clone();
+        let conflicts = check_and_record_driver(&mut probe, driver, now, driver_window);
+        if !conflicts.is_empty() {
+            let header = format_tick_header("tick-driver", "every tick");
+            let error_line = format_error(&format_driver_conflict_detail(
+                driver,
+                driver_window,
+                &conflicts,
+            ));
+            if let Err(error) = writeln!(stdout, "{header}")
+                .and_then(|()| writeln!(stdout, "{error_line}"))
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "{PROG}: could not write tick report: {error}");
+                return 1;
+            }
         }
     }
     let result = {
@@ -573,7 +637,7 @@ fn run_tick_command(
         run_tick_with_emit(
             &config,
             &state,
-            args.now.unwrap_or_else(wall_clock_now),
+            now,
             &fired,
             &SubprocessGateRunner::default(),
             &GlobFileAgeProbe,
@@ -582,13 +646,16 @@ fn run_tick_command(
             &mut emit_line,
         )
     };
-    let result = match result {
+    let mut result = match result {
         Ok(result) => result,
         Err(error) => {
             let _ = writeln!(stderr, "{PROG}: could not write tick report: {error}");
             return 1;
         }
     };
+    if let Some(driver) = effective_driver.as_deref() {
+        let _ = check_and_record_driver(&mut result.fired, driver, now, driver_window);
+    }
     if args.flush {
         if let Err(error) = persist_fired_state(&path, &result.fired) {
             let _ = writeln!(
@@ -837,7 +904,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.5.0\n"));
+        assert!(version.starts_with("tick-hub 0.6.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
@@ -1674,5 +1741,81 @@ mod tests {
         assert!(!fired.exists());
         let _ = fs::remove_file(config);
         let _ = fs::remove_file(state);
+    }
+
+    #[test]
+    fn tick_driver_conflict_emits_error_and_persists_only_on_flush() {
+        let config = temp_file("driver-conflict.json", r#"{"reminders":[]}"#);
+        let fired = config.with_extension("state");
+        let cfg = config.to_string_lossy();
+        let st = fired.to_string_lossy();
+
+        // Driver A flushes at t=10000
+        let (code, stdout, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &st,
+            "--now",
+            "10000",
+            "--driver",
+            "systemd-timer",
+            "--flush",
+            "--no-header",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stdout.contains("ERROR:"), "{stdout}");
+        assert!(fs::read_to_string(&fired)
+            .unwrap()
+            .contains("__tick_hub_internal__.driver.systemd-timer=10000\n"));
+
+        // Driver B dry-runs at t=10600 within window -> reports ERROR, does not write B
+        let (code, stdout, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &st,
+            "--now",
+            "10600",
+            "--driver",
+            "cron",
+            "--driver-window-secs",
+            "3600",
+            "--no-header",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("[tick-hub: tick-driver · every tick]\n"));
+        assert!(stdout.contains("ERROR: multiple drivers on fired-state within 3600s window:"));
+        assert!(stdout.contains("'cron'") && stdout.contains("'systemd-timer'"));
+        assert!(!fs::read_to_string(&fired)
+            .unwrap()
+            .contains("__tick_hub_internal__.driver.cron="));
+
+        // Driver B flushes after window expires (t=20000) -> no conflict, old driver pruned
+        let (code, stdout, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &st,
+            "--now",
+            "20000",
+            "--driver",
+            "cron",
+            "--driver-window-secs",
+            "3600",
+            "--flush",
+            "--no-header",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stdout.contains("ERROR:"), "{stdout}");
+        let persisted = fs::read_to_string(&fired).unwrap();
+        assert!(!persisted.contains("driver.systemd-timer"));
+        assert!(persisted.contains("__tick_hub_internal__.driver.cron=20000\n"));
+
+        let _ = fs::remove_file(config);
+        let _ = fs::remove_file(fired);
     }
 }

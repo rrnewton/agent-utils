@@ -156,12 +156,17 @@ cadence. Both numeric flags are bounded to signed 64-bit values. `--no-header`
 suppresses the explanatory standard-error banner so standard output contains
 only protocol lines.
 
-The same atomic file also carries `__tick_hub_internal__.*` retry diagnostics.
+The same atomic file also carries `__tick_hub_internal__.*` retry diagnostics
+and optional scheduler driver timestamps.
 These keys are managed by tick-hub, are never cadence timestamps, and are
 pruned when their reminder is removed. In particular, unresolved template
-rendering stores a consecutive count and first-failure epoch. As with cadence,
-these updates become durable only with `--flush`; dry runs report what would
-happen without mutating the file.
+rendering stores a consecutive count and first-failure epoch. Passing
+`--driver NAME` (or setting `TICK_HUB_DRIVER`) records the driver's last-seen
+epoch on `--flush` and emits an `ERROR:` whenever a different driver touched
+the same fired-state within `--driver-window-secs` (default 7200), catching
+accidental double-driving across cron, systemd timers, or agent schedules. As
+with cadence, these updates become durable only with `--flush`; dry runs report
+what would happen without mutating the file.
 
 ## Output records
 

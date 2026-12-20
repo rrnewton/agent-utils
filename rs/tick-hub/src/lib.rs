@@ -15,8 +15,12 @@ pub mod protocols;
 pub mod state;
 mod text;
 
-pub use cadence::{due_reminders, is_due, load_fired_state, persist_fired_state};
-pub use cli::{render_list, run as run_cli, DEFAULT_FIRED_STATE, STATE_FILE_ENV};
+pub use cadence::{
+    check_and_record_driver, driver_state_key, due_reminders, format_driver_conflict_detail,
+    is_due, is_valid_driver_id, load_fired_state, persist_fired_state, DriverConflict,
+    DEFAULT_DRIVER_WINDOW_SECS, DRIVER_STATE_PREFIX,
+};
+pub use cli::{render_list, run as run_cli, DEFAULT_FIRED_STATE, DRIVER_ENV, STATE_FILE_ENV};
 pub use emit::{
     format_action, format_clean, format_error, format_health, format_note, format_skipped,
     format_suppressed, is_valid_protocol_record, HEALTH_STATUS_MISSING, HEALTH_STATUS_OK,
