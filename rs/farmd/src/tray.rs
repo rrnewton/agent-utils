@@ -124,6 +124,7 @@ fn local_clock_hhmm_for_unix_ms(unix_ms: u64) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
+        #[allow(deprecated)]
         let secs = (unix_ms / 1000) as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
@@ -768,7 +769,12 @@ mod tests {
     #[test]
     fn the_menu_opens_the_dashboard_by_default_and_mutates_nothing() {
         let s = tray("busy");
-        let ids: Vec<&str> = s.menu.iter().map(|m| m.id.as_str()).collect();
+        let ids: Vec<&str> = s
+            .menu
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| *id != "presence")
+            .collect();
         assert_eq!(
             ids,
             [
@@ -791,7 +797,8 @@ mod tests {
                 && s.menu[0].label.contains("job farm client")
         );
         assert!(!s.menu[1].enabled && s.menu[1].label == "Can't reach farm");
-        assert!(s.menu[2].default && s.menu[2].label == "Open farmd dashboard");
+        let open_item = s.menu.iter().find(|m| m.id == "open-dashboard").unwrap();
+        assert!(open_item.default && open_item.label == "Open farmd dashboard");
         let busy =
             crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
                 .unwrap();

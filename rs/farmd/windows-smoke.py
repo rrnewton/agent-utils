@@ -266,12 +266,13 @@ def main() -> int:
     r = run(farmd, "tray", "--once", "--fixture", str(fixture))
     state = json.loads(r.stdout) if r.returncode == 0 else {}
     menu = state.get("menu", [])
+    open_items = [m for m in menu if m.get("id") == "open-dashboard"]
     check("tray --once fixture", state.get("schema") == "farmd/tray/v1"
           and len(menu) >= 3
           and menu[0].get("id") == "header"
           and "job farm client" in menu[0].get("label", "")
-          and menu[2].get("id") == "open-dashboard"
-          and menu[2].get("default") is True,
+          and len(open_items) == 1
+          and open_items[0].get("default") is True,
           json.dumps(state)[:240])
     r = run(farmd, "tray", "--stream", "--polls", "2", "--fixture", str(fixture))
     lines = [json.loads(x) for x in r.stdout.splitlines() if x.strip()]
