@@ -49,7 +49,7 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
                                     "lanes": [{"name": "lane", "failed": ["rust.a", "python.b"],
                                                "planned": ["rust.a", "python.b"],
                                                "complete": True, "verdict": "failed",
-                                               "failed_steps_recorded": True}]}))
+                                               "failed_steps_known": True}]}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["lane/rust.a"]
@@ -63,7 +63,7 @@ def test_a_lane_without_failed_steps_is_unmeasured_not_clean(tmp_path: Path) -> 
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
     (evidence / "records.json").write_text(json.dumps({"verdict": "failed", "exit_code": 1}))
     result = nightly_report.report([f"lane={evidence}"], None)
-    assert result["lanes"][0]["failed_steps_recorded"] is False  # type: ignore[index]
+    assert result["lanes"][0]["failed_steps_known"] is False  # type: ignore[index]
 
 
 def test_an_unmeasured_lane_never_becomes_a_fixed_step(tmp_path: Path) -> None:
@@ -221,3 +221,20 @@ def test_validates_real_shape_measures_a_pass_and_not_a_failure(tmp_path: Path) 
     assert nightly_report.report([f"gate={lane('ok', 'pass', 0)}"], None)["measured"] is True
     failed = nightly_report.report([f"gate={lane('bad', 'failed', 1)}"], None)
     assert failed["measured"] is False and failed["unmeasured_lanes"] == ["gate"]
+
+
+def test_a_skipped_dependent_is_not_a_regression(tmp_path: Path) -> None:
+    def night(name: str, failed: list[str]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
+        (root / "records.json").write_text(json.dumps(
+            {"verdict": "failed", "exit_code": 1, "failed_steps": failed}))
+        return root
+
+    first = nightly_report.report([f"lane={night('a', ['g.a'])}"], None)
+    saved = tmp_path / "first.json"
+    saved.write_text(json.dumps(first))
+    second = nightly_report.report([f"lane={night('b', ['g.b'])}"], str(saved))
+    assert second["new_red"] == []
+    assert second["red_after_failed_lane"] == ["lane/g.b"]

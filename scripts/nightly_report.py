@@ -5,7 +5,8 @@ Report-only on purpose. The scheduled workflow isn't everything and isn't
 green, and a super run built straight on top of it would inherit the red.
 This tool is the part that can land first: it says what "everything" means
 tonight, proves whether a run was cold from checks made before the first
-step, and reports what structured records can prove. Clean passes\nmeasure today; failed lanes wait on validate recording their failures.
+step, and reports what structured records can prove. Clean passes
+measure today; failed lanes wait on validate recording their failures.
 Routing them to owners, with timing and classification, is later work. Nothing here runs a test.
 
     python3 scripts/nightly_report.py inventory
@@ -197,7 +198,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                        if isinstance(x, str)}) if well else []
         planned.update(tags)
         failed = records.get("failed_steps")
-        if failed is None and records.get("verdict") == "pass" and records.get("exit_code") == 0:
+        if failed is None and records.get("verdict") == "pass" and type(records.get("exit_code")) is int and records.get("exit_code") == 0:
             # A clean pass already proves no step failed. A failed lane
             # without the field stays unmeasured until records carry it.
             failed = []
@@ -215,7 +216,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             "verdict": records.get("verdict"),
             "exit_code": records.get("exit_code"),
             "failed": failed_tags,
-            "failed_steps_recorded": isinstance(failed, list),
+            "failed_steps_known": isinstance(failed, list),
             # A plan and a verdict, not merely a non-empty records file.
             # Partial means some planned step never ran, and nothing yet
             # says which, so that lane can't prove a fix (#3244).
@@ -225,11 +226,12 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
-        bool(lane["complete"]) and bool(lane["failed_steps_recorded"]) for lane in lanes)
+        bool(lane["complete"]) and bool(lane["failed_steps_known"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
     qualified_before: set[str] = set()
     qualified_before_planned: set[str] = set()
+    passed_before: set[str] = set()
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
@@ -262,7 +264,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                         and x.get("complete") is True
                         and bool(x["failed"]) == (x.get("verdict") == "failed")
                         and x.get("verdict") in ("pass", "failed")
-                        and x.get("failed_steps_recorded") is True for x in parsed))
+                        and x.get("failed_steps_known") is True for x in parsed))
+        passed_before = {str(x["name"]) for x in parsed if x.get("verdict") == "pass"}
         if not measured:
             reason = "tonight has an unmeasured lane"
         elif not well_formed or old.get("measured") is not True:
@@ -286,12 +289,17 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "red_by_namespace": by_namespace,
         "measured": measured,
         "unmeasured_lanes": [lane["name"] for lane in lanes
-                             if not (lane["complete"] and lane["failed_steps_recorded"])],
+                             if not (lane["complete"] and lane["failed_steps_known"])],
         "comparable": comparable,
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
         # get fixed, it stopped being asked about.
-        "new_red": sorted((qualified_red & qualified_before_planned) - qualified_before) if comparable else None,
+        # A dependent that never launched last night didn't regress.
+        "new_red": sorted(x for x in (qualified_red & qualified_before_planned) - qualified_before
+                          if x.split("/")[0] in passed_before) if comparable else None,
+        "red_after_failed_lane": sorted(
+            x for x in (qualified_red & qualified_before_planned) - qualified_before
+            if x.split("/")[0] not in passed_before) if comparable else None,
         "not_planned_last_night": sorted(qualified_red - qualified_before_planned) if comparable else None,
         "still_red": sorted(qualified_red & qualified_before) if comparable else None,
         # A failed lane skips dependents, so only a passing lane can show
