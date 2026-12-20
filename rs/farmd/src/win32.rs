@@ -157,6 +157,107 @@ pub(crate) fn launched_from_shell() -> bool {
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
+/// Register a per-user Windows Apps & Features Uninstall entry under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd`
+/// (requires no administrator elevation).
+#[cfg(windows)]
+pub(crate) fn register_windows_uninstall_entry(prefix: &Path, version: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd";
+    let exe = prefix.join("bin").join("farmd.exe");
+    let uninstall_cmd = format!("\"{}\" install gui --uninstall", exe.display());
+    let quiet_cmd = format!("\"{}\" uninstall --yes", exe.display());
+    let install_loc = prefix.display().to_string();
+    let entries: &[(&str, &str, &str)] = &[
+        ("DisplayName", "REG_SZ", "farmd (job farm client)"),
+        ("DisplayVersion", "REG_SZ", version),
+        ("Publisher", "REG_SZ", "farmd"),
+        ("InstallLocation", "REG_SZ", &install_loc),
+        ("UninstallString", "REG_SZ", &uninstall_cmd),
+        ("QuietUninstallString", "REG_SZ", &quiet_cmd),
+        ("NoModify", "REG_DWORD", "1"),
+        ("NoRepair", "REG_DWORD", "1"),
+    ];
+    for (name, kind, val) in entries {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["add", KEY, "/v", name, "/t", kind, "/d", val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Remove the per-user Windows Apps & Features Uninstall entry.
+#[cfg(windows)]
+pub(crate) fn unregister_windows_uninstall_entry() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd";
+    let _ = std::process::Command::new("reg.exe")
+        .args(["delete", KEY, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Lock a newly written token file's DACL to the current user only
+/// (matching `token_file_private`) so the interactive installer can
+/// save a pasted token on Windows without leaving inherited Users/
+/// Everyone read permissions behind.
+#[cfg(windows)]
+pub(crate) fn lock_token_file_to_owner(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let who = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("token-file-permissions: whoami failed: {e}"))?;
+    if !who.status.success() {
+        return Err("token-file-permissions: whoami did not return the current user SID".into());
+    }
+    let line = String::from_utf8_lossy(&who.stdout);
+    let sid = line
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| s.starts_with("S-1-"))
+        .ok_or_else(|| "token-file-permissions: could not parse current user SID".to_string())?;
+    let owner_arg = format!("*{sid}");
+    let grant_arg = format!("*{sid}:(F)");
+    let set_owner = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/setowner", &owner_arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("token-file-permissions: icacls /setowner failed: {e}"))?;
+    if !set_owner.status.success() {
+        return Err(format!(
+            "token-file-permissions: could not set owner on {}",
+            path.display()
+        ));
+    }
+    let lock = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant_arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("token-file-permissions: icacls /grant failed: {e}"))?;
+    if !lock.status.success() {
+        return Err(format!(
+            "token-file-permissions: could not restrict permissions on {}",
+            path.display()
+        ));
+    }
+    token_file_private(path)
+}
+
 /// The Windows answer to a mode-600 token file: fetch the file's
 /// security descriptor and judge its DACL. A descriptor that can't
 /// be read refuses by name, because a token whose privacy is

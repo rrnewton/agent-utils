@@ -10,12 +10,18 @@ const summary = document.getElementById("summary");
 const healthHint = document.getElementById("health-hint");
 const steps = document.getElementById("steps");
 const plan = document.getElementById("plan");
+const removedBox = document.getElementById("removed");
 const outcome = document.getElementById("outcome");
 const button = document.getElementById("apply");
 const recheck = document.getElementById("recheck");
+const undoBtn = document.getElementById("undo");
 const startTray = document.getElementById("start-tray");
+const closeBtn = document.getElementById("close-installer");
 const setupForm = document.getElementById("setup-form");
+const tokenFix = document.getElementById("token-fix");
+const retryTokenInput = document.getElementById("f-retry-token");
 let formSeeded = false;
+let closed = false;
 
 async function call(path, method, payload) {
   const headers = {"Authorization": "Bearer " + token};
@@ -38,6 +44,18 @@ function seedForm(defaults) {
   document.getElementById("f-config-dir").value = defaults.config_dir || "";
   document.getElementById("f-units-dir").value = defaults.units_dir || "";
   document.getElementById("f-autostart").checked = defaults.tray_autostart !== false;
+  const sshTarget = document.getElementById("f-ssh-target");
+  const sshRemote = document.getElementById("f-ssh-remote");
+  const sshId = document.getElementById("f-ssh-identity");
+  if (sshTarget) sshTarget.value = defaults.ssh_target || "";
+  if (sshRemote) sshRemote.value = defaults.ssh_remote || "/run/farmd/farmd.sock";
+  if (sshId) sshId.value = defaults.ssh_identity_file || "";
+  const keyCard = document.getElementById("ssh-key-card");
+  const keyBox = document.getElementById("ssh-pubkey-box");
+  if (keyCard && keyBox && defaults.ssh_public_key) {
+    keyBox.textContent = defaults.ssh_public_key;
+    keyCard.hidden = false;
+  }
 }
 function versionLabel(state) {
   const v = state.version ? "farmd " + state.version : "farmd";
@@ -45,12 +63,17 @@ function versionLabel(state) {
 }
 function headingFor(state) {
   const name = versionLabel(state);
+  const upg = state.existing_version && state.version
+    ? "farmd " + state.existing_version + " → " + state.version
+    : name;
   switch (state.phase) {
-    case "setup": return "Install " + name;
-    case "planned": return "Ready to install " + name;
-    case "running": return "Installing " + name + "…";
-    case "done": return name + " is installed";
+    case "setup": return state.existing_version ? "Upgrade " + upg : "Install " + name;
+    case "planned": return state.existing_version ? "Ready to upgrade " + upg : "Ready to install " + name;
+    case "running": return state.existing_version ? "Upgrading " + upg + "…" : "Installing " + name + "…";
+    case "done": return state.existing_version ? "Upgraded " + upg : name + " is installed";
     case "installed-health-failed": return name + " is installed (not connected yet)";
+    case "uninstall-confirm": return "Uninstall " + name;
+    case "uninstalled": return name + " was removed";
     case "rolled-back": return name + " install canceled";
     case "recovery-owed": return name + " install needs repair";
     default: return "Install " + name;
@@ -63,11 +86,15 @@ function summaryFor(state) {
     case "planned":
       return "Review the files below, then click Install. No files have been changed yet.";
     case "running":
-      return "Copying files and testing the connection to your farm server…";
+      return "Copying files and checking the connection to the farm…";
     case "done":
-      return "Installed and connected to the farm server. Click Launch tray now to show the tray icon.";
+      return "Installed and connected to the farm server. Click Launch tray now, or click Finish to close this installer.";
     case "installed-health-failed":
-      return "Installed, but could not reach the farm server yet. Follow the step below to connect, or click Launch tray now.";
+      return "Files were installed, but the connection check failed. Follow the hint below and click Try again, or click Undo install to remove everything that was installed.";
+    case "uninstall-confirm":
+      return "Click Uninstall farmd below to stop the tray and remove the installed files, config, and startup entry.";
+    case "uninstalled":
+      return "All installed farmd files, settings, and startup entries listed below were removed. Click Finish to close this installer.";
     case "recovery-owed":
       return "Installation stopped partway through and automatic cleanup failed. Run the installer again to repair the partial files.";
     case "rolled-back":
@@ -77,6 +104,7 @@ function summaryFor(state) {
   }
 }
 function draw(state) {
+  if (closed) return;
   const titleText = headingFor(state);
   heading.textContent = titleText;
   document.title = titleText;
@@ -101,29 +129,60 @@ function draw(state) {
     healthHint.hidden = true;
     healthHint.textContent = "";
   }
-  steps.replaceChildren(...state.steps.map(s => {
+  const showSteps = state.phase !== "uninstall-confirm" && state.phase !== "uninstalled";
+  steps.hidden = !showSteps;
+  steps.replaceChildren(...(showSteps ? state.steps : []).map(s => {
     const li = document.createElement("li");
     li.textContent = s.label + " — " + s.state + (s.detail ? " (" + s.detail + ")" : "");
     li.dataset.state = s.state;
     return li;
   }));
   const actions = state.report ? state.report.actions : [];
-  plan.hidden = actions.length === 0;
+  plan.hidden = actions.length === 0 || !showSteps;
   plan.replaceChildren(...actions.map(a => {
     const p = document.createElement("p");
     p.textContent = a.action + " " + a.kind + ": " + a.path;
     return p;
   }));
-  const finished = (state.phase === "done" || state.phase === "installed-health-failed");
+  const removedList = Array.isArray(state.removed) ? state.removed : [];
+  if (removedBox) {
+    removedBox.hidden = removedList.length === 0;
+    const h = document.createElement("h2");
+    h.textContent = state.phase === "uninstall-confirm" ? "Files to remove" : "Removed files";
+    const ul = document.createElement("ul");
+    for (const p of removedList) {
+      const li = document.createElement("li");
+      li.textContent = p;
+      ul.appendChild(li);
+    }
+    removedBox.replaceChildren(h, ul);
+  }
+  const isDone = state.phase === "done";
+  const isFailed = state.phase === "installed-health-failed";
+  const isUninstallConfirm = state.phase === "uninstall-confirm";
+  const isUninstalled = state.phase === "uninstalled";
+  const finished = isDone || isFailed || isUninstallConfirm || isUninstalled;
   button.hidden = finished;
   button.disabled = state.phase !== "planned";
-  recheck.hidden = state.phase !== "installed-health-failed";
+  if (tokenFix) tokenFix.hidden = !isFailed;
+  recheck.hidden = !isFailed;
   recheck.disabled = false;
-  startTray.hidden = !finished;
+  recheck.textContent = "Try again";
+  if (undoBtn) {
+    undoBtn.hidden = !(isFailed || isUninstallConfirm);
+    undoBtn.disabled = false;
+    undoBtn.textContent = isUninstallConfirm ? "Uninstall farmd" : "Undo install";
+  }
+  startTray.hidden = !(isDone || isFailed);
   startTray.disabled = !!state.tray_launched;
   startTray.textContent = state.tray_launched ? "Tray is running" : "Launch tray now";
+  if (closeBtn) {
+    closeBtn.hidden = false;
+    closeBtn.disabled = state.phase === "running";
+    closeBtn.textContent = (isDone || isUninstalled) ? "Finish" : "Close installer";
+  }
   outcome.textContent = state.tray_launched ?
-    "Tray launched — look for the farmd icon in your system tray." :
+    "Tray launched — look for the farmd tractor icon in your system tray. You can click Finish to close this installer." :
     state.health && state.health.backend && state.health.backend.reachable ?
       "Farm status: " + state.health.tray.summary : (state.error || "");
 }
@@ -132,25 +191,109 @@ async function refresh() {
   draw(state);
   return state;
 }
+function decodeConnectionCode(raw) {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  if (s.startsWith("farmd1_")) {
+    let b64 = s.slice(7).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    return JSON.parse(atob(b64));
+  }
+  if (s.startsWith("{")) return JSON.parse(s);
+  return null;
+}
+
+const connBox = document.getElementById("f-connection-code");
+const pasteCodeBtn = document.getElementById("paste-code-btn");
+function inspectConnectionCode() {
+  const raw = (connBox?.value || "").trim();
+  const st = document.getElementById("pairing-status");
+  if (!raw) {
+    if (st) st.textContent = "Paste the one-time connection code from your farm portal. farmd redeems it for a private long-lived credential and connects directly over HTTPS.";
+    return;
+  }
+  try {
+    const p = decodeConnectionCode(raw);
+    if (p && p.server && p.server_key) {
+      document.getElementById("f-server").value = String(p.server).trim();
+      document.getElementById("f-server-key").value = String(p.server_key).trim().toLowerCase();
+      const minsLeft = p.expires_ms ? Math.max(0, Math.round((p.expires_ms - Date.now()) / 60000)) : null;
+      const exp = minsLeft === null ? "" : (minsLeft === 0 ? " (expired — generate a fresh code)" : " (expires in ~" + minsLeft + " min)");
+      if (st) st.textContent = "Ready to connect to " + p.server + exp;
+      return;
+    }
+    if (st) st.textContent = "Unrecognized connection code format; paste the full farmd1_... string from your farm portal.";
+  } catch (_) {
+    if (st) st.textContent = "Could not decode connection code; paste the full farmd1_... string from your farm portal.";
+  }
+}
+if (connBox) {
+  connBox.addEventListener("input", inspectConnectionCode);
+  connBox.addEventListener("change", inspectConnectionCode);
+}
+if (pasteCodeBtn && connBox) {
+  pasteCodeBtn.addEventListener("click", async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt) {
+        connBox.value = txt.trim();
+        inspectConnectionCode();
+      }
+    } catch (_) {
+      connBox.focus();
+    }
+  });
+}
+const copyPubBtn = document.getElementById("copy-ssh-pubkey");
+if (copyPubBtn) {
+  copyPubBtn.addEventListener("click", async () => {
+    const text = (document.getElementById("ssh-pubkey-box")?.textContent || "").trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      copyPubBtn.textContent = "Copied";
+      setTimeout(() => { copyPubBtn.textContent = "Copy key"; }, 1500);
+    } catch (_) {}
+  });
+}
+
 setupForm.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   outcome.textContent = "";
+  const connCode = (connBox?.value || "").trim();
+  const sshTarget = (document.getElementById("f-ssh-target")?.value || "").trim();
+  const sshRemote = (document.getElementById("f-ssh-remote")?.value || "").trim();
+  const sshIdentity = (document.getElementById("f-ssh-identity")?.value || "").trim();
+  const sshKnownHosts = (document.getElementById("f-ssh-known-hosts")?.value || "").trim();
+  const client = {
+    server: document.getElementById("f-server").value.trim(),
+    server_key: document.getElementById("f-server-key").value.trim().toLowerCase(),
+    token_file: document.getElementById("f-token-file").value.trim(),
+    backend_config: null,
+    worker_config: null,
+  };
+  if (!connCode && sshTarget && sshIdentity) {
+    client.ssh_tunnel = {
+      target: sshTarget,
+      identity_file: sshIdentity,
+      remote_forward: sshRemote || "/run/farmd/farmd.sock",
+    };
+  }
   const req = {
     schema: "farmd/install-request/v1",
     prefix: document.getElementById("f-prefix").value.trim(),
     config_dir: document.getElementById("f-config-dir").value.trim(),
     units_dir: document.getElementById("f-units-dir").value.trim(),
     tray_autostart: document.getElementById("f-autostart").checked,
-    client: {
-      server: document.getElementById("f-server").value.trim(),
-      server_key: document.getElementById("f-server-key").value.trim().toLowerCase(),
-      token_file: document.getElementById("f-token-file").value.trim(),
-      backend_config: null,
-      worker_config: null,
-    },
+    client,
   };
+  const rawToken = (document.getElementById("f-token-value")?.value || "").trim();
+  const payload = Object.assign({}, req);
+  if (connCode) payload.connection_code = connCode;
+  if (rawToken) payload.token = rawToken;
+  if (sshKnownHosts) payload.ssh_known_hosts = sshKnownHosts;
   try {
-    const state = await call("/api/plan", "POST", req);
+    const state = await call("/api/plan", "POST", payload);
     draw(state);
   } catch (e) {
     outcome.textContent = "Could not build install plan: " + e.message;
@@ -169,8 +312,15 @@ button.addEventListener("click", async () => {
 recheck.addEventListener("click", async () => {
   recheck.disabled = true;
   outcome.textContent = "Checking connection…";
+  const retryVal = retryTokenInput ? retryTokenInput.value.trim() : "";
+  const body = !retryVal
+    ? undefined
+    : retryVal.startsWith("farmd1_") || retryVal.startsWith("{")
+      ? { connection_code: retryVal }
+      : { token: retryVal };
   try {
-    const state = await call("/api/recheck", "POST");
+    const state = await call("/api/recheck", "POST", body);
+    if (retryTokenInput) retryTokenInput.value = "";
     draw(state);
   } catch (e) {
     recheck.disabled = false;
@@ -187,6 +337,42 @@ startTray.addEventListener("click", async () => {
     outcome.textContent = "Could not start tray: " + e.message;
   }
 });
+if (undoBtn) {
+  undoBtn.addEventListener("click", async () => {
+    undoBtn.disabled = true;
+    outcome.textContent = "Removing installed files…";
+    try {
+      const state = await call("/api/undo", "POST");
+      draw(state);
+    } catch (e) {
+      undoBtn.disabled = false;
+      outcome.textContent = "Could not undo install: " + e.message;
+    }
+  });
+}
+if (closeBtn) {
+  closeBtn.addEventListener("click", async () => {
+    closeBtn.disabled = true;
+    closed = true;
+    try {
+      await call("/api/close", "POST");
+    } catch (_) {}
+    heading.textContent = "Installer closed";
+    document.title = "Installer closed";
+    summary.textContent = "The farmd installer has stopped. You can safely close this browser tab.";
+    setupForm.hidden = true;
+    if (tokenFix) tokenFix.hidden = true;
+    healthHint.hidden = true;
+    steps.hidden = true;
+    plan.hidden = true;
+    button.hidden = true;
+    recheck.hidden = true;
+    if (undoBtn) undoBtn.hidden = true;
+    startTray.hidden = true;
+    closeBtn.hidden = true;
+    outcome.textContent = "";
+  });
+}
 (async () => {
   const code = fragment.get("code");
   if (code) {

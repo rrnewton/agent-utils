@@ -56,6 +56,8 @@ pub mod host_store;
 /// HTCondor behind the scheduler trait, and its execute wrapper.
 #[cfg(not(windows))]
 pub mod htcondor;
+/// Direct HTTPS / loopback HTTP client transport and connection codes.
+pub(crate) mod https_wire;
 /// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
 #[cfg(not(windows))]
 pub mod image_gc;
@@ -1889,6 +1891,9 @@ pub struct ServerConfig {
     pub started: Instant,
     /// The same start, epoch milliseconds.
     pub started_ms: u64,
+    /// Optional loopback HTTP API listener for reverse-proxied HTTPS clients
+    /// (`/farm-api/v1/{challenge,redeem,wire,healthz}`).
+    pub http_listen: Option<String>,
 }
 
 impl ServerConfig {
@@ -1920,6 +1925,7 @@ impl ServerConfig {
             attempt_grace_ms: 3_600_000,
             started: Instant::now(),
             started_ms: now_ms(),
+            http_listen: None,
         }
     }
 
@@ -2330,7 +2336,7 @@ fn response_caps(verb: &str) -> (u64, u64) {
         "status" | "submit" | "claim" | "cancel" | "report" | "upload" => (4 << 20, 0),
         // 64 capped worker items fit easily; the cap is a refusal,
         // not a truncation.
-        "health" => (256 * 1024, 0),
+        "health" | "worker-jobs" => (256 * 1024, 0),
         _ => (HEADER_CAP, 0),
     }
 }
@@ -2412,6 +2418,9 @@ pub fn request_with_deadline(
     blob: &[u8],
     overall: Duration,
 ) -> Result<(serde_json::Value, Vec<u8>), String> {
+    if https_wire::is_http_server(addr) {
+        return https_wire::https_request(addr, server_key, token, verb, body, blob, overall);
+    }
     let deadline = Instant::now() + overall;
     let pinned = ed25519_dalek::VerifyingKey::from_bytes(
         &unhex::<32>(server_key).ok_or("bad-server-key: want 64 lowercase hex")?,

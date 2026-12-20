@@ -17,6 +17,7 @@ Endpoints:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html
 import json
@@ -26,6 +27,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,9 +70,13 @@ class PortalConfig:
     farmd_download_path: Optional[Path]
     farmd_windows_download_path: Optional[Path] = None
     dashboards_dir: Optional[Path] = None
+    api_url: str = ""
     install_sh_path: Path = HERE / "install-worker.sh"
     install_ps1_path: Path = HERE / "install-worker.ps1"
     ui_html_path: Path = HERE / "ui.html"
+
+    def effective_api_url(self) -> str:
+        return (self.api_url or f"{self.portal_url.rstrip('/')}/farm-api/v1").rstrip("/")
 
     def __post_init__(self) -> None:
         if not SERVER_KEY_RE.fullmatch(self.farmd_server_key):
@@ -185,6 +191,81 @@ def mint_worker_token(farmd_bin: Path, state_dir: Path, worker_name: str) -> str
             tmp_dir.rmdir()
         except OSError:
             pass
+
+
+def mint_pairing_token(
+    farmd_bin: Path,
+    state_dir: Path,
+    worker_name: str,
+    ttl_secs: int = 900,
+) -> tuple[str, int]:
+    """Mint a short-lived single-use pairing token via `farmd token mint-pairing`."""
+    validate_worker_name(worker_name)
+    cmd = [
+        str(farmd_bin),
+        "token",
+        "mint-pairing",
+        "--state",
+        str(state_dir),
+        "--id",
+        worker_name,
+        "--role",
+        "worker",
+        "--ttl-secs",
+        str(ttl_secs),
+    ]
+    tmp_dir = Path(tempfile.mkdtemp(prefix="farmd-pair-"))
+    os.chmod(tmp_dir, 0o700)
+    out_tmp = tmp_dir / "pair.tmp"
+    try:
+        fd = os.open(str(out_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out_fh:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=out_fh,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=30,
+                )
+        except BaseException:
+            out_tmp.unlink(missing_ok=True)
+            raise
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"farmd token mint-pairing failed (exit {proc.returncode}): {err_msg}")
+        doc = json.loads(out_tmp.read_text(encoding="utf-8"))
+        tok = str(doc["pairing_token"]).strip()
+        exp = int(doc["expires_ms"])
+        if not tok:
+            raise RuntimeError("farmd token mint-pairing returned empty pairing_token")
+        return tok, exp
+    finally:
+        out_tmp.unlink(missing_ok=True)
+        try:
+            tmp_dir.rmdir()
+        except OSError:
+            pass
+
+
+def encode_connection_code(
+    api_url: str,
+    server_key: str,
+    pairing_token: str,
+    expires_ms: int,
+) -> str:
+    payload = json.dumps(
+        {
+            "v": 1,
+            "server": api_url.rstrip("/"),
+            "server_key": server_key,
+            "pairing_token": pairing_token,
+            "expires_ms": expires_ms,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    return f"farmd1_{b64}"
 
 
 def build_install_commands(cfg: PortalConfig, worker_name: str, farmd_sha256: Optional[str]) -> dict[str, str]:
@@ -473,6 +554,9 @@ class _PortalHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == "/api/connection-code":
+            self._handle_connection_code(user_email)
+            return
         if path != "/api/register":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
             return
@@ -516,6 +600,21 @@ class _PortalHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Worker registration failed."})
             return
 
+        connection_code: Optional[str] = None
+        connection_code_expires_ms: Optional[int] = None
+        try:
+            pair_tok, pair_exp = mint_pairing_token(cfg.farmd_bin, cfg.farmd_state_dir, worker_name)
+            connection_code = encode_connection_code(
+                cfg.effective_api_url(),
+                cfg.farmd_server_key,
+                pair_tok,
+                pair_exp,
+            )
+            connection_code_expires_ms = pair_exp
+        except Exception:
+            # Older farmd binaries or minimal test fakes may not implement mint-pairing.
+            pass
+
         farmd_sha256: Optional[str] = None
         if cfg.farmd_download_path is not None and cfg.farmd_download_path.is_file():
             farmd_sha256 = _sha256_file(cfg.farmd_download_path)
@@ -535,6 +634,9 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 "worker_name": worker_name,
                 "owner": user_email,
                 "token": token,
+                "connection_code": connection_code,
+                "connection_code_expires_ms": connection_code_expires_ms,
+                "api_url": cfg.effective_api_url(),
                 "authorized_keys_status": authz_status,
                 "ssh_host": cfg.ssh_host,
                 "ssh_user": cfg.ssh_user,
@@ -554,12 +656,72 @@ class _PortalHandler(BaseHTTPRequestHandler):
             no_store=True,
         )
 
+    def _handle_connection_code(self, user_email: str) -> None:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length header is required."})
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length."})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body size out of bounds."})
+            return
+        raw_body = self.rfile.read(length)
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Request body must be valid JSON."})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object."})
+            return
+        try:
+            worker_name = validate_worker_name(payload.get("worker_name", ""))
+        except ValidationError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        cfg = self.server.config
+        try:
+            pair_tok, pair_exp = mint_pairing_token(cfg.farmd_bin, cfg.farmd_state_dir, worker_name)
+        except Exception as exc:
+            LOGGER.error("connection-code mint failed user=%s worker=%s error=%s", user_email, worker_name, exc)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not mint connection code."})
+            return
+        code = encode_connection_code(
+            cfg.effective_api_url(),
+            cfg.farmd_server_key,
+            pair_tok,
+            pair_exp,
+        )
+        LOGGER.info("minted connection code worker=%s owner=%s expires_ms=%d", worker_name, user_email, pair_exp)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "worker_name": worker_name,
+                "owner": user_email,
+                "connection_code": code,
+                "expires_ms": pair_exp,
+                "expires_in_secs": max(0, int((pair_exp - int(time.time() * 1000)) // 1000)),
+                "api_url": cfg.effective_api_url(),
+                "farmd_server_key": cfg.farmd_server_key,
+            },
+            no_store=True,
+        )
+
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="farmd self-service worker registration portal")
     ap.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8420, help="Listen port (default: 8420)")
     ap.add_argument("--portal-url", default=DEFAULT_PORTAL_URL, help="Public portal URL")
+    ap.add_argument(
+        "--api-url",
+        default="",
+        help="Public HTTPS farm API base URL (default: <portal-url>/farm-api/v1)",
+    )
     ap.add_argument("--ssh-host", default=DEFAULT_SSH_HOST, help="Farm SSH host")
     ap.add_argument("--ssh-user", default=DEFAULT_SSH_USER, help="Farm SSH tunnel user")
     ap.add_argument("--ssh-host-fingerprint", default="", help="Pinned SHA256 SSH host fingerprint")
@@ -637,6 +799,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 Path(args.farmd_windows_download) if args.farmd_windows_download else None
             ),
             dashboards_dir=Path(args.dashboards_dir) if args.dashboards_dir else None,
+            api_url=args.api_url,
         )
     except (AuthConfigError, ValueError, OSError) as exc:
         print(f"farm-portal configuration error: {exc}", file=sys.stderr)

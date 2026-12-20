@@ -335,9 +335,9 @@
           <h3>Windows Client &amp; Tray (<code>farmd.exe</code>)</h3>
           __WINDOWS_DOWNLOAD_BLOCK__
           <ol class="steps-list">
-            <li>Double-click <code>farmd.exe</code>. Because this preview build is unsigned, Windows SmartScreen may prompt — click <strong>More info &rarr; Run anyway</strong>.</li>
-            <li>The local setup page opens in your browser with Windows defaults. Paste the <strong>Pinned Server Public Key</strong> below, click <strong>Preview plan</strong> &rarr; <strong>Install</strong> &rarr; <strong>Launch tray now</strong>.</li>
-            <li>To also donate compute from Windows (WSL 2) or authorize an SSH tunnel, complete <strong>Step 2</strong> below to get your pairing token and PowerShell worker command (<code>install-worker.ps1</code>).</li>
+            <li>Download and double-click <code>farmd.exe</code> (if Windows SmartScreen prompts for this unsigned build, click <strong>More info &rarr; Run anyway</strong>).</li>
+            <li>In <strong>Step 2</strong> below, pick a name for this computer and click <strong>Generate Connection Code</strong>.</li>
+            <li>Click <strong>Copy connection code</strong>, paste it into the installer's single field, and click <strong>Preview plan &rarr; Install</strong>.</li>
           </ol>
         </div>
 
@@ -391,34 +391,43 @@
     </section>
 
     <section class="card step-card">
-      <h2>Step 2. Register Your Worker &amp; Mint Pairing Token</h2>
-      <p class="hint">Paste the <code>ssh-ed25519</code> public key from Step 1 and pick a worker name. This authorizes your SSH tunnel key and mints a one-time worker token for the CLI installer (or for your Windows client token file).</p>
+      <h2>Step 2. Get Your Connection Code</h2>
+      <p class="hint">Pick a name for this computer to get a single-use connection code (valid for 15 minutes) that pairs your desktop client directly over HTTPS — no SSH tunnel required. For Linux/WSL pull workers, open the optional SSH key section below.</p>
       <div id="error-box" class="error-box" role="alert"></div>
       <form id="register-form">
-        <label for="worker-name">Worker Name</label>
+        <label for="worker-name">Machine / Worker Name</label>
         <span class="hint">2-32 lowercase letters, digits, or hyphens (for example: <code>bob-desktop</code>).</span>
         <input id="worker-name" name="worker_name" type="text" required
                pattern="[a-z0-9][a-z0-9-]{1,31}" maxlength="32"
-               placeholder="my-worker-01" autocomplete="off" spellcheck="false">
+               placeholder="my-desktop-01" autocomplete="off" spellcheck="false">
 
-        <label for="ssh-key">SSH Public Key (<code>ssh-ed25519</code>)</label>
-        <span class="hint">Single line from <code>~/.ssh/farmd-tunnel_ed25519.pub</code> (no options or extra lines).</span>
-        <textarea id="ssh-key" name="ssh_public_key" required
-                  placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@host"
-                  spellcheck="false"></textarea>
+        <details style="margin-bottom:1rem;">
+          <summary style="cursor:pointer;font-weight:600;color:var(--muted);margin-bottom:0.5rem;">Optional: SSH public key (only needed for Linux / WSL SSH-tunnel workers)</summary>
+          <label for="ssh-key">SSH Public Key (<code>ssh-ed25519</code>)</label>
+          <span class="hint">Single line from <code>~/.ssh/farmd-tunnel_ed25519.pub</code> (leave blank for direct HTTPS desktop client).</span>
+          <textarea id="ssh-key" name="ssh_public_key"
+                    placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@host"
+                    spellcheck="false"></textarea>
+        </details>
 
-        <button id="submit-btn" type="submit">Register Worker &amp; Generate Token</button>
+        <button id="submit-btn" type="submit">Generate Connection Code</button>
       </form>
     </section>
 
     <section id="result-section" class="card result-section" aria-live="polite">
-      <h2>Step 2 Result — Pair Your Worker</h2>
+      <h2>Step 2 Result — Copy Your Connection Code</h2>
       <div class="warn-banner">
-        <strong>Copy your one-time worker token now.</strong> It is shown once and is never logged or stored in plaintext by the portal.
-        Paste it when the installer asks <em>"Paste your __PORTAL_HOST__ worker token:"</em>.
+        <strong>Copy your one-time connection code now.</strong> It expires in 15 minutes and can only be redeemed once. Paste it directly into the <code>farmd.exe</code> installer wizard.
       </div>
 
-      <label>One-Time Worker Token</label>
+      <label>Connection Code (for <code>farmd.exe</code> &amp; HTTPS clients)</label>
+      <div class="code-row">
+        <pre id="pairing-code" class="code"></pre>
+        <button type="button" class="secondary" id="copy-pairing-btn">Copy connection code</button>
+      </div>
+
+      <div id="ssh-worker-details" style="display:none;">
+      <label>One-Time Worker Token (for SSH-tunnel scripts)</label>
       <div class="code-row">
         <pre id="token-box" class="code"></pre>
         <button type="button" class="secondary" id="copy-token-btn">Copy Token</button>
@@ -449,6 +458,7 @@
       <div class="downloads">
         <a class="dl-link" href="/downloads/install.sh" id="dl-sh">Download install-worker.sh</a>
         <a class="dl-link" href="/downloads/install.ps1" id="dl-ps1">Download install-worker.ps1</a>
+      </div>
       </div>
     </section>
   </main>
@@ -491,6 +501,7 @@
       }
       bindCopy("copy-keygen-btn", "cmd-keygen");
       bindCopy("copy-coord-key-btn", "coord-server-key");
+      bindCopy("copy-pairing-btn", "pairing-code");
       bindCopy("copy-token-btn", "token-box");
       bindCopy("copy-linux-btn", "cmd-linux");
       bindCopy("copy-ps1-btn", "cmd-ps1");
@@ -499,14 +510,33 @@
         ev.preventDefault();
         clearError();
         submitBtn.disabled = true;
-        submitBtn.textContent = "Registering...";
+        submitBtn.textContent = "Generating...";
+        const workerName = document.getElementById("worker-name").value.trim();
+        const sshKey = (document.getElementById("ssh-key").value || "").trim();
+        const sshDetails = document.getElementById("ssh-worker-details");
         try {
+          if (!sshKey) {
+            const resp = await fetch("/api/connection-code", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ worker_name: workerName }),
+            });
+            const data = await resp.json().catch(() => ({ error: "Invalid server response" }));
+            if (!resp.ok) {
+              showError(data.error || ("Could not generate code (HTTP " + resp.status + ")"));
+              return;
+            }
+            document.getElementById("pairing-code").textContent = data.connection_code || "";
+            if (sshDetails) sshDetails.style.display = "none";
+            resultSection.style.display = "block";
+            return;
+          }
           const resp = await fetch("/api/register", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              worker_name: document.getElementById("worker-name").value.trim(),
-              ssh_public_key: document.getElementById("ssh-key").value.trim(),
+              worker_name: workerName,
+              ssh_public_key: sshKey,
             }),
           });
           const data = await resp.json().catch(() => ({ error: "Invalid server response" }));
@@ -514,6 +544,7 @@
             showError(data.error || ("Registration failed (HTTP " + resp.status + ")"));
             return;
           }
+          document.getElementById("pairing-code").textContent = data.connection_code || "";
           document.getElementById("token-box").textContent = data.token;
           document.getElementById("res-worker").textContent = data.worker_name;
           document.getElementById("res-authz-status").textContent = data.authorized_keys_status;
@@ -524,12 +555,13 @@
             (data.downloads && data.downloads.farmd_sha256) || "(not configured)";
           document.getElementById("cmd-linux").textContent = data.install_commands.linux;
           document.getElementById("cmd-ps1").textContent = data.install_commands.windows_powershell;
+          if (sshDetails) sshDetails.style.display = "block";
           resultSection.style.display = "block";
         } catch (err) {
           showError("Network error: " + String(err));
         } finally {
           submitBtn.disabled = false;
-          submitBtn.textContent = "Register Worker & Generate Token";
+          submitBtn.textContent = "Generate Connection Code";
         }
       });
     })();

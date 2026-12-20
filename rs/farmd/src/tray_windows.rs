@@ -285,6 +285,8 @@ const WM_QUIT: u32 = 0x0012;
 #[cfg(windows)]
 const WM_ENDSESSION: u32 = 0x0016;
 #[cfg(windows)]
+const WM_DPICHANGED: u32 = 0x02E0;
+#[cfg(windows)]
 const WS_POPUP: u32 = 0x8000_0000;
 #[cfg(windows)]
 const PM_REMOVE: u32 = 0x0001;
@@ -396,6 +398,24 @@ unsafe extern "system" {
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetMenuDefaultItem(menu: Hmenu, command: u32, by_position: u32) -> i32;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
+    fn IsWindow(hwnd: Hwnd) -> i32;
+}
+
+/// Ask any running farmd tray on this Windows session to quit via
+/// `WM_CLOSE` and wait briefly for its window to disappear.
+#[cfg(windows)]
+pub(crate) fn close_existing_tray() {
+    let class = wide(CLASS_NAME);
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && unsafe { IsWindow(hwnd) } != 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(windows)]
@@ -409,6 +429,156 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        hkey: usize,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        pdw_type: *mut u32,
+        pv_data: *mut c_void,
+        pcb_data: *mut u32,
+    ) -> i32;
+}
+
+/// Map `HKCU\...\Themes\Personalize\AppsUseLightTheme` to uxtheme's
+/// `PreferredAppMode` (1 = AllowDark, 2 = ForceDark, 3 = ForceLight).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn preferred_app_mode_for_light_theme(apps_use_light_theme: Option<u32>) -> i32 {
+    match apps_use_light_theme {
+        Some(0) => 2,
+        Some(1) => 3,
+        _ => 1,
+    }
+}
+
+/// Enable Per-Monitor V2 DPI awareness before creating the tray window
+/// so native popup menus render crisp fonts on high-DPI displays
+/// (5120x2160, 4K, etc.) instead of bitmap-stretched text. Falls back
+/// cleanly on older Windows builds.
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    let dll = wide("user32.dll");
+    let module = unsafe { GetModuleHandleW(dll.as_ptr()) };
+    if module.is_null() {
+        return;
+    }
+    let set_ctx = unsafe { GetProcAddress(module, b"SetProcessDpiAwarenessContext\0".as_ptr()) };
+    if !set_ctx.is_null() {
+        // SAFETY: `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT) -> BOOL`.
+        // `-4` = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, `-3` = PER_MONITOR_AWARE.
+        let func = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> i32>(
+                set_ctx,
+            )
+        };
+        let ok = unsafe { func((-4isize) as *mut c_void) };
+        if ok != 0 {
+            return;
+        }
+        let ok2 = unsafe { func((-3isize) as *mut c_void) };
+        if ok2 != 0 {
+            return;
+        }
+    }
+    let set_aware = unsafe { GetProcAddress(module, b"SetProcessDPIAware\0".as_ptr()) };
+    if !set_aware.is_null() {
+        // SAFETY: `SetProcessDPIAware() -> BOOL`.
+        let func = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn() -> i32>(set_aware)
+        };
+        unsafe { func() };
+    }
+}
+
+/// Read `SM_CXSMICON` at the tray window's monitor DPI via
+/// `GetDpiForWindow` + `GetSystemMetricsForDpi`, falling back to
+/// `GetSystemMetrics(SM_CXSMICON)`.
+#[cfg(windows)]
+fn small_icon_metric(hwnd: Hwnd) -> i32 {
+    let dll = wide("user32.dll");
+    let module = unsafe { GetModuleHandleW(dll.as_ptr()) };
+    if !module.is_null() {
+        let get_dpi = unsafe { GetProcAddress(module, b"GetDpiForWindow\0".as_ptr()) };
+        let get_metric = unsafe { GetProcAddress(module, b"GetSystemMetricsForDpi\0".as_ptr()) };
+        if !get_dpi.is_null() && !get_metric.is_null() {
+            // SAFETY: documented Win32 signatures in user32.dll (Windows 10 1607+).
+            let dpi_fn = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "system" fn(Hwnd) -> u32>(
+                    get_dpi,
+                )
+            };
+            let metric_fn = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "system" fn(i32, u32) -> i32>(
+                    get_metric,
+                )
+            };
+            let dpi = unsafe { dpi_fn(hwnd) };
+            if dpi > 0 {
+                let m = unsafe { metric_fn(SM_CXSMICON, dpi) };
+                if m > 0 {
+                    return m;
+                }
+            }
+        }
+    }
+    unsafe { GetSystemMetrics(SM_CXSMICON) }
+}
+
+/// Follow the Windows app dark/light theme for native popup menus using
+/// `uxtheme.dll` ordinals 135 (`SetPreferredAppMode`) and 136
+/// (`FlushMenuThemes`). Falls back silently if absent.
+#[cfg(windows)]
+fn sync_menu_theme() {
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let light_theme = unsafe {
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast::<c_void>(),
+            &mut size,
+        ) == 0
+        {
+            Some(data)
+        } else {
+            None
+        }
+    };
+    let mode = preferred_app_mode_for_light_theme(light_theme);
+    let dll = wide("uxtheme.dll");
+    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+    if module.is_null() {
+        return;
+    }
+    let set_mode = unsafe { GetProcAddress(module, 135usize as *const u8) };
+    let flush = unsafe { GetProcAddress(module, 136usize as *const u8) };
+    if !set_mode.is_null() {
+        // SAFETY: ordinal 135 in uxtheme.dll is `SetPreferredAppMode(i32) -> i32`.
+        let func = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(i32) -> i32>(set_mode)
+        };
+        unsafe { func(mode) };
+    }
+    if !flush.is_null() {
+        // SAFETY: ordinal 136 in uxtheme.dll is `FlushMenuThemes()`.
+        let func =
+            unsafe { std::mem::transmute::<*const c_void, unsafe extern "system" fn()>(flush) };
+        unsafe { func() };
+    }
 }
 
 #[cfg(windows)]
@@ -442,6 +612,8 @@ struct WindowState {
     taskbar_created_message: u32,
     /// The shell restarted and has forgotten the icon.
     taskbar_created: bool,
+    /// Display DPI changed; redraw the icon at the new DPI metric.
+    dpi_changed: bool,
     /// Close, a real end of session, or destruction. Latched:
     /// once the session says go, every later wait says so too.
     quit: bool,
@@ -532,6 +704,10 @@ unsafe extern "system" fn window_proc(
                 }
                 true
             }
+            WM_DPICHANGED => {
+                state.dpi_changed = true;
+                true
+            }
             WM_DESTROY => {
                 state.destroyed = true;
                 state.quit = true;
@@ -570,6 +746,8 @@ impl WindowsTray {
         if with_window(|state| state.hwnd.is_null()) != Some(true) {
             return Err("tray-windows: this thread already has a tray window".into());
         }
+        enable_dpi_awareness();
+        sync_menu_theme();
         // The broadcast a restarted shell sends to say the taskbar
         // exists again. Without its id we couldn't tell that
         // broadcast from anything else, so a tray that can't hear
@@ -693,7 +871,7 @@ impl WindowsTray {
     }
 
     fn create_icon(&self, state: &TrayState) -> Result<Hicon, String> {
-        let size = icon_size(unsafe { GetSystemMetrics(SM_CXSMICON) });
+        let size = icon_size(small_icon_metric(self.hwnd));
         let (xor, and) = icon_bits(&crate::tray::icon_rgba(state, size), size);
         // SAFETY: `icon_bits` sized both buffers for this square,
         // and they outlive the call. The system copies the bits
@@ -791,6 +969,7 @@ impl WindowsTray {
         if items.is_empty() {
             return None;
         }
+        sync_menu_theme();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return None;
@@ -869,6 +1048,10 @@ impl WindowsTray {
                 state.taskbar_created = false;
                 return Some(Pending::TaskbarCreated);
             }
+            if state.dpi_changed {
+                state.dpi_changed = false;
+                return Some(Pending::DpiChanged);
+            }
             state.callbacks.pop_front().map(Pending::Callback)
         })
         .flatten()
@@ -881,6 +1064,11 @@ impl WindowsTray {
             match self.take_pending()? {
                 Pending::Quit => return Some("quit-tray".into()),
                 Pending::TaskbarCreated => self.readd(),
+                Pending::DpiChanged => {
+                    if let Some(st) = self.state.clone() {
+                        let _ = self.draw(&st);
+                    }
+                }
                 Pending::Callback(Callback::OpenDashboard) => {
                     return Some("open-dashboard".into());
                 }
@@ -915,6 +1103,7 @@ impl WindowsTray {
 enum Pending {
     Quit,
     TaskbarCreated,
+    DpiChanged,
     Callback(Callback),
 }
 
@@ -1160,14 +1349,14 @@ mod tests {
     }
 
     #[test]
-    fn the_generated_circle_is_opaque_inside_and_cut_out_outside() {
+    fn the_generated_tractor_is_opaque_inside_and_cut_out_outside() {
         let state = crate::tray::unavailable("backend-unreachable", 1);
         let (xor, and) = icon_bits(&crate::tray::icon_rgba(&state, 16), 16);
         let centre = (8 * 16 + 8) * 4;
-        assert_eq!(&xor[centre..centre + 4], &[0x1e, 0x1e, 0xc0, 0xff]);
+        assert_eq!(&xor[centre..centre + 4], &[0x3e, 0x3e, 0xe0, 0xff]);
         assert_eq!(&xor[..4], &[0, 0, 0, 0]);
         // The corner is transparent in the mask as well as in
-        // alpha, and the centre isn't.
+        // alpha, and the tractor body at (8, 8) isn't.
         assert_eq!(and[0] & 0x80, 0x80);
         assert_eq!(and[8 * 2 + 1] & 0x80, 0);
     }
@@ -1311,5 +1500,12 @@ mod tests {
         }
         note_draw(&mut landed, Ok(())).unwrap();
         note_draw(&mut landed, Err("tray-windows: CreateIcon failed".into())).unwrap();
+    }
+
+    #[test]
+    fn preferred_app_mode_tracks_windows_app_theme() {
+        assert_eq!(preferred_app_mode_for_light_theme(Some(0)), 2); // ForceDark
+        assert_eq!(preferred_app_mode_for_light_theme(Some(1)), 3); // ForceLight
+        assert_eq!(preferred_app_mode_for_light_theme(None), 1); // AllowDark fallback
     }
 }

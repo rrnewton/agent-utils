@@ -75,42 +75,308 @@ fn disabled_item(id: &str, label: String) -> MenuItem {
     }
 }
 
-/// The state for one snapshot. The tooltip is health's summary
-/// unchanged, and the menu holds no mutating entry: quitting the
-/// tray stops no worker, and veto, cancel, and drain need a
-/// confirmation story this surface doesn't have.
+/// Donor/client mode control state shared between the tray menu and the
+/// dashboard hero buttons (`farmd/control/v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ControlState {
+    pub(crate) schema: String,
+    /// `full` | `light` | `paused`.
+    pub(crate) mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_until_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) updated_ms: u64,
+}
+
+pub(crate) const CONTROL_SCHEMA: &str = "farmd/control/v1";
+
+impl ControlState {
+    pub(crate) fn default_full() -> Self {
+        Self {
+            schema: CONTROL_SCHEMA.into(),
+            mode: "full".into(),
+            paused_until_ms: None,
+            updated_ms: 0,
+        }
+    }
+
+    pub(crate) fn from_mode(
+        mode: &str,
+        pause_minutes: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        match mode {
+            "full" | "light" => Ok(Self {
+                schema: CONTROL_SCHEMA.into(),
+                mode: mode.into(),
+                paused_until_ms: None,
+                updated_ms: now_ms,
+            }),
+            "paused" => {
+                let until = pause_minutes.map(|m| now_ms.saturating_add(m.saturating_mul(60_000)));
+                Ok(Self {
+                    schema: CONTROL_SCHEMA.into(),
+                    mode: "paused".into(),
+                    paused_until_ms: until,
+                    updated_ms: now_ms,
+                })
+            }
+            other => Err(format!(
+                "bad-control-mode: {other} (want full, light, or paused)"
+            )),
+        }
+    }
+
+    pub(crate) fn effective(&self, now_ms: u64) -> Self {
+        if self.mode == "paused" && self.paused_until_ms.is_some_and(|until| now_ms >= until) {
+            Self {
+                schema: CONTROL_SCHEMA.into(),
+                mode: "full".into(),
+                paused_until_ms: None,
+                updated_ms: now_ms,
+            }
+        } else {
+            self.clone()
+        }
+    }
+
+    pub(crate) fn load(path: &Path, now_ms: u64) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ControlState>(&s).ok())
+            .filter(|c| matches!(c.mode.as_str(), "full" | "light" | "paused"))
+            .map(|c| c.effective(now_ms))
+            .unwrap_or_else(Self::default_full)
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("control save {}: {e}", parent.display()))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(self).unwrap() + "\n";
+        std::fs::write(&tmp, body).map_err(|e| format!("control write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("control rename {}: {e}", path.display()))
+    }
+
+    pub(crate) fn apply_action(&mut self, action: &str, now_ms: u64) -> bool {
+        let next = match action {
+            "mode-full" | "resume" => Self::from_mode("full", None, now_ms).ok(),
+            "mode-light" => Self::from_mode("light", None, now_ms).ok(),
+            "pause-1h" => Self::from_mode("paused", Some(60), now_ms).ok(),
+            "pause-4h" => Self::from_mode("paused", Some(240), now_ms).ok(),
+            "pause-forever" => Self::from_mode("paused", None, now_ms).ok(),
+            _ => None,
+        };
+        if let Some(n) = next {
+            *self = n;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn mode_label(&self, now_ms: u64) -> String {
+        let eff = self.effective(now_ms);
+        match eff.mode.as_str() {
+            "light" => "Light".into(),
+            "paused" => match eff.paused_until_ms {
+                Some(until) if until > now_ms => {
+                    let mins = (until - now_ms).div_ceil(60_000);
+                    if mins >= 60 {
+                        let h = mins / 60;
+                        let m = mins % 60;
+                        if m == 0 {
+                            format!("Paused ({h}h left)")
+                        } else {
+                            format!("Paused ({h}h {m}m left)")
+                        }
+                    } else {
+                        format!("Paused ({mins}m left)")
+                    }
+                }
+                _ => "Paused".into(),
+            },
+            _ => "Full".into(),
+        }
+    }
+}
+
+/// Sync a local worker's veto file with the control state when a worker
+/// config specifies one: pausing writes the veto file, resuming removes it.
+#[cfg(not(windows))]
+pub(crate) fn sync_veto_file(veto_file: &Path, control: &ControlState, now_ms: u64) {
+    let eff = control.effective(now_ms);
+    if eff.mode == "paused" {
+        if let Some(parent) = veto_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(veto_file, format!("{}\n", eff.mode_label(now_ms)));
+    } else if veto_file.exists() {
+        let _ = std::fs::remove_file(veto_file);
+    }
+}
+
+fn status_summary(health: Option<&Health>, control: &ControlState, now_ms: u64) -> String {
+    let eff = control.effective(now_ms);
+    let Some(health) = health else {
+        return "Can't reach farm".into();
+    };
+    if !health.backend.reachable || health.tray.icon == "down" {
+        return "Can't reach farm".into();
+    }
+    let running = health.jobs.as_ref().map_or(0, |j| j.by_state.running);
+    let mode = eff.mode_label(now_ms);
+    if eff.mode == "paused" {
+        return mode;
+    }
+    if running == 1 {
+        format!("Running 1 job, {mode}")
+    } else if running > 1 {
+        format!("Running {running} jobs, {mode}")
+    } else {
+        format!("Idle, {mode}")
+    }
+}
+
+fn build_menu(
+    health: Option<&Health>,
+    control: &ControlState,
+    autostart: Option<bool>,
+    now_ms: u64,
+) -> Vec<MenuItem> {
+    let eff = control.effective(now_ms);
+    let check = |active: bool, label: &str| {
+        if active {
+            format!("✓ {label}")
+        } else {
+            label.to_string()
+        }
+    };
+    let mut menu = vec![
+        disabled_item(
+            "header",
+            format!("farmd {} — job farm client", env!("CARGO_PKG_VERSION")),
+        ),
+        disabled_item("status", status_summary(health, &eff, now_ms)),
+        item("open-dashboard", "Open farmd dashboard", true),
+        item("mode-full", &check(eff.mode == "full", "Mode: Full"), false),
+        item(
+            "mode-light",
+            &check(eff.mode == "light", "Mode: Light"),
+            false,
+        ),
+    ];
+    if eff.mode == "paused" {
+        menu.push(item("resume", "Resume farm jobs", false));
+    }
+    menu.push(item("pause-1h", "Pause for 1 hour", false));
+    menu.push(item("pause-4h", "Pause for 4 hours", false));
+    menu.push(item(
+        "pause-forever",
+        &check(
+            eff.mode == "paused" && eff.paused_until_ms.is_none(),
+            "Pause until resumed",
+        ),
+        false,
+    ));
+    if let Some(enabled) = autostart {
+        menu.push(item(
+            "autostart-toggle",
+            &check(enabled, "Start on login"),
+            false,
+        ));
+    }
+    menu.push(item("refresh", "Refresh farm status", false));
+    menu.push(item("uninstall", "Uninstall farmd...", false));
+    menu.push(item("quit-tray", "Quit farmd", false));
+    menu
+}
+
+fn format_tooltip(health: &Health, control: &ControlState, now_ms: u64) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    if !health.backend.reachable || health.tray.icon == "down" {
+        return truncate_str(&format!("farmd {ver} — Can't reach farm"), 126);
+    }
+    let eff = control.effective(now_ms);
+    let running = health.jobs.as_ref().map_or(0, |j| j.by_state.running);
+    let activity = if eff.mode == "paused" {
+        eff.mode_label(now_ms)
+    } else if running == 1 {
+        "Running 1 job".into()
+    } else if running > 1 {
+        format!("Running {running} jobs")
+    } else {
+        "Idle".into()
+    };
+    let mode_detail = if eff.mode == "paused" {
+        String::new()
+    } else if let Some(pct) = health.local.governor.as_ref().and_then(|g| g.cpu_percent) {
+        let shown = if eff.mode == "light" {
+            pct.min(40)
+        } else {
+            pct
+        };
+        format!(" — {} ({shown}% CPU)", eff.mode_label(now_ms))
+    } else {
+        format!(" — {}", eff.mode_label(now_ms))
+    };
+    truncate_str(&format!("farmd {ver} — {activity}{mode_detail}"), 126)
+}
+
+/// The state for one snapshot.
 pub(crate) fn state(health: &Health) -> TrayState {
+    state_with_control(
+        health,
+        &ControlState::default_full(),
+        None,
+        health.generated_ms,
+    )
+}
+
+pub(crate) fn state_with_control(
+    health: &Health,
+    control: &ControlState,
+    autostart: Option<bool>,
+    now_ms: u64,
+) -> TrayState {
+    let eff = control.effective(now_ms);
+    let icon_color = if !health.backend.reachable || health.tray.icon == "down" {
+        "red"
+    } else if eff.mode == "paused" {
+        "grey"
+    } else if eff.mode == "light" || health.tray.icon == "degraded" {
+        "amber"
+    } else {
+        color(&health.tray.icon)
+    };
     TrayState {
         schema: TRAY_SCHEMA.into(),
-        icon: health.tray.icon.clone(),
-        color: color(&health.tray.icon).into(),
-        tooltip: truncate_str(&health.tray.summary, 200),
-        menu: vec![
-            item("open-dashboard", "Open dashboard", true),
-            item("refresh", "Refresh", false),
-            item("quit-tray", "Quit tray", false),
-            disabled_item("version", format!("farmd {}", env!("CARGO_PKG_VERSION"))),
-        ],
+        icon: if eff.mode == "paused" && health.backend.reachable {
+            "paused".into()
+        } else {
+            health.tray.icon.clone()
+        },
+        color: icon_color.into(),
+        tooltip: format_tooltip(health, &eff, now_ms),
+        menu: build_menu(Some(health), &eff, autostart, now_ms),
         generated_ms: health.generated_ms,
     }
 }
 
-/// The tray when no snapshot could be had at all — the tray process
-/// itself failed to poll, which is broken in the same way a down
-/// backend is. The reason is a closed code from the caller, never
-/// raw error text, because a tooltip is a public surface.
+/// The tray when no snapshot could be had at all.
 pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
+    let ver = env!("CARGO_PKG_VERSION");
     TrayState {
         schema: TRAY_SCHEMA.into(),
         icon: "down".into(),
         color: "red".into(),
-        tooltip: format!("farmd: {}", truncate_str(code, 80)),
-        menu: vec![
-            item("open-dashboard", "Open dashboard", true),
-            item("refresh", "Refresh", false),
-            item("quit-tray", "Quit tray", false),
-            disabled_item("version", format!("farmd {}", env!("CARGO_PKG_VERSION"))),
-        ],
+        tooltip: format!(
+            "farmd {ver} — Can't reach farm ({})",
+            truncate_str(code, 60)
+        ),
+        menu: build_menu(None, &ControlState::default_full(), None, generated_ms),
         generated_ms,
     }
 }
@@ -163,34 +429,52 @@ pub(crate) fn platform() -> Result<Box<dyn Adapter>, String> {
     #[cfg(not(any(windows, unix)))]
     Err("tray-platform-unimplemented: this build has no adapter".into())
 }
-/// A filled circle in the state's colour, `size` by `size` RGBA.
-/// StatusNotifierItem wants pixmaps and Windows wants an icon
-/// handle, and a generated circle avoids shipping binary assets
-/// for four colours. Transparent outside the circle, opaque
-/// inside; no anti-aliasing, because a tray icon at this size is a
-/// colour, not a picture.
+/// A 16x16 farm tractor silhouette, scaled cleanly to `size` by `size` RGBA.
+/// `B` is the tractor body in the state color (green running/Full, amber
+/// Light/degraded, grey Paused/idle, red error/unreachable), `D` is dark
+/// tires & exhaust stack, `H` is bright wheel hubs, and `.` is transparent.
+const TRACTOR_16: [&[u8; 16]; 16] = [
+    b"................",
+    b"................",
+    b"..BBBBBB........",
+    b"..B....B...D....",
+    b"..B....B...D....",
+    b"..B....B...D....",
+    b"..BBBBBBBBBBBB..",
+    b"..BBBBBBBBBBBBB.",
+    b"..BBBBBBBBBBBBB.",
+    b"..DDDD.BBBBBBB..",
+    b".DDDDDDBBBBBDD..",
+    b".DDHHDD....DDDD.",
+    b".DDHHDD....DHHD.",
+    b".DDDDDD....DDDD.",
+    b"..DDDD......DD..",
+    b"................",
+];
+
 #[allow(dead_code)] // drawn by the adapter slice; tested today
 pub(crate) fn icon_rgba(state: &TrayState, size: u32) -> Vec<u8> {
-    let (r, g, b) = match state.color.as_str() {
-        "amber" => (0xd9, 0x8a, 0x00),
-        "green" => (0x1e, 0x8a, 0x3c),
-        "grey" => (0x77, 0x77, 0x77),
-        _ => (0xc0, 0x1e, 0x1e),
+    let body = match state.color.as_str() {
+        "amber" => [0xe3, 0x9b, 0x14, 0xff],
+        "green" => [0x2e, 0xa0, 0x43, 0xff],
+        "grey" => [0x8b, 0x94, 0x9e, 0xff],
+        _ => [0xe0, 0x3e, 0x3e, 0xff],
     };
+    let dark = [0x1c, 0x21, 0x28, 0xff];
+    let hub = [0xe6, 0xed, 0xf3, 0xff];
     let size = size.clamp(8, 256);
     let mut out = Vec::with_capacity((size * size * 4) as usize);
-    // Doubled coordinates keep the circle exact in integers.
-    let centre = i64::from(size);
-    let radius = centre - 2;
     for y in 0..size {
+        let sy = ((y * 16) / size).min(15) as usize;
         for x in 0..size {
-            let dx = 2 * i64::from(x) + 1 - centre;
-            let dy = 2 * i64::from(y) + 1 - centre;
-            if dx * dx + dy * dy <= radius * radius {
-                out.extend_from_slice(&[r, g, b, 0xff]);
-            } else {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-            }
+            let sx = ((x * 16) / size).min(15) as usize;
+            let px = match TRACTOR_16[sy][sx] {
+                b'B' => body,
+                b'D' => dark,
+                b'H' => hub,
+                _ => [0, 0, 0, 0],
+            };
+            out.extend_from_slice(&px);
         }
     }
     out
@@ -211,11 +495,22 @@ pub(crate) fn run_loop(
 ) -> Result<(), String> {
     run_loop_opening(adapter, poll, polls, &mut || {})
 }
+#[cfg(test)]
 pub(crate) fn run_loop_opening(
     adapter: &mut dyn Adapter,
     mut poll: impl FnMut() -> Result<(TrayState, bool), String>,
     polls: Option<usize>,
     open: &mut dyn FnMut(),
+) -> Result<(), String> {
+    run_loop_with_actions(adapter, &mut poll, polls, open, &mut |_| false)
+}
+
+pub(crate) fn run_loop_with_actions(
+    adapter: &mut dyn Adapter,
+    poll: &mut dyn FnMut() -> Result<(TrayState, bool), String>,
+    polls: Option<usize>,
+    open: &mut dyn FnMut(),
+    on_action: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), String> {
     let mut sick = 0u32;
     let mut done = 0;
@@ -263,7 +558,13 @@ pub(crate) fn run_loop_opening(
             match adapter.wait(left).as_deref() {
                 Some("quit-tray") => return Ok(()),
                 Some("open-dashboard") => open(),
-                Some(_) => continue,
+                Some(other) => {
+                    if on_action(other) {
+                        // Control state changed; redraw immediately.
+                        break;
+                    }
+                    continue;
+                }
                 None => break,
             }
         }
@@ -297,9 +598,49 @@ mod tests {
     fn the_menu_opens_the_dashboard_by_default_and_mutates_nothing() {
         let s = tray("busy");
         let ids: Vec<&str> = s.menu.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["open-dashboard", "refresh", "quit-tray", "version"]);
-        assert!(s.menu[0].default && s.menu[0].label == "Open dashboard");
-        assert!(!s.menu[3].enabled && s.menu[3].label.contains(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            ids,
+            [
+                "header",
+                "status",
+                "open-dashboard",
+                "mode-full",
+                "mode-light",
+                "pause-1h",
+                "pause-4h",
+                "pause-forever",
+                "refresh",
+                "uninstall",
+                "quit-tray",
+            ]
+        );
+        assert!(
+            !s.menu[0].enabled
+                && s.menu[0].label.contains(env!("CARGO_PKG_VERSION"))
+                && s.menu[0].label.contains("job farm client")
+        );
+        assert!(!s.menu[1].enabled && s.menu[1].label == "Can't reach farm");
+        assert!(s.menu[2].default && s.menu[2].label == "Open farmd dashboard");
+        let busy =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap();
+        let live_full = state_with_control(
+            &busy.health,
+            &ControlState::default_full(),
+            Some(true),
+            busy.health.generated_ms,
+        );
+        assert_eq!(live_full.menu[1].label, "Running 3 jobs, Full");
+        let light = ControlState::from_mode("light", None, busy.health.generated_ms).unwrap();
+        let live_light =
+            state_with_control(&busy.health, &light, Some(true), busy.health.generated_ms);
+        assert_eq!(live_light.color, "amber");
+        assert_eq!(live_light.menu[1].label, "Running 3 jobs, Light");
+        assert!(
+            live_light.tooltip.contains("Light (40% CPU)"),
+            "{}",
+            live_light.tooltip
+        );
         assert_eq!(s.menu.iter().filter(|m| m.default).count(), 1);
         let json = serde_json::to_string(&s).unwrap();
         for forbidden in ["http", "token", "veto", "cancel"] {
@@ -308,19 +649,21 @@ mod tests {
     }
 
     #[test]
-    fn icons_are_circles_in_the_state_colour() {
+    fn icons_are_tractors_in_the_state_colour() {
         for (icon, rgb) in [
-            ("down", [0xc0, 0x1e, 0x1e]),
-            ("degraded", [0xd9, 0x8a, 0x00]),
-            ("busy", [0x1e, 0x8a, 0x3c]),
-            ("idle", [0x77, 0x77, 0x77]),
+            ("down", [0xe0, 0x3e, 0x3e]),
+            ("degraded", [0xe3, 0x9b, 0x14]),
+            ("busy", [0x2e, 0xa0, 0x43]),
+            ("idle", [0x8b, 0x94, 0x9e]),
         ] {
             let px = icon_rgba(&tray(icon), 32);
             assert_eq!(px.len(), 32 * 32 * 4);
+            // Corner is transparent.
             assert_eq!(&px[0..4], &[0, 0, 0, 0], "{icon} corner");
-            let centre = (16 * 32 + 16) * 4;
-            assert_eq!(&px[centre..centre + 3], &rgb, "{icon} centre");
-            assert_eq!(px[centre + 3], 0xff);
+            // Tractor body pixel at (x=8, y=7) -> (16, 14) in 32x32 carries state colour.
+            let body_at = (14 * 32 + 16) * 4;
+            assert_eq!(&px[body_at..body_at + 3], &rgb, "{icon} body");
+            assert_eq!(px[body_at + 3], 0xff);
         }
         // Absurd sizes clamp rather than allocating without bound.
         assert_eq!(icon_rgba(&tray("idle"), 0).len(), 8 * 8 * 4);

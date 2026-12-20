@@ -39,6 +39,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   dashboard    loopback web page from one health snapshot (token in the URL)
   tray         run the tray; --once prints its state, --stream polls it as JSON lines
   install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
+  uninstall    stop the tray and remove installed farmd files, config, and autostart
   governor     probe|status for a governed worker config
   storage      audit: bounded read-only present bytes by tier (no mount)
   accept-cache prove a custody journal against its slot and destination
@@ -88,6 +89,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   dashboard    loopback web page from one health snapshot (token in the URL)
   tray         run the tray; --once prints its state, --stream polls it as JSON lines
   install      plan|apply|status|gui from one typed JSON request (the GUI and its backend)
+  uninstall    stop the tray and remove installed farmd files, config, and autostart
   --version    version, and the source commit when the build named one
 
 The farm's own commands -- serve, worker, doctor, token, identity,
@@ -220,6 +222,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name; the Condor start still counts,\n  since no attempt-free retry exists yet. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
         "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
+        "uninstall" => "farmd uninstall [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (if running) and remove the installed farmd binary,\n  client.json, control.json, tray launcher, autostart entry, and any token\n  file stored inside config_dir. Prints JSON listing every path removed.\n",
         "accept-cache" => "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n",
         _ => return None,
     })
@@ -504,6 +507,20 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                         server::mint(Path::new(o.req("state")?), o.req("id")?, o.req("role")?)?
                     );
                 }
+                Some("mint-pairing") => {
+                    let o = parse_opts(&rest[1..], &["state", "id", "role", "ttl-secs"], &[])?;
+                    let ttl = o.num("ttl-secs", 900)?;
+                    let (pairing_token, expires_ms) = server::mint_pairing(
+                        Path::new(o.req("state")?),
+                        o.req("id")?,
+                        o.req("role")?,
+                        ttl,
+                    )?;
+                    println!(
+                        "{}",
+                        json!({"pairing_token": pairing_token, "expires_ms": expires_ms})
+                    );
+                }
                 Some("list") => {
                     let o = parse_opts(&rest[1..], &["state"], &[])?;
                     for (id, role) in server::token_list(Path::new(o.req("state")?))? {
@@ -559,6 +576,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         "dashboard" => dashboard_cli(rest),
         "tray" => tray_cli(rest),
         "install" => install_cli(rest),
+        "uninstall" => uninstall_cli(rest),
         #[cfg(not(windows))]
         "storage" => storage_cli(rest),
         #[cfg(not(windows))]
@@ -582,6 +600,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 &[
                     "state",
                     "listen",
+                    "http-listen",
                     "lease-ms",
                     "protected-after-ms",
                     "log-cap-bytes",
@@ -598,6 +617,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             let mut cfg = ServerConfig::new(PathBuf::from(o.req("state")?));
+            cfg.http_listen = o.get("http-listen").map(str::to_string);
             cfg.lease_ms = o.num("lease-ms", cfg.lease_ms)?;
             cfg.protected_after_ms = o.num("protected-after-ms", cfg.protected_after_ms)?;
             cfg.log_cap = o.num("log-cap-bytes", cfg.log_cap)?;
@@ -1044,45 +1064,229 @@ fn live_source(o: &Opts) -> Result<(u64, Option<shared::WorkerConfig>, BackendCh
     Ok((timeout, cfg, backend_choice(o)?))
 }
 
-/// The dashboard's snapshot source. The storage prober lives as
-/// long as the server does, which is what lets it keep one stuck
-/// probe rather than starting another every poll. Windows builds no
-/// prober at all, since doctor makes those snapshots and this client
-/// runs no worker whose tiers it could read, so the page gets
-/// `storage_not_configured` directly.
-fn dashboard_provider(o: &Opts) -> Result<dashboard::Provider, String> {
-    if let Some(doc) = fixture_doc(o)? {
-        return Ok(dashboard::Provider::Fixture(Box::new(doc)));
+fn control_file_path(o: &Opts) -> Option<PathBuf> {
+    if let Some(p) = o.get("control-file") {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(cc) = o.get("client-config") {
+        return Path::new(cc).parent().map(|d| d.join("control.json"));
+    }
+    None
+}
+
+fn initial_control(o: &Opts, path: Option<&Path>) -> Result<tray::ControlState, String> {
+    let now = now_ms();
+    if let Some(mode) = o.get("mode") {
+        let pause_mins = if mode == "paused" { Some(60) } else { None };
+        return tray::ControlState::from_mode(mode, pause_mins, now);
+    }
+    Ok(path
+        .map(|p| tray::ControlState::load(p, now))
+        .unwrap_or_else(tray::ControlState::default_full))
+}
+
+fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRow> {
+    let BackendChoice::Reference {
+        addr,
+        token_file,
+        key,
+    } = choice
+    else {
+        return Vec::new();
+    };
+    let Ok(token) = read_token_file(Path::new(token_file)) else {
+        return Vec::new();
+    };
+    let left = Duration::from_millis(timeout);
+    let response = request_with_deadline(
+        addr,
+        key,
+        Some(&token),
+        "queue",
+        json!({"limit": 100, "offset": 0}),
+        &[],
+        left,
+    )
+    .or_else(|_| {
+        request_with_deadline(addr, key, Some(&token), "worker-jobs", json!({}), &[], left)
+    });
+    let Ok((v, _)) = response else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    let Some(entries) = v.get("jobs").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries {
+        let job = entry.get("job").unwrap_or(entry);
+        let state = job.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        if !matches!(state, "running" | "queued") {
+            continue;
+        }
+        let id = job
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let spec = job.get("spec");
+        let label = spec
+            .and_then(|s| s.get("label"))
+            .or_else(|| job.get("label"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let profile = spec
+            .and_then(|s| s.get("profile"))
+            .or_else(|| job.get("profile"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let class = spec
+            .and_then(|s| s.get("class"))
+            .or_else(|| job.get("class"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("batch")
+            .to_string();
+        let last_attempt = job
+            .get("attempts")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.last());
+        let worker = last_attempt
+            .and_then(|a| a.get("worker"))
+            .or_else(|| job.get("worker"))
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let running_ms = last_attempt
+            .and_then(|a| a.get("started_ms"))
+            .and_then(|x| x.as_u64())
+            .map(|started| now.saturating_sub(started))
+            .or_else(|| job.get("running_ms").and_then(|x| x.as_u64()));
+        let progress = job
+            .get("progress")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let why = entry
+            .get("why")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        rows.push(dashboard::JobRow {
+            id,
+            label,
+            profile,
+            class,
+            state: state.into(),
+            worker,
+            running_ms,
+            progress,
+            why,
+        });
+    }
+    rows
+}
+
+fn fetch_live_log(choice: &BackendChoice, job_id: &str, timeout: u64) -> Result<String, String> {
+    let BackendChoice::Reference {
+        addr,
+        token_file,
+        key,
+    } = choice
+    else {
+        return Err("logs are only available on the reference server".into());
+    };
+    let token = read_token_file(Path::new(token_file))?;
+    let (_v, body) = request_with_deadline(
+        addr,
+        key,
+        Some(&token),
+        "get-log",
+        json!({"job_id": job_id, "offset": 0}),
+        &[],
+        Duration::from_millis(timeout),
+    )?;
+    let text = String::from_utf8_lossy(&body);
+    let max_chars = 64 * 1024;
+    if text.len() > max_chars {
+        Ok(format!(
+            "…(showing last 64 KiB)…\n{}",
+            &text[text.len() - max_chars..]
+        ))
+    } else {
+        Ok(text.into_owned())
+    }
+}
+
+type DashboardSetup = (
+    dashboard::Provider,
+    Option<dashboard::LogFetcher>,
+    Option<PathBuf>,
+);
+
+/// The dashboard's snapshot source.
+fn dashboard_provider_with_controls(
+    o: &Opts,
+    control: Arc<std::sync::Mutex<tray::ControlState>>,
+    control_path: Option<PathBuf>,
+) -> Result<DashboardSetup, String> {
+    if let Some(mut doc) = fixture_doc(o)? {
+        let initial = control.lock().unwrap().clone();
+        doc.control = Some(initial);
+        let shared_doc = Arc::new(doc);
+        let ctrl = control.clone();
+        return Ok((
+            dashboard::Provider::Fixture(Box::new(move || {
+                let mut d = (*shared_doc).clone();
+                d.source = "fixture".into();
+                d.control = Some(ctrl.lock().unwrap().effective(now_ms()));
+                Ok(d)
+            })),
+            None,
+            None,
+        ));
     }
     let (timeout, cfg, choice) = live_source(o)?;
+    let server_target = match &choice {
+        BackendChoice::Reference { addr, .. } => Some(addr.clone()),
+        #[cfg(not(windows))]
+        BackendChoice::HtCondor(_) => Some("HTCondor".into()),
+    };
+    #[cfg(not(windows))]
+    let veto_file = cfg.as_ref().and_then(|c| c.veto_file.clone());
+    #[cfg(windows)]
+    let veto_file: Option<PathBuf> = None;
+    let log_choice = choice.clone();
+    let log_fetcher: dashboard::LogFetcher =
+        Arc::new(move |job_id: &str| fetch_live_log(&log_choice, job_id, timeout));
     #[cfg(not(windows))]
     let storage = cfg.clone().map(dashboard::StorageProber::new);
-    Ok(dashboard::Provider::Live(Box::new(move || {
-        let (snapshot, _code) = fetch_health(&choice, cfg.as_ref(), timeout)?;
-        #[cfg(not(windows))]
-        let tiers = storage
-            .as_ref()
-            .map_or_else(dashboard::storage_not_configured, |p| p.snapshot());
-        #[cfg(windows)]
-        let tiers = dashboard::storage_not_configured();
-        Ok(dashboard::build(snapshot, cfg.as_ref(), tiers))
-    })))
-}
-
-/// One health snapshot for the tray, and nothing else. Building the
-/// whole dashboard here meant probing every storage tier and then
-/// throwing the result away, so a hung mount could hang a command
-/// whose job is to print red promptly.
-enum TraySource {
-    Fixture(Box<health::Health>),
-    Live(Box<(u64, Option<shared::WorkerConfig>, BackendChoice)>),
-}
-
-fn tray_source(o: &Opts) -> Result<TraySource, String> {
-    if let Some(doc) = fixture_doc(o)? {
-        return Ok(TraySource::Fixture(Box::new(doc.health)));
-    }
-    Ok(TraySource::Live(Box::new(live_source(o)?)))
+    Ok((
+        dashboard::Provider::Live(Box::new(move || {
+            let (snapshot, _code) = fetch_health(&choice, cfg.as_ref(), timeout)?;
+            #[cfg(not(windows))]
+            let tiers = storage
+                .as_ref()
+                .map_or_else(dashboard::storage_not_configured, |p| p.snapshot());
+            #[cfg(windows)]
+            let tiers = dashboard::storage_not_configured();
+            let mut d = dashboard::build(snapshot, cfg.as_ref(), tiers);
+            d.server_target = server_target.clone();
+            let now = now_ms();
+            let cur_ctrl = if let Some(path) = &control_path {
+                let loaded = tray::ControlState::load(path, now);
+                *control.lock().unwrap() = loaded.clone();
+                loaded
+            } else {
+                control.lock().unwrap().effective(now)
+            };
+            d.control = Some(cur_ctrl);
+            if d.health.backend.reachable {
+                d.job_rows = fetch_live_jobs(&choice, timeout);
+            }
+            Ok(d)
+        })),
+        Some(log_fetcher),
+        veto_file,
+    ))
 }
 
 fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opts, String> {
@@ -1095,6 +1299,8 @@ fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opt
         "timeout-ms",
         "fixture",
         "client-config",
+        "mode",
+        "control-file",
     ];
     allowed.extend_from_slice(extra);
     parse_opts(rest, &allowed, bools)
@@ -1104,7 +1310,23 @@ fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opt
 fn dashboard_cli(rest: &[String]) -> Result<(), String> {
     let o = dashboard_opts(rest, &["listen"], &["handoff"])?;
     let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
-    dashboard::serve(dashboard_provider(&o)?, &listen, o.flag("handoff"))
+    let control_path = control_file_path(&o);
+    let control = Arc::new(std::sync::Mutex::new(initial_control(
+        &o,
+        control_path.as_deref(),
+    )?));
+    let (provider, log_fetcher, veto_file) =
+        dashboard_provider_with_controls(&o, control.clone(), control_path.clone())?;
+    #[cfg(windows)]
+    let _ = veto_file;
+    let controls = dashboard::DashboardControls {
+        control,
+        control_path,
+        #[cfg(not(windows))]
+        veto_file,
+        log_fetcher,
+    };
+    dashboard::serve_with_controls(provider, &listen, o.flag("handoff"), controls)
 }
 
 /// Hand a page to the reader's browser. One opener serves the tray's
@@ -1171,54 +1393,194 @@ fn dashboard_args(rest: &[String]) -> Vec<String> {
     args
 }
 
+enum TraySource {
+    Fixture(Box<health::Health>),
+    Live(Box<(u64, Option<shared::WorkerConfig>, BackendChoice)>),
+}
+
+fn tray_source(o: &Opts) -> Result<TraySource, String> {
+    if let Some(doc) = fixture_doc(o)? {
+        return Ok(TraySource::Fixture(Box::new(doc.health)));
+    }
+    Ok(TraySource::Live(Box::new(live_source(o)?)))
+}
+
+fn autostart_stub_path() -> PathBuf {
+    let d = default_install_defaults();
+    #[cfg(windows)]
+    {
+        PathBuf::from(&d.units_dir).join("farmd-tray.cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(&d.units_dir)
+            .join("graphical-session.target.wants")
+            .join("farmd-tray.service")
+    }
+}
+
+fn toggle_autostart(launcher_dir: Option<&Path>) -> bool {
+    let stub = autostart_stub_path();
+    if stub.exists() || stub.is_symlink() {
+        let _ = std::fs::remove_file(&stub);
+        return false;
+    }
+    let Some(dir) = launcher_dir else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let launcher = dir.join("farmd-tray.cmd");
+        if launcher.is_file() {
+            if let Some(parent) = stub.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let body = format!(
+                "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\"\r\n",
+                launcher.display()
+            );
+            return std::fs::write(&stub, body).is_ok();
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        let unit = PathBuf::from(&default_install_defaults().units_dir).join("farmd-tray.service");
+        if unit.is_file() {
+            if let Some(parent) = stub.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return std::os::unix::fs::symlink(&unit, &stub).is_ok();
+        }
+        false
+    }
+}
+
 /// `farmd tray`: the typed state with `--once`, JSON lines with
 /// `--stream`, and this platform's tray without either — the Linux
 /// StatusNotifierItem, or `Shell_NotifyIconW` on Windows.
 fn tray_cli(rest: &[String]) -> Result<(), String> {
-    // `--detach-console` parses on both platforms, so the tray takes
-    // the same options everywhere and the installed Windows launcher
-    // doesn't need a spelling of its own. Linux ignores it.
-    let o = dashboard_opts(rest, &["polls"], &["once", "stream", "detach-console"])?;
-    if o.flag("stream") && !o.flag("once") {
+    let o = dashboard_opts(
+        rest,
+        &["polls"],
+        &["once", "dump-menu", "stream", "detach-console"],
+    )?;
+    if o.flag("stream") && !o.flag("once") && !o.flag("dump-menu") {
         return tray_stream(&o);
     }
     if o.get("polls").is_some() && !o.flag("stream") {
         return Err("bad-polls: --polls bounds --stream, so it needs it".into());
     }
-    if !o.flag("once") {
+    let control_path = control_file_path(&o);
+    let launcher_dir = o
+        .get("client-config")
+        .and_then(|cc| Path::new(cc).parent().map(Path::to_path_buf));
+    let mut control = initial_control(&o, control_path.as_deref())?;
+    let autostart_enabled = launcher_dir.as_ref().map(|_| {
+        let p = autostart_stub_path();
+        p.exists() || p.is_symlink()
+    });
+    if !o.flag("once") && !o.flag("dump-menu") {
         let mut adapter = tray::platform()?;
         let source = tray_source(&o)?;
+        let _tunnel = o
+            .get("client-config")
+            .and_then(|cc| install::load_client(Path::new(cc)).ok())
+            .and_then(|cfg| {
+                let server = cfg.client.server?;
+                let tunnel = cfg.client.ssh_tunnel?;
+                Some(SshTunnelSupervisor::start(server, tunnel))
+            });
         let args = dashboard_args(rest);
         let mut open = move || open_dashboard(&args);
-        // Only the bare tray detaches, and only once the adapter
-        // exists and the source is resolved. Detaching earlier
-        // would take the console a refusal needs to print on, and
-        // detaching for `--once` or `--stream` would throw away the
-        // JSON somebody asked for. What's left after this point is
-        // the loop, whose errors the launcher redirects to nul
-        // anyway.
+        #[cfg(not(windows))]
+        let veto_file = match &source {
+            TraySource::Live(live) => live.1.as_ref().and_then(|c| c.veto_file.clone()),
+            TraySource::Fixture(_) => None,
+        };
         #[cfg(windows)]
         if o.flag("detach-console") {
             crate::win32::detach_console();
         }
-        return tray::run_loop_opening(
-            adapter.as_mut(),
-            move || match &source {
-                TraySource::Fixture(h) => Ok((tray::state(h), dashboard::health_busy(h))),
+        let shared_ctrl = Arc::new(std::sync::Mutex::new(control));
+        let shared_auto = Arc::new(std::sync::Mutex::new(autostart_enabled));
+        let poll_ctrl = shared_ctrl.clone();
+        let poll_auto = shared_auto.clone();
+        let poll_path = control_path.clone();
+        let mut poll = move || {
+            let now = now_ms();
+            let cur = if let Some(path) = &poll_path {
+                let loaded = tray::ControlState::load(path, now);
+                *poll_ctrl.lock().unwrap() = loaded.clone();
+                loaded
+            } else {
+                poll_ctrl.lock().unwrap().effective(now)
+            };
+            let auto = *poll_auto.lock().unwrap();
+            match &source {
+                TraySource::Fixture(h) => Ok((
+                    tray::state_with_control(h, &cur, auto, now),
+                    dashboard::health_busy(h),
+                )),
                 TraySource::Live(live) => {
                     let (timeout, cfg, choice) = &**live;
-                    fetch_health(choice, cfg.as_ref(), *timeout)
-                        .map(|(h, _)| (tray::state(&h), dashboard::health_busy(&h)))
+                    fetch_health(choice, cfg.as_ref(), *timeout).map(|(h, _)| {
+                        (
+                            tray::state_with_control(&h, &cur, auto, now),
+                            dashboard::health_busy(&h),
+                        )
+                    })
                 }
-            },
+            }
+        };
+        let mut on_action = move |act: &str| -> bool {
+            let now = now_ms();
+            if act == "uninstall" {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(["install", "gui", "--uninstall"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let _ = cmd.spawn();
+                }
+                return false;
+            }
+            if act == "autostart-toggle" {
+                let next = toggle_autostart(launcher_dir.as_deref());
+                *shared_auto.lock().unwrap() = Some(next);
+                return true;
+            }
+            let mut guard = shared_ctrl.lock().unwrap();
+            if guard.apply_action(act, now) {
+                if let Some(path) = &control_path {
+                    let _ = guard.save(path);
+                }
+                #[cfg(not(windows))]
+                if let Some(veto) = &veto_file {
+                    tray::sync_veto_file(veto, &guard, now);
+                }
+                return true;
+            }
+            false
+        };
+        let res = tray::run_loop_with_actions(
+            adapter.as_mut(),
+            &mut poll,
             None,
             &mut open,
+            &mut on_action,
         );
+        close_dashboard();
+        return res;
     }
-    // A poll that couldn't be had at all is still a red tray, with
-    // a closed code rather than the raw error in a tooltip.
-    // Usage refuses while the source is resolved; only the poll
-    // itself becomes red.
     let fetched = match tray_source(&o)? {
         TraySource::Fixture(health) => Ok(*health),
         TraySource::Live(live) => {
@@ -1226,10 +1588,25 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             fetch_health(&choice, cfg.as_ref(), timeout).map(|(health, _)| health)
         }
     };
+    let now = now_ms();
+    control = control.effective(now);
     let state = match fetched {
-        Ok(health) => tray::state(&health),
-        Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now_ms()),
+        Ok(health) => tray::state_with_control(&health, &control, autostart_enabled, now),
+        Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now),
     };
+    if o.flag("dump-menu") {
+        println!("tooltip: {}", state.tooltip);
+        println!("icon: {} ({})", state.icon, state.color);
+        for m in &state.menu {
+            let flags = match (m.enabled, m.default) {
+                (false, _) => "[disabled]",
+                (true, true) => "[default]",
+                (true, false) => "[enabled]",
+            };
+            println!("{flags:10} {:18} {}", m.id, m.label);
+        }
+        return Ok(());
+    }
     println!("{}", serde_json::to_string_pretty(&state).unwrap());
     Ok(())
 }
@@ -1243,7 +1620,11 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     if !matches!(mode, "plan" | "apply" | "status" | "gui") {
         return Err("usage: farmd install plan|apply|status|gui [--request FILE|-] [--yes]".into());
     }
-    let o = parse_opts(&rest[1..], &["request", "listen"], &["yes", "no-open"])?;
+    let o = parse_opts(
+        &rest[1..],
+        &["request", "listen"],
+        &["yes", "no-open", "uninstall"],
+    )?;
     let request = if let Some(source) = o.get("request") {
         let mut bytes = Vec::new();
         if source == "-" {
@@ -1274,6 +1655,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             self_bytes,
             o.get("listen").unwrap_or("127.0.0.1:0"),
             !o.flag("no-open"),
+            o.flag("uninstall"),
         );
     }
     let request = request.ok_or("missing --request")?;
@@ -1426,17 +1808,266 @@ fn diagnose_install_health(
                 )
             }
         }
+        Err(e) if e.starts_with("ssh-tunnel-") => (
+            "ssh-tunnel-failed".into(),
+            format!(
+                "Could not open the SSH tunnel ({e}). Make sure you copied your SSH public key \
+                 into portal Step 2 and registered this machine, then click Try again."
+            ),
+        ),
         Err(_) => (
             "check-failed".into(),
             format!(
                 "Could not check farm health at {server}. Verify the server address, pinned \
-                 server key, and token file, then click Check connection again."
+                 server key, and token file, then click Try again."
             ),
         ),
     }
 }
 
+fn spawn_ssh_tunnel(
+    local_addr: &str,
+    tunnel: &install::SshTunnel,
+) -> Result<std::process::Child, String> {
+    let remote = tunnel
+        .remote_forward
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/run/farmd/farmd.sock");
+    let forward = format!("{local_addr}:{remote}");
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args([
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ConnectTimeout=10",
+    ]);
+    if let Some(kh) = &tunnel.known_hosts_file {
+        if kh.is_file() {
+            cmd.args(["-o", "StrictHostKeyChecking=yes"]);
+            cmd.arg("-o")
+                .arg(format!("UserKnownHostsFile={}", kh.display()));
+        } else {
+            cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+            cmd.arg("-o")
+                .arg(format!("UserKnownHostsFile={}", kh.display()));
+        }
+    } else {
+        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
+    cmd.arg("-i")
+        .arg(&tunnel.identity_file)
+        .arg("-L")
+        .arg(&forward)
+        .arg(&tunnel.target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("ssh-tunnel-spawn: could not start ssh ({e})"))
+}
+
+fn tcp_accepting(addr: &str) -> bool {
+    addr.parse::<std::net::SocketAddr>().ok().is_some_and(|sa| {
+        std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(250)).is_ok()
+    })
+}
+
+struct SshTunnelSupervisor {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+}
+
+impl SshTunnelSupervisor {
+    fn start(local_addr: String, tunnel: install::SshTunnel) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let stop_bg = stop.clone();
+        let child_bg = child_slot.clone();
+        // Start first connection synchronously up to 3s so the initial tray poll sees live data.
+        if !tcp_accepting(&local_addr) {
+            if let Ok(c) = spawn_ssh_tunnel(&local_addr, &tunnel) {
+                *child_slot.lock().unwrap() = Some(c);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline && !tcp_accepting(&local_addr) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        std::thread::spawn(move || {
+            let mut backoff_ms = 2_000u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let alive = {
+                    let mut g = child_bg.lock().unwrap();
+                    match g.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(None) => true,
+                            _ => {
+                                *g = None;
+                                false
+                            }
+                        },
+                        None => false,
+                    }
+                };
+                if !alive && !tcp_accepting(&local_addr) {
+                    if let Ok(c) = spawn_ssh_tunnel(&local_addr, &tunnel) {
+                        *child_bg.lock().unwrap() = Some(c);
+                        backoff_ms = 2_000;
+                    } else {
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                    }
+                }
+                let mut waited = 0u64;
+                while waited < backoff_ms && !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    waited += 250;
+                }
+            }
+        });
+        Self {
+            stop,
+            child: child_slot,
+        }
+    }
+}
+
+impl Drop for SshTunnelSupervisor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn ensure_ssh_keypair(cred_dir: &Path) -> Option<(PathBuf, String)> {
+    let key_path = cred_dir.join("id_ed25519");
+    let pub_path = cred_dir.join("id_ed25519.pub");
+    if !key_path.is_file() || !pub_path.is_file() {
+        let _ = std::fs::create_dir_all(cred_dir);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(cred_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.args(["-t", "ed25519", "-N", "", "-C", "farmd-client", "-f"])
+            .arg(&key_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if !cmd.status().is_ok_and(|s| s.success()) {
+            return None;
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::win32::lock_token_file_to_owner(&key_path);
+        }
+    }
+    let pub_text = std::fs::read_to_string(&pub_path).ok()?.trim().to_string();
+    if pub_text.is_empty() {
+        return None;
+    }
+    Some((key_path, pub_text))
+}
+
+fn detect_existing_version(prefix: &Path) -> Option<String> {
+    let bin = prefix
+        .join("bin")
+        .join(if cfg!(windows) { "farmd.exe" } else { "farmd" });
+    if !bin.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .strip_prefix("farmd ")
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_string)
+}
+
 fn check_installed_health(request: &install::Request) -> Result<health::Health, String> {
+    // If an SSH tunnel is configured and the local loopback port isn't
+    // already open, bring up a short-lived tunnel for this check so we
+    // verify the full end-to-end path before reporting "installed".
+    let mut temp_tunnel: Option<std::process::Child> = None;
+    if let (Some(server), Some(tunnel)) = (&request.client.server, &request.client.ssh_tunnel) {
+        if !tcp_accepting(server) {
+            let mut child = spawn_ssh_tunnel(server, tunnel)?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                if tcp_accepting(server) {
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    let mut err = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = std::io::Read::read_to_string(&mut se, &mut err);
+                    }
+                    let msg = err.trim();
+                    return Err(format!(
+                        "ssh-tunnel-failed: SSH exited ({status}){}",
+                        if msg.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {msg}")
+                        }
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !tcp_accepting(server) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "ssh-tunnel-timeout: SSH tunnel to {} did not open {server} within 8 seconds",
+                    tunnel.target
+                ));
+            }
+            temp_tunnel = Some(child);
+        }
+    }
     let mut o = Opts::default();
     o.0.insert(
         "client-config".into(),
@@ -1446,8 +2077,13 @@ fn check_installed_health(request: &install::Request) -> Result<health::Health, 
             .to_string_lossy()
             .into_owned()],
     );
-    let (timeout, cfg, choice) = live_source(&o)?;
-    Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0)
+    let res = live_source(&o)
+        .and_then(|(timeout, cfg, choice)| Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0));
+    if let Some(mut child) = temp_tunnel {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    res
 }
 
 #[derive(Clone, Serialize)]
@@ -1459,43 +2095,88 @@ struct InstallDefaults {
     server: String,
     server_key: String,
     token_file: String,
+    ssh_target: String,
+    ssh_remote: String,
+    ssh_identity_file: String,
+    ssh_public_key: String,
 }
 
 fn default_install_defaults() -> InstallDefaults {
-    #[cfg(windows)]
-    {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-        let roaming = std::env::var("APPDATA").unwrap_or_else(|_| local.clone());
-        InstallDefaults {
-            prefix: format!(r"{local}\farmd"),
-            config_dir: format!(r"{local}\farmd\config"),
-            units_dir: format!(r"{roaming}\Microsoft\Windows\Start Menu\Programs\Startup"),
-            tray_autostart: true,
-            server: "127.0.0.1:7411".into(),
-            server_key: String::new(),
-            token_file: format!(r"{local}\farmd\credentials\client.token"),
+    let mut d = {
+        #[cfg(windows)]
+        {
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
+            let roaming = std::env::var("APPDATA").unwrap_or_else(|_| local.clone());
+            InstallDefaults {
+                prefix: format!(r"{local}\farmd"),
+                config_dir: format!(r"{local}\farmd\config"),
+                units_dir: format!(r"{roaming}\Microsoft\Windows\Start Menu\Programs\Startup"),
+                tray_autostart: true,
+                server: "127.0.0.1:7411".into(),
+                server_key: String::new(),
+                token_file: format!(r"{local}\farmd\credentials\client.token"),
+                ssh_target: String::new(),
+                ssh_remote: "/run/farmd/farmd.sock".into(),
+                ssh_identity_file: format!(r"{local}\farmd\credentials\id_ed25519"),
+                ssh_public_key: String::new(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            InstallDefaults {
+                prefix: format!("{home}/.local"),
+                config_dir: format!("{home}/.config/farmd"),
+                units_dir: format!("{home}/.config/systemd/user"),
+                tray_autostart: true,
+                server: "127.0.0.1:7411".into(),
+                server_key: String::new(),
+                token_file: format!("{home}/.local/state/farmd/credentials/client.token"),
+                ssh_target: String::new(),
+                ssh_remote: "/run/farmd/farmd.sock".into(),
+                ssh_identity_file: format!("{home}/.local/state/farmd/credentials/id_ed25519"),
+                ssh_public_key: String::new(),
+            }
+        }
+    };
+    // Pre-fill from an existing install's client.json when upgrading in place.
+    let existing_cfg = PathBuf::from(&d.config_dir).join("client.json");
+    if let Ok(cfg) = install::load_client(&existing_cfg) {
+        if let Some(s) = cfg.client.server {
+            d.server = s;
+        }
+        if let Some(k) = cfg.client.server_key {
+            d.server_key = k;
+        }
+        if let Some(tf) = cfg.client.token_file {
+            d.token_file = tf.display().to_string();
+        }
+        if let Some(t) = cfg.client.ssh_tunnel {
+            d.ssh_target = t.target;
+            d.ssh_identity_file = t.identity_file.display().to_string();
+            if let Some(rf) = t.remote_forward {
+                d.ssh_remote = rf;
+            }
         }
     }
-    #[cfg(not(windows))]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        InstallDefaults {
-            prefix: format!("{home}/.local"),
-            config_dir: format!("{home}/.config/farmd"),
-            units_dir: format!("{home}/.config/systemd/user"),
-            tray_autostart: true,
-            server: "127.0.0.1:7411".into(),
-            server_key: String::new(),
-            token_file: format!("{home}/.local/state/farmd/credentials/client.token"),
-        }
-    }
+    d
 }
 
 #[cfg(windows)]
 fn windows_double_click() -> Result<(), String> {
     let defaults = default_install_defaults();
+    let installed_exe = PathBuf::from(&defaults.prefix)
+        .join("bin")
+        .join("farmd.exe");
     let client_json = PathBuf::from(&defaults.config_dir).join("client.json");
-    let res = if client_json.is_file() {
+    let running_installed = std::env::current_exe().ok().is_some_and(|me| {
+        me.to_string_lossy()
+            .eq_ignore_ascii_case(&installed_exe.to_string_lossy())
+    });
+    // Double-clicking a downloaded farmd.exe (outside the install folder)
+    // opens the install/upgrade wizard even when an older version is
+    // already installed; double-clicking the installed copy runs the tray.
+    let res = if running_installed && client_json.is_file() {
         tray_cli(&[
             "--client-config".into(),
             client_json.to_string_lossy().into_owned(),
@@ -1513,7 +2194,154 @@ fn windows_double_click() -> Result<(), String> {
     res
 }
 
-fn spawn_installed_tray(request: &install::Request) -> Result<(), String> {
+fn managed_install_paths(
+    prefix: &Path,
+    config_dir: &Path,
+    units_dir: &Path,
+    token_file: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        paths.push(units_dir.join("farmd-tray.cmd"));
+        paths.push(config_dir.join("farmd-tray.cmd"));
+        paths.push(config_dir.join("client.json"));
+        paths.push(config_dir.join("control.json"));
+        paths.push(prefix.join("bin").join("farmd.exe"));
+    }
+    #[cfg(not(windows))]
+    {
+        paths.push(
+            units_dir
+                .join("graphical-session.target.wants")
+                .join("farmd-tray.service"),
+        );
+        paths.push(units_dir.join("farmd-tray.service"));
+        paths.push(config_dir.join("client.json"));
+        paths.push(config_dir.join("control.json"));
+        paths.push(prefix.join("bin").join("farmd"));
+    }
+    if let Some(tf) = token_file {
+        if tf.starts_with(config_dir)
+            || tf.parent().is_some_and(|p| {
+                p.file_name().is_some_and(|n| n == "credentials") && p.starts_with(prefix)
+            })
+        {
+            paths.push(tf.to_path_buf());
+        }
+    }
+    let default_tok = PathBuf::from(&default_install_defaults().token_file);
+    if (default_tok.starts_with(prefix) || default_tok.starts_with(config_dir))
+        && !paths.contains(&default_tok)
+    {
+        paths.push(default_tok);
+    }
+    for extra in [
+        prefix.join(".install.lock"),
+        config_dir.join(".install.lock"),
+        prefix.join("credentials").join("known_hosts"),
+        prefix.join("credentials").join("id_ed25519"),
+        prefix.join("credentials").join("id_ed25519.pub"),
+    ] {
+        if !paths.contains(&extra) {
+            paths.push(extra);
+        }
+    }
+    paths
+}
+
+fn remove_managed_install(
+    prefix: &Path,
+    config_dir: &Path,
+    units_dir: &Path,
+    token_file: Option<&Path>,
+) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        crate::tray_windows::close_existing_tray();
+        crate::win32::unregister_windows_uninstall_entry();
+    }
+    let self_exe = std::env::current_exe().ok();
+    let mut removed = Vec::new();
+    for path in managed_install_paths(prefix, config_dir, units_dir, token_file) {
+        if !path.exists() && !path.is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            let is_self = self_exe.as_ref().is_some_and(|me| {
+                me.to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            });
+            if is_self {
+                // Running binary on Windows cannot unlink itself directly;
+                // schedule deletion after process exit via cmd.exe.
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("cmd.exe")
+                    .args([
+                        "/d",
+                        "/c",
+                        &format!(
+                            "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\"",
+                            path.display()
+                        ),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                removed.push(format!("{} (scheduled on exit)", path.display()));
+                continue;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = &self_exe;
+        if std::fs::remove_file(&path).is_ok() {
+            removed.push(path.display().to_string());
+        }
+    }
+    // Best-effort cleanup of empty managed directories (never deletes non-empty user dirs).
+    for dir in [
+        prefix.join("bin"),
+        config_dir.to_path_buf(),
+        prefix.join("credentials"),
+        prefix.to_path_buf(),
+    ] {
+        let _ = std::fs::remove_dir(&dir);
+    }
+    removed
+}
+
+fn uninstall_cli(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(rest, &["prefix", "config-dir", "units-dir"], &["yes"])?;
+    let d = default_install_defaults();
+    let prefix = PathBuf::from(o.get("prefix").unwrap_or(&d.prefix));
+    let config_dir = PathBuf::from(o.get("config-dir").unwrap_or(&d.config_dir));
+    let units_dir = PathBuf::from(o.get("units-dir").unwrap_or(&d.units_dir));
+    let token_from_cfg = std::fs::read_to_string(config_dir.join("client.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("token_file")
+                .and_then(|x| x.as_str())
+                .map(PathBuf::from)
+        });
+    let removed =
+        remove_managed_install(&prefix, &config_dir, &units_dir, token_from_cfg.as_deref());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "schema": "farmd/uninstall/v1",
+            "removed": removed,
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
+fn spawn_installed_tray(request: &install::Request) -> Result<std::process::Child, String> {
     let bin_name = if cfg!(windows) { "farmd.exe" } else { "farmd" };
     let bin = request.prefix.join("bin").join(bin_name);
     let client_json = request.config_dir.join("client.json");
@@ -1534,8 +2362,7 @@ fn spawn_installed_tray(request: &install::Request) -> Result<(), String> {
     }
     command
         .spawn()
-        .map_err(|e| format!("start-tray {}: {e}", bin.display()))?;
-    Ok(())
+        .map_err(|e| format!("start-tray {}: {e}", bin.display()))
 }
 
 /// The visible walkthrough. It serves the same plan, apply, and
@@ -1550,7 +2377,9 @@ fn install_gui(
     self_bytes: Vec<u8>,
     listen: &str,
     open: bool,
+    uninstall_mode: bool,
 ) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     #[derive(Clone, Serialize)]
     struct Step {
@@ -1563,6 +2392,7 @@ fn install_gui(
     struct Session {
         schema: String,
         version: String,
+        existing_version: Option<String>,
         commit: String,
         scope: String,
         phase: String,
@@ -1572,6 +2402,8 @@ fn install_gui(
         health: Option<health::Health>,
         health_hint: String,
         tray_launched: bool,
+        #[serde(default)]
+        removed: Vec<String>,
         error: String,
     }
     const LABELS: [(&str, &str); 6] = [
@@ -1579,7 +2411,7 @@ fn install_gui(
         ("client-config", "Write client config"),
         ("tray-unit", install::TRAY_STEP_LABEL),
         ("tray-enabled-link", "Enable autostart at sign-in"),
-        ("health", "Test farm connection"),
+        ("health", "Checking the connection to the farm"),
         ("setup", "Verify installed files"),
     ];
     fn make_steps(plan: Option<&install::Report>) -> Vec<Step> {
@@ -1601,17 +2433,51 @@ fn install_gui(
             })
             .collect()
     }
-    let (initial_phase, initial_plan, defaults) = match &initial_request {
-        Some(req) => {
-            let plan = install::run("plan", req, &self_bytes)?;
-            ("planned", Some(plan), None)
-        }
-        None => ("setup", None, Some(default_install_defaults())),
-    };
+    let (initial_phase, initial_plan, defaults, initial_removed, existing_version) =
+        if uninstall_mode {
+            let d = default_install_defaults();
+            let existing: Vec<String> = managed_install_paths(
+                Path::new(&d.prefix),
+                Path::new(&d.config_dir),
+                Path::new(&d.units_dir),
+                Some(Path::new(&d.token_file)),
+            )
+            .into_iter()
+            .filter(|p| p.exists() || p.is_symlink())
+            .map(|p| p.display().to_string())
+            .collect();
+            let ev = detect_existing_version(Path::new(&d.prefix));
+            ("uninstall-confirm", None, None, existing, ev)
+        } else {
+            match &initial_request {
+                Some(req) => {
+                    let plan = install::run("plan", req, &self_bytes)?;
+                    let ev = detect_existing_version(&req.prefix);
+                    ("planned", Some(plan), None, Vec::new(), ev)
+                }
+                None => {
+                    let mut d = default_install_defaults();
+                    let ev = detect_existing_version(Path::new(&d.prefix));
+                    if let Some(cred_dir) = Path::new(&d.ssh_identity_file).parent() {
+                        if let Some((key_path, pub_key)) = ensure_ssh_keypair(cred_dir) {
+                            d.ssh_identity_file = key_path.display().to_string();
+                            d.ssh_public_key = pub_key;
+                        }
+                    }
+                    ("setup", None, Some(d), Vec::new(), ev)
+                }
+            }
+        };
     let active_request = Arc::new(Mutex::new(initial_request));
+    let pending_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let pending_known_hosts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let pending_code: Arc<Mutex<Option<https_wire::ConnectionCode>>> = Arc::new(Mutex::new(None));
+    let launched_tray: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let last_activity = Arc::new(AtomicU64::new(now_ms()));
     let session = Arc::new(Mutex::new(Session {
         schema: "farmd/install-session/v1".into(),
         version: env!("CARGO_PKG_VERSION").into(),
+        existing_version,
         commit: option_env!("FARMD_SOURCE_COMMIT")
             .unwrap_or("")
             .chars()
@@ -1625,8 +2491,32 @@ fn install_gui(
         health: None,
         health_hint: String::new(),
         tray_launched: false,
+        removed: initial_removed,
         error: String::new(),
     }));
+    // Idle-exit watchdog: exits the local installer automatically once
+    // finished/failed/uninstalled (5 min idle) or abandoned (15 min idle).
+    {
+        let watch_session = session.clone();
+        let watch_activity = last_activity.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let idle_ms = now_ms().saturating_sub(watch_activity.load(Ordering::Relaxed));
+            let phase = watch_session.lock().unwrap().phase.clone();
+            let limit_ms = match phase.as_str() {
+                "done"
+                | "installed-health-failed"
+                | "uninstalled"
+                | "rolled-back"
+                | "recovery-owed" => 5 * 60 * 1000,
+                "running" => u64::MAX,
+                _ => 15 * 60 * 1000,
+            };
+            if idle_ms >= limit_ms {
+                std::process::exit(0);
+            }
+        });
+    }
     let token = dashboard::mint_token()?;
     let code = Arc::new(Mutex::new(Some((
         dashboard::mint_token()?,
@@ -1667,7 +2557,10 @@ fn install_gui(
         }
         let host = bound.to_string();
         Arc::new(move |req: &dashboard::Request| {
-            let route_max_body = if req.method == "POST" && req.path == "/api/plan" {
+            last_activity.store(now_ms(), Ordering::Relaxed);
+            let route_max_body = if req.method == "POST"
+                && matches!(req.path.as_str(), "/api/plan" | "/api/recheck")
+            {
                 max_body
             } else {
                 0
@@ -1717,6 +2610,8 @@ fn install_gui(
                 | ("POST", "/api/plan")
                 | ("POST", "/api/apply")
                 | ("POST", "/api/recheck")
+                | ("POST", "/api/undo")
+                | ("POST", "/api/close")
                 | ("POST", "/api/start-tray") => {
                     if !given
                         .as_deref()
@@ -1729,14 +2624,80 @@ fn install_gui(
                         if !matches!(s.phase.as_str(), "setup" | "planned") {
                             return dashboard::error(409, "already-running");
                         }
-                        match serde_json::from_slice::<install::Request>(&req.body)
+                        let mut raw_val =
+                            match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    s.error = format!("bad-install-request: {e}");
+                                    return page(
+                                        "application/json",
+                                        &serde_json::to_string(&*s).unwrap(),
+                                    );
+                                }
+                            };
+                        let pasted_token = raw_val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("token"))
+                            .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
+                            .filter(|t| !t.is_empty());
+                        let pasted_kh = raw_val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("ssh_known_hosts"))
+                            .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
+                            .filter(|t| !t.is_empty());
+                        let pasted_code_str = raw_val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("connection_code"))
+                            .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
+                            .filter(|t| !t.is_empty());
+                        let parsed_code = match pasted_code_str {
+                            Some(ref raw) => match https_wire::parse_connection_code(raw) {
+                                Ok(c) => Some(c),
+                                Err(msg) => {
+                                    *active_request.lock().unwrap() = None;
+                                    *pending_token.lock().unwrap() = None;
+                                    *pending_known_hosts.lock().unwrap() = None;
+                                    *pending_code.lock().unwrap() = None;
+                                    s.steps = make_steps(None);
+                                    s.report = None;
+                                    s.phase = "setup".into();
+                                    s.error = msg;
+                                    return page(
+                                        "application/json",
+                                        &serde_json::to_string(&*s).unwrap(),
+                                    );
+                                }
+                            },
+                            None => None,
+                        };
+                        match serde_json::from_value::<install::Request>(raw_val)
                             .map_err(|e| format!("bad-install-request: {e}"))
-                            .and_then(|parsed| {
+                            .and_then(|mut parsed| {
+                                if let Some(ref code) = parsed_code {
+                                    parsed.client.server = Some(code.server.clone());
+                                    parsed.client.server_key = Some(code.server_key.clone());
+                                    parsed.client.ssh_tunnel = None;
+                                }
+                                if let Some(ref kh_line) = pasted_kh {
+                                    let _ = kh_line;
+                                    if let Some(ref mut tunnel) = parsed.client.ssh_tunnel {
+                                        if tunnel.known_hosts_file.is_none() {
+                                            if let Some(cred_dir) = tunnel.identity_file.parent() {
+                                                tunnel.known_hosts_file =
+                                                    Some(cred_dir.join("known_hosts"));
+                                            }
+                                        }
+                                    }
+                                }
                                 install::run("plan", &parsed, &self_bytes)
                                     .map(|plan| (parsed, plan))
                             }) {
                             Ok((parsed, plan)) => {
+                                s.existing_version = detect_existing_version(&parsed.prefix);
                                 *active_request.lock().unwrap() = Some(parsed);
+                                *pending_token.lock().unwrap() = pasted_token;
+                                *pending_known_hosts.lock().unwrap() = pasted_kh;
+                                *pending_code.lock().unwrap() = parsed_code;
                                 s.steps = make_steps(Some(&plan));
                                 s.report = Some(plan);
                                 s.phase = "planned".into();
@@ -1744,6 +2705,9 @@ fn install_gui(
                             }
                             Err(msg) => {
                                 *active_request.lock().unwrap() = None;
+                                *pending_token.lock().unwrap() = None;
+                                *pending_known_hosts.lock().unwrap() = None;
+                                *pending_code.lock().unwrap() = None;
                                 s.steps = make_steps(None);
                                 s.report = None;
                                 s.phase = "setup".into();
@@ -1760,9 +2724,84 @@ fn install_gui(
                             }
                             active_request.lock().unwrap().clone()
                         };
-                        let Some(req_val) = req_val else {
-                            return dashboard::error(409, "not-installed");
+                        let mut req_val = match req_val {
+                            Some(r) => r,
+                            None => return dashboard::error(409, "not-installed"),
                         };
+                        if !req.body.is_empty() {
+                            let parsed_body =
+                                serde_json::from_slice::<serde_json::Value>(&req.body).ok();
+                            let retry_code = parsed_body
+                                .as_ref()
+                                .and_then(|v| v.get("connection_code"))
+                                .and_then(|t| t.as_str())
+                                .map(|t| t.trim().to_string())
+                                .filter(|t| !t.is_empty());
+                            if let Some(raw_code) = retry_code {
+                                match https_wire::parse_connection_code(&raw_code).and_then(
+                                    |code| {
+                                        let (tok, _, _) = https_wire::redeem_pairing_code(
+                                            &code,
+                                            Duration::from_secs(15),
+                                        )?;
+                                        Ok((code, tok))
+                                    },
+                                ) {
+                                    Ok((code, tok)) => {
+                                        req_val.client.server = Some(code.server);
+                                        req_val.client.server_key = Some(code.server_key);
+                                        req_val.client.ssh_tunnel = None;
+                                        if let Some(tf) = &req_val.client.token_file {
+                                            if let Err(e) =
+                                                write_private_token_file(Path::new(tf), &tok)
+                                            {
+                                                let mut s = session.lock().unwrap();
+                                                s.health_hint =
+                                                    format!("Could not save token file: {e}");
+                                                return page(
+                                                    "application/json",
+                                                    &serde_json::to_string(&*s).unwrap(),
+                                                );
+                                            }
+                                        }
+                                        let _ = install::run("apply", &req_val, &self_bytes);
+                                        *active_request.lock().unwrap() = Some(req_val.clone());
+                                    }
+                                    Err(e) => {
+                                        let mut s = session.lock().unwrap();
+                                        s.health_hint = format!(
+                                            "Could not redeem connection code: {e}. Generate a fresh code on your farm portal and click Try again."
+                                        );
+                                        return page(
+                                            "application/json",
+                                            &serde_json::to_string(&*s).unwrap(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let retry_tok = parsed_body
+                                    .as_ref()
+                                    .and_then(|v| v.get("token"))
+                                    .and_then(|t| t.as_str())
+                                    .map(|t| t.trim().to_string())
+                                    .filter(|t| !t.is_empty());
+                                if let Some(tok) = retry_tok {
+                                    if let Some(tf) = &req_val.client.token_file {
+                                        if let Err(e) =
+                                            write_private_token_file(Path::new(tf), &tok)
+                                        {
+                                            let mut s = session.lock().unwrap();
+                                            s.health_hint =
+                                                format!("Could not save token file: {e}");
+                                            return page(
+                                                "application/json",
+                                                &serde_json::to_string(&*s).unwrap(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let health = check_installed_health(&req_val);
                         let mut s = session.lock().unwrap();
                         match &health {
@@ -1786,6 +2825,43 @@ fn install_gui(
                         }
                         return page("application/json", &serde_json::to_string(&*s).unwrap());
                     }
+                    if req.path == "/api/close" {
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(150));
+                            std::process::exit(0);
+                        });
+                        return page("application/json", r#"{"closed":true}"#);
+                    }
+                    if req.path == "/api/undo" {
+                        if let Some(mut child) = launched_tray.lock().unwrap().take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        let req_opt = active_request.lock().unwrap().clone();
+                        let d = default_install_defaults();
+                        let removed = match req_opt {
+                            Some(r) => remove_managed_install(
+                                &r.prefix,
+                                &r.config_dir,
+                                &r.units_dir,
+                                r.client.token_file.as_deref().map(Path::new),
+                            ),
+                            None => remove_managed_install(
+                                Path::new(&d.prefix),
+                                Path::new(&d.config_dir),
+                                Path::new(&d.units_dir),
+                                Some(Path::new(&d.token_file)),
+                            ),
+                        };
+                        let mut s = session.lock().unwrap();
+                        s.tray_launched = false;
+                        s.health = None;
+                        s.health_hint.clear();
+                        s.error.clear();
+                        s.removed = removed;
+                        s.phase = "uninstalled".into();
+                        return page("application/json", &serde_json::to_string(&*s).unwrap());
+                    }
                     if req.path == "/api/start-tray" {
                         let mut s = session.lock().unwrap();
                         if !matches!(s.phase.as_str(), "done" | "installed-health-failed") {
@@ -1795,7 +2871,8 @@ fn install_gui(
                             return dashboard::error(409, "not-installed");
                         };
                         match spawn_installed_tray(&req_val) {
-                            Ok(()) => {
+                            Ok(child) => {
+                                *launched_tray.lock().unwrap() = Some(child);
                                 s.tray_launched = true;
                                 s.error.clear();
                             }
@@ -1813,10 +2890,58 @@ fn install_gui(
                         let Some(request) = active_request.lock().unwrap().clone() else {
                             return dashboard::error(409, "not-planned");
                         };
+                        let token_to_write = pending_token.lock().unwrap().take();
+                        let kh_to_write = pending_known_hosts.lock().unwrap().take();
+                        let code_to_redeem = pending_code.lock().unwrap().take();
                         s.phase = "running".into();
                         drop(s);
                         let (session, self_bytes) = (session.clone(), self_bytes.clone());
                         std::thread::spawn(move || {
+                            // Stop any running older tray before upgrading files in place.
+                            #[cfg(windows)]
+                            crate::tray_windows::close_existing_tray();
+                            let mut redeem_err: Option<String> = None;
+                            if let Some(code) = code_to_redeem {
+                                match https_wire::redeem_pairing_code(
+                                    &code,
+                                    Duration::from_secs(15),
+                                ) {
+                                    Ok((tok, _, _)) => {
+                                        if let Some(tf) = request.client.token_file.as_deref() {
+                                            if let Err(e) =
+                                                write_private_token_file(Path::new(tf), &tok)
+                                            {
+                                                redeem_err = Some(format!(
+                                                    "Could not save credential file: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        redeem_err =
+                                            Some(format!("Could not redeem connection code: {e}"));
+                                    }
+                                }
+                            } else if let (Some(tok), Some(tf)) =
+                                (token_to_write, request.client.token_file.as_deref())
+                            {
+                                if let Err(e) = write_private_token_file(Path::new(tf), &tok) {
+                                    redeem_err = Some(format!("Could not save token file: {e}"));
+                                }
+                            }
+                            if let (Some(kh_line), Some(kh_path)) = (
+                                kh_to_write,
+                                request
+                                    .client
+                                    .ssh_tunnel
+                                    .as_ref()
+                                    .and_then(|t| t.known_hosts_file.as_deref()),
+                            ) {
+                                if let Some(parent) = kh_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(kh_path, format!("{kh_line}\n"));
+                            }
                             let mark = session.clone();
                             let applied = install::run_progress(
                                 "apply",
@@ -1860,10 +2985,19 @@ fn install_gui(
                                         }
                                     }
                                     s.report = Some(report);
+                                    #[cfg(windows)]
+                                    crate::win32::register_windows_uninstall_entry(
+                                        &request.prefix,
+                                        env!("CARGO_PKG_VERSION"),
+                                    );
                                     drop(s);
                                     // Real health through the config just
                                     // written, then the finished setup.
-                                    let health = check_installed_health(&request);
+                                    let health = if let Some(ref re) = redeem_err {
+                                        Err(re.clone())
+                                    } else {
+                                        check_installed_health(&request)
+                                    };
                                     let mut s = session.lock().unwrap();
                                     match &health {
                                         Ok(h) if h.backend.reachable => {
@@ -1879,8 +3013,16 @@ fn install_gui(
                                             if let Err(e) = &health {
                                                 eprintln!("farmd install health: {e}");
                                             }
-                                            let (detail, hint) =
-                                                diagnose_install_health(&request, &health);
+                                            let (detail, hint) = if let Some(re) = redeem_err {
+                                                (
+                                                    "pairing-failed".into(),
+                                                    format!(
+                                                        "{re}. Paste a fresh connection code from your farm portal below and click Try again, or click Undo install."
+                                                    ),
+                                                )
+                                            } else {
+                                                diagnose_install_health(&request, &health)
+                                            };
                                             s.steps[4].state = "failed".into();
                                             s.steps[4].detail = detail;
                                             s.health_hint = hint;
@@ -2199,26 +3341,102 @@ fn dashboard_coalesces(live: bool, age: Duration) -> bool {
     live && age < Duration::from_secs(5)
 }
 
-/// Open the dashboard afresh, as the tray's click does it. A click
-/// inside the coalescing window of a dashboard that's still running
-/// starts nothing; a later click stops that dashboard and starts a
-/// new one, so the tab somebody gets is always a live page with a
-/// fresh handoff code rather than a stale token. The opener sees the
-/// single-use code and never the bearer token, which doesn't leave
-/// the dashboard process except to the browser that exchanged it.
-fn open_dashboard(args: &[String]) {
-    static OPEN: std::sync::Mutex<Option<(std::process::Child, Instant)>> =
-        std::sync::Mutex::new(None);
+struct RunningDashboard {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    opened_at: Instant,
+}
+
+static OPEN_DASHBOARD: std::sync::Mutex<Option<RunningDashboard>> = std::sync::Mutex::new(None);
+
+fn close_dashboard() {
+    let mut held = OPEN_DASHBOARD.lock().unwrap();
+    if let Some(mut running) = held.take() {
+        let _ = running.child.kill();
+        let _ = running.child.wait();
+    }
+}
+
+/// Write a pasted access token to `path` with strict owner-only
+/// permissions (0600 on Unix, owner-only DACL on Windows).
+fn write_private_token_file(path: &Path, raw_token: &str) -> Result<(), String> {
+    let token = raw_token.trim();
+    if token.is_empty()
+        || token.len() > 4096
+        || token.contains('\n')
+        || token.contains('\r')
+        || token.contains('\0')
     {
-        let mut held = OPEN.lock().unwrap();
-        if let Some((child, at)) = held.as_mut() {
-            if child.try_wait().is_ok_and(|s| s.is_none()) {
-                if dashboard_coalesces(true, at.elapsed()) {
+        return Err("bad-token-value: token must be a single non-empty line".into());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("token dir {}: {e}", parent.display()))?;
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = path.with_extension("token.tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("token write {}: {e}", tmp.display()))?;
+        std::io::Write::write_all(&mut f, format!("{token}\n").as_bytes())
+            .map_err(|e| format!("token write {}: {e}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("token chmod {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("token rename {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(path, format!("{token}\n"))
+            .map_err(|e| format!("token write {}: {e}", path.display()))?;
+        crate::win32::lock_token_file_to_owner(path)
+    }
+}
+
+/// Open the dashboard on a single stable loopback server for the
+/// lifetime of the tray. The first click spawns one `farmd dashboard
+/// --handoff` child; later clicks reuse that same server and port by
+/// asking it over stdin for a fresh single-use handoff code, so
+/// existing browser tabs stay connected and the port never drifts.
+fn open_dashboard(args: &[String]) {
+    {
+        let mut held = OPEN_DASHBOARD.lock().unwrap();
+        if let Some(running) = held.as_mut() {
+            if running.child.try_wait().is_ok_and(|s| s.is_none()) {
+                if dashboard_coalesces(true, running.opened_at.elapsed()) {
                     return;
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                let minted = std::io::Write::write_all(&mut running.stdin, b"mint\n")
+                    .and_then(|_| std::io::Write::flush(&mut running.stdin))
+                    .ok()
+                    .and_then(|_| running.lines.recv_timeout(Duration::from_secs(3)).ok())
+                    .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+                    .and_then(|v| v["dashboard"].as_str().map(str::to_string));
+                if let Some(url) = minted {
+                    if let Err(e) = open_url(&url) {
+                        eprintln!("farmd tray: couldn't open the dashboard: {e}");
+                    } else {
+                        running.opened_at = Instant::now();
+                    }
+                    return;
+                }
             }
+            let _ = running.child.kill();
+            let _ = running.child.wait();
         }
         *held = None;
     }
@@ -2230,13 +3448,12 @@ fn open_dashboard(args: &[String]) {
         .arg("dashboard")
         .arg("--handoff")
         .args(args)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     // The tray may have detached its console, or never had one, and
     // a console program started without one gets a window of its
-    // own. That window wouldn't just flash: the dashboard serves
-    // until the next click stops it, so a click would leave an empty
-    // console standing beside the page. Stdout is a pipe either way,
-    // which is where the one JSON line below comes from.
+    // own. Stdout is a pipe either way, which is where the JSON lines
+    // below come from.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2246,7 +3463,7 @@ fn open_dashboard(args: &[String]) {
     let Ok(mut child) = command.spawn() else {
         return;
     };
-    let Some(out) = child.stdout.take() else {
+    let (Some(stdin), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return;
@@ -2254,9 +3471,15 @@ fn open_dashboard(args: &[String]) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
-        let mut line = String::new();
-        let _ = BufReader::new(out.take(8192)).read_line(&mut line);
-        let _ = tx.send(line);
+        let reader = BufReader::new(out);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
     });
     let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) else {
         let _ = child.kill();
@@ -2273,17 +3496,18 @@ fn open_dashboard(args: &[String]) {
         let _ = child.wait();
         return;
     };
-    // A page no browser took is a dashboard nobody can reach, since
-    // its only credential was in the URL that went nowhere. Stopping
-    // the child leaves the next click free to try again, rather than
-    // coalescing onto a server with no tab.
     if let Err(e) = open_url(url) {
         eprintln!("farmd tray: couldn't open the dashboard: {e}");
         let _ = child.kill();
         let _ = child.wait();
         return;
     }
-    *OPEN.lock().unwrap() = Some((child, Instant::now()));
+    *OPEN_DASHBOARD.lock().unwrap() = Some(RunningDashboard {
+        child,
+        stdin,
+        lines: rx,
+        opened_at: Instant::now(),
+    });
 }
 
 #[cfg(test)]
@@ -2472,6 +3696,7 @@ mod tests {
                 token_file: Some(missing),
                 backend_config: None,
                 worker_config: None,
+                ssh_tunnel: None,
             },
         };
         let (code, hint) = diagnose_install_health(&req, &Err("nope".into()));

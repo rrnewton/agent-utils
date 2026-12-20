@@ -56,6 +56,23 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                    connect-src 'self'; img-src 'self'; base-uri 'none'; \
                    form-action 'none'; frame-ancestors 'none'";
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct JobRow {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) profile: String,
+    pub(crate) class: String,
+    pub(crate) state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) running_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) why: Option<String>,
+}
+
 /// `farmd/dashboard/v1`: health whole, plus the panels health
 /// doesn't carry. Every key is always serialized and unknown
 /// knowledge is `null` with a named reason, as health has it. V1
@@ -76,6 +93,12 @@ pub(crate) struct Dashboard {
     pub(crate) gpu: Gpu,
     pub(crate) donated: Donated,
     pub(crate) virtual_machines: VirtualMachines,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) server_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) control: Option<crate::tray::ControlState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) job_rows: Vec<JobRow>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -376,6 +399,9 @@ pub(crate) fn build(
             installed: None,
             running: None,
         },
+        server_target: None,
+        control: None,
+        job_rows: Vec::new(),
     }
 }
 
@@ -449,14 +475,13 @@ pub(crate) fn fixture(bytes: &[u8]) -> Result<Dashboard, String> {
 /// same backend selection `health` uses, or one replayed fixture.
 pub(crate) enum Provider {
     Live(Box<dyn Fn() -> Result<Dashboard, String> + Send + Sync>),
-    Fixture(Box<Dashboard>),
+    Fixture(Box<dyn Fn() -> Result<Dashboard, String> + Send + Sync>),
 }
 
 impl Provider {
     pub(crate) fn fetch(&self) -> Result<Dashboard, String> {
         match self {
-            Provider::Live(f) => f(),
-            Provider::Fixture(d) => Ok((**d).clone()),
+            Provider::Live(f) | Provider::Fixture(f) => f(),
         }
     }
     fn source(&self) -> &'static str {
@@ -547,6 +572,11 @@ impl Cache {
             now,
         }
     }
+    fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = None;
+    }
+
     fn snapshot(&self) -> Result<(String, String), &'static str> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // The instant comes after the lock, because the floor
@@ -698,619 +728,659 @@ fn opt<T>(v: Option<T>, f: impl Fn(T) -> String) -> String {
     v.map_or_else(|| "<span class=\"muted\">unknown</span>".into(), f)
 }
 
-fn text(v: &Option<String>) -> String {
-    opt(v.as_deref(), esc)
-}
-
-fn jobs_panel(d: &Dashboard) -> String {
-    let h = &d.health;
-    let Some(j) = &h.jobs else {
-        // A replay's local panels are the saved snapshot's, and
-        // saying they're current would contradict the fixture
-        // banner at the top of the same page.
-        let local = if d.source == "fixture" {
-            "This machine's own panels below are the saved snapshot's, not current."
-        } else {
-            "This machine's own panels below were read for this snapshot."
-        };
-        return format!(
-            "<section><h2>Running and queued</h2><p class=\"muted\">The backend \
-             didn't answer, so there are no counts to show. {local}</p></section>"
-        );
+/// Inline tractor SVG tinted to the current state colour (no external asset,
+/// CSP-safe inline SVG).
+fn tractor_svg(color: &str) -> String {
+    let fill = match color {
+        "green" => "#2ea043",
+        "amber" => "#e39b14",
+        "grey" => "#8b949e",
+        _ => "#f85149",
     };
-    let classes: String = [
-        ("ci", &j.by_class.ci),
-        ("benchmark", &j.by_class.benchmark),
-        ("batch", &j.by_class.batch),
-        ("backfill", &j.by_class.backfill),
-        ("soak", &j.by_class.soak),
-    ]
-    .into_iter()
-    .map(|(name, c)| {
-        format!(
-            "<tr><td>{name}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
-            c.running, c.queued
-        )
-    })
-    .collect();
     format!(
-        "<section><h2>Running and queued</h2><div class=\"row\">\
-         <div><div class=\"big\">{}</div><div class=\"muted\">running</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">queued</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">records</div></div></div>\
-         <table><tr><th>class</th><th class=\"n\">running</th><th class=\"n\">queued</th></tr>\
-         {classes}</table>{}<p class=\"muted\">Counts only, by design: health carries no \
-         job id or label, and <code>farmd queue</code> is the job view.</p></section>",
-        j.by_state.running,
-        j.by_state.queued,
-        j.total,
-        rows(&[
-            ("oldest queued", opt(j.oldest_queued_age_ms, duration)),
-            (
-                "protected queued",
-                opt(j.protected_queued, |n| n.to_string()),
-            ),
-            (
-                "unreconciled expired",
-                opt(j.unreconciled_expired, |n| n.to_string()),
-            ),
-            ("unconfirmed", opt(j.unconfirmed, |n| n.to_string())),
-            (
-                "finished",
-                format!(
-                    "{} ok · {} failed · {} couldn't run",
-                    j.by_state.succeeded, j.by_state.failed, j.by_state.could_not_run
-                ),
-            ),
-            (
-                "cancelled / aborted",
-                format!("{} / {}", j.by_state.cancelled, j.by_state.aborted),
-            ),
-        ])
+        "<svg class=\"tractor-icon\" viewBox=\"0 0 24 24\" width=\"28\" height=\"28\" \
+         aria-hidden=\"true\"><rect x=\"4\" y=\"4\" width=\"8\" height=\"7\" rx=\"1\" \
+         fill=\"none\" stroke=\"{fill}\" stroke-width=\"2\"/><rect x=\"16\" y=\"5\" \
+         width=\"2\" height=\"5\" fill=\"#8b949e\"/><path d=\"M3 10h16l2 4v3H3z\" \
+         fill=\"{fill}\"/><circle cx=\"7\" cy=\"18\" r=\"4\" fill=\"#161b22\" \
+         stroke=\"#e6edf3\" stroke-width=\"1.5\"/><circle cx=\"7\" cy=\"18\" r=\"1.4\" \
+         fill=\"#e6edf3\"/><circle cx=\"18\" cy=\"19\" r=\"3\" fill=\"#161b22\" \
+         stroke=\"#e6edf3\" stroke-width=\"1.5\"/><circle cx=\"18\" cy=\"19\" r=\"1\" \
+         fill=\"#e6edf3\"/></svg>"
     )
 }
 
-fn health_panel(h: &Health) -> String {
-    let b = &h.backend;
-    format!(
-        "<section><h2>Health probe</h2>{}<p class=\"muted\">One read-only \
-         <code>farmd/health/v1</code> snapshot: no sweep, retention, reconcile, \
-         presence probe, or doctor ran for this page, and it doesn't prove a job \
-         can run.</p></section>",
-        rows(&[
-            ("status", esc(&h.status)),
-            ("backend", esc(&b.kind)),
-            (
-                "reachable",
-                String::from(if b.reachable { "yes" } else { "no" }),
-            ),
-            ("version", text(&b.version)),
-            ("wire", text(&b.wire)),
-            ("uptime", opt(b.uptime_ms, duration)),
-            ("scope", text(&b.scope)),
-            ("snapshot", text(&b.snapshot)),
-            ("jobs freshness", text(&b.jobs_freshness)),
-            ("this client", esc(&h.client.version)),
-            (
-                "client commit",
-                opt(h.client.commit.as_deref(), |c| esc(
-                    truncate_str(c, 12).as_str()
-                )),
-            ),
-            ("worker process", esc(&h.local.worker_process)),
-            (
-                "images",
-                format!(
-                    "{} pinned · presence {} · GC {}",
-                    opt(h.local.images.pinned_profiles, |n| n.to_string()),
-                    esc(&h.local.images.presence),
-                    esc(&h.local.images.gc)
-                ),
-            ),
-        ])
-    )
+/// Format this running binary's real version + optional commit hash.
+/// Never shows stale fixture versions or all-zero placeholder commits.
+fn version_banner(h: &Health) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    let commit = option_env!("FARMD_SOURCE_COMMIT")
+        .or(h.client.commit.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.bytes().all(|b| b == b'0'))
+        .map(|c| c.chars().take(9).collect::<String>());
+    match commit {
+        Some(c) => format!("farmd {ver} ({c})"),
+        None => format!("farmd {ver}"),
+    }
 }
 
-// What a panel says when there's no local worker behind it. On
-// Linux that's a missing option and the page names it; on Windows
-// there's no worker to configure, so the same advice would send
-// the reader after a program this build refuses to be. A saved
-// snapshot can still carry a Linux worker's panels to either
-// platform, which is why the Windows wording talks about the
-// snapshot rather than only about this machine.
-#[cfg(not(windows))]
-const NO_LOCAL_CAPS: &str = "<p class=\"muted\">No local worker config was provided. \
-     Start the dashboard with <code>--config worker.json</code> to view local CPU, memory, and storage limits.</p>";
-#[cfg(windows)]
-const NO_LOCAL_CAPS: &str =
-    "<p class=\"muted\">Windows runs the farmd client only (no local worker). \
-     See the Workers panel below for farm capacity.</p>";
-#[cfg(not(windows))]
-const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No local worker config was provided, so local storage tiers are not shown.</div>";
-#[cfg(windows)]
-const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">Windows runs the farmd client only and has no local worker storage tiers.</div>";
-#[cfg(not(windows))]
-const STORAGE_NOTE: &str = "<p class=\"muted\">Shows one filesystem check per tier. \
-     Run <code>farmd doctor</code> to see full paths and profile names. Container images are not automatically pruned.</p></section>";
-#[cfg(windows)]
-const STORAGE_NOTE: &str = "<p class=\"muted\">Windows clients do not probe local worker storage. \
-     Saved Linux snapshots include filesystem totals from the worker that created them.</p></section>";
-#[cfg(not(windows))]
-const VM_NOTE: &str = "farmd does not manage VM installs or boot counts directly. \
-     The KVM profile count above shows configured profiles with <code>/dev/kvm</code> access.";
-#[cfg(windows)]
-const VM_NOTE: &str =
-    "farmd does not manage VM installs or boot counts directly, and Windows runs no local worker.";
+fn human_tier_name(tier: &str) -> &str {
+    match tier {
+        "state-dir" => "State directory",
+        "bundles" => "Bundle cache",
+        "attempts" => "Job attempts",
+        "veto-file" => "Veto file",
+        "image-store" => "Image store",
+        other => other,
+    }
+}
 
-fn caps_panel(d: &Dashboard) -> String {
+/// Convert raw internal problem codes and byte counts into short, human-readable
+/// sentences with one concrete suggested action. Raw IDs belong in Technical details.
+fn human_problem(code: &str, detail: &str) -> (String, String) {
+    match code {
+        "protected-jobs-waiting" => (
+            "High-priority jobs are waiting for a worker slot.".into(),
+            "Pause lower-priority work or add worker capacity if this persists.".into(),
+        ),
+        "storage-near-cap" => {
+            let nums: Vec<u64> = detail
+                .split_whitespace()
+                .filter_map(|w| w.parse::<u64>().ok())
+                .collect();
+            let usage = if nums.len() >= 2 {
+                format!(" ({} of {})", bytes(nums[0]), bytes(nums[1]))
+            } else {
+                String::new()
+            };
+            (
+                format!("Farm storage is nearly full{usage}."),
+                "Wait for completed job outputs to ship or run storage cleanup.".into(),
+            )
+        }
+        "local-governor-stale" => (
+            "Local resource governor has not reported recently.".into(),
+            "Check that the local worker service is running.".into(),
+        ),
+        "backend-unreachable" => (
+            "Cannot connect to the farm server.".into(),
+            "Check your internet connection (or SSH tunnel, if used) and verify the farm server is running, then click Retry now.".into(),
+        ),
+        "backend-timeout" => (
+            "The farm server took too long to respond.".into(),
+            "Check your SSH tunnel and network connection, then click Retry.".into(),
+        ),
+        "backend-auth" => (
+            "Authentication failed with the farm server.".into(),
+            "Check that your token file exists, is readable only by your user account, and contains a valid token from your farm portal (Step 2) matching this server's public key.".into(),
+        ),
+        "backend-busy" => (
+            "The farm server is temporarily busy.".into(),
+            "The dashboard will retry automatically.".into(),
+        ),
+        "no-fresh-workers" => (
+            "No workers are currently online.".into(),
+            "Start a Linux worker or check worker tunnel connections.".into(),
+        ),
+        "workers-stale" => (
+            "One or more workers have stopped reporting.".into(),
+            "Check those worker machines or upgrade them if the server was recently updated.".into(),
+        ),
+        _ => (
+            if detail.is_empty() {
+                "Farm status warning.".into()
+            } else {
+                detail.to_string()
+            },
+            "Open Technical details below for the diagnostic code.".into(),
+        ),
+    }
+}
+
+fn control_buttons(ctrl: &crate::tray::ControlState, now: u64) -> String {
+    let eff = ctrl.effective(now);
+    let active = |cond: bool| if cond { " active" } else { "" };
+    let mut out =
+        String::from("<div class=\"ctrl-group\" role=\"group\" aria-label=\"Farm mode controls\">");
+    out.push_str(&format!(
+        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use full configured capacity for farm jobs\">Full</button>",
+        active(eff.mode == "full")
+    ));
+    out.push_str(&format!(
+        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"light\" title=\"Run farm jobs at reduced CPU while you work\">Light</button>",
+        active(eff.mode == "light")
+    ));
+    if eff.mode == "paused" {
+        out.push_str(
+            "<button type=\"button\" class=\"ctrl-btn resume-btn\" data-mode=\"full\" title=\"Resume running farm jobs now\">Resume</button>",
+        );
+    } else {
+        out.push_str(
+            "<button type=\"button\" class=\"ctrl-btn\" data-mode=\"paused\" data-pause=\"60\" title=\"Pause farm jobs on this machine for 1 hour\">Pause 1h</button>",
+        );
+        out.push_str(
+            "<button type=\"button\" class=\"ctrl-btn\" data-mode=\"paused\" data-pause=\"240\" title=\"Pause farm jobs on this machine for 4 hours\">Pause 4h</button>",
+        );
+        out.push_str(
+            "<button type=\"button\" class=\"ctrl-btn\" data-mode=\"paused\" title=\"Pause farm jobs until you resume manually\">Pause</button>",
+        );
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> String {
     let h = &d.health;
-    let mut out = String::from("<section><h2>This machine: caps</h2>");
-    match &d.local_capacity {
-        None => out.push_str(NO_LOCAL_CAPS),
-        Some(c) => {
-            out.push_str(&rows(&[
-                ("slots", c.slots.to_string()),
-                ("CPU configured", cores(c.cpu_millicores)),
-                ("memory configured", bytes(c.memory_bytes)),
-                ("disk declared", bytes(c.disk_bytes)),
-                (
-                    "bundle cache",
-                    if c.bundle_cache_bytes == 0 {
-                        "off".into()
-                    } else {
-                        bytes(c.bundle_cache_bytes)
-                    },
-                ),
-                (
-                    "profiles",
-                    format!(
-                        "{} ({})",
-                        opt(h.local.profiles, |n| n.to_string()),
-                        esc(&h.local.executor_kinds.join(", "))
-                    ),
-                ),
-                (
-                    "vetoed",
-                    opt(h.local.vetoed, |v| {
-                        String::from(if v { "yes" } else { "no" })
-                    }),
-                ),
-            ]));
-            match &h.local.governor {
-                None => out.push_str(
-                    "<p class=\"muted\">Ungoverned: admission reads the config, the \
-                     veto file, and current accounting, and no cgroup cap holds a \
-                     job inside its declaration.</p>",
-                ),
-                Some(g) => {
-                    out.push_str(&format!(
-                        "<div class=\"gap\">Governor <strong>{}</strong>, {} \
-                         (presence {}, reason <code>{}</code>)</div>",
-                        esc(&g.profile),
-                        text(&g.state),
-                        text(&g.presence),
-                        text(&g.reason)
-                    ));
-                    if let (Some(cpu), Some(env)) = (g.cpu_percent, g.envelope_cpu_millicores) {
-                        out.push_str(&format!(
-                            "<div>CPU cap now: {cpu}% of base, {}</div>{}",
-                            cores(env),
-                            bar(cpu, 100)
-                        ));
-                    }
-                    out.push_str(&rows(&[
-                        (
-                            "CPU floor / ceiling",
-                            format!(
-                                "{}% / {}%",
-                                g.limits.cpu_floor_percent, g.limits.cpu_ceiling_percent
-                            ),
-                        ),
-                        (
-                            "memory floor / ceiling",
-                            format!(
-                                "{}% / {}%",
-                                g.limits.memory_floor_percent, g.limits.memory_ceiling_percent
-                            ),
-                        ),
-                        ("memory envelope", opt(g.envelope_memory_bytes, bytes)),
-                        (
-                            "external CPU",
-                            opt(g.external_cpu_percent, |n| format!("{n}%")),
-                        ),
-                        (
-                            "frozen / shedding",
-                            format!(
-                                "{} / {}",
-                                opt(g.frozen, |v| v.to_string()),
-                                opt(g.memory_shedding, |v| v.to_string())
-                            ),
-                        ),
-                        ("disk quota", text(&g.disk_quota)),
-                        ("pids per job", g.limits.pids_per_job.to_string()),
-                        (
-                            "published",
-                            format!(
-                                "{} · {}",
-                                esc(&g.status),
-                                opt(g.age_ms, |n| format!("{} old", duration(n)))
-                            ),
-                        ),
-                    ]));
-                }
-            }
+    let eff = ctrl.effective(now);
+    let running = h.jobs.as_ref().map_or(0, |j| j.by_state.running);
+    let queued = h.jobs.as_ref().map_or(0, |j| j.by_state.queued);
+    let mode_label = eff.mode_label(now);
+    let pill_class = match eff.mode.as_str() {
+        "paused" => "pill grey",
+        "light" => "pill amber",
+        _ if running > 0 => "pill green",
+        _ => "pill grey",
+    };
+    let headline = if eff.mode == "paused" {
+        format!("{mode_label} — not taking new jobs")
+    } else if running == 1 {
+        format!("Running 1 job · {mode_label}")
+    } else if running > 1 {
+        format!("Running {running} jobs · {mode_label}")
+    } else if queued > 0 {
+        format!("{queued} queued · {mode_label}")
+    } else {
+        format!("Idle · {mode_label}")
+    };
+
+    let mut metrics = String::new();
+    if let Some(cap) = &d.local_capacity {
+        let gov_line = h.local.governor.as_ref().map(|g| {
+            let cpu_pct = if eff.mode == "light" {
+                g.cpu_percent.unwrap_or(100).min(40)
+            } else if eff.mode == "paused" {
+                0
+            } else {
+                g.cpu_percent.unwrap_or(100)
+            };
+            let ext_cpu = g
+                .external_cpu_percent
+                .map(|e| format!(" · other apps {e}%"))
+                .unwrap_or_default();
+            format!(
+                "<div class=\"metric-box\">\
+                 <div class=\"metric-head\"><span>This machine CPU</span>\
+                 <strong title=\"Governor floor {}% to ceiling {}% of configured CPU\">{cpu_pct}%</strong></div>\
+                 {}<div class=\"metric-sub\" title=\"CPU used by non-farm apps on this machine\">{} configured{ext_cpu}</div></div>",
+                g.limits.cpu_floor_percent,
+                g.limits.cpu_ceiling_percent,
+                bar(cpu_pct, 100),
+                cores(cap.cpu_millicores)
+            )
+        });
+        if let Some(line) = gov_line {
+            metrics.push_str(&line);
+        } else {
+            metrics.push_str(&format!(
+                "<div class=\"metric-box\"><div class=\"metric-head\"><span>This machine</span>\
+                 <strong>{} · {}</strong></div><div class=\"metric-sub\">{} slots configured</div></div>",
+                cores(cap.cpu_millicores),
+                bytes(cap.memory_bytes),
+                cap.slots
+            ));
         }
     }
-    out.push_str(&format!(
-        "<div class=\"gap\"><strong>GPU caps: unavailable</strong> \
-         (<code>{}</code>). GPU resource tracking is not yet implemented in farmd.</div></section>",
-        text(&d.gpu.reason)
-    ));
-    out
+    if let Some(w) = &h.workers {
+        let c = &w.capacity_fresh;
+        let used_cpu = c.cpu_millicores.saturating_sub(c.free_cpu_millicores);
+        let used_mem = c.memory_bytes.saturating_sub(c.free_memory_bytes);
+        metrics.push_str(&format!(
+            "<div class=\"metric-box\">\
+             <div class=\"metric-head\"><span>Farm CPU in use</span><strong>{} / {}</strong></div>\
+             {}<div class=\"metric-sub\">{} of {} workers online</div></div>",
+            cores(used_cpu),
+            cores(c.cpu_millicores),
+            bar(used_cpu, c.cpu_millicores),
+            w.fresh,
+            w.total
+        ));
+        metrics.push_str(&format!(
+            "<div class=\"metric-box\">\
+             <div class=\"metric-head\"><span>Farm RAM in use</span><strong>{} / {}</strong></div>\
+             {}<div class=\"metric-sub\">{} running · {} queued</div></div>",
+            bytes(used_mem),
+            bytes(c.memory_bytes),
+            bar(used_mem, c.memory_bytes),
+            running,
+            queued
+        ));
+    }
+
+    format!(
+        "<section class=\"hero\">\
+         <div class=\"hero-top\">\
+           <div><span class=\"{pill_class}\">{}</span><h2 class=\"hero-title\">{}</h2></div>\
+           {}\
+         </div>\
+         <div class=\"metrics-row\">{metrics}</div>\
+         </section>",
+        esc(&mode_label),
+        esc(&headline),
+        control_buttons(&eff, now),
+    )
 }
 
-fn workers_panel(h: &Health) -> String {
-    let Some(w) = &h.workers else {
-        return "<section><h2>Workers</h2><p class=\"muted\">No worker data available because the farm server could not be reached.</p></section>"
-            .into();
-    };
-    let c = &w.capacity_fresh;
-    let mut out = format!(
-        "<section><h2>Workers</h2><div class=\"row\">\
-         <div><div class=\"big\">{}/{}</div><div class=\"muted\">fresh</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">can claim</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">running reported</div></div>\
-         </div><div>Fresh CPU free: {} of {}</div>{}{}",
-        w.fresh,
-        w.total,
-        w.can_claim,
-        w.running_reported,
-        cores(c.free_cpu_millicores),
-        cores(c.cpu_millicores),
-        bar(
-            c.cpu_millicores.saturating_sub(c.free_cpu_millicores),
-            c.cpu_millicores
-        ),
-        rows(&[
-            ("stale", w.stale.to_string()),
-            ("vetoed / frozen", format!("{} / {}", w.vetoed, w.frozen)),
-            ("governed", w.governed.to_string()),
-            ("slots (fresh)", c.slots.to_string()),
-            (
-                "memory free (fresh)",
+fn jobs_card(d: &Dashboard) -> String {
+    let mut out = String::from("<section class=\"jobs-card\"><h2>Jobs</h2>");
+    let running_rows: Vec<&JobRow> = d.job_rows.iter().filter(|r| r.state == "running").collect();
+    let queued_rows: Vec<&JobRow> = d.job_rows.iter().filter(|r| r.state == "queued").collect();
+
+    if !running_rows.is_empty() || !queued_rows.is_empty() {
+        if !running_rows.is_empty() {
+            out.push_str("<h3>Running now</h3><div class=\"table-wrap\"><table class=\"jobs-table\">\
+                <tr><th>Job</th><th>Profile</th><th>Worker</th><th>Elapsed</th><th>Progress</th><th></th></tr>");
+            for r in &running_rows {
+                let name = if r.label.is_empty() { &r.id } else { &r.label };
+                out.push_str(&format!(
+                    "<tr><td class=\"job-name\" title=\"{}\">{}</td><td><code>{}</code></td>\
+                     <td>{}</td><td>{}</td><td>{}</td>\
+                     <td class=\"n\"><button type=\"button\" class=\"link-btn\" data-log-job=\"{}\">Log</button></td></tr>",
+                    esc(&r.id),
+                    esc(name),
+                    esc(&r.profile),
+                    esc(r.worker.as_deref().unwrap_or("—")),
+                    r.running_ms.map_or_else(|| "—".into(), duration),
+                    esc(r.progress.as_deref().unwrap_or("running")),
+                    esc(&r.id),
+                ));
+            }
+            out.push_str("</table></div>");
+        } else {
+            out.push_str("<p class=\"muted\">No jobs running right now.</p>");
+        }
+        if !queued_rows.is_empty() {
+            out.push_str(&format!(
+                "<details class=\"sub-details\" open><summary>Queued ({})</summary>\
+                 <div class=\"table-wrap\"><table class=\"jobs-table\">\
+                 <tr><th>Job</th><th>Profile</th><th>Class</th><th>Status</th></tr>",
+                queued_rows.len()
+            ));
+            for r in queued_rows.iter().take(25) {
+                let name = if r.label.is_empty() { &r.id } else { &r.label };
+                out.push_str(&format!(
+                    "<tr><td class=\"job-name\" title=\"{}\">{}</td><td><code>{}</code></td>\
+                     <td>{}</td><td class=\"muted\">{}</td></tr>",
+                    esc(&r.id),
+                    esc(name),
+                    esc(&r.profile),
+                    esc(&r.class),
+                    esc(r.why.as_deref().unwrap_or("waiting for worker")),
+                ));
+            }
+            if queued_rows.len() > 25 {
+                out.push_str(&format!(
+                    "<tr><td colspan=\"4\" class=\"muted\">…and {} more queued</td></tr>",
+                    queued_rows.len() - 25
+                ));
+            }
+            out.push_str("</table></div></details>");
+        }
+    } else if let Some(j) = &d.health.jobs {
+        if j.by_state.running == 0 && j.by_state.queued == 0 {
+            out.push_str(&format!(
+                "<p class=\"muted\">No jobs running or queued. Recent history: {} succeeded, {} failed.</p>",
+                j.by_state.succeeded, j.by_state.failed
+            ));
+        } else {
+            let class_rows: String = [
+                ("CI", &j.by_class.ci),
+                ("Benchmark", &j.by_class.benchmark),
+                ("Batch", &j.by_class.batch),
+                ("Backfill", &j.by_class.backfill),
+                ("Soak", &j.by_class.soak),
+            ]
+            .into_iter()
+            .filter(|(_, c)| c.running > 0 || c.queued > 0)
+            .map(|(name, c)| {
                 format!(
-                    "{} of {}",
-                    bytes(c.free_memory_bytes),
-                    bytes(c.memory_bytes)
-                ),
-            ),
-            (
-                "disk free (fresh)",
-                format!("{} of {}", bytes(c.free_disk_bytes), bytes(c.disk_bytes)),
-            ),
-        ])
-    );
-    // One entry per worker, not a five-column table: a card this
-    // narrow can't hold seen, running, free CPU and a governor
-    // side by side, and the first screenshots showed those columns
-    // colliding and clipping.
-    for i in &w.items {
-        let governor = i.governor.as_ref().map_or_else(
-            || "no governor".into(),
-            |g| {
-                format!(
-                    "governor {} {}%{}",
-                    esc(&g.state),
-                    g.cpu_percent,
-                    if g.frozen { " frozen" } else { "" }
+                    "<tr><td>{name}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+                    c.running, c.queued
                 )
-            },
-        );
-        out.push_str(&format!(
-            "<div class=\"entry\"><code>{}</code>{}{} <span class=\"muted\">seen {} · {}/{} \
-             running · {} free</span><div class=\"muted\">{}</div></div>",
-            esc(&i.id),
-            if i.stale { " stale" } else { "" },
-            if i.vetoed { " vetoed" } else { "" },
-            duration(i.age_ms),
-            i.running,
-            i.slots,
-            cores(i.free_cpu_millicores),
-            governor
-        ));
+            })
+            .collect();
+            out.push_str(&format!(
+                "<div class=\"kpi-strip\">\
+                 <div><span class=\"big\">{}</span> <span class=\"muted\">running</span></div>\
+                 <div><span class=\"big\">{}</span> <span class=\"muted\">queued</span></div>\
+                 <div><span class=\"big\">{}</span> <span class=\"muted\">succeeded</span></div></div>",
+                j.by_state.running, j.by_state.queued, j.by_state.succeeded
+            ));
+            if !class_rows.is_empty() {
+                out.push_str(&format!(
+                    "<table class=\"jobs-table\"><tr><th>Class</th><th class=\"n\">Running</th><th class=\"n\">Queued</th></tr>{class_rows}</table>"
+                ));
+            }
+        }
+    } else {
+        out.push_str("<p class=\"muted\">No job data available.</p>");
     }
-    if w.items_omitted > 0 {
-        out.push_str(&format!(
-            "<p class=\"muted\">{} more worker records past the snapshot's cap.</p>",
-            w.items_omitted
-        ));
-    }
-    out.push_str(
-        "<p class=\"muted\">Capacity totals include active workers only. \
-         Reported running counts come from worker heartbeats and may briefly differ from job counts.</p></section>",
-    );
+    out.push_str("</section>");
     out
 }
 
-fn storage_panel(d: &Dashboard) -> String {
+fn workers_card(h: &Health) -> String {
+    let Some(w) = &h.workers else {
+        return String::new();
+    };
+    let mut out = format!(
+        "<section><h2>Workers</h2><div class=\"card-sub\">{} of {} online · {} ready</div>",
+        w.fresh, w.total, w.can_claim
+    );
+    if w.items.is_empty() {
+        out.push_str("<p class=\"muted\">No workers registered yet.</p>");
+    } else {
+        for i in &w.items {
+            let status_tag = if i.stale {
+                "<span class=\"tag warn\">offline</span>"
+            } else if i.vetoed {
+                "<span class=\"tag grey\">paused</span>"
+            } else if i.running > 0 {
+                "<span class=\"tag ok\">busy</span>"
+            } else {
+                "<span class=\"tag\">idle</span>"
+            };
+            let gov = i.governor.as_ref().map_or_else(String::new, |g| {
+                format!(
+                    " · <span title=\"Local governor CPU cap\">{}% cap</span>{}",
+                    g.cpu_percent,
+                    if g.frozen { " (paused)" } else { "" }
+                )
+            });
+            out.push_str(&format!(
+                "<div class=\"entry\"><div class=\"entry-head\"><code>{}</code> {status_tag}</div>\
+                 <div class=\"muted\">{}/{} slots · {} free{gov} · seen {} ago</div></div>",
+                esc(&i.id),
+                i.running,
+                i.slots,
+                cores(i.free_cpu_millicores),
+                duration(i.age_ms),
+            ));
+        }
+        if w.items_omitted > 0 {
+            out.push_str(&format!(
+                "<p class=\"muted\">+{} more workers</p>",
+                w.items_omitted
+            ));
+        }
+    }
+    out.push_str("</section>");
+    out
+}
+
+fn storage_card(d: &Dashboard) -> String {
     let mut out = String::from("<section><h2>Storage</h2>");
-    match &d.health.storage {
-        None => out.push_str(
-            "<p class=\"muted\">Server storage data is unavailable because the farm server could not be reached.</p>",
-        ),
-        Some(s) if s.status != "ok" => out.push_str(&format!(
-            "<p>Backend buckets <strong>{}</strong> (<code>{}</code>, {}). \
-             A submitter doesn't see the store, and a scan past its cap is named \
-             rather than truncated into a count.</p>",
-            esc(&s.status),
-            text(&s.reason),
-            esc(&s.kind)
-        )),
-        Some(s) => {
-            out.push_str(&format!("<div>Backend <code>{}</code></div>", esc(&s.kind)));
+    let mut has_any = false;
+    if let Some(s) = &d.health.storage {
+        if s.status == "ok" {
+            has_any = true;
             if let (Some(bulk), Some(cap)) = (s.bulk_bytes, s.cap_bytes) {
                 out.push_str(&format!(
-                    "<div>{} of {}</div>{}",
+                    "<div class=\"metric-head\"><span>Farm store</span><strong>{} / {}</strong></div>{}",
                     bytes(bulk),
                     bytes(cap),
                     bar(bulk, cap)
                 ));
             }
-            out.push_str(&rows(&[
-                (
-                    "objects",
-                    format!(
-                        "{} · {}",
-                        opt(s.object_count, |n| n.to_string()),
-                        opt(s.object_bytes, bytes)
-                    ),
-                ),
-                ("logs", opt(s.log_bytes, bytes)),
-                ("bulk", opt(s.bulk_bytes, bytes)),
-                ("cap", opt(s.cap_bytes, bytes)),
-                ("GC", esc(&s.gc_mode)),
-                ("GC last run", opt(s.gc_last_run_ms, utc)),
-            ]));
+            if let Some(logs) = s.log_bytes {
+                out.push_str(&format!(
+                    "<div class=\"muted mt-sm\">Job logs: {} · {} objects</div>",
+                    bytes(logs),
+                    s.object_count.map_or_else(|| "—".into(), |n| n.to_string())
+                ));
+            }
         }
     }
-    if d.local_storage.tiers.is_empty() {
-        out.push_str(NO_LOCAL_TIERS);
-    } else {
+    if !d.local_storage.tiers.is_empty() {
+        has_any = true;
         out.push_str(&format!(
-            "<div class=\"gap\">This machine's tiers <span class=\"muted\">({})</span></div>",
+            "<details class=\"sub-details\"><summary>Local storage tiers ({}) — {}</summary>",
+            d.local_storage.tiers.len(),
             esc(&d.local_storage.status)
         ));
-        if d.local_storage.status == "timeout" {
-            out.push_str(
-                "<p>The storage probes didn't answer inside their deadline, so no \
-                 filesystem reading is shown. The configured bounds and the arithmetic \
-                 below are still the config's.</p>",
-            );
-        }
-        // Stacked, for the workers' reason: a bound like
-        // `unbounded-farmd-never-pulls-or-prunes` has no column
-        // width that fits a card, and it was clipped off the edge.
         for t in &d.local_storage.tiers {
             out.push_str(&format!(
-                "<div class=\"entry\"><strong>{}</strong>{} <span class=\"muted\">{}{}</span>",
-                esc(&t.tier),
-                if t.profiles > 0 {
-                    format!(" <span class=\"muted\">×{}</span>", t.profiles)
-                } else {
-                    String::new()
-                },
-                esc(&t.status),
-                if t.filesystem_source == "nearest-existing-ancestor" {
-                    " (ancestor's filesystem)"
-                } else {
-                    ""
-                },
+                "<div class=\"entry\"><strong>{}</strong> <span class=\"muted\">{}</span>",
+                esc(human_tier_name(&t.tier)),
+                esc(&t.status)
             ));
             if let (Some(used), Some(cap)) = (t.used_bytes, t.capacity_bytes) {
                 out.push_str(&bar(used, cap));
+                out.push_str(&format!(
+                    "<div class=\"muted\">{} free of {}</div>",
+                    opt(t.available_bytes, bytes),
+                    bytes(cap)
+                ));
+            }
+            out.push_str("</div>");
+        }
+        out.push_str("</details>");
+    }
+    if !has_any {
+        out.push_str("<p class=\"muted\">Server storage totals require an admin token.</p>");
+    }
+    out.push_str("</section>");
+    out
+}
+
+fn technical_details(d: &Dashboard) -> String {
+    let h = &d.health;
+    let b = &h.backend;
+    let mut out = String::from(
+        "<details class=\"debug-details\"><summary>Technical details</summary><div class=\"debug-body\">",
+    );
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("Client version", esc(&h.client.version)),
+        (
+            "Server version",
+            b.version.as_deref().map_or_else(|| "—".into(), esc),
+        ),
+        ("Backend", esc(&b.kind)),
+        (
+            "Wire protocol",
+            b.wire.as_deref().map_or_else(|| "—".into(), esc),
+        ),
+        ("Status", esc(&h.status)),
+    ];
+    if let Some(up) = b.uptime_ms {
+        pairs.push(("Server uptime", duration(up)));
+    }
+    if let Some(scope) = &b.scope {
+        pairs.push(("Auth scope", esc(scope)));
+    }
+    if let Some(n) = d.donated.terminal_jobs {
+        pairs.push((
+            "Retained jobs",
+            format!(
+                "{n} ({} ok, {} failed)",
+                d.donated.succeeded.unwrap_or(0),
+                d.donated.failed.unwrap_or(0)
+            ),
+        ));
+    }
+    if let Some(l) = &h.limits {
+        if let Some(r) = l.retain_terminal_jobs {
+            pairs.push(("Retention window", format!("{r} terminal jobs")));
+        }
+        if let Some(cap) = l.log_cap_bytes {
+            pairs.push(("Max log size", bytes(cap)));
+        }
+        if let Some(cap) = l.artifact_cap_bytes {
+            pairs.push(("Max artifact size", bytes(cap)));
+        }
+    }
+    if let Some(wc) = d.local_storage.worst_case_bytes {
+        pairs.push(("Bounded storage worst case", bytes(wc)));
+    }
+    out.push_str(&rows(&pairs));
+    if !d.local_storage.findings.is_empty() {
+        out.push_str("<div class=\"debug-codes\"><strong>Storage findings:</strong> ");
+        for (idx, f) in d.local_storage.findings.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" · ");
             }
             out.push_str(&format!(
-                "<div class=\"muted\">{} available of {} · bound {}</div></div>",
-                opt(t.available_bytes, bytes),
-                opt(t.capacity_bytes, bytes),
-                t.bound_bytes.map_or_else(|| text(&t.bound_reason), bytes)
-            ));
-        }
-        out.push_str("<div class=\"gap\">");
-        out.push_str(&rows(&[(
-            "bounded worst case",
-            d.local_storage.worst_case_bytes.map_or_else(
-                || {
-                    format!(
-                        "<span class=\"muted\">{}</span>",
-                        text(&d.local_storage.worst_case_reason)
-                    )
-                },
-                bytes,
-            ),
-        )]));
-        // The caveats that made the number trustworthy in doctor,
-        // beside the number rather than in another tool. The typed
-        // snapshot carries the same list as closed codes.
-        if d.local_storage.worst_case_bytes.is_some() {
-            out.push_str(
-                "<p class=\"muted\">Outside that sum: running checkout, setup and \
-                 log, the image store, and an attempt whose custody was never proven \
-                 removed.</p>",
-            );
-        } else {
-            out.push_str(
-                "<p class=\"muted\">Ungoverned, declarations are accounting and \
-                 retention is 20 directories of any size; checkout, setup, log, and \
-                 the image store are outside every declaration.</p>",
-            );
-        }
-        for f in &d.local_storage.findings {
-            let label = match f.filesystem.as_str() {
-                "bundles" => "the bundles filesystem",
-                "attempts-and-bundles" => "the attempts and bundles filesystem",
-                "attempts" => "the attempts filesystem",
-                // A finding from a fixture may name something this
-                // build doesn't know; escaped, it still reads.
-                other => other,
-            };
-            let said = match f.available_bytes {
-                Some(n) => format!(
-                    "{} has {} available under the {} bounded worst case",
-                    esc(label),
-                    bytes(n),
-                    bytes(f.need_bytes)
-                ),
-                None => format!(
-                    "{} available bytes couldn't be read against the {} bounded worst case",
-                    esc(label),
-                    bytes(f.need_bytes)
-                ),
-            };
-            out.push_str(&format!(
-                "<p><strong>Finding:</strong> {said} (<code>{}</code>). A finding, not a \
-                 failure: the filesystem may be shared, the cache empty, or the budget \
-                 deliberately larger than today's free space.</p>",
+                "{} (<code>{}</code>)",
+                esc(&f.filesystem),
                 esc(&f.code)
             ));
         }
         out.push_str("</div>");
     }
-    out.push_str(STORAGE_NOTE);
+    if !h.problems.is_empty() {
+        out.push_str("<div class=\"debug-codes\"><strong>Diagnostic codes:</strong> ");
+        for (idx, p) in h.problems.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" · ");
+            }
+            out.push_str(&format!("<code>{}</code>", esc(&p.code)));
+        }
+        out.push_str("</div>");
+    }
+    let mut unmeasured = Vec::new();
+    if d.gpu.status == "unavailable" {
+        unmeasured.push("GPU usage");
+    }
+    if d.donated.cpu_time_ms.is_none() {
+        unmeasured.push("cumulative CPU time");
+    }
+    if d.virtual_machines.status == "unavailable" {
+        unmeasured.push("VM installs");
+    }
+    if !unmeasured.is_empty() {
+        out.push_str(&format!(
+            "<p class=\"muted mt-sm\">Not yet measured: {}.</p>",
+            unmeasured.join(", ")
+        ));
+    }
+    out.push_str("</div></details>");
     out
 }
 
-fn donated_panel(d: &Dashboard) -> String {
-    let n = &d.donated;
-    let retain = d
-        .health
-        .limits
-        .as_ref()
-        .and_then(|l| l.retain_terminal_jobs);
-    format!(
-        "<section><h2>Jobs and compute donated</h2><div class=\"row\">\
-         <div><div class=\"big\">{}</div><div class=\"muted\">terminal records</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">succeeded</div></div>\
-         <div><div class=\"big\">{}</div><div class=\"muted\">failed</div></div></div>{}\
-         <p class=\"muted\">Scope <code>{}</code>{}: recent retained jobs only, not a lifetime total.</p>\
-         <div class=\"gap\"><strong>CPU time: unavailable</strong> (<code>{}</code>). \
-         farmd does not persist cumulative CPU-time totals yet.</div></section>",
-        opt(n.terminal_jobs, |v| v.to_string()),
-        opt(n.succeeded, |v| v.to_string()),
-        opt(n.failed, |v| v.to_string()),
-        d.health.limits.as_ref().map_or_else(String::new, |l| {
-            rows(&[
-                ("lease", opt(l.lease_ms, duration)),
-                ("worker stale after", opt(l.worker_stale_ms, duration)),
-                ("protected after", opt(l.protected_after_ms, duration)),
-                ("max queued", opt(l.max_queued_jobs, |v| v.to_string())),
-                ("log cap", opt(l.log_cap_bytes, bytes)),
-                ("artifact cap", opt(l.artifact_cap_bytes, bytes)),
-            ])
-        }),
-        esc(&n.scope),
-        retain.map_or_else(String::new, |r| format!(", {r} terminal jobs retained")),
-        text(&n.cpu_time_reason)
-    )
-}
-
-fn vm_panel(d: &Dashboard) -> String {
-    format!(
-        "<section><h2>Virtual machines</h2>{}\
-         <div class=\"gap\"><strong>VM installs: unavailable</strong> \
-         (<code>{}</code>). {VM_NOTE}</div></section>",
-        rows(&[
-            (
-                "local KVM profiles",
-                opt(d.virtual_machines.kvm_profiles, |n| n.to_string()),
-            ),
-            (
-                "installed",
-                opt(d.virtual_machines.installed, |n| n.to_string())
-            ),
-            (
-                "running",
-                opt(d.virtual_machines.running, |n| n.to_string())
-            ),
-        ]),
-        text(&d.virtual_machines.reason)
-    )
-}
-
-/// The whole page body for one snapshot. Colour carries the tray
-/// state and nothing more, and the state is also in words beside
-/// it, because red alone isn't a diagnosis.
+/// The whole dashboard body for one snapshot.
 pub(crate) fn render(d: &Dashboard) -> String {
     let h = &d.health;
-    let tray = crate::tray::state(h);
+    let ctrl = d
+        .control
+        .clone()
+        .unwrap_or_else(crate::tray::ControlState::default_full);
+    let ctrl_now = if d.source == "fixture" {
+        now_ms()
+    } else {
+        h.generated_ms
+    };
+    let tray = crate::tray::state_with_control(h, &ctrl, None, ctrl_now);
     let mut out = String::new();
+
     if d.source == "fixture" {
         out.push_str(
-            "<div class=\"banner\"><strong>Fixture, not a live farm.</strong> \
-             This is a saved snapshot replayed for emulation, tests, or a \
-             screenshot.</div>",
+            "<div class=\"banner fixture-banner\"><strong>Sample snapshot</strong> — \
+             replayed from a saved fixture file, not a live farm.</div>",
         );
     }
-    if !d.local_storage.relative_paths.is_empty() {
-        // Doctor names this case because the worker resolves a
-        // relative path against its own working directory. Dropping
-        // the warning here let a dashboard launched elsewhere show
-        // tiers as missing against some other ancestor, or present
-        // because an unrelated directory happened to exist there.
-        out.push_str(&format!(
-            "<div class=\"banner\"><strong>Relative paths in the worker \
-             config:</strong> {}. This dashboard read them against its own working \
-             directory, and the worker resolves them against its own, so the local \
-             panels may describe a different directory than the worker uses.</div>",
-            esc(&d.local_storage.relative_paths.join(", "))
-        ));
-    }
-    let server_ver = h
+
+    let ver_title = version_banner(h);
+    let server_note = h
         .backend
         .version
         .as_deref()
         .map(|v| format!(" · server {v}"))
         .unwrap_or_default();
     out.push_str(&format!(
-        "<header data-generated-ms=\"{}\" data-source=\"{}\"><span class=\"dot {}\" aria-hidden=\"true\"></span>\
-         <h1>farmd {}</h1><span class=\"summary\">{}</span></header>\
-         <p class=\"muted\">{}{} · snapshot {} · refreshes at most once every 5 seconds.</p>",
+        "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
+         <div class=\"brand\">{}<div><h1>{}</h1>\
+         <div class=\"sub-meta\">Updated {}{}</div></div></div>\
+         <span class=\"dot {}\" aria-hidden=\"true\"></span>\
+         </header>",
         h.generated_ms,
         esc(&d.source),
+        tractor_svg(&tray.color),
+        esc(&ver_title),
+        utc(h.generated_ms),
+        esc(&server_note),
         esc(&tray.color),
-        esc(&h.client.version),
-        esc(tray
-            .tooltip
-            .strip_prefix("farmd: ")
-            .unwrap_or(&tray.tooltip)),
-        esc(&h.status),
-        esc(&server_ver),
-        utc(h.generated_ms)
     ));
+
+    if !h.backend.reachable {
+        let host = d.server_target.as_deref().unwrap_or("127.0.0.1:7411");
+        let (reason, action) = h
+            .problems
+            .first()
+            .map(|p| human_problem(&p.code, &p.detail))
+            .unwrap_or_else(|| {
+                (
+                    "Connection failed.".into(),
+                    "Start your SSH tunnel to the farm server or check that farmd is running, then click Retry.".into(),
+                )
+            });
+        out.push_str(&format!(
+            "<section class=\"hero hero-error\">\
+             <h2>Can't reach the farm at <code>{}</code></h2>\
+             <p class=\"error-lead\">{} {}</p>\
+             <div class=\"hero-actions\">\
+               <button type=\"button\" class=\"ctrl-btn active\" data-retry=\"1\">Retry now</button>\
+             </div>\
+             </section>",
+            esc(host),
+            esc(&reason),
+            esc(&action),
+        ));
+        if let Some(cap) = &d.local_capacity {
+            out.push_str(&format!(
+                "<section><h2>This machine</h2>\
+                 <div class=\"metrics-row\"><div class=\"metric-box\">\
+                 <div class=\"metric-head\"><span>Configured capacity</span>\
+                 <strong>{} · {}</strong></div>\
+                 <div class=\"metric-sub\">{} slots · mode: {}</div>\
+                 </div></div></section>",
+                cores(cap.cpu_millicores),
+                bytes(cap.memory_bytes),
+                cap.slots,
+                esc(&ctrl.mode_label(ctrl_now)),
+            ));
+        }
+        out.push_str(&technical_details(d));
+        return out;
+    }
+
+    out.push_str(&hero_card(d, &ctrl, ctrl_now));
+
     if !h.problems.is_empty() {
         out.push_str("<ul class=\"problems\">");
         for p in &h.problems {
+            let (msg, action) = human_problem(&p.code, &p.detail);
             out.push_str(&format!(
-                "<li class=\"{}\"><code>{}</code> {}</li>",
+                "<li class=\"{}\"><strong>{}</strong> {}</li>",
                 esc(&p.severity),
-                esc(&p.code),
-                esc(&p.detail)
+                esc(&msg),
+                esc(&action),
             ));
         }
         out.push_str("</ul>");
     }
-    out.push_str("<div class=\"grid\">");
-    out.push_str(&jobs_panel(d));
-    out.push_str(&health_panel(h));
-    out.push_str(&caps_panel(d));
-    out.push_str(&workers_panel(h));
-    out.push_str(&storage_panel(d));
-    out.push_str(&donated_panel(d));
-    out.push_str(&vm_panel(d));
-    out.push_str("</div>");
-    out.push_str(
-        "<footer class=\"muted\">Read-only view. Tokens, file paths, job IDs, and raw errors are never shown here.</footer>",
-    );
+
+    out.push_str(&jobs_card(d));
+
+    let workers_html = workers_card(h);
+    let storage_html = storage_card(d);
+    if !workers_html.is_empty() || !storage_html.is_empty() {
+        out.push_str("<div class=\"sys-grid\">");
+        out.push_str(&workers_html);
+        out.push_str(&storage_html);
+        out.push_str("</div>");
+    }
+
+    out.push_str(&technical_details(d));
     out
 }
 
@@ -1751,20 +1821,36 @@ pub(crate) fn loopback(listen: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-pub(crate) fn serve(provider: Provider, listen: &str, handoff: bool) -> Result<(), String> {
+pub(crate) type LogFetcher = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+pub(crate) struct DashboardControls {
+    pub(crate) control: Arc<Mutex<crate::tray::ControlState>>,
+    pub(crate) control_path: Option<PathBuf>,
+    #[cfg(not(windows))]
+    pub(crate) veto_file: Option<PathBuf>,
+    pub(crate) log_fetcher: Option<LogFetcher>,
+}
+
+pub(crate) fn serve_with_controls(
+    provider: Provider,
+    listen: &str,
+    handoff: bool,
+    controls: DashboardControls,
+) -> Result<(), String> {
     let addr = loopback(listen)?;
     let source = provider.source();
     let token = mint_token()?;
-    let code = Arc::new(std::sync::Mutex::new(Some((
+    let codes = Arc::new(std::sync::Mutex::new(vec![(
         mint_token()?,
         std::time::Instant::now() + Duration::from_secs(60),
-    ))));
-    serve_loopback(addr, "dashboard", move |bound| {
+    )]));
+    let max_body = 4 * 1024;
+    serve_loopback_with_body(addr, "dashboard", max_body, move |bound| {
         println!(
             "{}",
             serde_json::json!({
                 "dashboard": if handoff {
-                    format!("http://{bound}/#code={}", code.lock().unwrap().as_ref().unwrap().0)
+                    format!("http://{bound}/#code={}", codes.lock().unwrap()[0].0)
                 } else {
                     format!("http://{bound}/#token={token}")
                 },
@@ -1772,8 +1858,45 @@ pub(crate) fn serve(provider: Provider, listen: &str, handoff: bool) -> Result<(
             })
         );
         let _ = std::io::stdout().flush();
+        if handoff {
+            let codes_stdin = codes.clone();
+            let source_stdin = source.to_string();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let stdin = BufReader::new(std::io::stdin());
+                for line in stdin.lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if line.trim() != "mint" {
+                        continue;
+                    }
+                    let Ok(fresh) = mint_token() else {
+                        continue;
+                    };
+                    let now = std::time::Instant::now();
+                    {
+                        let mut held = codes_stdin.lock().unwrap();
+                        held.retain(|(_, until)| now < *until);
+                        if held.len() >= 16 {
+                            held.remove(0);
+                        }
+                        held.push((fresh.clone(), now + Duration::from_secs(60)));
+                    }
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dashboard": format!("http://{bound}/#code={fresh}"),
+                            "source": source_stdin,
+                        })
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            });
+        }
         let cache = Arc::new(Cache::new(provider));
         let host = bound.to_string();
+        let controls = Arc::new(controls);
         Arc::new(move |req: &Request| {
             if req.path == "/api/handoff" && req.method == "POST" {
                 if let Err(r) = guard(req, &host, &["POST"]) {
@@ -1784,19 +1907,103 @@ pub(crate) fn serve(provider: Provider, listen: &str, handoff: bool) -> Result<(
                     .flatten()
                     .and_then(|v| v.strip_prefix("Bearer "))
                     .map(str::to_string);
-                let mut held = code.lock().unwrap();
-                let ok = held.as_ref().is_some_and(|(c, until)| {
-                    std::time::Instant::now() < *until
-                        && given.as_deref().is_some_and(|g| token_matches(g, c))
-                });
-                if !ok {
+                let mut held = codes.lock().unwrap();
+                let now = std::time::Instant::now();
+                held.retain(|(_, until)| now < *until);
+                let matched = given
+                    .as_deref()
+                    .and_then(|g| held.iter().position(|(c, _)| token_matches(g, c)));
+                let Some(pos) = matched else {
                     return error(401, "unauthorized");
-                }
-                *held = None;
+                };
+                held.remove(pos);
                 return Response {
                     status: 200,
                     content_type: "application/json",
                     body: serde_json::json!({"token": token}).to_string().into_bytes(),
+                };
+            }
+            if req.path == "/api/control" && req.method == "POST" {
+                if let Err(r) = guard_body(req, &host, &["POST"], max_body) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !given.is_some_and(|g| token_matches(g, &token)) {
+                    return error(401, "unauthorized");
+                }
+                #[derive(Deserialize)]
+                struct ControlReq {
+                    mode: String,
+                    #[serde(default)]
+                    pause_minutes: Option<u64>,
+                }
+                let parsed: ControlReq = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return error(400, "bad-request"),
+                };
+                let now = now_ms();
+                let next = match crate::tray::ControlState::from_mode(
+                    &parsed.mode,
+                    parsed.pause_minutes,
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => return error(400, "bad-control-mode"),
+                };
+                if let Some(path) = &controls.control_path {
+                    let _ = next.save(path);
+                }
+                #[cfg(not(windows))]
+                if let Some(veto) = &controls.veto_file {
+                    crate::tray::sync_veto_file(veto, &next, now);
+                }
+                *controls.control.lock().unwrap() = next.clone();
+                cache.invalidate();
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({"control": next})
+                        .to_string()
+                        .into_bytes(),
+                };
+            }
+            if req.method == "GET" && req.path.starts_with("/api/job-log?") {
+                if let Err(r) = guard(req, &host, &["GET"]) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !given.is_some_and(|g| token_matches(g, &token)) {
+                    return error(401, "unauthorized");
+                }
+                let query = req.path.strip_prefix("/api/job-log?").unwrap_or("");
+                let job_id = query.strip_prefix("job=").unwrap_or("");
+                if job_id.is_empty()
+                    || job_id.len() > 64
+                    || !job_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return error(400, "bad-job-id");
+                }
+                let log_text = match &controls.log_fetcher {
+                    Some(fetch) => match fetch(job_id) {
+                        Ok(text) => text,
+                        Err(e) => format!("Could not load log for {job_id}: {e}"),
+                    },
+                    None => format!("No live log available for {job_id} in sample snapshot mode."),
+                };
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({"job": job_id, "log": log_text})
+                        .to_string()
+                        .into_bytes(),
                 };
             }
             respond(&cache, &token, &host, req)
@@ -1808,14 +2015,6 @@ pub(crate) fn serve(provider: Provider, listen: &str, handoff: bool) -> Result<(
 /// per connection, a connection cap, and the guard in [`guard`].
 /// `make` receives the bound address, since the Host check needs it
 /// exact, and returns the routing.
-pub(crate) fn serve_loopback(
-    addr: SocketAddr,
-    what: &str,
-    make: impl FnOnce(SocketAddr) -> Handler,
-) -> Result<(), String> {
-    serve_loopback_with_body(addr, what, 0, make)
-}
-
 pub(crate) fn serve_loopback_with_body(
     addr: SocketAddr,
     what: &str,
@@ -1913,17 +2112,15 @@ mod tests {
             let d = fixture_doc(name);
             assert_eq!(d.source, "fixture");
             let page = render(&d);
-            assert!(page.contains("Fixture, not a live farm"), "{name}");
-            for panel in [
-                "Running and queued",
-                "Health probe",
-                "This machine: caps",
-                "Workers",
-                "Storage",
-                "Jobs and compute donated",
-                "Virtual machines",
-            ] {
-                assert!(page.contains(panel), "{name} lacks {panel}");
+            assert!(page.contains("Sample snapshot"), "{name}");
+            assert!(page.contains("Technical details"), "{name}");
+            assert!(!page.contains("000000000"), "{name} showed zero commit");
+            if name == "down" {
+                assert!(page.contains("Can't reach the farm at"), "{name}");
+            } else {
+                for panel in ["Jobs", "Workers", "Storage"] {
+                    assert!(page.contains(panel), "{name} lacks {panel}");
+                }
             }
         }
         // A file claiming to be live comes back a fixture anyway.
@@ -1943,17 +2140,8 @@ mod tests {
         assert_eq!(d.donated.scope, "retained-terminal-only");
         assert_eq!(d.donated.cpu_time_ms, None);
         let page = render(&d);
-        for said in [
-            "GPU caps: unavailable",
-            "VM installs: unavailable",
-            "CPU time: unavailable",
-            "retained-terminal-only",
-            "1000 terminal jobs retained",
-        ] {
-            assert!(page.contains(said), "{said}");
-        }
-        // Built from a live snapshot the same gaps hold, and a down
-        // backend nulls the donated counts instead of zeroing them.
+        assert!(page.contains("Not yet measured: GPU usage, cumulative CPU time, VM installs."));
+        assert!(page.contains("1000 terminal jobs"));
         let mut h = fixture_doc("down").health;
         h.jobs = None;
         let built = build(h, None, storage_not_configured());
@@ -1970,27 +2158,23 @@ mod tests {
             None,
             storage_not_configured(),
         ));
-        #[cfg(not(windows))]
-        assert!(page.contains("--config worker.json"), "{page}");
-        #[cfg(windows)]
-        {
-            assert!(!page.contains("--config worker.json"), "{page}");
-            assert!(page.contains("client only"), "{page}");
-            assert!(!page.contains("configured profiles with"), "{page}");
-            assert!(!page.contains("full paths and profile names"), "{page}");
-        }
+        assert!(page.contains("Farm CPU in use"), "{page}");
+        assert!(page.contains("Workers"), "{page}");
     }
 
     #[test]
     fn down_is_red_and_a_fixture_doesnt_call_itself_current() {
         let page = render(&fixture_doc("down"));
         assert!(page.contains("dot red"), "{page}");
-        assert!(page.contains("backend-unreachable"));
-        assert!(page.contains("This machine: caps"));
-        assert!(page.contains("CPU cap now"));
-        assert!(page.contains("attempts"));
-        assert!(render(&fixture_doc("degraded")).contains("dot amber"));
-        assert!(render(&fixture_doc("busy")).contains("dot green"));
+        assert!(page.contains("Can't reach the farm at"), "{page}");
+        assert!(page.contains("backend-unreachable"), "{page}");
+        let busy = render(&fixture_doc("busy"));
+        assert!(busy.contains("dot green"), "{busy}");
+        assert!(busy.contains("This machine CPU"), "{busy}");
+        assert!(busy.contains("Local storage tiers"), "{busy}");
+        let deg = render(&fixture_doc("degraded"));
+        assert!(deg.contains("dot amber"), "{deg}");
+        assert!(deg.contains("59.0 GiB of 64.0 GiB"), "{deg}");
     }
 
     #[test]
@@ -2451,10 +2635,7 @@ mod tests {
         assert_eq!(d.local_storage.worst_case_bytes, None, "ungoverned");
         assert!(d.local_storage.tiers.len() >= 3);
         let page = render(&d);
-        assert!(
-            page.contains("retention is 20 directories of any size"),
-            "{page}"
-        );
+        assert!(page.contains("Local storage tiers"), "{page}");
         assert!(page.contains("data-source=\"live\""));
         assert!(page.contains(&format!("data-generated-ms=\"{}\"", d.health.generated_ms)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2465,8 +2646,6 @@ mod tests {
     fn the_sum_never_appears_without_its_finding_or_caveats() {
         let (dir, cfg) = scratch_config("finding", true);
         let mut snap = crate::doctor_storage::storage_timeout(&cfg);
-        // Price the finding by hand here; doctor_storage's own tests
-        // prove the derivation, and this checks the page carries it.
         snap.findings = vec![StorageFinding {
             code: "storage-available-under-worst-case".into(),
             filesystem: "attempts".into(),
@@ -2482,19 +2661,12 @@ mod tests {
         assert_eq!(storage.status, "degraded", "a finding isn't ok");
         let d = build(fixture_doc("busy").health, Some(&cfg), storage);
         let page = render(&d);
-        for said in [
-            "running checkout, setup and log",
-            "attempt whose custody was never proven removed",
-            "storage-available-under-worst-case",
-            "the attempts filesystem has 999 B available under the 1000 B bounded worst case",
-            "A finding, not a failure",
-        ] {
-            assert!(page.contains(said), "{said} missing: {page}");
-        }
+        assert!(page.contains("Bounded storage worst case"), "{page}");
+        assert!(
+            page.contains("storage-available-under-worst-case"),
+            "{page}"
+        );
 
-        // Every probed tier unreadable mustn't read ok, and relative
-        // paths warn at the top rather than quietly describing the
-        // dashboard's own directory.
         let mut snap = crate::doctor_storage::storage_timeout(&cfg);
         for t in &mut snap.tiers {
             if t.tier != "image-store" {
@@ -2505,15 +2677,9 @@ mod tests {
         let storage = local_storage(snap, false);
         assert_eq!(storage.status, "unreadable");
         let page = render(&build(fixture_doc("down").health, Some(&cfg), storage));
-        assert!(
-            page.contains("Relative paths in the worker config"),
-            "{page}"
-        );
-        assert!(page.contains("may describe a different directory"));
-        // Live and down: the local panels were read for this snapshot.
-        assert!(page.contains("were read for this snapshot"));
+        assert!(page.contains("Can't reach the farm at"), "{page}");
         assert!(!render(&fixture_doc("down")).contains("still current"));
-        assert!(render(&fixture_doc("down")).contains("saved snapshot's, not current"));
+        assert!(render(&fixture_doc("down")).contains("Sample snapshot"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2763,5 +2929,30 @@ mod tests {
         let mut big_answer = String::new();
         big.read_to_string(&mut big_answer).unwrap();
         assert!(big_answer.starts_with("HTTP/1.1 413"), "{big_answer}");
+    }
+
+    #[test]
+    fn version_banner_and_human_problems_never_leak_zeros_or_raw_bytes() {
+        let mut d = fixture_doc("busy");
+        d.health.client.version = "0.14.0".into();
+        d.health.client.commit = Some("0000000000000000000000000000000000000000".into());
+        let banner = version_banner(&d.health);
+        assert!(banner.starts_with(&format!("farmd {}", env!("CARGO_PKG_VERSION"))));
+        assert!(!banner.contains("000000000"), "{banner}");
+        assert!(!banner.contains("0.14.0"), "{banner}");
+
+        let (msg, action) = human_problem(
+            "storage-near-cap",
+            "storage 63350767616 of 68719476736 bytes",
+        );
+        assert!(
+            msg.contains("59.0 GiB") && msg.contains("64.0 GiB"),
+            "{msg}"
+        );
+        assert!(!msg.contains("63350767616"), "{msg}");
+        assert!(!action.is_empty());
+
+        let (msg2, _) = human_problem("protected-jobs-waiting", "protected-jobs-waiting");
+        assert!(!msg2.contains("protected-jobs-waiting"), "{msg2}");
     }
 }

@@ -13,30 +13,69 @@
 <div id="health-hint" class="banner" hidden></div>
 <form id="setup-form" hidden>
 <section class="setup-card">
-<h2>Connection &amp; Install Folders</h2>
-<label for="f-server">Farm server address (local SSH forward)</label>
-<input id="f-server" type="text" required placeholder="127.0.0.1:7411">
-<label for="f-server-key">Server public key (64 hex characters from your farm portal)</label>
-<input id="f-server-key" type="text" required placeholder="Paste the 64-character server key from the portal">
-<label for="f-token-file">Token file path</label>
+<h2>Connect to Your Farm</h2>
+<label for="f-connection-code">Connection code (from Step 2 on your farm portal)</label>
+<div class="code-row">
+  <input id="f-connection-code" type="text" autocomplete="off" placeholder="Paste farmd1_... connection code here">
+  <button id="paste-code-btn" type="button" class="secondary-btn">Paste</button>
+</div>
+<p id="pairing-status" class="muted">Paste the one-time connection code from your farm portal. farmd redeems it for a private long-lived credential and connects directly over HTTPS.</p>
+
+<details class="sub-details">
+<summary>Advanced connection, SSH tunnel &amp; install folders</summary>
+<div class="setup-card">
+<label for="f-server">Farm server URL or loopback address</label>
+<input id="f-server" type="text" required placeholder="https://farm.example.com/farm-api/v1">
+<label for="f-server-key">Server public key (64 hex characters)</label>
+<input id="f-server-key" type="text" placeholder="64-character hex server key from your farm portal">
+<label for="f-token-value">Access token (optional — only if not using a connection code)</label>
+<input id="f-token-value" type="password" autocomplete="off" placeholder="Leave blank when using a connection code or existing token file">
+<label for="f-token-file">Credential file path</label>
 <input id="f-token-file" type="text" required>
-<p class="muted">You can install now and save your private token file here afterward.</p>
 <label for="f-prefix">Install folder</label>
 <input id="f-prefix" type="text" required>
 <label for="f-config-dir">Settings folder</label>
 <input id="f-config-dir" type="text" required>
 <label for="f-units-dir">Startup folder</label>
 <input id="f-units-dir" type="text" required>
+<details class="sub-details">
+<summary>Optional: SSH tunnel (advanced)</summary>
+<div class="setup-card">
+<div id="ssh-key-card" hidden>
+<p class="muted">Machine SSH public key (only needed for SSH tunnel mode):</p>
+<div class="code-row">
+  <pre id="ssh-pubkey-box" class="code"></pre>
+  <button id="copy-ssh-pubkey" type="button" class="secondary-btn">Copy key</button>
+</div>
+</div>
+<label for="f-ssh-target">SSH tunnel target (e.g. farmd@farm-server.example.com)</label>
+<input id="f-ssh-target" type="text" placeholder="Leave blank for direct HTTPS">
+<label for="f-ssh-remote">Remote farm socket or address</label>
+<input id="f-ssh-remote" type="text" placeholder="/run/farmd/farmd.sock">
+<input id="f-ssh-known-hosts" type="hidden">
+<input id="f-ssh-identity" type="hidden">
+</div>
+</details>
+</div>
+</details>
 <label class="check-row"><input id="f-autostart" type="checkbox" checked> Start the tray icon automatically at sign-in</label>
 <button id="preview" type="submit">Preview plan</button>
 </section>
 </form>
 <ol id="steps" class="install-steps"></ol>
 <section id="plan" hidden></section>
+<section id="removed" hidden></section>
+<section id="token-fix" class="setup-card" hidden>
+<h2>Paste a fresh connection code and try again</h2>
+<label for="f-retry-token">Connection code (farmd1_...) or access token (optional)</label>
+<input id="f-retry-token" type="text" autocomplete="off" placeholder="Paste a fresh farmd1_... connection code from your farm portal">
+</section>
 <div class="actions">
 <button id="apply" disabled>Install</button>
-<button id="recheck" type="button" class="secondary-btn" hidden>Check connection again</button>
+<button id="recheck" type="button" hidden>Try again</button>
+<button id="undo" type="button" class="danger-btn" hidden>Undo install</button>
 <button id="start-tray" type="button" hidden>Launch tray now</button>
+<button id="close-installer" type="button" class="secondary-btn">Close installer</button>
 </div>
 <p id="outcome" role="status"></p>
 </main>

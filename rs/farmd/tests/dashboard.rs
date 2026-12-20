@@ -233,6 +233,7 @@ fn the_json_is_the_typed_snapshot_and_carries_no_paths() {
     assert_eq!(
         keys,
         [
+            "control",
             "donated",
             "gpu",
             "health",
@@ -278,21 +279,21 @@ fn the_json_is_the_typed_snapshot_and_carries_no_paths() {
 #[test]
 fn each_fixture_renders_its_state_with_the_local_panels_current() {
     for (name, dot, said) in [
-        ("busy", "dot green", "3 running, 5 queued"),
-        ("degraded", "dot amber", "protected-jobs-waiting"),
-        ("down", "dot red", "backend-unreachable"),
+        ("busy", "dot green", "Running 3 jobs"),
+        ("degraded", "dot amber", "High-priority jobs are waiting"),
+        ("down", "dot red", "Can't reach the farm"),
     ] {
         let d = Dashboard::start(name);
         let (status, _head, page) = d.authed("/api/dashboard.html");
         assert_eq!(status, 200, "{name}");
         assert!(page.contains(dot), "{name} isn't {dot}");
         assert!(page.contains(said), "{name} lacks {said}");
-        assert!(page.contains("Fixture, not a live farm"), "{name}");
-        // The donor's own caps survive a dead backend, which is the
-        // reason health carries them locally at all.
-        assert!(page.contains("CPU cap now"), "{name}");
-        assert!(page.contains("Governor"), "{name}");
-        assert!(page.contains("GPU caps: unavailable"), "{name}");
+        assert!(page.contains("Sample snapshot"), "{name}");
+        // The donor's own machine capacity survives a dead backend,
+        // and unmeasured metrics stay collapsed under Technical details.
+        assert!(page.contains("This machine"), "{name}");
+        assert!(page.contains("Technical details"), "{name}");
+        assert!(page.contains("Not yet measured:"), "{name}");
         assert!(!page.contains("/home/"), "{name} carries a path");
         assert!(
             !page.contains("style="),
@@ -321,9 +322,15 @@ fn tray_once_prints_the_state_and_a_bare_tray_needs_a_bus() {
         assert_eq!(v["color"], color, "{name}");
         assert_eq!(v["icon"], icon, "{name}");
         let menu = v["menu"].as_array().unwrap();
-        assert_eq!(menu[0]["id"], "open-dashboard");
-        assert_eq!(menu[0]["label"], "Open dashboard");
-        assert_eq!(menu[0]["default"], true);
+        assert_eq!(menu[0]["id"], "header");
+        assert!(menu[0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("job farm client"));
+        assert_eq!(menu[1]["id"], "status");
+        assert_eq!(menu[2]["id"], "open-dashboard");
+        assert_eq!(menu[2]["label"], "Open farmd dashboard");
+        assert_eq!(menu[2]["default"], true);
         assert!(!stdout.contains("http") && !stdout.contains("token"));
     }
     // A bare tray is the Linux adapter, and a box with no session
@@ -673,7 +680,7 @@ fn a_healthy_reference_server_serves_the_page_and_the_tray() {
     assert_eq!(v["local_storage"]["status"], "ok");
     assert_eq!(v["local_storage"]["relative_paths"], serde_json::json!([]));
     let (_s, _h, page) = d.authed("/api/dashboard.html");
-    assert!(page.contains("Running and queued"), "{page}");
+    assert!(page.contains("No jobs running or queued"), "{page}");
     assert!(page.contains("data-source=\"live\""));
     assert!(!page.contains(dir.to_str().unwrap()));
 
@@ -695,9 +702,122 @@ fn a_healthy_reference_server_serves_the_page_and_the_tray() {
         tray["color"], "red",
         "an answering backend isn't red: {stdout}"
     );
-    assert_eq!(tray["menu"][0]["id"], "open-dashboard");
+    assert_eq!(tray["menu"][0]["id"], "header");
+    assert_eq!(tray["menu"][2]["id"], "open-dashboard");
     drop(d);
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn control_buttons_and_job_log_endpoint_require_auth_and_update_state() {
+    let d = Dashboard::start("busy");
+    let body_light = r#"{"mode":"light"}"#;
+    let unauth = d.raw(&format!(
+        "POST /api/control HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n{}",
+        d.addr,
+        body_light.len(),
+        body_light
+    ));
+    assert_eq!(unauth.0, 401);
+
+    let authed = d.raw(&format!(
+        "POST /api/control HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+        d.addr,
+        d.token,
+        body_light.len(),
+        body_light
+    ));
+    assert_eq!(authed.0, 200, "{}", authed.2);
+    let (_s, _h, page) = d.authed("/api/dashboard.html");
+    assert!(
+        page.contains("dot amber"),
+        "light mode should turn amber: {page}"
+    );
+    assert!(page.contains("Light"), "{page}");
+
+    let body_pause = r#"{"mode":"paused","pause_minutes":60}"#;
+    let paused = d.raw(&format!(
+        "POST /api/control HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+        d.addr,
+        d.token,
+        body_pause.len(),
+        body_pause
+    ));
+    assert_eq!(paused.0, 200, "{}", paused.2);
+    let (_s, _h, page2) = d.authed("/api/dashboard.html");
+    assert!(
+        page2.contains("dot grey"),
+        "paused mode should turn grey: {page2}"
+    );
+    assert!(page2.contains("Resume"), "{page2}");
+
+    let (log_status, _lh, log_body) = d.authed("/api/job-log?job=job-000042");
+    assert_eq!(log_status, 200, "{log_body}");
+    assert!(log_body.contains("job-000042"), "{log_body}");
+}
+
+#[test]
+fn handoff_dashboard_mints_fresh_codes_on_the_same_port() {
+    let mut child = Command::new(BIN)
+        .args([
+            "dashboard",
+            "--handoff",
+            "--fixture",
+            fixture("busy").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line1 = String::new();
+    out.read_line(&mut line1).unwrap();
+    let url1 = serde_json::from_str::<Value>(&line1).unwrap()["dashboard"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base1, code1) = url1.split_once("/#code=").unwrap();
+
+    stdin.write_all(b"mint\n").unwrap();
+    stdin.flush().unwrap();
+    let mut line2 = String::new();
+    out.read_line(&mut line2).unwrap();
+    let url2 = serde_json::from_str::<Value>(&line2).unwrap()["dashboard"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base2, code2) = url2.split_once("/#code=").unwrap();
+
+    assert_eq!(base1, base2, "second click must reuse the same port");
+    assert_ne!(code1, code2, "each click gets a fresh single-use code");
+    let addr = base1.strip_prefix("http://").unwrap();
+    let exchange = |code: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(
+            format!(
+                "POST /api/handoff HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {code}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (_, body) = buf.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let tok1 = exchange(code1);
+    let tok2 = exchange(code2);
+    assert_eq!(tok1, tok2, "same server keeps the same bearer token alive");
+    let _ = child.kill();
+    let _ = child.wait();
 }

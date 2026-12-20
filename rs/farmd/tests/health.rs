@@ -470,12 +470,34 @@ fn reference_scope_auth_busy_and_usage() {
     assert_eq!(v["tray"]["icon"], "busy");
     assert!(codes(&v).is_empty());
 
+    // A worker token can inspect health scoped to its own assigned jobs
+    // (never other submitters' queued jobs) and receives admin-only storage.
     let (code, v, stdout) = health(&srv.args(&d.0, "wtok"));
+    assert_eq!((code, v["status"].as_str().unwrap()), (0, "ok"), "{stdout}");
+    assert_eq!(v["backend"]["scope"], "worker");
+    assert_eq!(v["jobs"]["total"], 0, "worker sees no other submitter jobs");
+    assert_eq!(v["storage"]["reason"], "admin-only");
+    assert_eq!(v["limits"], Value::Null);
+    no_canaries(&stdout, &[&srv.tokens["wtok"], "wtok"]);
+
+    // A bogus token is still refused as backend-auth.
+    let bad_tok = d.0.join("bad.token");
+    write(&bad_tok, "not-a-real-token\n");
+    std::fs::set_permissions(&bad_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (code, v, stdout) = health(&s(&[
+        "health",
+        "--server",
+        &srv.addr,
+        "--server-key",
+        &srv.key,
+        "--token-file",
+        bad_tok.to_str().unwrap(),
+    ]));
     assert_eq!(code, 3);
     assert_eq!(codes(&v), ["backend-auth"]);
     assert_eq!(v["jobs"], Value::Null);
     assert_eq!(v["tray"]["icon"], "down");
-    no_canaries(&stdout, &[&srv.tokens["wtok"], "wtok"]);
+    no_canaries(&stdout, &["not-a-real-token"]);
 
     // The transaction lock held elsewhere sheds health as busy well
     // inside the ordinary connection deadline.

@@ -44,6 +44,7 @@ if (location.hash) {
 }
 
 let delay = POLL_MS;
+let pollTimer = null;
 // The last snapshot farmd actually sent, by the instant the server
 // generated it. The age comes from that stamp, not from when the
 // fetch landed, because a cached snapshot can already be a minute
@@ -188,7 +189,64 @@ async function refresh() {
   }
   paintBanner();
   // Scheduled after the fetch, never beside it, so polls can't overlap.
-  setTimeout(refresh, delay);
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(refresh, delay);
+}
+
+if (typeof main.addEventListener === "function") {
+  main.addEventListener("click", async (ev) => {
+    const target = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+    if (!target || !token) return;
+    if (target.dataset.retry) {
+      target.disabled = true;
+      refresh();
+      return;
+    }
+    if (target.dataset.mode) {
+      target.disabled = true;
+      const pause = target.dataset.pause ? Number(target.dataset.pause) : null;
+      try {
+        await fetch("/api/control", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ mode: target.dataset.mode, pause_minutes: pause }),
+        });
+        await refresh();
+      } finally {
+        target.disabled = false;
+      }
+      return;
+    }
+    if (target.dataset.logJob) {
+      const jobId = target.dataset.logJob;
+      const dlg = document.getElementById("log-dialog");
+      const title = document.getElementById("log-title");
+      const body = document.getElementById("log-body");
+      if (title) title.textContent = "Log — " + jobId;
+      if (body) body.textContent = "Loading log…";
+      if (dlg && typeof dlg.showModal === "function") dlg.showModal();
+      try {
+        const r = await fetch("/api/job-log?job=" + encodeURIComponent(jobId), {
+          headers: { Authorization: "Bearer " + token },
+          cache: "no-store",
+        });
+        const data = await r.json();
+        if (body) body.textContent = data.log || "(empty log)";
+      } catch (e) {
+        if (body) body.textContent = "Could not load log: " + String(e);
+      }
+    }
+  });
+}
+const logClose = typeof document.getElementById === "function" ? document.getElementById("log-close") : null;
+if (logClose && typeof logClose.addEventListener === "function") {
+  logClose.addEventListener("click", () => {
+    const dlg = document.getElementById("log-dialog");
+    if (dlg && typeof dlg.close === "function") dlg.close();
+  });
 }
 
 setInterval(paintBanner, TICK_MS);

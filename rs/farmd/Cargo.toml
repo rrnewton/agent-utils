@@ -1,6 +1,6 @@
 [package]
 name = "farmd"
-version = "0.43.0"
+version = "0.44.0"
 description = "Trusted-machine pull-worker job farm prototype: fenced leases, worker-configured profiles, git bundles"
 publish = false
 edition.workspace = true
@@ -10,10 +10,14 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64 = "0.22"
 ed25519-dalek = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+webpki-roots = "1"
 
 # The Windows client declares its few Win32 calls in tree, so libc
 # isn't built for that target at all. Dev-dependencies resolve

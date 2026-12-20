@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 fn dirs(state: &Path) -> Result<(), String> {
     secure_state_root(state)?;
-    for d in ["jobs", "blobs", "logs", "workers", "tokens", "staging"] {
+    for d in [
+        "jobs", "blobs", "logs", "workers", "tokens", "pairings", "staging",
+    ] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
     Ok(())
@@ -192,6 +194,117 @@ fn save_job(state: &Path, j: &Job) -> Result<(), String> {
         &state.join("jobs").join(format!("{}.json", j.id)),
         serde_json::to_string_pretty(j).unwrap().as_bytes(),
     )
+}
+
+#[derive(Serialize, Deserialize)]
+struct PairingRecord {
+    id: String,
+    role: String,
+    expires_ms: u64,
+}
+
+/// Mint a single-use, time-bounded pairing token stored under `pairings/`.
+/// The installer redeems it once over `/farm-api/v1/redeem` for a long-lived
+/// client credential.
+pub fn mint_pairing(
+    state: &Path,
+    id: &str,
+    role: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64), String> {
+    if !safe_id(id) {
+        return Err(format!("bad-id: {id:?}"));
+    }
+    if !matches!(role, "submitter" | "worker" | "admin") {
+        return Err(format!("bad-role: {role} (submitter|worker|admin)"));
+    }
+    let ttl_ms = ttl_secs.clamp(60, 86_400).saturating_mul(1000);
+    let _lock = txn_lock(state)?;
+    dirs(state)?;
+    let now = now_ms();
+    if let Ok(entries) = std::fs::read_dir(state.join("pairings")) {
+        for e in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(e.path()) {
+                if let Ok(rec) = serde_json::from_str::<PairingRecord>(&text) {
+                    if now >= rec.expires_ms {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw))
+        .map_err(|e| format!("urandom: {e}"))?;
+    let pairing_token = format!("farmd_pair_{}", hex(&raw));
+    let expires_ms = now.saturating_add(ttl_ms);
+    let rec = PairingRecord {
+        id: id.into(),
+        role: role.into(),
+        expires_ms,
+    };
+    let hash = sha256_hex(pairing_token.as_bytes());
+    let path = state.join("pairings").join(format!("{hash}.json"));
+    atomic_write(
+        &path,
+        serde_json::to_string_pretty(&rec).unwrap().as_bytes(),
+    )?;
+    Ok((pairing_token, expires_ms))
+}
+
+/// Atomically consume a single-use pairing token and mint (or rotate, for the
+/// same role) a long-lived credential token.
+pub fn redeem_pairing(
+    state: &Path,
+    pairing_token: &str,
+) -> Result<(String, String, String), String> {
+    let trimmed = pairing_token.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("pairing-invalid: empty or malformed pairing token".into());
+    }
+    let _lock = txn_lock(state)?;
+    let hash = sha256_hex(trimmed.as_bytes());
+    let path = state.join("pairings").join(format!("{hash}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| "pairing-invalid: connection code is unknown or already used".to_string())?;
+    let _ = std::fs::remove_file(&path);
+    let rec: PairingRecord = serde_json::from_str(&text)
+        .map_err(|_| "pairing-invalid: corrupt pairing record".to_string())?;
+    if now_ms() >= rec.expires_ms {
+        return Err(
+            "pairing-expired: connection code has expired; generate a new one on your farm portal"
+                .into(),
+        );
+    }
+    let tok_path = state.join("tokens").join(format!("{}.json", rec.id));
+    if tok_path.exists() {
+        let existing_text =
+            std::fs::read_to_string(&tok_path).map_err(|e| format!("token read: {e}"))?;
+        let existing: TokenRecord =
+            serde_json::from_str(&existing_text).map_err(|e| format!("token parse: {e}"))?;
+        if existing.role != rec.role {
+            return Err(format!(
+                "wrong-role: {} is reserved for role {}, not {}",
+                rec.id, existing.role, rec.role
+            ));
+        }
+    }
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw))
+        .map_err(|e| format!("urandom: {e}"))?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let trec = TokenRecord {
+        id: rec.id.clone(),
+        role: rec.role.clone(),
+        sha256: sha256_hex(token.as_bytes()),
+    };
+    atomic_write(
+        &tok_path,
+        serde_json::to_string_pretty(&trec).unwrap().as_bytes(),
+    )?;
+    Ok((token, rec.id, rec.role))
 }
 
 /// Mint a 256-bit token, store only its hash, and return it once.
@@ -1109,7 +1222,11 @@ fn health_sections(
     let admin = who.role == "admin";
     let visible: Vec<&Job> = all
         .iter()
-        .filter(|j| admin || j.submitter == who.id)
+        .filter(|j| {
+            admin
+                || (who.role == "submitter" && j.submitter == who.id)
+                || (who.role == "worker" && j.attempts.iter().any(|a| a.worker == who.id))
+        })
         .collect();
     let rows: Vec<(&Job, &str)> = visible
         .iter()
@@ -1207,7 +1324,7 @@ fn handle(
         )),
         // Diagnostics beside ping, not a Scheduler verb (see health).
         "health" => {
-            role(&who, "health", &["submitter", "admin"])?;
+            role(&who, "health", &["worker", "submitter", "admin"])?;
             if req.body.as_object().is_none_or(|o| !o.is_empty()) {
                 return Err("malformed-health: want {}".into());
             }
@@ -1215,6 +1332,32 @@ fn handle(
                 serde_json::to_value(health_sections(cfg, &who, &all, &workers, now)?).unwrap(),
                 no_blob(),
             ))
+        }
+        "worker-jobs" => {
+            role(&who, "worker-jobs", &["worker", "admin"])?;
+            let rows: Vec<Value> = all
+                .iter()
+                .filter(|j| {
+                    j.state == "running"
+                        && (who.role == "admin"
+                            || j.attempts.last().is_some_and(|a| a.worker == who.id))
+                })
+                .take(50)
+                .map(|j| {
+                    let last = j.attempts.last();
+                    json!({
+                        "id": j.id,
+                        "label": j.spec.label,
+                        "profile": j.spec.profile,
+                        "class": j.spec.class,
+                        "state": j.state,
+                        "worker": last.map(|a| a.worker.as_str()),
+                        "running_ms": last.map(|a| now.saturating_sub(a.started_ms)),
+                        "progress": j.progress,
+                    })
+                })
+                .collect();
+            Ok((json!({"jobs": rows}), no_blob()))
         }
         // Reference-wire have/want, inside `Scheduler::submit`, not a
         // client verb: does this caller already have this input stored?
@@ -1848,7 +1991,11 @@ fn handle_read(
         "get-log" => {
             let b: GetLogBody = parse(req.body, "get-log")?;
             let j = &all[find(all, &b.job_id)?];
-            own(who, j)?;
+            let assigned_to_worker =
+                who.role == "worker" && j.attempts.last().is_some_and(|a| a.worker == who.id);
+            if !assigned_to_worker {
+                own(who, j)?;
+            }
             if b.offset > j.log_bytes {
                 return Err(format!(
                     "wrong-offset: log is {} bytes, asked from {}",
@@ -1916,7 +2063,9 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "queue" | "have-blob" | "health" => (&["submitter", "admin"], 0),
+        "cancel" | "queue" | "have-blob" => (&["submitter", "admin"], 0),
+        "health" => (&["worker", "submitter", "admin"], 0),
+        "worker-jobs" => (&["worker", "admin"], 0),
         "status" | "get-log" | "get-blob" | "ping" => (&["submitter", "worker", "admin"], 0),
         _ => return None,
     })
@@ -2287,12 +2436,33 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
+    let http_listener = match &cfg.http_listen {
+        Some(h) => {
+            let a: SocketAddr = h
+                .parse()
+                .map_err(|e| format!("bad-http-listen: {h}: {e}"))?;
+            if !a.ip().is_loopback() {
+                return Err(format!(
+                    "non-loopback-http-listen: {h} refused; bind loopback behind a TLS proxy"
+                ));
+            }
+            let l = TcpListener::bind(a).map_err(|e| format!("bind http {a}: {e}"))?;
+            let shown_http = l.local_addr().unwrap().to_string();
+            Some((l, shown_http))
+        }
+        None => None,
+    };
     cfg.started = Instant::now();
     cfg.started_ms = now_ms();
-    println!(
-        "{}",
-        json!({"listening": shown, "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})
-    );
+    let mut startup = json!({
+        "listening": shown,
+        "state": cfg.state.display().to_string(),
+        "server_key": hex(key.verifying_key().as_bytes()),
+    });
+    if let Some((_, ref hs)) = http_listener {
+        startup["http_listening"] = Value::String(hs.clone());
+    }
+    println!("{startup}");
     std::io::stdout().flush().ok();
     // Crash-left staging is no live connection's once the server lock
     // is ours.
@@ -2312,6 +2482,10 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
         small: sem(),
         lease: sem(),
     });
+    if let Some((http_l, _)) = http_listener {
+        let (hcfg, hkey, hpreauth) = (cfg.clone(), key.clone(), preauth.clone());
+        std::thread::spawn(move || serve_http_api(http_l, hcfg, hkey, hpreauth));
+    }
     loop {
         let stream = match &listener {
             Listener::Tcp(l) => l.accept().map(|(s, _)| WireStream::Tcp(s)),
@@ -2329,6 +2503,288 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
         {
             eprintln!("farmd serve: shedding connection, cannot spawn thread: {e}");
         }
+    }
+}
+
+struct RateWindow {
+    hits: Mutex<Vec<Instant>>,
+    max_per_min: usize,
+}
+
+impl RateWindow {
+    fn new(max_per_min: usize) -> Self {
+        Self {
+            hits: Mutex::new(Vec::new()),
+            max_per_min,
+        }
+    }
+    fn allow(&self) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let mut g = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|&t| t >= cutoff);
+        if g.len() >= self.max_per_min {
+            return false;
+        }
+        g.push(now);
+        true
+    }
+}
+
+struct HttpLimits {
+    challenge: RateWindow,
+    redeem: RateWindow,
+}
+
+fn serve_http_api(
+    listener: TcpListener,
+    cfg: Arc<ServerConfig>,
+    key: Arc<ed25519_dalek::SigningKey>,
+    preauth: Sem,
+) {
+    let limits = Arc::new(HttpLimits {
+        challenge: RateWindow::new(120),
+        redeem: RateWindow::new(15),
+    });
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            continue;
+        };
+        let Some(permit) = try_acquire(&preauth, 128) else {
+            continue;
+        };
+        let (cfg, key, limits) = (cfg.clone(), key.clone(), limits.clone());
+        let _ = std::thread::Builder::new()
+            .spawn(move || handle_http_conn(&cfg, &key, &limits, stream, permit));
+    }
+}
+
+fn write_http_json(stream: &mut std::net::TcpStream, status: u16, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Cache-Control: no-store\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&bytes);
+    let _ = stream.flush();
+}
+
+fn handle_http_conn(
+    cfg: &ServerConfig,
+    key: &ed25519_dalek::SigningKey,
+    limits: &HttpLimits,
+    mut stream: std::net::TcpStream,
+    _permit: Permit,
+) {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut head_end = None;
+    while head_end.is_none() {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 16 * 1024 {
+            write_http_json(
+                &mut stream,
+                413,
+                &json!({"ok": false, "error": "header-too-large"}),
+            );
+            return;
+        }
+        head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    }
+    let split = head_end.unwrap();
+    let Ok(head_str) = std::str::from_utf8(&buf[..split]) else {
+        write_http_json(
+            &mut stream,
+            400,
+            &json!({"ok": false, "error": "bad-request"}),
+        );
+        return;
+    };
+    let mut lines = head_str.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if content_len > 4 * 1024 * 1024 {
+        write_http_json(
+            &mut stream,
+            413,
+            &json!({"ok": false, "error": "body-too-large"}),
+        );
+        return;
+    }
+    let mut body = buf[split + 4..].to_vec();
+    while body.len() < content_len {
+        let need = (content_len - body.len()).min(chunk.len());
+        let Ok(n) = stream.read(&mut chunk[..need]) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_len);
+
+    let route = path.strip_prefix("/farm-api/v1").unwrap_or(path);
+    match (method, route) {
+        ("POST", "/challenge") => {
+            if !limits.challenge.allow() {
+                write_http_json(
+                    &mut stream,
+                    429,
+                    &json!({"ok": false, "error": "rate-limited"}),
+                );
+                return;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
+                return;
+            };
+            let Some(ch) = v["challenge"].as_str().filter(|c| sha256_id(c)) else {
+                write_http_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "bad-challenge"}),
+                );
+                return;
+            };
+            let sig = key.sign(ch.as_bytes());
+            write_http_json(
+                &mut stream,
+                200,
+                &json!({
+                    "schema": WIRE,
+                    "server_key": hex(key.verifying_key().as_bytes()),
+                    "signature": hex(&sig.to_bytes()),
+                }),
+            );
+        }
+        ("POST", "/redeem") => {
+            if !limits.redeem.allow() {
+                write_http_json(
+                    &mut stream,
+                    429,
+                    &json!({"ok": false, "error": "rate-limited"}),
+                );
+                return;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
+                return;
+            };
+            let pairing_tok = v["pairing_token"].as_str().unwrap_or("");
+            match redeem_pairing(&cfg.state, pairing_tok) {
+                Ok((tok, id, role)) => write_http_json(
+                    &mut stream,
+                    200,
+                    &json!({"ok": true, "token": tok, "id": id, "role": role}),
+                ),
+                Err(e) => write_http_json(&mut stream, 401, &json!({"ok": false, "error": e})),
+            }
+        }
+        ("POST", "/wire") => {
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
+                return;
+            };
+            let verb = v["verb"].as_str().unwrap_or("").to_string();
+            let token = v["token"].as_str().unwrap_or("").to_string();
+            let req_body = v.get("body").cloned().unwrap_or_else(|| json!({}));
+            let blob_bytes = match v.get("blob_b64").and_then(|b| b.as_str()) {
+                Some(s) if !s.is_empty() => {
+                    match base64::engine::general_purpose::STANDARD.decode(s) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            write_http_json(
+                                &mut stream,
+                                400,
+                                &json!({"ok": false, "error": "bad-blob-b64"}),
+                            );
+                            return;
+                        }
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let blob_len = blob_bytes.len() as u64;
+            let blob_sha256 = sha256_hex(&blob_bytes);
+            let req = Request {
+                schema: WIRE.into(),
+                verb,
+                token: (!token.is_empty()).then_some(token),
+                body: req_body,
+                blob_len,
+                blob_sha256: Some(blob_sha256),
+            };
+            let lock_wait = if req.verb == "health" {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(10)
+            };
+            match handle(cfg, req, Incoming::Bytes(blob_bytes), lock_wait) {
+                Ok((resp_body, outgoing)) => {
+                    let mut out_blob = Vec::new();
+                    let cap = 8 * 1024 * 1024usize;
+                    match outgoing {
+                        Outgoing::Bytes(b) => out_blob = b,
+                        Outgoing::Blob(mut f, _) | Outgoing::Log(mut f, _) => {
+                            let _ =
+                                std::io::Read::take(&mut f, cap as u64).read_to_end(&mut out_blob);
+                        }
+                    }
+                    let mut payload = json!({"ok": true, "body": resp_body});
+                    if !out_blob.is_empty() {
+                        payload["blob_b64"] = Value::String(
+                            base64::engine::general_purpose::STANDARD.encode(&out_blob),
+                        );
+                    }
+                    write_http_json(&mut stream, 200, &payload);
+                }
+                Err(e) => {
+                    write_http_json(&mut stream, 200, &json!({"ok": false, "error": e}));
+                }
+            }
+        }
+        _ => write_http_json(
+            &mut stream,
+            404,
+            &json!({"ok": false, "error": "not-found"}),
+        ),
     }
 }
 
