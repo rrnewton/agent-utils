@@ -2404,7 +2404,7 @@ def _print_failed_run_coverage(
         print(f"  {coverage_state.unreadable} coverage record(s) could not be read")
 
 
-def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
+def _node22_runtime_skips(chosen_tags: set[str], env: Mapping[str, str]) -> list[str]:
     """--skip arguments for the Node 22 setup steps when it can't be provisioned (#867).
 
     Provisioning is attempted first (it is cheap when already installed);
@@ -2424,7 +2424,11 @@ def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
             [str(REPO_ROOT / "scripts" / "provision-node22")],
             capture_output=True,
             text=True,
-            timeout=300,
+            # The graph environment, mirror included, and the setup step's
+            # own budget: a shorter preflight would kill a slow download
+            # the step would've finished, every time.
+            env=dict(env),
+            timeout=2400,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         provisioned = None
@@ -2436,9 +2440,10 @@ def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
         provision_detail = lines[-1] if lines else f"exit {provisioned.returncode}"
     try:
         host_node = subprocess.run(
-            ["node", "--version"], capture_output=True, text=True, timeout=30
+            ["node", "--version"], capture_output=True, text=True, timeout=30,
+            env=dict(env),
         ).stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         host_node = ""
     major = None
     if host_node.startswith("v"):
@@ -2447,6 +2452,9 @@ def _node22_runtime_skips(chosen_tags: set[str]) -> list[str]:
         except ValueError:
             major = None
     if major is not None and major >= 20:
+        # Not a usable node by itself, since with-node22 wants exactly 22
+        # and dagrun reruns the failing setup step. That red predates this
+        # skip; it only covers a host whose node is too old or absent.
         return []
     reason = (
         f"host node {host_node or 'missing'} < 20; Node 22 not provisioned "
@@ -2625,6 +2633,7 @@ def run(
             f"after the main phase, one at a time under one admission: {', '.join(exclusive_tags)}",
             flush=True,
         )
+    node_skips = _node22_runtime_skips(set(main_tags) | set(exclusive_tags), env)
     if main_tags or not exclusive_tags:
         command = dagrun_command()
         if exclusive_tags or (phases_given and main_tags):
@@ -2633,8 +2642,9 @@ def run(
             labels = {GROUP_LABELS[group] for group in selected}
             labels.update(f"component-{name}" for name in components)
             command.extend(("--labels", ",".join(sorted(labels))))
-        for skip in _node22_runtime_skips(set(main_tags)):
-            command.extend(("--skip", skip))
+        for skip in node_skips:
+            if skip.split("=", 1)[0] in main_tags:
+                command.extend(("--skip", skip))
         if keep_going:
             command.append("--keep-going")
         command.extend(shlex.split(extra))
@@ -2663,6 +2673,9 @@ def run(
             "--selected",
             ",".join(exclusive_tags),
         ]
+        for skip in node_skips:
+            if skip.split("=", 1)[0] in exclusive_tags:
+                command.extend(("--skip", skip))
         if keep_going:
             command.append("--keep-going")
         command.extend(shlex.split(extra))
