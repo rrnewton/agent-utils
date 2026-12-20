@@ -171,7 +171,7 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
                             "--ledger", str(only), "--output", str(tmp_path / "o.md")]) == 0
 
     assert report["populations"]["preflight_refused"]["payload"]["n"] == 0
-    assert report["populations"]["preflight_refused"]["failed_preflight"]["n"] == 1
+    assert report["populations"]["preflight_refused"]["preflight_phase"]["n"] == 1
 
 
 def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
