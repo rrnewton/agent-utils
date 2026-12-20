@@ -96,6 +96,8 @@ use crate::{PROG, VERSION};
 /// file is written even when the list is empty, so "no no-result steps"
 /// and "the runner never reported" stay distinct.
 const NO_RESULT_FILE_ENV: &str = "DAGRUN_NO_RESULT_FILE";
+/// The failed steps as JSON, for a consumer that routes reds (#3244).
+const FAILED_FILE_ENV: &str = "DAGRUN_FAILED_FILE";
 
 /// Write the NO_RESULT step tags to `$DAGRUN_NO_RESULT_FILE` when set (#2207).
 fn write_no_result_file(result: &crate::model::RunResult) {
@@ -120,6 +122,30 @@ const DEFAULT_PROFILE_DIR: &str = ".dagrun/profiles";
 
 const CGROUP_SETUP_ENVIRONMENT_ERROR: &str = "ENVIRONMENT: managed cgroup scope could not \
 quiesce and delegate per-step controllers; no DAG node started and no product build started";
+
+/// Write failed steps with their reasons to `$DAGRUN_FAILED_FILE`.
+/// Aborted and no-result steps aren't failures, so they stay out.
+fn write_failed_file(result: &crate::model::RunResult) {
+    let Ok(path) = std::env::var(FAILED_FILE_ENV) else {
+        return;
+    };
+    let failed: Vec<serde_json::Value> = result
+        .outcomes
+        .iter()
+        .filter(|o| !o.ok && !o.aborted && !o.no_result)
+        .map(|o| {
+            serde_json::json!({
+                "tag": o.tag, "reason": o.reason, "returncode": o.returncode,
+                "timed_out": o.timed_out, "cpu_timed_out": o.cpu_timed_out,
+                "oomed": o.oomed, "duration_s": o.duration_s,
+            })
+        })
+        .collect();
+    let body = serde_json::to_string_pretty(&failed).unwrap_or_else(|_| "[]".to_string());
+    if let Err(error) = std::fs::write(&path, body + "\n") {
+        eprintln!("{PROG}: cannot write failed file {path}: {error}");
+    }
+}
 
 /// The complete user guide embedded in the executable.
 const USERGUIDE: &str = include_str!("embedded_userguide.md");
@@ -5101,6 +5127,7 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         eprintln!("{PROG}: no-result {}: {}", outcome.tag, outcome.reason);
     }
     write_no_result_file(&result);
+    write_failed_file(&result);
     if !result.not_launched.is_empty() {
         eprintln!("{PROG}: not launched: {}", result.not_launched.join(", "));
     }
