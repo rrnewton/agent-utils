@@ -27,9 +27,9 @@ use crate::threads::{
     TimelineView,
 };
 
-const MAX_THREADS: usize = 256;
+const MAX_THREADS: usize = 2048;
 const MAX_ARCHIVE_PAGES: usize = 100;
-const SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+const SNAPSHOT_TTL: Duration = Duration::from_secs(1800);
 const MAX_SNAPSHOTS: usize = 16;
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(90);
 /// The longest cursor, either direction, a caller may hand back.
@@ -550,7 +550,7 @@ impl HttpDiscordClient {
                 }
                 found.entry(thread.id.clone()).or_insert(thread);
                 if found.len() > MAX_THREADS {
-                    return Err(refused("channel exceeds the 256-thread discovery budget; no partial timeline was returned"));
+                    return Err(refused("channel exceeds the 2048-thread discovery budget; no partial timeline was returned"));
                 }
             }
             let has_more = response
@@ -631,7 +631,7 @@ impl HttpDiscordClient {
                 }
             }
             if found.len() > MAX_THREADS {
-                return Err(refused("channel exceeds the 256-thread discovery budget; no partial timeline was returned"));
+                return Err(refused("channel exceeds the 2048-thread discovery budget; no partial timeline was returned"));
             }
             self.archive_threads(channel, false, false, &mut found)
                 .await?;

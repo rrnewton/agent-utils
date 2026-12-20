@@ -125,6 +125,12 @@ pub const THREAD_ATTEMPTS: u8 = 3;
 /// How many reads in a row resumed from where the full walk stopped may fail before it starts
 /// again from the newest page.
 pub const RESUME_ATTEMPTS: u8 = 2;
+/// How many times a full-history walk may restart from the newest page without completing before
+/// cooling down for [`FULL_RESTART_COOLDOWN`]. Prevents tight infinite restart loops when a
+/// continuation expires faster than the walk can finish.
+pub const FULL_RESTART_ATTEMPTS: u8 = 3;
+/// Cooldown after [`FULL_RESTART_ATTEMPTS`] consecutive full-history restarts without completion.
+pub const FULL_RESTART_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 /// How long after a failed resumed read the full walk tries it again.
 const RESUME_RETRY: Duration = Duration::from_secs(60);
 /// How long a full walk may go without proving a page before it counts as stuck
@@ -221,6 +227,8 @@ struct Cycle {
     pending: Option<Pending>,
     /// Reads resumed from the record that failed in a row.
     resume_failures: u8,
+    /// Consecutive restarts from the newest page without completing the walk.
+    restarts: u8,
     /// Whether this run of transient resumed failures has logged at info: once per episode,
     /// reset by a success or a restart.
     resume_transient_logged: bool,
@@ -1227,10 +1235,12 @@ impl Backfill {
                 let failure = Failure::of(&error);
                 if failure.cursor_expired {
                     let failures = entry.cycle.resume_failures + 1;
-                    tracing::info!(channel = %channel, %error, class = failure.log_class(), failures, "the full-history walk could not go on from where it stopped; it starts again from the newest page");
-                    entry.cycle.restart = true;
-                    entry.cycle.resume_failures = 0;
-                    entry.cycle.resume_transient_logged = false;
+                    let wait = schedule_full_restart(entry, now_ms);
+                    if wait >= FULL_RESTART_COOLDOWN {
+                        tracing::warn!(channel = %channel, %error, class = failure.log_class(), failures, cooldown_secs = wait.as_secs(), "the full-history walk hit the restart ceiling after expired continuations; cooling down before restarting from the newest page");
+                    } else {
+                        tracing::info!(channel = %channel, %error, class = failure.log_class(), failures, restarts = entry.cycle.restarts, retry_secs = wait.as_secs(), "the full-history walk could not go on from where it stopped; it will start again from the newest page after a pause");
+                    }
                 } else if !counts_toward_restart(&error) {
                     let wait = RESUME_RETRY.max(failure.retry_after.unwrap_or_default());
                     entry.retry_at_ms = Some(now_ms.saturating_add(millis(wait)));
@@ -1243,10 +1253,13 @@ impl Backfill {
                 } else {
                     entry.cycle.resume_failures += 1;
                     if entry.cycle.resume_failures >= RESUME_ATTEMPTS {
-                        tracing::info!(channel = %channel, %error, class = failure.log_class(), failures = entry.cycle.resume_failures, "the full-history walk could not go on from where it stopped; it starts again from the newest page");
-                        entry.cycle.restart = true;
-                        entry.cycle.resume_failures = 0;
-                        entry.cycle.resume_transient_logged = false;
+                        let failures = entry.cycle.resume_failures;
+                        let wait = schedule_full_restart(entry, now_ms);
+                        if wait >= FULL_RESTART_COOLDOWN {
+                            tracing::warn!(channel = %channel, %error, class = failure.log_class(), failures, cooldown_secs = wait.as_secs(), "the full-history walk hit the restart ceiling; cooling down before restarting from the newest page");
+                        } else {
+                            tracing::info!(channel = %channel, %error, class = failure.log_class(), failures, restarts = entry.cycle.restarts, retry_secs = wait.as_secs(), "the full-history walk could not go on from where it stopped; it will start again from the newest page after a pause");
+                        }
                     } else {
                         tracing::debug!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, failures = entry.cycle.resume_failures, "a full-history read failed; it is tried again shortly");
                         entry.retry_at_ms = Some(now_ms.saturating_add(millis(RESUME_RETRY)));
@@ -1405,10 +1418,26 @@ fn note_progress(next: &mut Frontier, channel_progress: &mut i64, fill: Option<F
 /// Record where the walk stands, now that the page it read and that page's threads are offered.
 /// A walk that has reached the beginning makes the channel complete only if every read on the way
 /// proved its stretch.
+fn schedule_full_restart(entry: &mut Channel, now_ms: i64) -> Duration {
+    entry.cycle.restart = true;
+    entry.cycle.resume_failures = 0;
+    entry.cycle.resume_transient_logged = false;
+    entry.cycle.restarts = entry.cycle.restarts.saturating_add(1);
+    let wait = if entry.cycle.restarts >= FULL_RESTART_ATTEMPTS {
+        entry.cycle.restarts = 0;
+        FULL_RESTART_COOLDOWN
+    } else {
+        BACKFILL_RETRY
+    };
+    entry.retry_at_ms = Some(now_ms.saturating_add(millis(wait)));
+    wait
+}
+
 fn finish_pending(cycle: &mut Cycle, channel: &ChannelId) {
     if let Some(mut pending) = cycle.pending.take() {
         let next = &mut pending.next;
         if next.cursor.is_none() {
+            cycle.restarts = 0;
             let hours = (next.updated_ms - next.cycle_started_ms) / HOUR_MS;
             if next.cycle_gaps == 0 {
                 next.complete_ms = Some(next.updated_ms);
@@ -2122,5 +2151,23 @@ mod tests {
         let legacy = frontier(Some("next"), 0, None, now - 25 * HOUR_MS, 0);
         assert_eq!(stuck_reason(Some(&legacy), 0, now), Some("no_progress"));
         assert_eq!(stuck_reason(Some(&legacy), now - HOUR_MS, now), None);
+    }
+
+    #[test]
+    fn full_restart_backs_off_and_cools_down_after_cap() {
+        let mut entry = Channel::default();
+        let now = 1_000_000;
+        for attempt in 1..FULL_RESTART_ATTEMPTS {
+            let wait = schedule_full_restart(&mut entry, now);
+            assert_eq!(wait, BACKFILL_RETRY);
+            assert!(entry.cycle.restart);
+            assert_eq!(entry.cycle.restarts, attempt);
+            assert_eq!(entry.retry_at_ms, Some(now + millis(BACKFILL_RETRY)));
+        }
+        let wait = schedule_full_restart(&mut entry, now);
+        assert_eq!(wait, FULL_RESTART_COOLDOWN);
+        assert!(entry.cycle.restart);
+        assert_eq!(entry.cycle.restarts, 0);
+        assert_eq!(entry.retry_at_ms, Some(now + millis(FULL_RESTART_COOLDOWN)));
     }
 }
