@@ -138,7 +138,7 @@ checks:
 
 Any entry may override name or cadence_secs. Unknown names, unknown
 parameters, and bad thresholds refuse by name. The disk check reports
-gaps without enforcing; top_coordinator_cwd names the one temporary exception.
+gaps without enforcing; top_coordinator names the one temporary exception.
 "#;
 
 fn quickstart(c: Palette) -> String {

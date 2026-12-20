@@ -72,7 +72,7 @@ because healthz is process liveness and passes while views answer 503.
 
 `disk-nested-images` reports rather than enforces. The checker always exits
 0, so the wrapper validates its JSON shape and requested teams before judging
-gaps. It takes an explicit `top_coordinator_cwd` for the one named temporary
+gaps. It takes an explicit `top_coordinator` for the one named temporary
 exception; there is no role guess, and sub-coordinators get slots like every
 lane. Unknown names, unknown parameters, and bad thresholds refuse by name,
 and `name` or `cadence_secs` may override the defaults on any entry.
