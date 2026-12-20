@@ -2090,7 +2090,6 @@ def test_an_unrouted_fragment_still_buys_everything() -> None:
     for path in (
         "validation/brand-new.dag.yaml",
         "validation/repository.dag.yaml",
-        "validation/known-red.toml",
         "validation/editions.json",
     ):
         assert _selection([path])[0] == set(ALL_GROUPS), path
@@ -3201,3 +3200,29 @@ def test_a_crate_doesnt_run_wrkslots_debug_tests(
                   if "  STEP  " in line}
         assert ("repository.check.wrkslots-debug-test" in chosen) is want, path
         assert "repository.check.rust-clippy" in chosen, path
+
+
+def test_a_registry_runs_its_checker_not_everything(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3247: known-red and signal-targets each have a checker that
+    judges them whole, so editing one shouldn't cost 409 steps."""
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    known = tomllib.loads((REPO_ROOT / "validation/known-red.toml").read_text())
+    for entry in known.get("known-red", []):
+        assert entry["step"] in steps, entry
+    for path in ("validation/known-red.toml", "validation/signal-targets.toml"):
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        assert len(chosen) == 42, (path, sorted(chosen))
+        assert "repository.hygiene.signal-targets" in chosen
+        assert "python.repository-infrastructure.test" in chosen
+        assert not any(tag.startswith("vibe-talk.") for tag in chosen)

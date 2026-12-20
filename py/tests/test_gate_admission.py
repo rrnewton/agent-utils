@@ -5197,3 +5197,14 @@ def test_base_identity_moves_with_the_queue(
     assert entry["identity"]["base_ref_sha"] == moved
     assert entry["identity"]["merge_base_sha"] == moved
     assert entry["spool_facts"]["effective_base_ref_sha"] == moved
+
+
+def test_the_real_known_red_list_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3247: routing known-red narrowly needs something that judges it,
+    and until now only a gate log warning would have named a malformed
+    entry."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(gate.DEFAULT_KNOWN_RED))
+    entries, problem = gate.known_red_entries()
+    assert problem is None, problem
+    assert all(isinstance(entry.get("step"), str) for entry in entries)
