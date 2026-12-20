@@ -340,8 +340,16 @@ pub(crate) fn parse_eden_backing(value: &Value) -> Result<Vec<(String, String)>,
             "must be one plain directory name, a non-empty list of names, or a non-empty map of name to relative path",
         ));
     }
+    validate_eden_backing_pairs(&pairs)?;
+    Ok(pairs)
+}
+
+/// The name and suffix rules both Eden backing readers share, once
+/// each has turned its own spelling into pairs.
+fn validate_eden_backing_pairs(pairs: &[(String, String)]) -> Result<(), String> {
+    let invalid = |what: &str| format!("configuration.worktrees_image.eden_backing_repo {what}");
     let mut seen = std::collections::BTreeSet::new();
-    for (name, suffix) in &pairs {
+    for (name, suffix) in pairs {
         if eden_backing_name_invalid(name) {
             return Err(invalid(
                 "names must be plain directory names (no path separators, spaces, or 'validate')",
@@ -367,7 +375,51 @@ pub(crate) fn parse_eden_backing(value: &Value) -> Result<Vec<(String, String)>,
             ));
         }
     }
-    Ok(pairs)
+    Ok(())
+}
+
+/// Read a `worktrees_image` section `load_config` already
+/// normalized, where `eden_backing_repo` is a list of
+/// `[name, suffix]` pairs or null.
+///
+/// This stays separate from [`settings_from_obj`] because the raw
+/// parser has to refuse that spelling, as Python's does. The pairs
+/// also aren't round-tripped through a map, since that would lose
+/// the order an unsorted list configured.
+pub(crate) fn settings_from_normalized_obj(
+    value: &Value,
+) -> Result<WorktreesImageSettings, String> {
+    let Some(map) = value.as_object() else {
+        return settings_from_obj(value);
+    };
+    let mut rest = map.clone();
+    let eden = rest.remove("eden_backing_repo");
+    let mut settings = settings_from_obj(&Value::Object(rest))?;
+    settings.eden_backing_repos = match eden {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let malformed = || {
+                "internal error: normalized configuration.worktrees_image.eden_backing_repo must be null or a non-empty list of [name, suffix] string pairs"
+                    .to_string()
+            };
+            let Some(items) = value.as_array().filter(|items| !items.is_empty()) else {
+                return Err(malformed());
+            };
+            let mut pairs = Vec::new();
+            for item in items {
+                let Some(pair) = item.as_array() else {
+                    return Err(malformed());
+                };
+                let [Value::String(name), Value::String(suffix)] = pair.as_slice() else {
+                    return Err(malformed());
+                };
+                pairs.push((name.clone(), suffix.clone()));
+            }
+            validate_eden_backing_pairs(&pairs)?;
+            Some(pairs)
+        }
+    };
+    Ok(settings)
 }
 
 /// Classify the slots directory's mount state from an injected
@@ -504,7 +556,7 @@ fn write_bind_records_locked(
     let payload = json!({ "binds": binds });
     let text = format!(
         "{}\n",
-        serde_json::to_string_pretty(&payload).unwrap_or_default()
+        serde_json::to_string_pretty(&crate::batch_text::sort_keys(&payload)).unwrap_or_default()
     );
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1239,7 +1291,10 @@ pub(crate) fn hold_reclaim_marker_until(
         };
         hold.file
             .set_len(0)
-            .and_then(|()| (&hold.file).write_all(format!("{payload}\n").as_bytes()))
+            .and_then(|()| {
+                (&hold.file)
+                    .write_all(format!("{}\n", crate::batch_text::sort_keys(&payload)).as_bytes())
+            })
             .map_err(|error| format!("cannot write reclaim marker {}: {error}", path.display()))?;
         return Ok(hold);
     }
@@ -1519,6 +1574,21 @@ fn run_one(
     run_one_for(runner, spec, "worktrees-image")
 }
 
+/// The image's state, classifying the settings' own mount point,
+/// mirroring Python `current_state`. Doctor reads it here rather
+/// than deriving a directory of its own, which is how the nested
+/// layout (control is the slots directory) came to read its parent.
+pub(crate) fn current_state(
+    settings: &WorktreesImageSettings,
+    control: &Path,
+    worktrees: &Path,
+    entries: &[MountEntry],
+) -> &'static str {
+    let mount_dir = settings.mount_point(control, worktrees);
+    let (exists, empty) = dir_facts(&mount_dir);
+    classify_mount(&mount_dir, entries, exists, empty)
+}
+
 fn dir_facts(path: &Path) -> (bool, bool) {
     let exists = path.is_dir();
     let empty = if exists {
@@ -1640,16 +1710,9 @@ pub(crate) fn status_report_with_quota(
 ) -> serde_json::Value {
     use std::os::unix::fs::MetadataExt as _;
     let image_file = settings.image_file(ctx.root);
-    // Python status_report: beside the slots directory for binds,
-    // the slots directory itself when direct.
-    let mount_dir = if settings.direct() {
-        ctx.worktrees.to_path_buf()
-    } else {
-        ctx.worktrees
-            .parent()
-            .map(|parent| parent.join(IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    // Python status_report, through the settings' own mount point:
+    // under control for binds, the slots directory itself when direct.
+    let mount_dir = settings.mount_point(ctx.control, ctx.worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let state = classify_mount(&mount_dir, ctx.entries, exists, empty);
     let mut report = serde_json::Map::new();
@@ -1672,7 +1735,7 @@ pub(crate) fn status_report_with_quota(
     let binds: serde_json::Map<String, Value> = if settings.direct() {
         serde_json::Map::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         load_bind_records(binds_root)
             .unwrap_or_default()
             .into_iter()
@@ -1685,7 +1748,7 @@ pub(crate) fn status_report_with_quota(
     let doubled: Vec<Value> = if settings.direct() {
         Vec::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         let records = load_bind_records(binds_root).unwrap_or_default();
         records
             .iter()
@@ -1730,7 +1793,7 @@ pub(crate) fn status_report_with_quota(
     let markers: serde_json::Map<String, Value> = if settings.direct() {
         serde_json::Map::new()
     } else {
-        let binds_root = ctx.worktrees.parent().unwrap_or(ctx.worktrees);
+        let binds_root = ctx.control;
         reclaim_markers(binds_root)
             .into_iter()
             .map(|(slot, state)| (slot, json!(state)))
@@ -1764,14 +1827,19 @@ pub(crate) fn status_report_with_quota(
             .iter()
             .map(|(name, suffix)| {
                 let backing_path = mount_dir.join(EDEN_BACKING_SUBDIR).join(suffix);
-                let repo_ok = state == MOUNTED
-                    && backing_path.join(".hg/requires").is_file()
-                    && backing_path.join(".hg/store").is_dir()
-                    && !backing_path.join(".hg/sharedpath").exists();
+                // Present only as a real directory at the configured
+                // spelling, as Python reports it: a link onto the
+                // host isn't the in-image store (#1567).
+                let present =
+                    state == MOUNTED && crate::active_state::real_directory(&backing_path);
+                let problem = present
+                    .then(|| crate::active_state::backing_repo_problem(&backing_path))
+                    .flatten();
+                let repo_ok = present && problem.is_none();
                 json!({
                     "configured_name": name,
                     "path": backing_path.to_string_lossy(),
-                    "present": state == MOUNTED && backing_path.is_dir(),
+                    "present": present,
                     "repo_ok": repo_ok,
                 })
             })
@@ -1831,70 +1899,88 @@ pub(crate) fn wt_status(
 }
 
 fn render_report_json(report: &Value) -> String {
-    let keys = [
-        "image_file",
-        "mount_point",
-        "mount_at",
-        "configured_size_bytes",
-        "state",
-        "image_exists",
-        "quota_mode",
-        "configured_quota_mode",
-        "binds",
-        "doubled_binds",
-        "reclaim_markers",
-        "validate_dir",
-        "validate_bind",
-        "apparent_bytes",
-        "allocated_bytes",
-        "eden_backing",
-        "lock_missing",
-        "lock_check_error",
-    ];
-    let parts: Vec<String> = keys
-        .iter()
-        .filter_map(|key| {
-            report.get(key).map(|value| {
-                let rendered = match value {
-                    Value::Object(map) if map.is_empty() => "{}".to_string(),
-                    Value::Object(map) => {
-                        let inner: Vec<String> = map
-                            .iter()
-                            .map(|(k, v)| {
-                                let rendered = match v {
-                                    Value::Bool(flag) => {
-                                        if *flag {
-                                            "true".to_string()
-                                        } else {
-                                            "false".to_string()
-                                        }
-                                    }
-                                    Value::String(text) => py_str(text),
-                                    other => other.to_string(),
-                                };
-                                format!("    {}: {}", py_str(k), rendered)
-                            })
-                            .collect();
-                        format!("{{\n{}\n  }}", inner.join(",\n"))
-                    }
-                    Value::String(text) => py_str(text),
-                    Value::Array(items) if items.is_empty() => "[]".to_string(),
-                    Value::Array(items) => {
-                        let inner: Vec<String> = items
-                            .iter()
-                            .map(|item| {
-                                format!("    {}", py_str(item.as_str().unwrap_or_default()))
-                            })
-                            .collect();
-                        format!("[\n{}\n  ]", inner.join(",\n"))
-                    }
-                    other => other.to_string(),
+    // Python `json.dumps(report, indent=2)`, with the report's own
+    // key order at every level this report builds. The binds map
+    // isn't one of those levels: it arrives from a BTreeMap, so a
+    // hand-written record with unsorted keys prints sorted here and
+    // in file order in Python, though the record's own writer sorts
+    // them. A renderer that only knew string arrays turned several
+    // Eden backings (and any doubled bind) into empty strings.
+    fn render(value: &Value, indent: usize, order: Option<&[&str]>) -> String {
+        let pad = "  ".repeat(indent);
+        let inner_pad = "  ".repeat(indent + 1);
+        match value {
+            Value::Object(map) if map.is_empty() => "{}".to_string(),
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = match order {
+                    Some(order) => order
+                        .iter()
+                        .copied()
+                        .filter(|key| map.contains_key(*key))
+                        .collect(),
+                    None => Vec::new(),
                 };
-                format!("  {}: {}", py_str(key), rendered)
-            })
-        })
-        .collect();
-    format!("{{\n{}\n}}", parts.join(",\n"))
+                let rest: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !keys.contains(key))
+                    .collect();
+                keys.extend(rest);
+                let inner: Vec<String> = keys
+                    .iter()
+                    .map(|key| {
+                        let nested: Option<&[&str]> = match *key {
+                            "doubled_binds" => Some(&["slot", "target", "layers", "identical"]),
+                            "eden_backing" => {
+                                Some(&["configured_name", "path", "present", "repo_ok"])
+                            }
+                            _ => None,
+                        };
+                        format!(
+                            "{inner_pad}{}: {}",
+                            py_str(key),
+                            render(&map[*key], indent + 1, nested)
+                        )
+                    })
+                    .collect();
+                format!("{{\n{}\n{pad}}}", inner.join(",\n"))
+            }
+            Value::Array(items) if items.is_empty() => "[]".to_string(),
+            Value::Array(items) => {
+                let inner: Vec<String> = items
+                    .iter()
+                    .map(|item| format!("{inner_pad}{}", render(item, indent + 1, order)))
+                    .collect();
+                format!("[\n{}\n{pad}]", inner.join(",\n"))
+            }
+            Value::String(text) => py_str(text),
+            other => other.to_string(),
+        }
+    }
+    render(
+        report,
+        0,
+        Some(&[
+            "image_file",
+            "mount_point",
+            "mount_at",
+            "configured_size_bytes",
+            "state",
+            "image_exists",
+            "quota_mode",
+            "configured_quota_mode",
+            "binds",
+            "doubled_binds",
+            "reclaim_markers",
+            "validate_dir",
+            "validate_bind",
+            "apparent_bytes",
+            "allocated_bytes",
+            "eden_backing",
+            "lock_missing",
+            "lock_check_error",
+        ]),
+    )
 }
 
 /// `wrkslots worktrees-image create`: zero-byte file, NOCOW, then
@@ -2699,6 +2785,130 @@ mod tests {
     }
 
     #[test]
+    fn normalized_eden_backing_reads_back_in_configuration_order() {
+        // Through `load_config`, not a hand-built section: a direct
+        // raw object is exactly how the normalized pairs went
+        // unread by every image command (#1567).
+        for (label, spelling, want) in [
+            (
+                "scalar",
+                "  eden_backing_repo: repo\n",
+                vec![("repo", "repo")],
+            ),
+            (
+                "list",
+                "  eden_backing_repo: [repo-z, repo-a, repo-m]\n",
+                vec![
+                    ("repo-z", "repo-z"),
+                    ("repo-a", "repo-a"),
+                    ("repo-m", "repo-m"),
+                ],
+            ),
+            (
+                "map",
+                "  eden_backing_repo:\n    zeta: zeta-store\n    alpha: team/alpha-store\n",
+                vec![("zeta", "zeta-store"), ("alpha", "team/alpha-store")],
+            ),
+        ] {
+            let root = temp_root(label);
+            std::fs::create_dir_all(root.join("worktrees")).expect("worktrees");
+            std::fs::write(root.join("live.py"), "# probe\n").expect("probe");
+            std::fs::write(
+                root.join(".wrkslots.yml"),
+                format!(
+                    "schema: 2\nmachine: node-a\nworktrees_dir: worktrees\n\
+                     default_remote: origin\n\
+                     default_landed_ref: refs/remotes/origin/main\n\
+                     heartbeat_ttl_seconds: 60\nliveness_command: live.py\n\
+                     worktrees_image:\n  path: wt.img\n  size_bytes: 2147483648\n{spelling}"
+                ),
+            )
+            .expect("config");
+            let config =
+                crate::config_validate::load_config(Some(&root), None).expect("load config");
+            let section = config.get("worktrees_image").expect("section");
+            let settings = settings_from_normalized_obj(section).expect("normalized settings");
+            assert_eq!(
+                settings.eden_backing_repos,
+                Some(
+                    want.iter()
+                        .map(|(name, suffix)| (name.to_string(), suffix.to_string()))
+                        .collect::<Vec<_>>()
+                ),
+                "{label}"
+            );
+            // The raw parser still refuses the pairs, as Python's
+            // refuses a config that spells them.
+            assert!(settings_from_obj(section).is_err(), "{label}");
+            std::fs::remove_dir_all(&root).expect("cleanup");
+        }
+        // A JSON document keeps its map order the same way: the strict
+        // visitor collects pairs in document order.
+        let root = temp_root("json-map");
+        std::fs::create_dir_all(root.join("worktrees")).expect("worktrees");
+        std::fs::write(root.join("live.py"), "# probe\n").expect("probe");
+        std::fs::write(
+            root.join(".wrkslots.yml"),
+            r#"{"schema": 2, "machine": "node-a", "worktrees_dir": "worktrees", "default_remote": "origin", "default_landed_ref": "refs/remotes/origin/main", "heartbeat_ttl_seconds": 60, "liveness_command": "live.py", "worktrees_image": {"path": "wt.img", "size_bytes": 2147483648, "eden_backing_repo": {"zeta": "zeta-store", "alpha": "team/alpha-store"}}}"#,
+        )
+        .expect("config");
+        let config = crate::config_validate::load_config(Some(&root), None).expect("load config");
+        let settings =
+            settings_from_normalized_obj(config.get("worktrees_image").expect("section"))
+                .expect("normalized settings");
+        assert_eq!(
+            settings.eden_backing_repos,
+            Some(vec![
+                ("zeta".to_string(), "zeta-store".to_string()),
+                ("alpha".to_string(), "team/alpha-store".to_string()),
+            ])
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        let base = |eden: Value| json!({"path": "wt.img", "size_bytes": 1073741824, "eden_backing_repo": eden});
+        assert_eq!(
+            settings_from_normalized_obj(&json!({"path": "wt.img", "size_bytes": 1073741824}))
+                .expect("absent")
+                .eden_backing_repos,
+            None
+        );
+        assert_eq!(
+            settings_from_normalized_obj(&base(Value::Null))
+                .expect("null")
+                .eden_backing_repos,
+            None
+        );
+        for bad in [
+            json!([]),
+            json!("repo"),
+            json!(["repo"]),
+            json!([["repo"]]),
+            json!([["repo", "repo", "extra"]]),
+            json!([["repo", 1]]),
+            json!([[1, "repo"]]),
+            json!({"repo": "repo"}),
+            json!(5),
+        ] {
+            let error = settings_from_normalized_obj(&base(bad.clone()))
+                .expect_err("malformed pairs refuse");
+            assert!(error.starts_with("internal error:"), "{bad}: {error}");
+        }
+        for bad in [
+            json!([["repo", "repo"], ["repo", "other"]]),
+            json!([["repo", "../escape"]]),
+            json!([["validate", "validate"]]),
+        ] {
+            assert!(
+                settings_from_normalized_obj(&base(bad.clone())).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            settings_from_normalized_obj(&json!([])),
+            settings_from_obj(&json!([]))
+        );
+    }
+
+    #[test]
     fn classify_and_records_and_signature() {
         let root = temp_root("classify");
         let slots = root.join("slots");
@@ -2848,7 +3058,7 @@ mod tests {
         assert_eq!(wt_status(&ctx, None, "human").exit, 3);
 
         // Status on a sparse temp image, unmounted (empty mount dir).
-        std::fs::create_dir_all(root.join(IMAGE_MOUNT_NAME)).expect("mount dir");
+        std::fs::create_dir_all(control.join(IMAGE_MOUNT_NAME)).expect("mount dir");
         std::fs::File::create(settings.image_file(&root))
             .expect("img")
             .set_len(2 * 1_073_741_824)
@@ -3643,6 +3853,66 @@ mod tests {
             vec!["s2".to_string()]
         );
         assert!(!reclaim_marker_path(&control, "s1").exists());
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn nested_layout_classifies_its_own_mount_for_status_and_doctor() {
+        // Control is the slots directory itself, so the binds mount is
+        // <worktrees>/.slots-image and the old parent derivation read
+        // a different path altogether (#1567). Doctor reads
+        // `current_state`, status its own report; both stand here.
+        let root = temp_root("nested-mount");
+        let worktrees = root.join("worktrees");
+        let mount_dir = worktrees.join(IMAGE_MOUNT_NAME);
+        std::fs::create_dir_all(mount_dir.join("s1")).expect("mount");
+        std::fs::create_dir_all(root.join("hostroot/repo/.hg/store")).expect("host store");
+        std::fs::write(root.join("hostroot/repo/.hg/requires"), "store\n").expect("requires");
+        std::os::unix::fs::symlink(root.join("hostroot"), mount_dir.join(EDEN_BACKING_SUBDIR))
+            .expect("linked root");
+        let entries = vec![MountEntry {
+            mount_point: mount_dir.clone(),
+            fstype: "btrfs".to_string(),
+            source: "/dev/loop99".to_string(),
+            device: "0:999".to_string(),
+            root: "/".to_string(),
+            propagation: String::new(),
+            options: "rw".to_string(),
+        }];
+        let settings = settings_from_obj(&json!({
+            "path": "wt.img", "size_bytes": 2_147_483_648_i64,
+            "eden_backing_repo": "repo"
+        }))
+        .expect("settings");
+        assert_eq!(
+            current_state(&settings, &worktrees, &worktrees, &entries),
+            MOUNTED
+        );
+        let ctx = WtCtx {
+            root: &root,
+            control: &worktrees,
+            worktrees: &worktrees,
+            entries: &entries,
+            skipped: None,
+        };
+        let report = status_report(&ctx, &settings);
+        assert_eq!(
+            report["mount_point"],
+            mount_dir.to_string_lossy().into_owned()
+        );
+        assert_eq!(report["state"], MOUNTED);
+        // A linked root isn't the in-image store, whatever stands
+        // behind it on the host.
+        assert_eq!(
+            report["eden_backing"]["path"],
+            mount_dir
+                .join(EDEN_BACKING_SUBDIR)
+                .join("repo")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(report["eden_backing"]["present"], false);
+        assert_eq!(report["eden_backing"]["repo_ok"], false);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

@@ -628,6 +628,7 @@
         "py/wrkslots/tests/test_doctor_stray_worktrees.py",
         "py/wrkslots/tests/test_e2e_stress.py",
         "py/wrkslots/tests/test_eden.py",
+        "py/wrkslots/tests/test_eden_backing_bind.py",
         "py/wrkslots/tests/test_eden_restart.py",
         "py/wrkslots/tests/test_eden_salvage.py",
         "py/wrkslots/tests/test_ensure_states_rust.py",

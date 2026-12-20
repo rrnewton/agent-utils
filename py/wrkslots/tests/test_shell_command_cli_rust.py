@@ -629,3 +629,125 @@ def test_readers_soak_serves_the_headless_call_in_rust(tmp_path: Path) -> None:
     argv = cast(list[str], document["argv"])
     assert argv[argv.index("--"):] == ["--", *tail]
     assert "cmd=shell-command edition=rust rc=0" in (tmp_path / "soak.log").read_text()
+
+
+def _in_image(root: Path, tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Configure an in-image Eden backing beside the Eden slot (#1567).
+
+    The fixture is the nested layout, so control is the worktrees
+    directory itself and the binds mount is ``<worktrees>/.slots-image``;
+    classifying its parent instead is one of the bugs this pins. No
+    real btrfs mount stands here, so the image reads as
+    not-empty-unmounted in both editions -- which still proves the
+    shared helper identifies the configured store, because an
+    unidentified one would print as a host backing. The mounted
+    shapes live in the unit matrices, where the state can be named.
+    """
+    mount, _host = _eden_beside(root, tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text()
+        + "worktrees_image:\n"
+        + "  path: wt.img\n"
+        + "  size_bytes: 1073741824\n"
+        + "  eden_backing_repo: repo\n"
+    )
+    image = root / "worktrees" / ".slots-image"
+    backing = image / ".eden-backing" / "repo"
+    backing.mkdir(parents=True)
+    (image / ".hgcache").mkdir()
+    _set_eden_repository(root, str(backing))
+    return mount, image, backing
+
+
+def _set_eden_repository(root: Path, repository: str) -> None:
+    active_path = root / "worktrees" / "ACTIVE.node-a.json"
+    active = cast(dict[str, object], json.loads(active_path.read_text()))
+    slots = cast(list[dict[str, object]], active["slots"])
+    for record in slots:
+        if record["slot"] == "eden-a":
+            cast(list[dict[str, object]], record["checkouts"])[0][
+                "repository"
+            ] = repository
+    active_path.write_text(json.dumps(active))
+
+
+def _refusal_core(stderr: str) -> str:
+    # The unmounted image warns on stderr before the refusal, and the
+    # warning's reason is each edition's own; the refusal must agree.
+    for line in stderr.splitlines():
+        if line.startswith("REFUSED: "):
+            return line.removeprefix("REFUSED: ")
+    return ""
+
+
+def test_shell_command_in_image_eden_matches_python(tmp_path: Path) -> None:
+    # #1567: both editions read one helper's answer, so a configured
+    # store in an unmounted image refuses in the same words with and
+    # without an alias, cgroup keeps its own answers, and the resolved
+    # spellings that used to print in Rust are still the configured
+    # store here.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _mount, image, backing = _in_image(root, tmp_path)
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+
+    def refused(*args: str) -> str:
+        python_result = _python(root, *args)
+        rust_result = _rust(root, *args)
+        assert python_result.returncode != 0, (args, python_result.stdout)
+        assert rust_result.returncode != 0, (args, rust_result.stdout)
+        core = _refusal_core(python_result.stderr)
+        assert core, python_result.stderr
+        assert core in rust_result.stderr, (args, core, rust_result.stderr)
+        return core
+
+    for isolation in ("userns", "root"):
+        for extra in ((), ("--checkout-alias", str(alias))):
+            core = refused(
+                "eden-a", "--isolation", isolation, "--format", "json", *extra
+            )
+            assert core == (
+                "worktrees image is not-empty-unmounted; mount or repair "
+                "it before launching an Eden lane"
+            ), core
+    core = refused(
+        "eden-a", "--isolation", "cgroup", "--format", "json",
+        "--checkout-alias", str(alias),
+    )
+    assert "needs a file-system view" in core
+    # Cgroup binds nothing: it prints, or both editions refuse the
+    # missing D-Bus in the same words.
+    python_result = _python(root, "eden-a", "--isolation", "cgroup", "--format", "json")
+    rust_result = _rust(root, "eden-a", "--isolation", "cgroup", "--format", "json")
+    if python_result.returncode == 0:
+        assert rust_result.returncode == 0, rust_result.stderr
+        assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
+    else:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        assert _refusal_core(python_result.stderr) in rust_result.stderr
+
+    # A link recorded by its resolved name, and a missing store behind
+    # a linked root: real directories at every recorded leaf, and the
+    # configured store all the same.
+    other = image / ".eden-backing" / "other"
+    other.mkdir()
+    backing.rmdir()
+    backing.symlink_to(other, target_is_directory=True)
+    _set_eden_repository(root, str(other))
+    assert "not-empty-unmounted" in refused("eden-a", "--format", "json")
+    backing.unlink()
+    other.rmdir()
+    hostroot = tmp_path / "hostroot"
+    hostroot.mkdir()
+    (image / ".eden-backing").rmdir()
+    (image / ".eden-backing").symlink_to(hostroot, target_is_directory=True)
+    _set_eden_repository(root, str(hostroot / "repo"))
+    assert "not-empty-unmounted" in refused("eden-a", "--format", "json")
+    # A relative repository refuses in cgroup too, where Rust used to
+    # be the only edition that parsed it.
+    _set_eden_repository(root, "relative/repo")
+    core = refused("eden-a", "--isolation", "cgroup", "--format", "json")
+    assert "canonical absolute path" in core

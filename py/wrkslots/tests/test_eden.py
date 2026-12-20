@@ -4338,11 +4338,18 @@ def test_seed_clone_argv_and_default_rewrite(tmp_path: Path) -> None:
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
         calls.append(tuple(argv))
         if tuple(argv[:2]) == ("sl", "clone"):
+            assert tuple(argv) == (
+                "sl", "clone", "-U", "fb:source-repo", str(staging)
+            )
             _fake_backing(Path(argv[-1]), default=str(source))
             return 0, "", ""
         return 0, "a" * 40 + "\n", ""
 
-    eden.seed_backing_repo(run, source, staging, cachepath)
+    # The caller judged fb:source-repo under its lock; the source has
+    # since turned local and shared, and the clone doesn't re-read it.
+    (source / ".hg" / "hgrc").write_text("[paths]\ndefault = /host/backing\n")
+    (source / ".hg" / "sharedpath").write_text("/elsewhere\n")
+    eden.seed_backing_repo(run, source, staging, cachepath, "fb:source-repo")
 
     # Lazy: clones the source's upstream, never the source checkout.
     assert calls[0] == ("sl", "clone", "-U", "fb:source-repo", str(staging))
@@ -4372,7 +4379,9 @@ def test_seed_proof_passes_lazy_clone_and_refuses_empty_one(tmp_path: Path) -> N
         assert "last(public())" in argv
         return 0, "b" * 40 + "\n", ""
 
-    eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    eden.seed_backing_repo(
+        run, source, staging, tmp_path / "cache", "fb:source-repo"
+    )
 
     empty = tmp_path / "empty"
 
@@ -4383,32 +4392,123 @@ def test_seed_proof_passes_lazy_clone_and_refuses_empty_one(tmp_path: Path) -> N
         return 0, "", ""
 
     with pytest.raises(eden.EdenError, match="does not read standalone"):
-        eden.seed_backing_repo(run_empty, source, empty, tmp_path / "cache")
+        eden.seed_backing_repo(
+            run_empty, source, empty, tmp_path / "cache", "fb:source-repo"
+        )
 
 
 def test_seed_refuses_when_clone_stays_pointed_at_source(tmp_path: Path) -> None:
     source = _fake_backing(tmp_path / "source", default=None)
     staging = tmp_path / "staging"
+    calls: list[tuple[str, ...]] = []
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        calls.append(tuple(argv))
         if tuple(argv[:2]) == ("sl", "clone"):
             _fake_backing(Path(argv[-1]), default=str(source))
             return 0, "", ""
         return 0, "a" * 40 + "\n", ""
 
-    with pytest.raises(eden.EdenError, match="no \\[paths\\] default"):
-        eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    # The backstop, in the words the handler's blocker gives: no
+    # staging stands yet, so none was kept for inspection.
+    assert eden.seed_upstream_problem(source, None) == (
+        f"backing source {source} records no [paths] default; a lazy "
+        "seed needs a remote upstream to clone from"
+    )
+    with pytest.raises(eden.EdenError) as caught:
+        eden.seed_backing_repo(run, source, staging, tmp_path / "cache", None)
+    assert str(caught.value) == eden.seed_upstream_problem(source, None)
+    assert "staging kept" not in str(caught.value)
+    assert calls == [] and not staging.exists()
+
+
+def test_seed_upstream_is_judged_from_its_spelling_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _fake_backing(tmp_path / "source")
+    # Sapling's own spellings (`sl help urls`, `sl help clone`): a
+    # scheme names a remote, an scp-like user@host:path converts to
+    # ssh, and everything else is a local path or a bundle, file
+    # schemes included.
+    remote = (
+        "fb:source-repo",
+        "mononoke://host.example/source-repo",
+        "https://host.example/source-repo",
+        "http://host.example/source-repo",
+        "ssh://user@host.example/source-repo",
+        "git://host.example/source-repo",
+        "git+https://host.example/source-repo",
+        "git+ssh://host.example/source-repo",
+        "user@host.example:source-repo",
+        "user@host.example:/srv/source-repo",
+        "FB:source-repo",
+    )
+    local = (
+        "remote-1567-xyz",
+        "team/source-repo",
+        "source-repo.bundle",
+        ".source-repo",
+        "./source-repo",
+        "../source-repo",
+        "~/source-repo",
+        "~user/source-repo",
+        "/host/backing",
+        "//host/backing",
+        "file:///host/backing",
+        "file:backing",
+        "FILE:///host/backing",
+        "git+file:///host/backing",
+        "team/repo:with-colon",
+        "./repo:with-colon",
+        "fb:",
+        "https://",
+        ":source-repo",
+        "",
+    )
+    monkeypatch.chdir(tmp_path)
+    for round_ in ("absent", "present"):
+        if round_ == "present":
+            # Directories wearing the defaults' own names, which is
+            # what used to flip a judged remote to local between
+            # cleaning and the clone (#1567 delta 16).
+            (tmp_path / "fb:source-repo").mkdir()
+            (tmp_path / "remote-1567-xyz").mkdir()
+            (tmp_path / "team").mkdir()
+        for value in remote:
+            assert eden.seed_upstream_problem(source, value) is None, (
+                round_, value,
+            )
+        for value in local:
+            problem = eden.seed_upstream_problem(source, value)
+            assert problem is not None and "is a local path" in problem, (
+                round_, value, problem,
+            )
 
 
 def test_seed_refuses_a_local_default_path(tmp_path: Path) -> None:
     source = _fake_backing(tmp_path / "source", default="/host/backing")
     staging = tmp_path / "staging"
+    calls: list[tuple[str, ...]] = []
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        calls.append(tuple(argv))
         return 0, "", ""
 
-    with pytest.raises(eden.EdenError, match="local path"):
-        eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    assert eden.seed_upstream_problem(source, "fb:source-repo") is None
+    assert eden.seed_upstream_problem(source, "/host/backing") == (
+        f"backing source {source} default path '/host/backing' is a "
+        "local path, not a remote; a lazy seed clones the upstream, "
+        "so name a remote there first"
+    )
+    with pytest.raises(eden.EdenError) as caught:
+        eden.seed_backing_repo(
+            run, source, staging, tmp_path / "cache", "/host/backing"
+        )
+    assert str(caught.value) == eden.seed_upstream_problem(
+        source, "/host/backing"
+    )
+    assert "staging kept" not in str(caught.value)
+    assert calls == [] and not staging.exists()
 
 
 def test_create_eden_refuses_backing_mismatch_before_writing(
@@ -9652,13 +9752,17 @@ def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.Monk
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    # Each case names the root that's supposed to refuse it, so a
+    # guard that stopped reading one of them can't hide behind a
+    # neighbouring overlap.
     masked = (
-        empty(backing / "alias"),
-        empty(config.control / "slot-state" / "alias"),
-        empty(home / "private-thing" / "alias"),
-        empty(home / "local" / ".eden" / "alias"),
-        empty(config.worktrees / "other" / ".eden-state" / "alias"),
-        backing.parent,  # above a mask: the mask would poke a hole in the bind
+        (empty(backing / "alias"), "must not overlap the Eden backing"),
+        (empty(config.control / "slot-state" / "alias"), "masked path"),
+        (empty(home / "private-thing" / "alias"), "masked path"),
+        (empty(home / "local" / ".eden" / "alias"), "masked path"),
+        (empty(config.worktrees / "other" / ".eden-state" / "alias"), "masked path"),
+        # Above the backing: the bind would poke a hole in its mask.
+        (backing.parent, "must not overlap the Eden backing"),
     )
     in_slot = empty(slot / "alias")
     in_mount = empty(mount / "alias")
@@ -9677,14 +9781,14 @@ def test_eden_launch_landing_and_guards(tmp_path: Path, monkeypatch: pytest.Monk
         (dataclasses.replace(record, checkouts=(*record.checkouts, *git.checkouts)), "cgroup", None, "one checkout"),
         # The view masks last, so each of these would lose its bind and
         # the lane's chdir would fail inside the pane.
-        *[(record, "userns", str(path), "masked path") for path in masked],
-        (record, "userns", f"/{backing / 'alias'}", "masked path"),
+        *[(record, "userns", str(path), message) for path, message in masked],
+        (record, "userns", f"/{backing / 'alias'}", "must not overlap the Eden backing"),
         (record, "userns", str(in_slot), "overlap the slot"),
         (record, "userns", str(in_mount), "overlap the Eden checkout"),
         # Only the final component used to get a symlink check.
         (record, "userns", str(tmp_path / "link-slot" / "alias"), "overlap the slot"),
         (record, "userns", str(tmp_path / "link-mount" / "alias"), "overlap the Eden checkout"),
-        (record, "userns", str(tmp_path / "link-backing" / "alias"), "masked path"),
+        (record, "userns", str(tmp_path / "link-backing" / "alias"), "must not overlap the Eden backing"),
         (record, "userns", str(nonempty), "not empty"),
         (record, "userns", str(final_link), "not a real directory"),
         (record, "userns", "/wrkslots-alias-missing-3195", "does not exist"),
@@ -9829,8 +9933,8 @@ def test_eden_alias_cli_json_run_and_refusals(
     assert payload["slot_path"] == str(root) and payload["box"] == "coordinator"
 
     for args, message in (
-        (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "masked path"),
-        (("run", "lane-a", "--print", "--checkout-alias", str(backing / "alias"), "--", "true"), "masked path"),
+        (("shell-command", "lane-a", "--format", "json", "--checkout-alias", str(backing / "alias")), "must not overlap the Eden backing"),
+        (("run", "lane-a", "--print", "--checkout-alias", str(backing / "alias"), "--", "true"), "must not overlap the Eden backing"),
         (("run", "lane-a", "--print", "--checkout-alias", str(tmp_path / "link-slot" / "alias"), "--", "true"), "overlap the slot"),
         # No --print: cgroup builds no spec, so this is the entry that
         # used to ignore an alias altogether.
