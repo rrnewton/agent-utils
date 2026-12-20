@@ -3028,11 +3028,13 @@ def test_every_cargo_step_runs_locked() -> None:
                 if word in separators:
                     break
                 rest.append(word)
-            global_locked = False
+            # No credit for a global --locked: cargo swallows it before
+            # dispatching to a plugin, so `cargo --locked deny check`
+            # resolves freely. The flag belongs after the subcommand,
+            # where whoever runs can actually see it.
             while rest and rest[0].startswith(("+", "-")):
-                global_locked = global_locked or rest[0] in ("--locked", "--frozen")
                 rest = rest[2:] if rest[0] in (
-                    "--color", "--config", "-Z", "-C", "--directory") else rest[1:]
+                    "--color", "--config", "-Z", "-C") else rest[1:]
             if token.rsplit("/", 1)[-1] == "cargo-nextest":
                 subcommand = "nextest"
             elif rest:
@@ -3044,8 +3046,7 @@ def test_every_cargo_step_runs_locked() -> None:
             if subcommand == "metadata" and "--no-deps" in rest:
                 continue
             before = rest[:rest.index("--")] if "--" in rest else rest
-            if not global_locked and "--locked" not in before \
-                    and "--frozen" not in before:
+            if "--locked" not in before and "--frozen" not in before:
                 found.append(subcommand)
         return found
 
@@ -3092,12 +3093,15 @@ def test_every_cargo_step_runs_locked() -> None:
     # The holes a resolving-set guard left, checked directly.
     for cmd in ("cargo doc --no-deps", "cargo clippy --no-deps", "cargo update",
                 "cargo -q test", "cargo test -- --locked", "cargo vendor",
-                "cargo deny check", "cargo audit fix"):
+                "cargo deny check", "cargo audit fix", "cargo --locked deny check",
+                "cargo --frozen audit fix", "cargo --locked nextest run",
+                "cargo --locked test"):
         assert unlocked_in(shlex.split(cmd)), cmd
     with pytest.raises(AssertionError):
         check_command("probe", "echo hi # note\ncargo test")
     check_command("probe", "cargo test --locked # cargo build is slower")
     for cmd in ("cargo metadata --no-deps", "cargo fmt --all", "cargo --version",
-                "cargo --locked test", "cargo test --frozen", "cargo --frozen test",
-                "cargo --color always --locked test", "cargo -C rs fmt --all"):
+                "cargo test --locked", "cargo test --frozen",
+                "cargo --color always test --locked", "cargo -C rs fmt --all",
+                "cargo deny check --locked"):
         assert not unlocked_in(shlex.split(cmd)), cmd
