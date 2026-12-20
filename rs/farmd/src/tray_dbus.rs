@@ -248,6 +248,20 @@ pub(crate) fn parse(b: &[u8]) -> Result<Option<(Message, usize)>, String> {
     Ok(Some((m, header + body_len)))
 }
 
+/// One array whose elements align to `element`, built in place.
+/// Building entries standalone and prefixing the length puts every
+/// dict entry four bytes early, which real hosts reject.
+pub(crate) fn put_array(buf: &mut Vec<u8>, element: usize, write: impl FnOnce(&mut Vec<u8>)) {
+    align(buf, 4);
+    let at = buf.len();
+    buf.extend(0u32.to_le_bytes());
+    align(buf, element);
+    let start = buf.len();
+    write(buf);
+    let len = (buf.len() - start) as u32;
+    buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,18 +297,4 @@ mod tests {
         bad[0] = b'B';
         assert!(parse(&bad).is_err());
     }
-}
-
-/// One array whose elements align to `element`, built in place.
-/// Building entries standalone and prefixing the length puts every
-/// dict entry four bytes early, which real hosts reject.
-pub(crate) fn put_array(buf: &mut Vec<u8>, element: usize, write: impl FnOnce(&mut Vec<u8>)) {
-    align(buf, 4);
-    let at = buf.len();
-    buf.extend(0u32.to_le_bytes());
-    align(buf, element);
-    let start = buf.len();
-    write(buf);
-    let len = (buf.len() - start) as u32;
-    buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
 }
