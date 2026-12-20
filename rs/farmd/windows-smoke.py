@@ -51,7 +51,10 @@ TRAY_CLASS = "agent-utils-farmd-tray"
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
-    print(f"{'ok  ' if ok else 'FAIL'} {label}" + (f" -- {detail}" if detail else ""))
+    # Flushed, so a hang shows the last check that finished rather
+    # than an empty log.
+    print(f"{'ok  ' if ok else 'FAIL'} {label}" + (f" -- {detail}" if detail else ""),
+          flush=True)
     if not ok:
         failures.append(label)
 
@@ -249,7 +252,11 @@ def main() -> int:
     check("tray --stream fixture", len(lines) == 2
           and all(x["source"] == "fixture" for x in lines))
 
-    with tempfile.TemporaryDirectory(prefix="farmd-windows-smoke-") as td:
+    # Cleanup errors don't fail the smoke: a tray the checks above
+    # couldn't close is already a failure they named, and its running
+    # image locking the tree shouldn't bury that in a traceback.
+    with tempfile.TemporaryDirectory(prefix="farmd-windows-smoke-",
+                                     ignore_cleanup_errors=True) as td:
         d = pathlib.Path(td)
         token = d / "admin.token"
         token.write_text("smoke-token-canary\n")
@@ -326,6 +333,7 @@ def main() -> int:
             check("dashboard host guard", status == 421, str(status))
         finally:
             dash.kill()
+            dash.wait(timeout=10)
 
         # The installer into a tree standing in for the profile; the
         # Startup folder is just units_dir, as the caller supplies it.
@@ -424,11 +432,19 @@ def main() -> int:
         # the first runner run demonstrated. The Startup folder runs
         # the stub itself rather than through /c, so call is the
         # faithful stand-in.
-        r = subprocess.run([cmd, "/d", "/c", "call", str(awkward_stub)],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=30)
+        # A file, never a pipe: the tray start /b leaves behind
+        # inherits cmd's handles, so a pipe wouldn't reach end of
+        # file until the tray exits and this call would hang on a
+        # tray that's working exactly as intended. The runner run
+        # that proved it sat in this step until it was cancelled.
+        cmd_log = d / "stub.log"
+        with cmd_log.open("wb") as out:
+            r = subprocess.run([cmd, "/d", "/c", "call", str(awkward_stub)],
+                               stdin=subprocess.DEVNULL, stdout=out,
+                               stderr=subprocess.STDOUT, timeout=30)
+        said = cmd_log.read_text(encoding="utf-8", errors="replace")
         check("cmd runs the Startup stub", r.returncode == 0,
-              f"rc={r.returncode} {r.stdout[:160]} {r.stderr[:160]}")
+              f"rc={r.returncode} {said[:200]}")
         try:
             conn, _ = listener.accept()
             with conn:
