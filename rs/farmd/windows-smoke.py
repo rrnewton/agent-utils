@@ -126,8 +126,13 @@ def owner_only(path: pathlib.Path) -> bool:
     rows = list(csv.reader(io.StringIO(who.stdout)))
     if who.returncode != 0 or not rows or len(rows[0]) < 2:
         return False
-    return icacls(path, "/inheritance:r",
-                  "/grant:r", f"*{rows[0][1]}:(F)").returncode == 0
+    # Owner first: an elevated runner creates files owned by
+    # Administrators, and then this user's own allow entry would be
+    # an untrusted one rather than the owner's.
+    sid = rows[0][1]
+    return icacls(path, "/setowner", f"*{sid}").returncode == 0 and \
+        icacls(path, "/inheritance:r",
+               "/grant:r", f"*{sid}:(F)").returncode == 0
 
 
 def tray_window(pid: int | None = None) -> int:
