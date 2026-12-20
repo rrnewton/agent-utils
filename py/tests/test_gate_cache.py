@@ -13,7 +13,8 @@ class Cache(Protocol):
     minibeads: Path
     node: Path
     private_tmp: Path
-    def environment(self) -> dict[str, str]: ...
+    def environment(self, consumer: str) -> dict[str, str]: ...
+    def apply(self, parent: dict[str, str], consumer: str) -> dict[str, str]: ...
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("gate_cache", ROOT / "scripts/gate_cache.py")
@@ -56,12 +57,26 @@ def test_nested_trees_share_slot_but_not_targets(tmp_path: Path) -> None:
 
 def test_environment_names_each_contract(tmp_path: Path) -> None:
     value = cache(tmp_path)
-    env = value.environment()
-    assert env["CARGO_TARGET_DIR"].endswith("/cargo-rs")
-    assert env["AGENT_UTILS_VIBE_TARGET_DIR"].endswith("/cargo-vibe-talk")
-    assert env["AGENT_UTILS_MINIBEADS_TARGET_DIR"].endswith("minibeads-abc123def456")
-    assert env["AGENT_UTILS_NODE_MODULES"].endswith("node-" + "f" * 16)
-    assert env["TMPDIR"] == env["TMP"] == env["TEMP"]
+    assert value.environment("rs")["CARGO_TARGET_DIR"].endswith("/cargo-rs")
+    assert "CARGO_TARGET_DIR" not in value.environment("vibe-talk")
+    assert value.environment("minibeads")["AGENT_UTILS_MINIBEADS_TARGET_DIR"].endswith(
+        "minibeads-abc123def456"
+    )
+    hostile = {
+        "CARGO_TARGET_DIR": "/data/home/target",
+        "AGENT_UTILS_VIBE_TARGET_DIR": "/data/home/vibe",
+        "TMPDIR": "/data/home/tmp",
+        "KEEP": "yes",
+    }
+    applied = value.apply(hostile, "vibe-talk")
+    assert "CARGO_TARGET_DIR" not in applied
+    assert applied["AGENT_UTILS_VIBE_TARGET_DIR"].endswith("/cargo-vibe-talk")
+    assert applied["TMPDIR"] == applied["TMP"] == applied["TEMP"]
+    assert applied["KEEP"] == "yes"
+    import pytest
+    with pytest.raises(ValueError, match="unrouted gate cache consumer"):
+        value.apply(hostile, "surprise")
+
 
 
 def test_unmounted_configured_cache_refuses(tmp_path: Path) -> None:
@@ -70,6 +85,23 @@ def test_unmounted_configured_cache_refuses(tmp_path: Path) -> None:
     value = cache(tmp_path)
     with pytest.raises(ValueError, match="refusing to fall back"):
         gate_cache.require_usable(value, mounted_roots={tmp_path / "elsewhere"})
+    # Root always contains the path, but it doesn't prove the image.
+    with pytest.raises(ValueError, match="refusing to fall back"):
+        gate_cache.require_usable(value, mounted_roots={Path("/")})
+    # A sibling sharing a text prefix isn't containment either.
+    with pytest.raises(ValueError, match="refusing to fall back"):
+        gate_cache.require_usable(
+            value, mounted_roots={Path("/"), tmp_path / "build-outside"}
+        )
+    (tmp_path / "build-out").mkdir()
     assert gate_cache.require_usable(
-        value, mounted_roots={tmp_path / "build-out"}
+        value, mounted_roots={Path("/"), tmp_path / "build-out"}
     ) is value
+    (tmp_path / "build-out").chmod(0o500)
+    try:
+        with pytest.raises(ValueError, match="isn't writable"):
+            gate_cache.require_usable(
+                value, mounted_roots={Path("/"), tmp_path / "build-out"}
+            )
+    finally:
+        (tmp_path / "build-out").chmod(0o700)
