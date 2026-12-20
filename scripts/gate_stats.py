@@ -561,7 +561,8 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
 
 
 def timing(ledger: list[Row], first: str, last: str, host: str,
-           journals: Path | None = None) -> dict[str, object]:
+           journals: Path | None = None,
+           local: list[Row] | None = None) -> dict[str, object]:
     """Timing over a range, from the ledger and its journals (#3246).
 
     Populations stay separate, because exclusive rows carry almost as
@@ -686,11 +687,18 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "concurrency": _concurrency(gates + exclusive, window=(start, end)),
         "queue_depth": _concurrency(gates + exclusive, queued=True, window=(start, end)),
         "flakes": _flakes(ledger, lambda ts: ts is not None and start <= ts < end),
+        "local_validate": {
+            "runs": len(local_rows := [r for r in (local or []) if inside(r)]),
+            "duration": dist(_nums(local_rows, "duration_s")),
+            "verdicts": dict(Counter(str(r.get("verdict")) for r in local_rows)),
+            "steps": dist([float(r["steps"]) for r in local_rows  # type: ignore[arg-type]
+                           if isinstance(r.get("steps"), int)]),
+        },
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
             "GitHub CI isn't in this ledger",
-            "local validate records passes only, without duration",
+            "local validate before this recording isn't in its ledger",
             "cache warmth and pip itself aren't recorded, and older rows "
             "haven't got toolchain versions",
             "per-step duration covers only gates that kept a journal",
@@ -857,6 +865,11 @@ def render_timing(report: dict[str, object]) -> str:
             lines += ["| Step | Failed | Later passed |", "|---|---:|---:|"]
             lines += [f"| `{x['step']}` | {x['failed']} | {x['flaky']} |" for x in top]
             lines.append("")
+    local = report.get("local_validate")
+    if isinstance(local, dict):
+        lines += [f"Local validate: {local['runs']} runs, duration p50 "
+                  f"{_fmt(local['duration']['p50_s'], 's')} "
+                  f"(n={local['duration']['n']}), verdicts {local['verdicts']}.", ""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
@@ -880,6 +893,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", default=os.environ.get("GATE_LEDGER", DEFAULT_LEDGER),
                         help=f"gate ledger JSONL path (default {DEFAULT_LEDGER}, or $GATE_LEDGER)")
     parser.add_argument("--output", default=None, help="write to this file instead of stdout")
+    parser.add_argument("--local", default=os.environ.get(
+        "AGENT_UTILS_LOCAL_VALIDATE_LEDGER",
+        "~/.local/state/agent-utils/local-validate.jsonl"),
+        help="local validate ledger path")
     parser.add_argument("--journals", default=os.environ.get("GATE_JOURNAL_ROOT") or str(
         Path(os.environ.get("GATE_LOG_ROOT") or "~/.local/state/agent-utils/gate-logs")
         .expanduser().parent / "gate-journals"),
@@ -897,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         if not ledger:
             parser.exit(1, f"gate_stats: no ledger records at {args.ledger}; "
                            "refusing to publish zeros\n")
-        report_t = timing(ledger, days[0], days[1], args.host, Path(args.journals).expanduser())
+        report_t = timing(ledger, days[0], days[1], args.host, Path(args.journals).expanduser(), load_jsonl(Path(args.local).expanduser()))
         pops = report_t["populations"]
         if not isinstance(pops, dict) or not sum(
                 p["runs"] for p in pops.values() if isinstance(p, dict)):
