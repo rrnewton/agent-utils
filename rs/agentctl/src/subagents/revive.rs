@@ -136,15 +136,16 @@ fn record_runtime_pids(record: &AgentRecord) -> Vec<u64> {
 /// alone, because most locks on a busy host name dead pids whose
 /// numbers a reboot can hand to another program.
 fn verified_runtime_pid(record: &AgentRecord, pid: u64) -> bool {
-    if !record_runtime_pids(record).contains(&pid) {
-        return false;
-    }
+    let member = record_runtime_pids(record).contains(&pid);
     #[cfg(test)]
     {
-        true
+        member
     }
     #[cfg(not(test))]
     {
+        if !member {
+            return false;
+        }
         let Some(pinned) = record
             .harness_anchor()
             .or(record.custom_process_identity.as_ref())
