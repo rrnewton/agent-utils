@@ -3,6 +3,7 @@ import os,socket,subprocess,sys
 from pathlib import Path
 SYSTEM_PATHS=["/run/dbus/system_bus_socket","/run/systemd/io.systemd.Manager"]
 def test_masked_sockets_and_positive_control() -> None:
+    if not all(Path(x).exists() for x in SYSTEM_PATHS): pytest.skip("no system sockets")
     import tempfile; tmp_path=Path(tempfile.mkdtemp(prefix="b",dir=os.environ.get("TMPDIR",".")))
     (tmp_path/"systemd").mkdir(); socks=[]
     names=["bus","systemd/private","systemd/io.systemd.Manager"]
@@ -173,8 +174,12 @@ def test_relevant_mounts(tmp_path: Path) -> None:
     cases = {
         "clean": ("os.makedirs(R+'/r/libpod',exist_ok=True); assert libc.mount(b'tmpfs',os.fsencode(R+'/r/libpod'),b'tmpfs',0,None)==0\n"
                   "go(); go()\n"
-                  "print(' '.join('NULL' if stat.S_ISCHR(os.lstat(R+x).st_mode) else 'BAD' for x in ['/r/bus','/s/dbus/system_bus_socket']))", "NULL NULL"),
+                  "print(' '.join('NULL' if stat.S_ISCHR(os.lstat(R+x).st_mode) else 'BAD' for x in ['/r/bus','/r/systemd/private','/r/systemd/io.systemd.Manager','/s/dbus/system_bus_socket','/s/systemd/io.systemd.Manager']))", "NULL NULL NULL NULL NULL"),
         "sysbind": ("assert libc.mount(os.fsencode(R+'/d/dbus'),os.fsencode(R+'/s/dbus'),None,4096,None)==0\n"
+                    "try:\n go(); print('OPEN')\nexcept OSError as e: print(e.strerror)", "bus-masking-bind:"),
+        "runbind": ("assert libc.mount(os.fsencode(R+'/d'),os.fsencode(R+'/r/systemd'),None,4096,None)==0\n"
+                    "try:\n go(); print('OPEN')\nexcept OSError as e: print(e.strerror)", "bus-masking-bind:"),
+        "basebind": ("assert libc.mount(os.fsencode(R+'/d'),os.fsencode(R+'/s'),None,4096,None)==0\n"
                     "try:\n go(); print('OPEN')\nexcept OSError as e: print(e.strerror)", "bus-masking-bind:"),
         "type": ("os.unlink(R+'/r/bus'); open(R+'/r/bus','w').write('x')\n"
                  "try:\n go(); print('OPEN')\nexcept OSError as e: print(e.strerror)", "bus-masking-type:"),
@@ -196,7 +201,7 @@ def test_relevant_mounts(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="bus-masking-runtime-absent"):
         apply_mask("")
 
-def test_placement_clauses_singly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_placement_clauses_singly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from dagrun import DagConfig, Runner, Step
     from dagrun.cgroup import NoopCgroups
     class Enabled(NoopCgroups):
@@ -209,6 +214,7 @@ def test_placement_clauses_singly(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         ({"XDG_RUNTIME_DIR": real}, True, True, "opted out"),
         ({"XDG_RUNTIME_DIR": real, "DAGRUN_DIRECT_CGROUP": "1"}, True, True, None),
         ({"XDG_RUNTIME_DIR": real, "DAGRUN_DELEGATED_UNBOXED": "1"}, True, True, None),
+        ({"XDG_RUNTIME_DIR": real, "DAGRUN_BUS_MASKING": "yes"}, True, True, None),
     ]
     for extra, enabled, pidns, opt in cases:
         for k in list(os.environ):
@@ -225,6 +231,7 @@ def test_placement_clauses_singly(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                         verbosity=0, pid_namespaces=pidns)
         assert runner.run() is False, extra
         assert not out.exists()
+        assert "bus-masking-placement-refused" in capsys.readouterr().err, extra
 
 def test_contained_scheduler_masks(
     tmp_path: Path, inherited_runner_authority_env: dict[str, str]

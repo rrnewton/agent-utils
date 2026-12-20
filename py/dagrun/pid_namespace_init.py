@@ -180,7 +180,7 @@ def run_init(argv: list[str]) -> int:
 
         uid = step_env.get(b"DAGRUN_BUS_JOB_UID", b"")
         gid = step_env.get(b"DAGRUN_BUS_JOB_GID", b"")
-        if not uid.isdigit() or not gid.isdigit():
+        if not uid.isdigit() or not gid.isdigit() or int(uid) == 0 or int(uid) > 4294967295 or int(gid) > 4294967295:
             print("bus-masking-identity", file=sys.stderr)
             return 1
         job_ids = (uid.decode(), gid.decode())
@@ -198,7 +198,11 @@ def run_init(argv: list[str]) -> int:
             print(f"bus-masking-loader: {type(error).__name__}", file=sys.stderr)
             return 1
         try:
-            mod.apply_mask(runtime.decode())
+            try:
+                decoded = runtime.decode()
+            except UnicodeDecodeError:
+                raise OSError(1, "bus-masking-path") from None
+            mod.apply_mask(decoded)
         except OSError as error:
             # The mask's own name, so an operator can tell a dummy from
             # an ordinary host shape from a broken deployment.

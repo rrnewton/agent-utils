@@ -67,6 +67,9 @@ fn mounts() -> Result<Vec<Mount>, String> {
         }
         out.push((unescape(fields[3]), unescape(fields[4]), fstype.to_vec()));
     }
+    if !out.iter().any(|(_, point, _)| point == b"/") {
+        return Err("bus-masking-mountinfo".into());
+    }
     Ok(out)
 }
 fn contains(point: &[u8], path: &[u8]) -> bool {
@@ -97,7 +100,7 @@ pub(crate) fn apply_mask_with(
     } else {
         runtime.trim_end_matches('/')
     };
-    if !runtime.starts_with('/') {
+    if !runtime.starts_with('/') || runtime.split('/').any(|x| x == ".." || x == ".") {
         return Err(format!("bus-masking-path: {runtime}"));
     }
     let runtime_base = if runtime.starts_with("/run/") {
@@ -126,6 +129,9 @@ pub(crate) fn apply_mask_with(
                 continue;
             }
             if point == base.as_bytes() {
+                if fstype != b"tmpfs" || root != b"/" {
+                    return Err(format!("bus-masking-bind: {path}"));
+                }
                 continue;
             }
             if point == runtime.as_bytes() {
@@ -254,6 +260,26 @@ mod tests {
                 },
                 0
             );
+            if let Ok(target) = std::env::var("BUS_TEST_BIND") {
+                std::fs::create_dir_all(root.join("d")).unwrap();
+                let src = std::ffi::CString::new(root.join("d").display().to_string()).unwrap();
+                let dst = std::ffi::CString::new(root.join(&target).display().to_string()).unwrap();
+                assert_eq!(
+                    unsafe {
+                        libc::mount(
+                            src.as_ptr(),
+                            dst.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND,
+                            std::ptr::null(),
+                        )
+                    },
+                    0
+                );
+                let e = apply(root).unwrap_err();
+                assert!(e.starts_with("bus-masking-bind:"), "{target}: {e}");
+                return;
+            }
             apply(root).unwrap();
             apply(root).unwrap(); // nested: parent's mask recognised
             for x in [
@@ -279,8 +305,9 @@ mod tests {
             .join(format!("b{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let _socks = tree(&root);
-        let status = std::process::Command::new("unshare")
-            .args([
+        for bind in [None, Some("r/systemd"), Some("s/dbus"), Some("s")] {
+            let mut cmd = std::process::Command::new("unshare");
+            cmd.args([
                 "--user",
                 "--map-root-user",
                 "--mount",
@@ -293,10 +320,13 @@ mod tests {
                 "bus_masking::tests::real_sockets_masked",
                 "--nocapture",
             ])
-            .env("BUS_TEST_ROOT", &root)
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .env("BUS_TEST_ROOT", &root);
+            if let Some(bind) = bind {
+                cmd.env("BUS_TEST_BIND", bind);
+            }
+            let status = cmd.status().unwrap();
+            assert!(status.success(), "{bind:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]

@@ -662,13 +662,15 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
     {
         let identity = ["DAGRUN_BUS_JOB_UID", "DAGRUN_BUS_JOB_GID"]
             .iter()
-            .all(|n| {
+            .all(|name| {
                 step_env
                     .iter()
-                    .find(|(k, _)| k == n)
-                    .map(|(_, v)| {
-                        let v = v.to_string_lossy();
-                        !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+                    .find(|(k, _)| k == name)
+                    .and_then(|(_, v)| v.to_str())
+                    .and_then(|v| v.parse::<u32>().ok().map(|n| (v, n)))
+                    .map(|(v, n)| {
+                        v.bytes().all(|b| b.is_ascii_digit())
+                            && (*name != "DAGRUN_BUS_JOB_UID" || n != 0)
                     })
                     .unwrap_or(false)
             });
@@ -676,7 +678,11 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
             eprintln!("bus-masking-identity");
             return 1;
         }
-        if let Err(error) = crate::bus_masking::apply_mask(&runtime.to_string_lossy()) {
+        let Some(runtime) = runtime.to_str() else {
+            eprintln!("bus-masking-path");
+            return 1;
+        };
+        if let Err(error) = crate::bus_masking::apply_mask(runtime) {
             eprintln!("{error}");
             return 1;
         }

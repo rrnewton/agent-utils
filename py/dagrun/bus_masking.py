@@ -60,9 +60,11 @@ def _mounts() -> list[tuple[bytes, bytes, bytes]]:
     for line in raw.splitlines():
         head, sep, tail = line.partition(b" - ")
         fields = head.split(b" ")
-        if not sep or len(fields) < 5 or not tail.split(b" "):
+        if not sep or len(fields) < 5 or not tail.split(b" ")[0]:
             raise OSError(1, "bus-masking-mountinfo")
         mounts.append((_unescape(fields[3]), _unescape(fields[4]), tail.split(b" ")[0]))
+    if not any(point == b"/" for _, point, _ in mounts):
+        raise OSError(1, "bus-masking-mountinfo")
     return mounts
 
 
@@ -86,7 +88,7 @@ def apply_mask(
     if not runtime:
         raise OSError(1, "bus-masking-runtime-absent")
     runtime = runtime.rstrip("/") or "/"
-    if not runtime.startswith("/"):
+    if not runtime.startswith("/") or any(x in ("..", ".") for x in runtime.split("/")):
         raise OSError(1, f"bus-masking-path: {runtime}")
     runtime_base = "/run" if runtime.startswith("/run/") else str(Path(runtime).parent)
     targets = [(f"{runtime}/{x}", runtime_base) for x in SOCKETS]
@@ -101,6 +103,8 @@ def apply_mask(
             if not _contains(os.fsencode(base), point):
                 continue  # above the trusted base
             if point == os.fsencode(base):
+                if fstype != b"tmpfs" or root != b"/":
+                    raise OSError(1, f"bus-masking-bind: {path}")
                 continue
             if point == os.fsencode(runtime):
                 # logind's runtime is a tmpfs root; a dummy bind isn't.
