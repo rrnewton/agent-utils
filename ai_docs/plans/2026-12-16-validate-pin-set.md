@@ -48,7 +48,7 @@ edited without one moving.
 | `python-tools` | `validation/python-tools.txt` | The tooling versions the tree names (#3248, schema v2) |
 | `node` | Version and both archive hashes from `scripts/provision-node22` | The script is the pin; the archive decides |
 | `chromium-npm` | Revision the npm Playwright names | A browser build, not a package version |
-| `chromium-python` | Revision the image's Playwright names | Beside the image digest, below |
+| `chromium-python` | Revision the pinned Python Playwright names | The tree names that version now |
 
 A missing file is a refusal rather than a shorter list. A tree that deleted
 a lockfile asks for something different, and hashing what's left would give
