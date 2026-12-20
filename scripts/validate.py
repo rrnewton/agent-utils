@@ -4204,6 +4204,41 @@ def record_local_validate_pass(root: Path | None = None) -> None:
         pass
 
 
+def record_local_validate(
+    started: float, verdict: str, exit_code: int, steps: int,
+    failed: list[str], mode: str,
+) -> None:
+    """Append this local run's duration and verdict (#3246).
+
+    The pass marker beside it answers "may this tree queue", which is a
+    different question from what local validation costs, and it only
+    ever recorded passes. Gated runs don't belong here, since the gate
+    ledger already has them. Best effort throughout.
+    """
+    if os.environ.get("GATE_ADMISSION_RUN_ID"):
+        return
+    try:
+        override = os.environ.get("AGENT_UTILS_LOCAL_VALIDATE_LEDGER")
+        path = Path(override) if override else Path(
+            "~/.local/state/agent-utils/local-validate.jsonl").expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        finished = time.time()
+        with path.open("a") as handle:
+            handle.write(json.dumps({
+                "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                             time.gmtime(started)),
+                "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                              time.gmtime(finished)),
+                "duration_s": round(finished - started, 2),
+                "verdict": verdict, "exit_code": exit_code, "steps": steps,
+                "failed_steps": failed, "mode": mode,
+                "tree": _working_tree_hash(REPO_ROOT),
+                "checkout": str(REPO_ROOT),
+            }, sort_keys=True) + "\n")
+    except Exception:
+        pass
+
+
 def _terminate(signum: int, _frame: FrameType | None) -> None:
     raise SystemExit(128 + signum)
 
@@ -4743,6 +4778,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
         failed_steps: list[list[dict[str, object]] | None] = []
         no_result_steps: list[str] = []
+        run_started = time.time()
         code = run(
             selected,
             components,
@@ -4778,6 +4814,10 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         def finish(final_code: int, verdict: str) -> int:
             if verdict == "pass" and stranded:
                 verdict = "partial"
+            record_local_validate(
+                run_started, verdict, final_code, len(final_chosen),
+                sorted({str(x["tag"]) for phase in failed_steps
+                        for x in phase or [] if x.get("tag")}), mode)
             if evidence is None:
                 return final_code
             try:
