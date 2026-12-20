@@ -1065,7 +1065,9 @@ fn config_from_value(raw: &Value) -> Result<TickConfig, TickConfigError> {
             ))
         }
     };
-    if let Some(checks) = object.get("checks") {
+    // An empty checks: section is the setup template before anyone
+    // uncomments an entry, so null means no checks rather than an error.
+    if let Some(checks) = object.get("checks").filter(|value| !value.is_null()) {
         let items = checks
             .as_array()
             .ok_or_else(|| TickConfigError("<root>: 'checks' must be a list".to_string()))?;
@@ -1736,6 +1738,10 @@ mod tests {
             .reminders
             .iter()
             .all(|r| r.gate.as_ref().is_some_and(|g| g.capture)));
+        assert!(config_from_yaml("checks:\n  # - {use: eden-checkouts}\n")
+            .unwrap()
+            .reminders
+            .is_empty());
         for doc in [
             r#"{"checks":[{"use":"nope"}]}"#,
             r#"{"checks":[{"use":"eden-checkouts","surprise":1}]}"#,

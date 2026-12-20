@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+
+- An empty `checks:` section loads as no checks in both editions, so the setup template works as shipped and uncommenting an entry gives ordinary YAML. The strict disk checker also proves a headless top coordinator by harness identity, boot, start time, and lifecycle, and it judges each farmd image directory on its own mount.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

@@ -681,7 +681,9 @@ def _config_from_obj(raw: object) -> TickConfig:
         for i, entry in enumerate(reminders_raw):
             reminders.append(_reminder_from(entry, f"reminders[{i}]"))
     if "checks" in doc:
-        checks_raw = doc["checks"]
+        # An empty checks: section is the setup template before anyone
+        # uncomments an entry, so null means no checks rather than an error.
+        checks_raw = doc["checks"] if doc["checks"] is not None else []
         if not isinstance(checks_raw, list):
             raise TickConfigError("<root>: 'checks' must be a list")
         for i, entry in enumerate(checks_raw):

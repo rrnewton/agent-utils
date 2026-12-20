@@ -50,7 +50,7 @@ def longest_mount(path: str, mnt: dict[str, Mount]) -> str | None:
 
 
 def on_image(path: str, mnt: dict[str, Mount]) -> bool:
-    key = longest_mount(os.path.expanduser(path), mnt)
+    key = longest_mount(os.path.realpath(os.path.expanduser(path)), mnt)
     return bool(key and re.fullmatch(r"/dev/loop[0-9]+", mnt[key]["source"]))
 
 
@@ -205,7 +205,13 @@ def stores(mnt: dict[str, Mount]) -> dict[str, object]:
                    "on_mounted_image": bool(graph and on_image(graph, mnt)),
                    "default_store_still_present": (HOME / ".local/share/containers/storage").exists()},
         "farmd": {"state": str(state) if state.exists() else None,
-                  "images_in_home": [q.name for q in state.iterdir() if "images" in q.name]
+                  # Each directory is judged on its own mount, and only
+                  # directories count. A loop mounted at state/images is
+                  # compliant even though state itself sits on home, while
+                  # an old-images note isn't a store at all.
+                  "images_in_home": [q.name for q in state.iterdir()
+                                     if q.is_dir() and "images" in q.name
+                                     and not on_image(str(q), mnt)]
                   if state.exists() else [],
                   "worker": unit("farmd-worker.service"),
                   "tunnel": unit("farmd-tunnel.service")},
@@ -287,6 +293,58 @@ def io_sample(seconds: int) -> dict[str, object]:
             if home_rate > .02 and home_rate > loop_rate else None}
 
 
+def proved_top_coordinator_pid(
+    roots: dict[str, str], name: str, cwd: str, proc: Path = Path("/proc")
+) -> int:
+    """The live pid only when designation, record, and process all agree.
+
+    A headless coordinator carries harness_identity alone, while a relayed
+    one carries custom_process_identity, so either may prove it. Pid alone
+    proves nothing: the record must be running, and the process must match
+    the recorded boot and kernel start time or a reused pid would inherit
+    the exemption.
+    """
+
+    if not name or "/" in name or ".." in name or not cwd:
+        return 0
+    try:
+        current_boot = (proc / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    for root in roots.values():
+        try:
+            designation = json.loads((Path(root) / ".agentctl/coordinator.json").read_text(encoding="utf-8"))
+            record = json.loads((Path(root) / ".agentctl/agents" / name / "agent.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(designation, dict) or not isinstance(record, dict):
+            continue
+        if designation.get("name") != name or record.get("name") != name:
+            continue
+        if record.get("lifecycle") != "running":
+            continue
+        if os.path.realpath(str(record.get("cwd", ""))) != cwd:
+            continue
+        for key in ("harness_identity", "custom_process_identity"):
+            identity = record.get(key)
+            if not isinstance(identity, dict):
+                continue
+            pid = identity.get("pid")
+            ticks = identity.get("starttime_ticks")
+            if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1
+                    or not isinstance(ticks, int) or isinstance(ticks, bool)
+                    or identity.get("boot_id") != current_boot):
+                continue
+            try:
+                stat_text = (proc / str(pid) / "stat").read_text(encoding="utf-8")
+                live_ticks = int(stat_text.rsplit(") ", 1)[1].split()[19])
+            except (OSError, ValueError, IndexError):
+                continue
+            if live_ticks == ticks:
+                return pid
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--team", action="append", default=[])
@@ -349,28 +407,13 @@ def main() -> int:
         host_gaps.append(f"{report['eden_checkouts']} Eden checkouts on this host")
     exempt_name, _, exempt_cwd = args.top_coordinator.partition("=")
     exempt_cwd = os.path.realpath(os.path.expanduser(exempt_cwd)) if exempt_cwd else ""
-    exempt_pid = 0
-    if exempt_name and "/" not in exempt_name and ".." not in exempt_name:
-        for root in roots.values():
-            try:
-                designation = json.loads((Path(root) / ".agentctl/coordinator.json").read_text(encoding="utf-8"))
-                record = json.loads((Path(root) / ".agentctl/agents" / exempt_name / "agent.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(designation, dict) or not isinstance(record, dict):
-                continue
-            if designation.get("name") != exempt_name or record.get("name") != exempt_name:
-                continue
-            if os.path.realpath(str(record.get("cwd", ""))) != exempt_cwd:
-                continue
-            identity = record.get("custom_process_identity")
-            if isinstance(identity, dict) and isinstance(identity.get("pid"), int):
-                exempt_pid = identity["pid"]
-            break
+    exempt_pid = proved_top_coordinator_pid(roots, exempt_name, exempt_cwd)
     def proved_coordinator(row: dict[str, object]) -> bool:
         if not exempt_pid or os.path.realpath(str(row["cwd"])) != exempt_cwd:
             return False
-        pid = int(row["pid"])  # type: ignore[arg-type]
+        pid = row["pid"]
+        if not isinstance(pid, int):
+            return False
         for _ in range(12):
             if pid == exempt_pid:
                 return True
@@ -385,7 +428,7 @@ def main() -> int:
     outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"
                and not proved_coordinator(r)]
     farmd = store["farmd"]
-    if isinstance(farmd, dict) and farmd.get("images_in_home") and not on_image(str(farmd.get("state")), mnt):
+    if isinstance(farmd, dict) and farmd.get("images_in_home"):
         host_gaps.append(f"farmd images in home: {farmd['images_in_home']}")
     opened = [r for r in fleet if r["team"] != "unattributed" and r["open_outside_designated"] and not proved_coordinator(r)]
     if opened:
