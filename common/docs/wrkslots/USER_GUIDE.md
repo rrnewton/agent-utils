@@ -4122,8 +4122,14 @@ or not-mounted checkout refuses on it rather than tearing down
 on a parent version neither shape proved.
 
 Only the ledger is work this slot provably owns, and only the
-ledger gets bundled and exported. Store drafts no slot's ledger
-records — a stack this slot abandoned between captures, but just
+ledger feeds draft classification, the bundle and the exports.
+The bundle's contents run wider than its input, since a bundle
+carries intermediate draft ancestors down to the public bases,
+so a custody draft can ride in one as an ancestor of a ledger
+draft — an owned merge's foreign parents are in the bundle and
+in custody at once — while the exports still come from the
+ledger alone. The unrecorded candidates after draft attribution
+— a stack this slot abandoned between captures, but just
 as readily a sibling's amended versions and hidden predecessors,
 a removed slot's leftovers, or anything committed directly in
 the backing, since siblings mark exact nodes and dates never
@@ -4138,8 +4144,14 @@ checkout and what's actually lost is the context the receipt now
 keeps. A draft a sibling's ledger records isn't custody, since
 that slot is still its judge, and a disowned draft stays
 disowned. A recorded capture failure doesn't refuse salvage
-either, because the candidate census is unfiltered and covers
-whatever the failed capture missed. This is what makes a clean
+either, because the census covers the unrecorded candidates,
+hidden ones included, so a stack the failed capture never
+recorded still takes custody. It isn't unfiltered, though: the
+census accounts for the ledger's and the stack's successors and
+predecessors and a disowned draft's predecessors before it
+lists anything, so rewrite relatives of recorded drafts stay
+accounted, and a hidden predecessor is in neither custody nor
+the bundle. This is what makes a clean
 checkout in a busy store removable at all: the removal that
 found it enumerated 859 drafts for a review slot at its recorded
 head and spent Sapling's whole call cap writing an 885 MB
@@ -4163,7 +4175,21 @@ binds what this checkout holds, while custody reads the shared
 store at one moment, so a sibling committing during a removal
 can't invalidate a proof that already stands, and reuse keeps
 the archive's own snapshot instead of re-exporting this slot's
-work over a draft that isn't its. An orphan appearing after a
+work over a draft that isn't its. That snapshot binds only while
+a proof stands: a list edited or deleted while a proof stands
+in memory fails the re-check by name, but a well-formed list
+edited between attempts is the snapshot reuse adopts, since
+nobody can tell it from a store a sibling moved and comparing
+custody against a fresh census would let sibling activity
+invalidate that proof. The one shape reuse won't adopt is a
+hollow archive, a custody-only receipt with its custody emptied
+or deleted and so with no files, no drafts and no custody at its
+recorded head, because no version wrote that — an older archive
+always had files, drafts or a moved revision. Verification
+fails it by name and salvage rewrites it from the current census
+while the checkout is still mounted, as it does a malformed
+list; a gone or not-mounted checkout refuses on it, since no
+working copy stands to census again. An orphan appearing after a
 clean census is the other side of that choice. No proof stands
 there and no salvage runs in the finish, so the removal refuses
 and the rerun records the custody before the locks. Whoever
