@@ -197,6 +197,7 @@ def _write_failed_file(result: RunResult) -> None:
         # What never ran, so a lane can't look complete beside it (#3244).
         "not_launched": sorted({*result.not_launched, *result.skipped}),
         "aborted": sorted(o.tag for o in result.outcomes if o.aborted),
+        "runtime_skips": [{"tag": t, "reason": r} for t, r in result.runtime_skips],
     }, indent=2, sort_keys=True) + chr(10)
     try:
         Path(path).write_text(body, encoding="utf-8")
