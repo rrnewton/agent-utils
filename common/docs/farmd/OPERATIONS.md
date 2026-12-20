@@ -335,10 +335,20 @@ a new digest, a new profile name, a drain and a restart, and the old
 digest stays in the store until rollback is no longer wanted — which is
 disk the budget below must already hold. Two boxes running "the same"
 image by archive may legitimately pin different digests for one config
-id; the enrollment record says which, per box. Cached-digest
-advertisement and cold-cost measurement remain unproven, so the farm
-cannot route a job to a warm box or warn that a digest was never
-seeded; doctor and the first job are the whole check.
+id; the enrollment record says which, per box, though a pin recorded
+where the image was published now travels intact by any route, below.
+Cold-cost measurement remains unproven, but cached readiness isn't.
+Both backends probe each configured store in the background and won't
+claim or match a profile whose digest isn't there, so an unseeded box
+costs no attempts and the queue says why the work is waiting. Doctor
+is still the operator's check before a box is trusted, and the full
+preflight still runs before every job, so an image deleted between a
+probe and a spawn fails by name as it always did. Nothing pulls yet.
+The reconciliation plan records the digest spike, where compression at
+export explained the archive trap above and the published digest
+survived registry, archive, and layout routes alike, beside the
+decisions pulling still waits on:
+`ai_docs/plans/2026-12-20-farmd-image-reconciliation.md`.
 
 A governed donor may run host profiles and Podman
 `network: "none"` profiles in one config (`--cgroups=split` inside the

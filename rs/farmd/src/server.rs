@@ -487,11 +487,28 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
         })
 }
 
+/// Whether this worker's latest probe found the job profile's pinned
+/// image. `static_fit` deliberately doesn't ask — a configured
+/// worker whose store is cold still fits the work, so submit queues
+/// it instead of calling it unfittable — while every test that would
+/// grant, reserve, or drain for a job asks here. Old records and
+/// host profiles are ready.
+fn profile_image_ready(ad: &Advertisement, profile: &str) -> bool {
+    ad.profiles
+        .iter()
+        .find(|p| p.name == profile)
+        .is_some_and(|p| p.image_ready)
+}
+
 /// Fits the envelope in force now (not merely the ceiling): the test a
 /// protected job must pass before it may drain a worker.
 fn envelope_fit(ad: &Advertisement, j: &Job) -> bool {
     let r = &j.spec.resources;
     static_fit(ad, &j.spec, &j.submitter)
+        // A cold protected job reserves nothing: draining a worker
+        // for an image it doesn't hold would idle it until somebody
+        // loads the store, while work it can run waits behind.
+        && profile_image_ready(ad, &j.spec.profile)
         && ad.governor.as_ref().is_none_or(|g| {
             r.millicores() <= g.envelope_cpu_millicores && r.memory_bytes <= g.envelope_memory_bytes
         })
@@ -499,7 +516,10 @@ fn envelope_fit(ad: &Advertisement, j: &Job) -> bool {
 
 fn current_fit(ad: &Advertisement, j: &Job) -> bool {
     let r = &j.spec.resources;
-    if !ad.can_claim || !static_fit(ad, &j.spec, &j.submitter) || r.disk_bytes > ad.free_disk_bytes
+    if !ad.can_claim
+        || !static_fit(ad, &j.spec, &j.submitter)
+        || !profile_image_ready(ad, &j.spec.profile)
+        || r.disk_bytes > ad.free_disk_bytes
     {
         return false;
     }
@@ -569,6 +589,9 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
             j.state == "queued"
                 && !j.spec.background()
                 && static_fit(ad, &j.spec, &j.submitter)
+                // Cold foreground work reclaims no soak either: it
+                // couldn't claim the room a reclaim would make.
+                && profile_image_ready(ad, &j.spec.profile)
                 && governor::soak_blocks(
                     &b,
                     &used,
@@ -663,6 +686,19 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
             j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
         );
     }
+    // Before vetoed or full, since those read as transient capacity
+    // and this one needs somebody to load a store. One warm fitting
+    // worker is enough to fall through to the capacity answers.
+    if fitting
+        .iter()
+        .all(|w| !profile_image_ready(&w.ad, &j.spec.profile))
+    {
+        return format!(
+            "image not ready for profile {} on all fitting workers: {:?}",
+            j.spec.profile,
+            fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
+        );
+    }
     if fitting.iter().all(|w| w.ad.vetoed) {
         return format!(
             "all fitting workers vetoed: {:?}",
@@ -674,9 +710,12 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
             o.state == "queued"
                 && o.id != j.id
                 && protected(cfg, o, now)
-                && fitting
-                    .iter()
-                    .any(|w| static_fit(&w.ad, &o.spec, &o.submitter))
+                && fitting.iter().any(|w| {
+                    static_fit(&w.ad, &o.spec, &o.submitter)
+                        // A cold protected job reserves no worker, so
+                        // it isn't ahead of work a worker can run.
+                        && profile_image_ready(&w.ad, &o.spec.profile)
+                })
         })
     {
         return "protected job ahead".into();
@@ -2343,6 +2382,19 @@ mod tests {
         assert!(!static_fit(&ad, &j.spec, "me"));
         j.spec.resources.disk_bytes = DISK_QUOTA_MIN_BYTES;
         assert!(static_fit(&ad, &j.spec, "me"));
+        // A cold image still fits statically, so submit queues the
+        // job rather than calling it unfittable, but it neither
+        // claims now nor drains a worker as protected work.
+        assert!(current_fit(&ad, &job(1500)));
+        let mut cold = ad.clone();
+        cold.profiles[0].image_ready = false;
+        assert!(static_fit(&cold, &job(1500).spec, "me"));
+        assert!(!current_fit(&cold, &job(1500)), "a cold profile claimed");
+        assert!(
+            !envelope_fit(&cold, &job(1500)),
+            "a cold protected job drained the worker"
+        );
+        validate_ad(&cold).unwrap();
     }
 
     #[test]
@@ -2439,6 +2491,16 @@ mod tests {
             &running
         ));
         assert!(!current_fit(&ad, &exclusive), "exclusive waits for custody");
+        // The same exclusive job on a cold profile reclaims nothing:
+        // it couldn't claim the room the reclaim would make.
+        let mut cold = workers.clone();
+        cold[0].ad.profiles[0].image_ready = false;
+        assert!(!soak_reclaim_requested(
+            &[running.clone(), exclusive.clone()],
+            &cold,
+            "w1",
+            &running
+        ));
         let too_big = job("job-ci", 5, "ci", "queued", 501, false);
         assert!(!soak_reclaim_requested(
             &[running.clone(), too_big],
@@ -2454,5 +2516,99 @@ mod tests {
         done.attempts[0].reason = Some("soak-reclaimed".into());
         assert_eq!(done.consumed_attempts(), 0);
         validate_job(&done).unwrap();
+    }
+
+    #[test]
+    fn explain_names_a_cold_image_before_capacity() {
+        let cfg = ServerConfig::new(PathBuf::from("/tmp/unused"));
+        let now = cfg.protected_after_ms;
+        let ad: Advertisement = serde_json::from_value(json!({
+            "labels": [], "profiles": [
+                {"name": "boxed", "classes": ["ci"], "network": "none", "image_ready": false},
+                {"name": "plain", "classes": ["ci"], "network": "none"}],
+            "allowed_submitters": [], "slots": 1, "cpus": 4, "memory_bytes": 1000000,
+            "disk_bytes": 1u64<<30, "free_cpus": 4, "free_memory_bytes": 1000000,
+            "free_disk_bytes": 1u64<<30, "running": 0, "vetoed": false, "can_claim": true}))
+        .unwrap();
+        let job = |id: &str, seq: u64, profile: &str, submitted: u64| -> Job {
+            serde_json::from_value(json!({
+                "schema": JOB_SCHEMA, "id": id, "sequence": seq, "submitter": "me",
+                "body_sha256": "a".repeat(64),
+                "spec": {"idempotency_key": id, "label": id, "class": "ci", "profile": profile,
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": 100,
+                        "disk_bytes": 0, "exclusive": false},
+                    "timeout_secs": 60, "max_attempts": 1},
+                "state": "queued", "submitted_ms": submitted, "updated_ms": submitted,
+                "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null,
+                "progress": null}))
+            .unwrap()
+        };
+        let cold = job("job-cold", 1, "boxed", 0);
+        let warm = job("job-warm", 2, "plain", now);
+        let workers = |ad: Advertisement| {
+            vec![WorkerRecord {
+                id: "w1".into(),
+                last_seen_ms: now,
+                ad,
+            }]
+        };
+        // Cold alone in front of a vetoed, then a full, worker: the
+        // image is what's named, since capacity answers would send
+        // the operator to wait for a store nobody is loading.
+        for mutate in [
+            |a: &mut Advertisement| {
+                a.vetoed = true;
+                a.can_claim = false;
+            },
+            |a: &mut Advertisement| {
+                a.running = 1;
+                a.can_claim = false;
+            },
+        ] {
+            let mut a = ad.clone();
+            mutate(&mut a);
+            assert_eq!(
+                explain(&cfg, &cold, &[cold.clone()], &workers(a), now),
+                "image not ready for profile boxed on all fitting workers: [\"w1\"]"
+            );
+        }
+        // The cold job is protected by age, but it reserves nothing,
+        // so warm work behind it is eligible rather than blocked.
+        assert!(protected(&cfg, &cold, now));
+        assert_eq!(
+            explain(
+                &cfg,
+                &warm,
+                &[cold.clone(), warm.clone()],
+                &workers(ad.clone()),
+                now
+            ),
+            "eligible: waiting for a worker claim poll"
+        );
+        // One warm fitting worker falls through to capacity: cold on
+        // w1 beside a full warm w2 isn't "image not ready" anywhere.
+        let mut full = ad.clone();
+        full.profiles[0].image_ready = true;
+        full.running = 1;
+        full.can_claim = false;
+        let both = vec![
+            WorkerRecord {
+                id: "w1".into(),
+                last_seen_ms: now,
+                ad,
+            },
+            WorkerRecord {
+                id: "w2".into(),
+                last_seen_ms: now,
+                ad: full,
+            },
+        ];
+        assert_eq!(
+            explain(&cfg, &cold, &[cold.clone()], &both, now),
+            "all fitting workers full or vetoed"
+        );
     }
 }

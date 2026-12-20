@@ -1135,6 +1135,7 @@ mod tests {
                     network: "none".into(),
                     limits: crate::shared::LIMITS_CGROUP.into(),
                     tokens: vec![],
+                    image_ready: true,
                     manifest: None,
                 }],
                 allowed_submitters: vec![],

@@ -1922,12 +1922,15 @@ fn norm_arch(a: &str) -> String {
 
 impl Executor {
     fn info(&self) -> Result<RuntimeInfo, String> {
+        self.info_within(Duration::from_secs(15))
+    }
+    fn info_within(&self, bound: Duration) -> Result<RuntimeInfo, String> {
         let args: Vec<String> = match self.kind.as_str() {
             "podman" => ["info", "--format", "json"].map(String::from).into(),
             "docker" => ["info", "--format", "{{json .}}"].map(String::from).into(),
             _ => return Err(format!("{} has no info call here", self.kind)),
         };
-        let (ok, out) = self.call(&args)?;
+        let (ok, out) = self.call_within(&args, bound)?;
         if !ok {
             return Err(format!(
                 "runtime-unavailable: {} info: {}",
@@ -1978,8 +1981,16 @@ impl Executor {
         })
     }
     pub(crate) fn image_inspection(&self, info: &RuntimeInfo) -> Result<ImageInspection, String> {
+        self.image_inspection_within(info, Duration::from_secs(15))
+    }
+    fn image_inspection_within(
+        &self,
+        info: &RuntimeInfo,
+        bound: Duration,
+    ) -> Result<ImageInspection, String> {
         let image = self.image.clone().unwrap_or_default();
-        let (ok, out) = self.call(&["image".into(), "inspect".into(), image.clone()])?;
+        let (ok, out) =
+            self.call_within(&["image".into(), "inspect".into(), image.clone()], bound)?;
         if !ok {
             return Err(format!(
                 "image-absent: {image} is not in the {} store and farmd never pulls: {}",
@@ -2082,6 +2093,57 @@ impl Executor {
             Ok((false, out)) => unavailable(truncate_str(&clean_text(out.trim()), 200)),
             Err(e) => unavailable(e),
         }
+    }
+    /// Whether this executor's image is a readiness question at
+    /// all: Podman and Docker pin one; host work has none, and
+    /// `oci-runner` refuses every job in preflight by its own name.
+    pub(crate) fn probes_image(&self) -> bool {
+        matches!(self.kind.as_str(), "podman" | "docker") && self.image.is_some()
+    }
+    /// What one image probe actually judged, hashed so a readiness
+    /// record on disk can't vouch for a different runtime, store,
+    /// or digest after a config edit, and doesn't carry local paths
+    /// into anything that republishes it. Profiles that share this
+    /// key share one probe.
+    pub(crate) fn image_probe_key(&self) -> Option<String> {
+        self.probes_image().then(|| {
+            sha256_hex(
+                format!(
+                    "farmd-image-probe/v1\0{}\0{}\0{}\0{}",
+                    self.kind,
+                    self.binary(),
+                    self.storage_root
+                        .as_deref()
+                        .map_or(String::new(), |r| r.to_string_lossy().into_owned()),
+                    self.image.as_deref().unwrap_or_default()
+                )
+                .as_bytes(),
+            )
+        })
+    }
+    /// Probe only the pinned image, for readiness off the job path.
+    /// `info` and `image inspect` share one deadline, so a wedged
+    /// runtime costs the bound once rather than twice. Rootless
+    /// state, controllers, and split cgroups deliberately stay in
+    /// `preflight`: this answers whether the exact digest is in the
+    /// store this profile will use, in preflight's own words, and a
+    /// job still meets the full fresh preflight before it runs.
+    pub(crate) fn probe_image_within(&self, bound: Duration) -> Result<ImageInspection, String> {
+        let started = Instant::now();
+        let info = self.info_within(bound)?;
+        let left = bound.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(format!(
+                "runtime-timeout: {} image probe used its whole bound on info",
+                self.kind
+            ));
+        }
+        self.image_inspection_within(&info, left)
+    }
+    /// The production image probe: the same fifteen seconds one
+    /// preflight call gets, shared across its two calls.
+    pub(crate) fn probe_image(&self) -> Result<ImageInspection, String> {
+        self.probe_image_within(Duration::from_secs(15))
     }
     /// Preflight one container attempt: present, rootless, pinned image
     /// present for this architecture, the `cpuset` controller too

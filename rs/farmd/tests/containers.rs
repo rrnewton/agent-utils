@@ -828,21 +828,38 @@ fn podman_job_custody_and_negatives() {
         eprintln!("SKIP container nproc: no nproc on PATH");
     }
 
-    for (key, why) in [
-        ("missing", "image-absent"),
-        ("absent", "runtime-absent"),
-        ("ocirunner", "oci-runner-unenforced-limits"),
-    ] {
-        let id = farm.submit(key, key, 60);
-        let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
-        assert_eq!(s["job"]["state"], "could_not_run", "{key}: {s}");
+    // An absent image and an absent runtime are both known before a
+    // claim now, so their jobs queue unclaimed with no attempt spent
+    // rather than burning a could-not-run each; the cached
+    // image-absent / runtime-absent error stays worker-local, and
+    // the server names the cold profile. Jobs behind them still run,
+    // which the oci-runner proves: it has no image question, so it
+    // claims and refuses in preflight by its own name as before.
+    let mut cold = vec![];
+    for key in ["missing", "absent"] {
+        cold.push((key, farm.submit(key, key, 60)));
+    }
+    let id = farm.submit("ocirunner", "ocirunner", 60);
+    let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "could_not_run", "ocirunner: {s}");
+    assert!(
+        s.to_string().contains("oci-runner-unenforced-limits"),
+        "ocirunner: {s}"
+    );
+    for (key, id) in cold {
+        let s = farm.call("status", json!({"job_id": id}));
+        assert_eq!(s["job"]["state"], "queued", "{key}: {s}");
+        assert_eq!(
+            s["job"]["attempts"],
+            json!([]),
+            "{key} spent an attempt: {s}"
+        );
         assert!(
-            s["job"]["result_reason"]
+            s["explain"]
                 .as_str()
                 .unwrap_or("")
-                .contains(why)
-                || s.to_string().contains(why),
-            "{key} want {why}: {s}"
+                .contains(&format!("image not ready for profile {key}")),
+            "{key}: {s}"
         );
     }
 
@@ -906,7 +923,7 @@ fn fake_cli(dir: &Path, name: &str, mode: &str, image: &str) -> (PathBuf, PathBu
     let log = dir.join(format!("{name}.log"));
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 a, mode = sys.argv[1:], {mode:?}
 open({log:?}, "a").write(json.dumps(a) + "\n")
 e = {{k: os.environ.get(k) for k in (
@@ -938,6 +955,15 @@ elif a[:1] == ["info"]:
         "CgroupVersion": "1" if mode == "v1" else "2",
         "SecurityOptions": opts}}))
 elif a[:2] == ["image", "inspect"]:
+    if os.path.exists({log:?} + ".image-absent"):
+        # "hold" keeps the answer back until the test releases it,
+        # so a background probe arriving first can't turn the cache
+        # cold before the job the test means to claim has claimed.
+        # The caller's own bound kills this if nobody releases it.
+        if open({log:?} + ".image-absent").read().strip() == "hold":
+            while not os.path.exists({log:?} + ".image-absent.release"):
+                time.sleep(0.025)
+        print("Error: No such image: " + a[2], file=sys.stderr); sys.exit(1)
     print(json.dumps([{{"Id": "sha256:" + "b"*64,
         "Architecture": "" if mode == "empty-arch" else "amd64", "Os": "linux",
         "Digest": "sha256:" + "a"*64,
@@ -969,6 +995,11 @@ fn calls(log: &Path) -> Vec<Vec<String>> {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+/// The file that makes a fake runtime's inspect answer absent.
+fn image_absent_toggle(log: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.image-absent", log.display()))
 }
 
 #[test]
@@ -1562,11 +1593,18 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
         }
     }
     farm.worker(profiles);
+    // The image verdicts (image-volumes, image-arch-mismatch) are
+    // known before a claim, so those jobs queue unclaimed below.
+    // Rootless state and controllers stay in the full preflight on
+    // purpose, so a runtime with a warm image still refuses each job
+    // by name rather than reading as a cold store.
+    let mut cold = vec![];
+    for key in ["volumes", "empty-arch"] {
+        cold.push((key, farm.submit(key, key, 60)));
+    }
     for (key, why) in [
-        ("volumes", "image-volumes"),
         ("seccomp", "runtime-rootful"),
         ("v1", "runtime-cgroup-unsupported"),
-        ("empty-arch", "image-arch-mismatch"),
         ("podman-no-pids", "runtime-controllers-missing"),
         ("podman-no-cpuset", "runtime-controllers-missing"),
     ] {
@@ -1574,6 +1612,22 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
         let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
         assert_eq!(s["job"]["state"], "could_not_run", "{key}: {s}");
         assert!(s.to_string().contains(why), "{key} want {why}: {s}");
+    }
+    for (key, id) in cold {
+        let s = farm.call("status", json!({"job_id": id}));
+        assert_eq!(s["job"]["state"], "queued", "{key}: {s}");
+        assert_eq!(
+            s["job"]["attempts"],
+            json!([]),
+            "{key} spent an attempt: {s}"
+        );
+        assert!(
+            s["explain"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("image not ready for profile {key}")),
+            "{key}: {s}"
+        );
     }
     for log in &logs {
         assert!(
@@ -1600,6 +1654,129 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
             && run.contains("--http-proxy=false")
             && run.contains("--no-hosts"),
         "{run}"
+    );
+}
+
+#[test]
+fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
+    if !amd64() {
+        return;
+    }
+    // One slot throughout, so work behind a cold job succeeding is
+    // the proof the worker polled and skipped it, not a sleep.
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let profiles = |bin: &Path| {
+        json!({
+            "boxed": profile(vec!["/guest".into()],
+                json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()})),
+            "plain": profile(vec!["/bin/sh".into(), "-c".into(), "echo ok > {work}/out.txt".into()],
+                json!({"kind": "host"})),
+        })
+    };
+    let one_slot = |farm: &mut Farm, profiles: Value| {
+        let cfg = farm.config(profiles);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        v["slots"] = json!(1);
+        std::fs::write(&cfg, v.to_string()).unwrap();
+        let c = farm.spawn_worker(&cfg, None);
+        farm.workers.push(c);
+    };
+    let queued_cold = |farm: &Farm, id: &str| {
+        let s = farm.call("status", json!({"job_id": id}));
+        assert_eq!(s["job"]["state"], "queued", "{s}");
+        assert_eq!(
+            s["job"]["attempts"],
+            json!([]),
+            "a cold claim spent an attempt: {s}"
+        );
+        assert!(
+            s["explain"]
+                .as_str()
+                .unwrap_or("")
+                .contains("image not ready for profile boxed"),
+            "{s}"
+        );
+    };
+    let inspected = |log: &Path| {
+        calls(log)
+            .iter()
+            .any(|c| c.first().map(String::as_str) == Some("image"))
+    };
+
+    // Cold from the first probe. The worker registers with the cold
+    // profile advertised and claiming, so the submit below is
+    // judged against that record: the job queues where a
+    // no-worker-can-fit would have refused it.
+    let mut farm = Farm::new("cold-image");
+    let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
+    std::fs::write(image_absent_toggle(&log), "").unwrap();
+    one_slot(&mut farm, profiles(&bin));
+    wait_until("cold profile advertised", || {
+        let q = farm.call("queue", json!({}));
+        let ad = &q["workers"][0]["ad"];
+        (inspected(&log)
+            && ad["can_claim"] == true
+            && ad["profiles"].as_array().is_some_and(|ps| {
+                ps.iter()
+                    .any(|p| p["name"] == "boxed" && p["image_ready"] == false)
+            }))
+        .then_some(())
+    });
+    // max_attempts is 1 in the submit helper: one burned claim
+    // would finish this job, which is the failure readiness exists
+    // to stop.
+    let cold = farm.submit("cold", "boxed", 60);
+    let behind = farm.submit("behind", "plain", 60);
+    let s = farm.wait_state(&behind, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "host work behind cold: {s}");
+    queued_cold(&farm, &cold);
+    assert!(
+        calls(&log).iter().all(|c| c[0] != "run" && c[0] != "pull"),
+        "a cold image ran or pulled: {:?}",
+        calls(&log)
+    );
+    drop(farm);
+
+    // Stale warm. The image leaves after a job ran on it, so the
+    // cache still says warm and the next job claims; its own
+    // preflight is what finds out, and that correction is what
+    // keeps the job after it queued. The fake holds its absent
+    // answer until the job is running, because a background round
+    // landing first would otherwise be a race on the minute's
+    // cadence rather than the stale path this means to prove.
+    let mut farm = Farm::new("stale-image");
+    let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
+    one_slot(&mut farm, profiles(&bin));
+    let id = farm.submit("warm", "boxed", 60);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "warm first: {s}");
+    let toggle = image_absent_toggle(&log);
+    std::fs::write(&toggle, "hold").unwrap();
+    let second = farm.submit("stale", "boxed", 60);
+    farm.wait_state(&second, &["running"]);
+    std::fs::write(PathBuf::from(format!("{}.release", toggle.display())), "").unwrap();
+    let s = farm.wait_state(&second, &["could_not_run", "succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "could_not_run", "{s}");
+    assert!(s.to_string().contains("image-absent"), "{s}");
+    assert_eq!(s["job"]["attempts"].as_array().unwrap().len(), 1, "{s}");
+    // Corrected, so the next boxed job doesn't claim at all. A
+    // background round after the release agrees the image is gone,
+    // so this doesn't depend on where the cadence falls either.
+    let third = farm.submit("after", "boxed", 60);
+    let behind = farm.submit("behind", "plain", 60);
+    let s = farm.wait_state(&behind, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "host work behind cold: {s}");
+    queued_cold(&farm, &third);
+    assert_eq!(
+        calls(&log).iter().filter(|c| c[0] == "run").count(),
+        1,
+        "only the warm job ran: {:?}",
+        calls(&log)
+    );
+    assert!(
+        calls(&log).iter().all(|c| c[0] != "pull"),
+        "readiness pulled: {:?}",
+        calls(&log)
     );
 }
 

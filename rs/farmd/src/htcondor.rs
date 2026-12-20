@@ -764,6 +764,126 @@ fn not_ready_reasons(
     (foreground, background)
 }
 
+/// One startd ad's image readiness, split by what it may decide.
+/// Hard reasons join the placement's own reasons, so they settle
+/// `can_claim` in the foreground and suppress the soak record in
+/// the background. Advisory ones only name the node in
+/// `not_ready` and pool-check: a node with one cold digest beside
+/// a warm one still runs the warm profile's work, and calling it
+/// unclaimable whole would throw away exactly the capacity
+/// per-profile readiness exists to keep.
+#[derive(Default)]
+struct AdReadiness {
+    hard: Vec<String>,
+    advisory: Vec<String>,
+    /// The configured profiles a fresh sweep vouched for, or none
+    /// of them where the sweep couldn't be trusted. `None` is an
+    /// ad that publishes no readiness at all, which says nothing
+    /// either way and leaves the record's profiles as the tokens
+    /// advertised them.
+    ready: Option<Vec<String>>,
+}
+
+/// Judge one placement's readiness attributes against the profiles
+/// its static tokens configure. The reader mirrors the job
+/// Requirements rather than inventing a second policy: the ready
+/// list and its date decide, with the same window, while the
+/// unready list only explains. That's why a missing or torn
+/// explanation reads `readiness-unknown` instead of closing a node
+/// the negotiator would still match.
+///
+/// Undefined is the legacy shape, and only a generated pool
+/// (`capacity_staleness_secs` present) hears about it, as advice. A
+/// hand-wired pool never promised a capacity cron, so silence is
+/// the honest reading there; a generated one whose cron predates
+/// readiness should say so before somebody wonders why cold
+/// digests keep burning attempts. A cron this build wrote always
+/// emits all three attributes, empty and zero included, so a
+/// missing readiness file arrives here as a stale sweep rather
+/// than as the legacy shape.
+fn ad_readiness(
+    ad: &Value,
+    configured: &[String],
+    generated: bool,
+    background: bool,
+    now: u64,
+) -> AdReadiness {
+    let prefix = if background { "background-" } else { "" };
+    let mut out = AdReadiness::default();
+    if configured.is_empty() {
+        return out;
+    }
+    let list = match &ad["FarmReadyProfiles"] {
+        Value::Null => {
+            if generated {
+                out.advisory.push(format!("{prefix}readiness-unpublished"));
+            }
+            return out;
+        }
+        Value::String(list) => list,
+        // Present but not a list is a claim nobody can judge, not
+        // the legacy absence Requirements lets through.
+        _ => {
+            out.hard.push(format!("{prefix}bad-readiness-ad"));
+            out.ready = Some(Vec::new());
+            return out;
+        }
+    };
+    if !fresh_stamp(
+        ad_num(ad, "FarmReadyObserved"),
+        crate::pool::READINESS_STALE_SECS,
+        now,
+    ) {
+        out.hard.push(format!("{prefix}stale-readiness"));
+        out.ready = Some(Vec::new());
+        return out;
+    }
+    // Capped, safe, configured names only. An ad is a claim, so a
+    // name the static tokens don't configure vouches for nothing,
+    // and a list longer than sixty-four profiles could spell isn't
+    // read past its cap at all.
+    let capped = |text: &str| if text.len() > 16384 { "" } else { text };
+    let mut ready: Vec<String> = Vec::new();
+    for name in capped(list).split(',').take(128) {
+        if safe_id(name) && configured.iter().any(|c| c == name) && !ready.iter().any(|r| r == name)
+        {
+            ready.push(name.to_string());
+        }
+    }
+    let mut codes: Vec<(&str, &str)> = Vec::new();
+    for entry in capped(ad["FarmUnreadyProfiles"].as_str().unwrap_or(""))
+        .split(',')
+        .take(128)
+    {
+        if let Some((name, code)) = entry.split_once(':') {
+            if safe_id(name)
+                && crate::pool::readiness_code_ok(code)
+                && configured.iter().any(|c| c == name)
+                && !codes.iter().any(|(n, _)| *n == name)
+            {
+                codes.push((name, code));
+            }
+        }
+    }
+    out.advisory = configured
+        .iter()
+        .filter(|name| !ready.contains(name))
+        .map(|name| {
+            let code = codes
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, code)| *code)
+                .unwrap_or("readiness-unknown");
+            format!("{prefix}profile-not-ready:{name}:{code}")
+        })
+        .collect();
+    if ready.is_empty() {
+        out.hard.push(format!("{prefix}no-ready-profiles"));
+    }
+    out.ready = Some(ready);
+    out
+}
+
 /// The governed numbers one foreground capacity ad carries, judged
 /// whole. `None` is a named not-ready node, never a record with the
 /// governor quietly dropped, because that record would fit as an
@@ -912,7 +1032,7 @@ impl HtCondorScheduler {
             &[
                 "-json".into(),
                 "-attributes".into(),
-                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmLabels,FarmDataTier,FarmGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
+                "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
             ],
             bound,
             deadline,
@@ -1090,11 +1210,36 @@ impl HtCondorScheduler {
                     })
                     .count() as u64
             };
-            let (profiles, profile_ambiguous) =
+            let (mut profiles, profile_ambiguous) =
                 parse_profile_tokens(fg["FarmProfiles"].as_str().unwrap_or(""), deadline)?;
             if profile_ambiguous {
                 ambiguous_nodes.push(node);
                 continue;
+            }
+            // Image readiness per placement, since the two crons run
+            // on their own clocks over the same capacity mount: the
+            // foreground's hard reasons settle claiming, the
+            // background's suppress its soak record below, and a
+            // fresh subset in either only names the cold profiles.
+            // Configured profiles stay in the record whatever the
+            // sweep said, marked by the foreground's reading, so
+            // submit queues work a configured node fits statically
+            // instead of calling it unfittable while a digest is
+            // still on its way to the store.
+            let configured: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+            let generated = self.cfg.capacity_staleness_secs.is_some();
+            let foreground_ready = ad_readiness(fg, &configured, generated, false, now);
+            fg_reasons.extend(foreground_ready.hard);
+            let mut advisory = foreground_ready.advisory;
+            if let Some(bg) = bg {
+                let background_ready = ad_readiness(bg, &configured, generated, true, now);
+                bg_reasons.extend(background_ready.hard);
+                advisory.extend(background_ready.advisory);
+            }
+            if let Some(ready) = foreground_ready.ready {
+                for profile in &mut profiles {
+                    profile.image_ready = ready.contains(&profile.name);
+                }
             }
             let mut labels = Vec::new();
             for l in fg["FarmLabels"].as_str().unwrap_or("").split(',') {
@@ -1122,6 +1267,7 @@ impl HtCondorScheduler {
                     None => {
                         fg_reasons.push("bad-governor-ad".into());
                         fg_reasons.extend(bg_reasons);
+                        fg_reasons.extend(advisory);
                         not_ready.push((node, fg_reasons));
                         continue;
                     }
@@ -1239,10 +1385,14 @@ impl HtCondorScheduler {
             // shared port hadn't bound had eight free CPUs in its ad
             // and no way for the negotiator to reach it. Foreground
             // reasons alone decide it, since the background's own
-            // reasons already suppressed its record above.
+            // reasons already suppressed its record above, and
+            // advisory reasons decide neither: a fresh subset
+            // keeps the node claimable and its soak record standing
+            // while pool-check names the cold profiles.
             let can_claim = fg_reasons.is_empty() && running < slots && free_capacity;
             let mut reasons = fg_reasons;
             reasons.extend(bg_reasons);
+            reasons.extend(advisory);
             if !reasons.is_empty() {
                 not_ready.push((node.clone(), reasons));
             }
@@ -1431,6 +1581,31 @@ impl HtCondorScheduler {
                 s.profile, s.class, s.network
             )
         }];
+        // The static token says the node is configured for this
+        // work; readiness says the store holds the digest right
+        // now, and matching wants both. Undefined alone passes,
+        // because a cron too old to publish readiness -- or a
+        // hand-wired box with no cron -- shouldn't strand every
+        // job on an upgrade; a cron this build wrote always emits
+        // the attributes, so its missing, torn, or stale readiness
+        // file arrives as no ready profile and fails closed here.
+        // The elvis keeps `split` of the absent list from answering
+        // `error` beside the clause that already settled it.
+        //
+        // The limit is stated plainly: `START` doesn't repeat
+        // this, since the job ad carries no profile name for it to
+        // judge, so an old job already in the queue or a
+        // hand-edited ad can still match a cold node. The wrapper's
+        // full fresh preflight refuses that attempt by name. Image
+        // presence is liveness, not a boundary, and one-sided
+        // matching costs attempts rather than moving work onto the
+        // wrong box.
+        reqs.push(format!(
+            "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
+            s.profile,
+            crate::pool::READINESS_FUTURE_SECS,
+            crate::pool::READINESS_STALE_SECS
+        ));
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
@@ -1622,6 +1797,7 @@ fn parse_profile_tokens(
                 network: parts[3].into(),
                 limits: executor::LIMITS_CGROUP.into(),
                 tokens: vec![format!("{}:{}", parts[1], parts[2])],
+                image_ready: true,
                 manifest: None,
             }),
         }
@@ -4442,6 +4618,76 @@ mod tests {
         assert!(fresh_stamp(Some(now + 30), 120, now));
         assert!(!fresh_stamp(Some(u64::MAX), 120, now));
         assert!(!fresh_stamp(None, 120, now));
+    }
+    #[test]
+    fn ad_readiness_mirrors_requirements_and_reads_no_claim_past_its_cap() {
+        let now = 1_700_000_000;
+        let configured = vec!["check".to_string(), "other".to_string()];
+        let read = |ad: &Value| ad_readiness(ad, &configured, true, false, now);
+        // Unconfigured, unsafe, and repeated names vouch for
+        // nothing; the explanation for a cold profile nobody
+        // explained is unknown, not a reason to close the node.
+        let r = read(&json!({"FarmReadyProfiles": "gone,check,check,a b",
+            "FarmUnreadyProfiles": "gone:image-absent,other:/srv/store",
+            "FarmReadyObserved": now}));
+        assert!(r.hard.is_empty(), "{:?}", r.hard);
+        assert_eq!(r.ready, Some(vec!["check".to_string()]));
+        assert_eq!(r.advisory, ["profile-not-ready:other:readiness-unknown"]);
+        // The window's edges, and a date that isn't one.
+        for (at, hard) in [
+            (json!(now - 180), false),
+            (json!(now - 181), true),
+            (json!(now + 30), false),
+            (json!(now + 31), true),
+            (json!(0), true),
+            (json!("now"), true),
+            (Value::Null, true),
+        ] {
+            let mut ad = json!({"FarmReadyProfiles": "check,other",
+                "FarmUnreadyProfiles": "", "FarmReadyObserved": at});
+            if ad["FarmReadyObserved"].is_null() {
+                ad.as_object_mut().unwrap().remove("FarmReadyObserved");
+            }
+            let r = read(&ad);
+            assert_eq!(r.hard == ["stale-readiness"], hard, "{ad}: {:?}", r.hard);
+            assert_eq!(r.ready.is_some_and(|ready| ready.len() == 2), !hard, "{ad}");
+        }
+        // Present but not a list is a bad claim, while absence is
+        // legacy advice in a generated pool and silence in a
+        // hand-wired one.
+        let r = read(&json!({"FarmReadyProfiles": 3, "FarmReadyObserved": now}));
+        assert_eq!(r.hard, ["bad-readiness-ad"]);
+        assert_eq!(r.ready, Some(Vec::new()));
+        let r = read(&json!({}));
+        assert!(r.hard.is_empty() && r.ready.is_none());
+        assert_eq!(r.advisory, ["readiness-unpublished"]);
+        let r = ad_readiness(&json!({}), &configured, false, true, now);
+        assert!(r.hard.is_empty() && r.advisory.is_empty() && r.ready.is_none());
+        // A list longer than sixty-four profiles could spell isn't
+        // read at all, so it closes rather than truncating into a
+        // ready name somebody planted at its head.
+        let r = read(
+            &json!({"FarmReadyProfiles": format!("check,{}", "x".repeat(16384)),
+            "FarmReadyObserved": now}),
+        );
+        assert_eq!(r.hard, ["no-ready-profiles"]);
+        // Background names wear their placement, as every other
+        // background reason does.
+        let r = ad_readiness(
+            &json!({"FarmReadyProfiles": "", "FarmReadyObserved": now}),
+            &configured,
+            true,
+            true,
+            now,
+        );
+        assert_eq!(r.hard, ["background-no-ready-profiles"]);
+        assert_eq!(
+            r.advisory,
+            [
+                "background-profile-not-ready:check:readiness-unknown",
+                "background-profile-not-ready:other:readiness-unknown"
+            ]
+        );
     }
     #[test]
     fn a_governed_band_is_judged_whole() {

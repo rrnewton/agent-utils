@@ -383,6 +383,12 @@ fn is_limits_cgroup(s: &String) -> bool {
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
+fn image_ready_default() -> bool {
+    true
+}
+fn is_true(b: &bool) -> bool {
+    *b
+}
 
 /// What a job's content may reach, decided before anything transfers.
 /// The vocabulary matches the transfer-manifest contract in
@@ -1016,6 +1022,18 @@ pub struct ProfileAd {
     /// Exact class:placement tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<String>,
+    /// Whether the worker's latest background probe found this
+    /// profile's pinned image in the store it will use. Host
+    /// profiles and old records are ready, and ready serializes as
+    /// nothing, so an ordinary warm advertisement doesn't move. A
+    /// cold profile stays advertised — submit should queue work a
+    /// configured worker fits, not call it unfittable — while
+    /// claiming skips it. A new worker carrying a cold profile
+    /// fails an older server's claim parse before anything is
+    /// granted, which is the closed direction; upgrade the server
+    /// first.
+    #[serde(default = "image_ready_default", skip_serializing_if = "is_true")]
+    pub image_ready: bool,
     /// Manifest claim, where the reference worker produced one.
     /// Absent serializes as nothing; HTCondor carries none yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2648,6 +2666,33 @@ mod tests {
         ad.profiles[0].network = "none".into();
         ad.profiles[0].limits = "cpu-only".into();
         assert!(validate_ad(&ad).is_err());
+    }
+
+    #[test]
+    fn a_cold_image_is_the_only_readiness_on_the_wire() {
+        // An old advertisement carries no readiness and means ready,
+        // byte for byte; only a cold profile carries the field, so an
+        // older server refuses that worker's claim before granting it
+        // anything rather than scheduling an image the store doesn't
+        // hold. Cold beside `can_claim` is a valid advertisement:
+        // the worker is polling, and one profile is what isn't ready.
+        let old = r#"{"labels":[],"profiles":[{"name":"p","classes":["ci"]}],"allowed_submitters":[],"slots":2,"cpus":2,"memory_bytes":10,"disk_bytes":20,"free_cpus":2,"free_memory_bytes":10,"free_disk_bytes":20,"running":0,"vetoed":false,"can_claim":true}"#;
+        let mut ad: Advertisement = serde_json::from_str(old).unwrap();
+        assert!(ad.profiles[0].image_ready);
+        assert_eq!(serde_json::to_string(&ad).unwrap(), old);
+        validate_ad(&ad).unwrap();
+        // Ready spelled out reads the same and doesn't come back.
+        let warm: Advertisement = serde_json::from_str(&old.replace(
+            r#""classes":["ci"]"#,
+            r#""classes":["ci"],"image_ready":true"#,
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_string(&warm).unwrap(), old);
+        ad.profiles[0].image_ready = false;
+        let text = serde_json::to_string(&ad).unwrap();
+        assert!(text.contains(r#""image_ready":false"#), "{text}");
+        assert_eq!(serde_json::from_str::<Advertisement>(&text).unwrap(), ad);
+        validate_ad(&ad).unwrap();
     }
     #[test]
     fn manifest_claim_is_all_or_nothing() {

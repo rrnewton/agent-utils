@@ -31,7 +31,7 @@
 use crate::htcondor::{node_attrs, startd_attrs_from};
 use crate::worker::{self, WorkerConfig};
 use crate::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -356,13 +356,14 @@ fn check(path: &Path) -> Result<Checked, String> {
         // only this node's state is mounted. A veto it can't see is
         // admission that silently never closes.
         // The cron mounts capacity/ alone, so the veto belongs
-        // there beside the fact and snapshot, under its own name.
+        // there beside the fact, snapshot, and readiness, under
+        // its own name.
         if let Some(veto) = &w.veto_file {
             let capacity = w.state_dir.join("capacity");
             if veto.parent() != Some(capacity.as_path())
                 || matches!(
                     veto.file_name().and_then(|n| n.to_str()),
-                    Some("governor-fact.json" | "declared.json") | None
+                    Some("governor-fact.json" | "declared.json" | "readiness.json") | None
                 )
             {
                 return Err(bad_pool(format!(
@@ -421,6 +422,225 @@ fn check(path: &Path) -> Result<Checked, String> {
     })
 }
 
+/// How old an image-readiness sweep may be before nobody trusts it:
+/// the launcher sleeps thirty seconds between sweeps and the cron
+/// republishes every thirty, so three minutes is several missed
+/// rounds rather than a busy host. The future allowance matches the
+/// capacity snapshot's. One pair of numbers, spelled here and read
+/// by the cron below, the job Requirements, and the ad reader, so
+/// the three can't drift into disagreeing about one ad.
+pub(crate) const READINESS_STALE_SECS: u64 = 180;
+pub(crate) const READINESS_FUTURE_SECS: u64 = 30;
+
+/// One readiness code the ad may carry: the closed shape, never the
+/// error it came from. A code rides the collector in a comma list
+/// beside a profile name, so it holds no comma, colon, quote, path,
+/// or prose by construction.
+pub(crate) fn readiness_code_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && !s.ends_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The code an error publishes as: its name before the colon, where
+/// that name has the closed shape, and one generic name where it
+/// doesn't. Preflight names its refusals (`image-absent: ...`), so
+/// the ordinary cold store keeps its own name; the full error, local
+/// paths and image reference included, stays in the launcher log.
+fn readiness_code(why: &str) -> String {
+    match why.split_once(':').map(|(code, _)| code) {
+        Some(code) if readiness_code_ok(code) => code.to_string(),
+        _ => "image-probe-failed".into(),
+    }
+}
+
+/// One profile's entry in `capacity/readiness.json`. `key` is
+/// `Executor::image_probe_key` for the runtime, store, and digest
+/// the probe judged -- absent where the profile pins no image a
+/// probe could judge -- and `reason` is absent exactly where the
+/// image was there.
+#[derive(Clone, Serialize)]
+struct ReadinessEntry {
+    key: Option<String>,
+    reason: Option<String>,
+}
+
+/// One sweep, dated by its start. Dating the end would let a sweep
+/// of slow probes publish its first answer as fresh as its last.
+#[derive(Clone, Serialize)]
+struct Readiness {
+    observed_secs: u64,
+    profiles: BTreeMap<String, ReadinessEntry>,
+}
+
+/// The readiness file judged whole, the way `declared.json` is:
+/// exactly the fields the launcher writes, bounded numbers, safe
+/// names, and codes in the closed shape. Anything else is no file
+/// at all, since a half-read sweep could vouch for a profile the
+/// launcher never probed. Duplicate keys take serde's last reading,
+/// as the snapshot's do; the file is the launcher's own, atomically
+/// written, so torn means somebody else's hand.
+fn parse_readiness(text: &str) -> Option<Readiness> {
+    if text.len() > 1 << 16 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    let o = v.as_object()?;
+    if o.len() != 2 {
+        return None;
+    }
+    let observed_secs = o.get("observed_secs")?.as_u64().filter(|n| *n <= 1 << 55)?;
+    let entries = o.get("profiles")?.as_object()?;
+    if entries.len() > 64 {
+        return None;
+    }
+    let mut profiles = BTreeMap::new();
+    for (name, entry) in entries {
+        let entry = entry.as_object().filter(|e| e.len() == 2)?;
+        if !safe_id(name) {
+            return None;
+        }
+        let key = match entry.get("key")? {
+            Value::Null => None,
+            Value::String(k) if sha256_id(k) => Some(k.clone()),
+            _ => return None,
+        };
+        let reason = match entry.get("reason")? {
+            Value::Null => None,
+            Value::String(r) if readiness_code_ok(r) => Some(r.clone()),
+            _ => return None,
+        };
+        profiles.insert(name.clone(), ReadinessEntry { key, reason });
+    }
+    Some(Readiness {
+        observed_secs,
+        profiles,
+    })
+}
+
+/// What the cron publishes from one readiness file: every configured
+/// profile ready or unready by name, never a token, since a profile
+/// is the thing a digest belongs to and its classes don't change
+/// whether the store holds it. Unconfigured entries drop out -- a
+/// profile the operator removed isn't capacity -- while a configured
+/// one the sweep didn't name, or named for a different runtime,
+/// store, or digest, reads unready by that name rather than
+/// vanishing into a shorter ready list nobody can explain.
+///
+/// No file, a torn one, and a sweep outside its window all publish
+/// no ready profile, with the sweep's own time where it has one and
+/// zero where it doesn't. None of them vetoes: the veto is the
+/// operator's and the capacity snapshot's word about the whole
+/// node, and cold images still leave the node advertising what it
+/// is, with matching closed by Requirements instead.
+fn readiness_ad(cfg: &WorkerConfig, observed: u64) -> (Vec<String>, Vec<String>, u64) {
+    let file = std::fs::read_to_string(cfg.state_dir.join("capacity/readiness.json"))
+        .ok()
+        .and_then(|s| parse_readiness(&s));
+    let unready_all = |code: &str| {
+        cfg.profiles
+            .keys()
+            .map(|name| format!("{name}:{code}"))
+            .collect::<Vec<_>>()
+    };
+    let Some(file) = file else {
+        return (Vec::new(), unready_all("readiness-unavailable"), 0);
+    };
+    let at = file.observed_secs;
+    if at > observed.saturating_add(READINESS_FUTURE_SECS) {
+        return (Vec::new(), unready_all("readiness-future"), at);
+    }
+    if observed.saturating_sub(at) > READINESS_STALE_SECS {
+        return (Vec::new(), unready_all("readiness-stale"), at);
+    }
+    let (mut ready, mut unready) = (Vec::new(), Vec::new());
+    for (name, profile) in &cfg.profiles {
+        match file.profiles.get(name) {
+            None => unready.push(format!("{name}:readiness-missing")),
+            Some(entry) if entry.key != profile.executor.image_probe_key() => {
+                unready.push(format!("{name}:readiness-key-mismatch"))
+            }
+            Some(entry) => match &entry.reason {
+                None => ready.push(name.clone()),
+                Some(code) => unready.push(format!("{name}:{code}")),
+            },
+        }
+    }
+    (ready, unready, at)
+}
+
+/// One image-readiness sweep on the host, plus the full errors for
+/// the launcher log. The launcher probes because it's the only
+/// farmd process that can: the capacity cron runs inside the startd
+/// container, where the node's state is mounted read-only and the
+/// image store doesn't exist at all, so a probe there would judge a
+/// store no job will use. Profiles sharing a probe key share one
+/// probe, and one profile's cold store says nothing about another's,
+/// so each distinct image settles on its own. Probes run one at a
+/// time -- concurrent Podman calls against one store contend on its
+/// locks -- which means enough distinct wedged images can make a
+/// sweep stale by its own start; that publishes no ready profile,
+/// the closed direction, rather than a fresh date on old answers.
+fn readiness_sweep(cfg: &WorkerConfig, observed_secs: u64) -> (Readiness, Vec<String>) {
+    let mut probes: BTreeMap<String, Result<(), String>> = BTreeMap::new();
+    let mut profiles = BTreeMap::new();
+    let mut errors = Vec::new();
+    for (name, profile) in &cfg.profiles {
+        let executor = &profile.executor;
+        let key = executor.image_probe_key();
+        // The same name the launcher refuses the job with, so a
+        // profile this node can't run at all is unready here for
+        // that reason instead of for an image nobody looked for.
+        // A loaded Podman profile always pins a digest; the
+        // keyless arm is defence for a config built by hand.
+        let outcome = if executor.kind != "podman" {
+            Err(format!(
+                "launcher-container-required: profile {name} isn't Podman work"
+            ))
+        } else if let Some(key) = &key {
+            probes
+                .entry(key.clone())
+                .or_insert_with(|| executor.probe_image().map(|_| ()))
+                .clone()
+        } else {
+            Err(format!(
+                "image-not-pinned: profile {name} pins no image to probe"
+            ))
+        };
+        let reason = match outcome {
+            Ok(()) => None,
+            Err(why) => {
+                errors.push(format!("profile {name}: {why}"));
+                Some(readiness_code(&why))
+            }
+        };
+        profiles.insert(name.clone(), ReadinessEntry { key, reason });
+    }
+    (
+        Readiness {
+            observed_secs,
+            profiles,
+        },
+        errors,
+    )
+}
+
+/// Publish one sweep whole. A failure is said out loud and removes
+/// the old file where it can, as the declared snapshot does:
+/// absence reads unready now, where a leftover would keep vouching
+/// for images until the staleness bound caught it.
+fn publish_readiness(cfg: &WorkerConfig, readiness: &Readiness) {
+    let path = cfg.state_dir.join("capacity/readiness.json");
+    let body = serde_json::to_string(readiness).unwrap_or_default();
+    if let Err(why) = atomic_write(&path, body.as_bytes()) {
+        eprintln!("farmd launcher: image readiness didn't write: {why}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// The startd-cron capacity ad: what this box promises right now, in
 /// the units `START` compares requests against. The veto closes
 /// admission before matching rather than in the wrapper, where a
@@ -430,6 +650,11 @@ fn check(path: &Path) -> Result<Checked, String> {
 /// kept running, so the staleness bound in `START` is what a dead
 /// writer runs into. The launcher refreshes the snapshot on a
 /// heartbeat, or an idle node would stale out between admissions.
+/// Image readiness rides beside it on the same terms: the host
+/// launcher probes each profile's pinned digest and writes
+/// `capacity/readiness.json`, which both startds see through the
+/// read-only capacity mount, and the cron republishes the sweep's
+/// own date rather than its own.
 pub fn capacity_ad(worker_config: &Path) -> Result<String, String> {
     let cfg = worker::load_config(worker_config)?;
     Ok(capacity_ad_from(&cfg, crate::now_ms() / 1000))
@@ -501,18 +726,31 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
         || capacity_observed > observed.saturating_add(30)
         || observed.saturating_sub(capacity_observed) > 90;
     let declared = declared.unwrap_or_default();
+    // Always emitted, empty lists and a zero date included, so an
+    // ad from this cron never wears the undefined shape
+    // Requirements reserves for a cron too old to publish
+    // readiness at all. Names are safe ids at config load and
+    // codes have the closed shape, so neither list needs quoting
+    // past the quotes around it. The ready list is what matching
+    // judges; the unready one, `name:code` each, is the operator's.
+    let (ready, unready, ready_observed) = readiness_ad(cfg, observed);
     format!(
         "{band}FarmDeclaredCpuMillicores = {}\nFarmDeclaredMemoryBytes = {}\nFarmDeclaredBackgroundBytes = {}\nFarmDeclaredDiskBytes = {}\nFarmDeclaredSlots = {}\nFarmDeclaredBackgroundSlots = {}\nFarmEnvelopeDiskBytes = {}\nFarmCapacityObserved = {capacity_observed}\n\
          FarmVetoed = {}\n\
          FarmEnvelopeCpus = {}\n\
          FarmEnvelopeMemoryMiB = {}\n\
          FarmEnvelopeDiskKiB = {}\n\
-         FarmSlots = {}\n-\n",
+         FarmSlots = {}\n\
+         FarmReadyProfiles = \"{}\"\n\
+         FarmUnreadyProfiles = \"{}\"\n\
+         FarmReadyObserved = {ready_observed}\n-\n",
         declared["cpu"].as_u64().unwrap_or(0), declared["memory"].as_u64().unwrap_or(0), declared["background"].as_u64().unwrap_or(0), declared["disk"].as_u64().unwrap_or(0), declared["slots"].as_u64().unwrap_or(0), declared["background_slots"].as_u64().unwrap_or(0), fact.as_ref().map(|f| f.base_disk_bytes).filter(|n| *n > 0).unwrap_or(cfg.disk_bytes), if vetoed { "True" } else { "False" },
         millicores / 1000,
         cfg.memory_bytes >> 20,
         cfg.disk_bytes >> 10,
         fact.as_ref().map(|f| f.foreground_slots).unwrap_or(cfg.slots),
+        ready.join(","),
+        unready.join(","),
     )
 }
 
@@ -522,6 +760,16 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
 /// an absent cron attribute leaves the expression undefined, which
 /// matches nothing. That's the safe reading of a box whose first
 /// capacity run hasn't happened.
+///
+/// Image readiness isn't duplicated here, and that limit is real:
+/// the job ad carries no profile name, so `START` couldn't ask
+/// whether this job's digest is in the store without publishing
+/// one. The job's Requirements asks instead, which is also where
+/// the static profile token already lives. A cold image is
+/// liveness rather than a boundary -- the wrapper's full fresh
+/// preflight still refuses the attempt by name -- so one-sided
+/// matching costs an attempt where an old job or a hand-edited ad
+/// slips through, and it can't move work onto the wrong box.
 pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool) -> String {
     // The launcher's `governor::accounted`, spelled in ClassAd:
     // benchmarks count whole, a factor at or below 1000 is raw (zero
@@ -1338,6 +1586,27 @@ impl Launcher {
     /// Bind the socket and answer until the process stops.
     pub fn serve(&self) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
+        // The environment the wrapper runs in, adopted before any
+        // thread starts. `run_wrapper` strips every inherited
+        // `CONTAINERS_*` from the wrapper, while the executor's pin
+        // removes only the config and connections files and names
+        // its own override -- it drops `CONTAINERS_STORAGE_CONF`
+        // only where a profile configures a storage root. Left
+        // alone, an in-process image probe for a profile on the
+        // runtime's own store could judge a store the wrapper
+        // won't use, which is the one answer readiness exists to
+        // get right. `CONTAINER_HOST` stays: the wrapper inherits
+        // it too, and both refuse a remote one by name.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("CONTAINERS_") {
+                // SAFETY: this runs at the top of `serve`, before
+                // the governor, heartbeat, readiness, or handler
+                // threads exist. The launcher is its own process in
+                // production; a test that serves in-process loses
+                // variables nothing in the suite sets.
+                unsafe { std::env::remove_var(&key) };
+            }
+        }
         if !safe_id(&self.node) {
             return Err(format!("bad-id: node {:?} must be a safe id", self.node));
         }
@@ -1390,6 +1659,12 @@ impl Launcher {
         // leaves the old file to stale out rather than a fresh zero.
         // Absence vetoes while custody seeds below.
         let _ = std::fs::remove_file(cfg.state_dir.join("capacity/declared.json"));
+        // The last launcher's readiness goes with it, for the same
+        // reason and under the same ownership: an inherited file
+        // could vouch for a digest pruned while nothing was
+        // running, where absence publishes no ready profile until
+        // the first sweep below lands.
+        let _ = std::fs::remove_file(cfg.state_dir.join("capacity/readiness.json"));
         // A risk file that outlived the last launcher is custody
         // nobody proved. The envelope it belonged to isn't in the
         // file, so each one holds the whole node as bound until
@@ -1431,6 +1706,42 @@ impl Launcher {
                 std::thread::sleep(Duration::from_secs(10));
                 if let Ok(cfg) = worker::load_config(&config) {
                     snapshot(&cfg, &state.lock().unwrap());
+                }
+            });
+        }
+        // Image readiness, beside the heartbeat and never under
+        // the accounting lock: a wedged runtime costs its probe
+        // bound here, where it can't hold an admission or a
+        // snapshot behind it. The first sweep runs at once, since
+        // startup just removed the inherited file, and later ones
+        // sleep thirty seconds after the sweep they follow rather
+        // than on a fixed clock a slow sweep would overrun. The
+        // config reloads each sweep, as the heartbeat's does, and
+        // a broken one writes nothing, so the last sweep stales
+        // closed instead of refreshing on profiles nobody
+        // configured any more. Full probe errors stay in this log;
+        // the file and the ad carry codes. A persistent cold store
+        // would otherwise print the same lines twice a minute, so
+        // only a changed set of errors prints.
+        {
+            let config = self.config.clone();
+            std::thread::spawn(move || {
+                let mut logged: Vec<String> = Vec::new();
+                loop {
+                    if let Ok(cfg) = worker::load_config(&config) {
+                        let (readiness, errors) = readiness_sweep(&cfg, crate::now_ms() / 1000);
+                        if errors != logged {
+                            for why in &errors {
+                                eprintln!(
+                                    "farmd launcher: image readiness: {}",
+                                    truncate_str(&clean_text(why), 600)
+                                );
+                            }
+                            logged = errors;
+                        }
+                        publish_readiness(&cfg, &readiness);
+                    }
+                    std::thread::sleep(Duration::from_secs(30));
                 }
             });
         }
@@ -2547,6 +2858,12 @@ mod tests {
             ),
             (
                 |w: &mut Value| {
+                    w["veto_file"] = json!("/srv/pool/ep1/farmd-state/capacity/readiness.json");
+                },
+                "capacity cron",
+            ),
+            (
+                |w: &mut Value| {
                     w["state_dir"] = json!("/srv/pool/ep1/shared/state");
                     w["veto_file"] = json!("/srv/pool/ep1/shared/state/capacity/veto");
                 },
@@ -2570,7 +2887,7 @@ mod tests {
                 },
                 "spelling",
             ),
-        ] as [(fn(&mut Value), &str); 11]
+        ] as [(fn(&mut Value), &str); 12]
         {
             let mut w = worker_json(&d, "ep1", "internal", true);
             mutate(&mut w);
@@ -2595,7 +2912,15 @@ mod tests {
         let ad = capacity_ad(&p).unwrap();
         assert!(ad.contains("FarmVetoed = False"), "{ad}");
         assert!(ad.contains("FarmEnvelopeCpus = 8"), "{ad}");
-        assert!(ad.contains("FarmSlots = 4\n-\n"), "{ad}");
+        assert!(ad.contains("FarmSlots = 4\n"), "{ad}");
+        // No sweep yet, and the ad still says so in full rather than
+        // wearing the undefined shape an old cron leaves.
+        assert!(
+            ad.contains("FarmReadyProfiles = \"\"\n")
+                && ad.contains("FarmUnreadyProfiles = \"check:readiness-unavailable\"\n")
+                && ad.ends_with("FarmReadyObserved = 0\n-\n"),
+            "{ad}"
+        );
         std::fs::write(d.join("veto"), "veto\n").unwrap();
         assert!(capacity_ad(&p).unwrap().contains("FarmVetoed = True"));
     }
@@ -2706,6 +3031,243 @@ mod tests {
             snapshot(&w, &seeded);
             assert!(capacity_ad_from(&w, crate::now_ms() / 1000).contains("FarmVetoed = False"));
         }
+    }
+
+    #[test]
+    fn readiness_publishes_no_ready_profile_without_vetoing() {
+        let d = dir("readiness-ad");
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["profiles"] = json!({
+            "alpha": {"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman",
+                    "image": format!("localhost/x@sha256:{}", "a".repeat(64))}},
+            "beta": {"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman",
+                    "image": format!("localhost/y@sha256:{}", "b".repeat(64))}}});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        let capacity = w.state_dir.join("capacity");
+        std::fs::create_dir_all(&capacity).unwrap();
+        // A fresh declared snapshot beside every case, so a veto in
+        // the ad could only be readiness inventing one.
+        std::fs::write(
+            capacity.join("declared.json"),
+            json!({"cpu": 0, "memory": 0, "background": 0, "disk": 0,
+                   "slots": 0, "background_slots": 0, "observed_secs": 1000})
+            .to_string(),
+        )
+        .unwrap();
+        let path = capacity.join("readiness.json");
+        let key = |name: &str| w.profiles[name].executor.image_probe_key().unwrap();
+        let entry = |name: &str, reason: Value| json!({"key": key(name), "reason": reason});
+        let sweep = |at: u64| {
+            json!({"observed_secs": at, "profiles": {
+                "alpha": entry("alpha", Value::Null),
+                "beta": entry("beta", Value::Null)}})
+        };
+        let ad = |body: Option<String>| {
+            let _ = std::fs::remove_file(&path);
+            if let Some(body) = body {
+                std::fs::write(&path, body).unwrap();
+            }
+            capacity_ad_from(&w, 1000)
+        };
+        // Absent, torn, extra at either level, a field missing, a
+        // code or key outside its closed shape, an unsafe name, and
+        // a date that isn't one: no sweep at all, with no time to be
+        // fresh by and the node unvetoed.
+        let mut extra_top = sweep(1000);
+        extra_top["x"] = json!(1);
+        let mut extra_entry = sweep(1000);
+        extra_entry["profiles"]["alpha"]["x"] = json!(1);
+        let mut missing_field = sweep(1000);
+        missing_field["profiles"]["alpha"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason");
+        let mut bad_code = sweep(1000);
+        bad_code["profiles"]["alpha"]["reason"] = json!("image-absent: /srv/store");
+        let mut bad_key = sweep(1000);
+        bad_key["profiles"]["alpha"]["key"] = json!("not-a-hash");
+        let mut unsafe_name = sweep(1000);
+        unsafe_name["profiles"]["a,b"] = entry("alpha", Value::Null);
+        let mut bad_date = sweep(1000);
+        bad_date["observed_secs"] = json!(1000.5);
+        for body in [
+            None,
+            Some(String::new()),
+            Some("{\"observed_secs\":1000,".into()),
+            Some("[1000]".into()),
+            Some(extra_top.to_string()),
+            Some(extra_entry.to_string()),
+            Some(missing_field.to_string()),
+            Some(bad_code.to_string()),
+            Some(bad_key.to_string()),
+            Some(unsafe_name.to_string()),
+            Some(bad_date.to_string()),
+        ] {
+            let a = ad(body.clone());
+            assert!(
+                a.contains("FarmVetoed = False")
+                    && a.contains("FarmReadyProfiles = \"\"\n")
+                    && a.contains(
+                        "FarmUnreadyProfiles = \"alpha:readiness-unavailable,beta:readiness-unavailable\"\n"
+                    )
+                    && a.contains("FarmReadyObserved = 0\n"),
+                "{body:?}: {a}"
+            );
+        }
+        // The window's edges, each keeping the sweep's own date. A
+        // sweep outside it vouches for nothing and says which side
+        // it fell on, still without vetoing the node.
+        for (at, ready, code) in [
+            (1000, true, ""),
+            (820, true, ""),
+            (819, false, "readiness-stale"),
+            (1030, true, ""),
+            (1031, false, "readiness-future"),
+        ] {
+            let a = ad(Some(sweep(at).to_string()));
+            assert!(a.contains("FarmVetoed = False"), "at={at}: {a}");
+            assert!(
+                a.contains(&format!("FarmReadyObserved = {at}\n")),
+                "at={at}: {a}"
+            );
+            if ready {
+                assert!(
+                    a.contains("FarmReadyProfiles = \"alpha,beta\"\n")
+                        && a.contains("FarmUnreadyProfiles = \"\"\n"),
+                    "at={at}: {a}"
+                );
+            } else {
+                assert!(
+                    a.contains("FarmReadyProfiles = \"\"\n")
+                        && a.contains(&format!(
+                            "FarmUnreadyProfiles = \"alpha:{code},beta:{code}\"\n"
+                        )),
+                    "at={at}: {a}"
+                );
+            }
+        }
+        // A subset beside a profile the operator removed: the gone
+        // entry drops out, the cold one keeps its code, and every
+        // configured profile appears exactly once across the lists.
+        let mut subset = sweep(1000);
+        subset["profiles"]["beta"]["reason"] = json!("image-absent");
+        subset["profiles"]["gone"] = entry("alpha", Value::Null);
+        let a = ad(Some(subset.to_string()));
+        assert!(
+            a.contains("FarmReadyProfiles = \"alpha\"\n")
+                && a.contains("FarmUnreadyProfiles = \"beta:image-absent\"\n")
+                && !a.contains("gone"),
+            "{a}"
+        );
+        // A config edit after the sweep: a key for another digest
+        // can't vouch for this one, and a profile the sweep never
+        // named is unready by that name rather than missing from
+        // both lists.
+        let mut drift = sweep(1000);
+        drift["profiles"]["alpha"]["key"] = json!("c".repeat(64));
+        drift["profiles"].as_object_mut().unwrap().remove("beta");
+        let a = ad(Some(drift.to_string()));
+        assert!(
+            a.contains("FarmReadyProfiles = \"\"\n")
+                && a.contains(
+                    "FarmUnreadyProfiles = \"alpha:readiness-key-mismatch,beta:readiness-missing\"\n"
+                )
+                && a.contains("FarmVetoed = False"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn one_sweep_shares_probes_and_withholds_what_the_launcher_cant_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("readiness-sweep");
+        // A fake runtime that logs every call, holds the `a` digest,
+        // and names a local store in its refusal -- the path that
+        // must stay in the launcher log and out of the file.
+        let calls = d.join("calls");
+        let fake = d.join("podman");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> {}\n\
+                 case \"$1\" in\n\
+                 info) printf '%s' '{{\"version\":{{\"Version\":\"0-fake\"}},\"host\":{{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[],\"security\":{{\"rootless\":true}}}},\"store\":{{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}}}' ;;\n\
+                 image) case \"$3\" in\n\
+                 *{}*) printf '%s' '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:{}\",\"Config\":{{}},\"Size\":123}}]' ;;\n\
+                 *) echo 'no such image in /srv/secret-store' >&2; exit 1 ;;\n\
+                 esac ;;\n\
+                 esac\n",
+                calls.display(),
+                "a".repeat(64),
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let podman = |digest: &str| {
+            json!({"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman", "binary": fake.to_string_lossy(),
+                    "image": format!("localhost/x@sha256:{}", digest.repeat(64))}})
+        };
+        let mut wv = worker_json(&d, "ep1", "internal", false);
+        wv["state_dir"] = json!(d.join("state"));
+        wv["profiles"] = json!({
+            "alpha": podman("a"),
+            "beta": podman("a"),
+            "cold": podman("b"),
+            "dock": {"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "docker", "binary": fake.to_string_lossy(),
+                    "image": format!("localhost/x@sha256:{}", "a".repeat(64))}},
+            "hosty": {"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "host"}}});
+        let w: WorkerConfig = serde_json::from_value(wv).unwrap();
+        let (readiness, errors) = readiness_sweep(&w, 1000);
+        assert_eq!(readiness.observed_secs, 1000);
+        // Two distinct digests, two probes: alpha and beta share a
+        // key, and neither withheld profile reaches the runtime.
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            calls.lines().filter(|l| l.starts_with("info")).count(),
+            2,
+            "{calls}"
+        );
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|l| l.starts_with("image inspect"))
+                .count(),
+            2,
+            "{calls}"
+        );
+        // The cold store doesn't poison its neighbours, and the
+        // launcher's own refusal name is what the un-runnable
+        // profiles wear.
+        let reason = |name: &str| readiness.profiles[name].reason.as_deref();
+        assert_eq!((reason("alpha"), reason("beta")), (None, None));
+        assert_eq!(reason("cold"), Some("image-absent"));
+        assert_eq!(reason("dock"), Some("launcher-container-required"));
+        assert_eq!(reason("hosty"), Some("launcher-container-required"));
+        assert!(readiness.profiles["hosty"].key.is_none());
+        // The full error, store path included, is the log's alone.
+        assert!(
+            errors.iter().any(|e| e.contains("/srv/secret-store")),
+            "{errors:?}"
+        );
+        publish_readiness(&w, &readiness);
+        let body = std::fs::read_to_string(w.state_dir.join("capacity/readiness.json")).unwrap();
+        assert!(!body.contains("secret-store"), "{body}");
+        assert!(parse_readiness(&body).is_some(), "{body}");
+        let a = capacity_ad_from(&w, 1000);
+        assert!(
+            a.contains("FarmReadyProfiles = \"alpha,beta\"\n")
+                && a.contains("FarmUnreadyProfiles = \"cold:image-absent,dock:launcher-container-required,hosty:launcher-container-required\"\n")
+                && a.contains("FarmReadyObserved = 1000\n"),
+            "{a}"
+        );
     }
 
     #[test]
@@ -2829,6 +3391,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut w = worker_json(&d, "ep1", "internal", false);
         w["slots"] = json!(2);
+        // Missing on purpose: the readiness sweep probes at
+        // startup, and this test's stub wrapper owes the host's
+        // real store no calls.
+        w["profiles"]["check"]["executor"]["binary"] = json!("/nonexistent/podman");
         let config = d.join("worker.json");
         std::fs::write(&config, w.to_string()).unwrap();
         // A stub wrapper: slow scratches hold their declaration by
@@ -3517,9 +4083,31 @@ mod tests {
         wv["governor"] = json!({"preset": "server", "disk_quota": "ext4-image"});
         wv["profiles"]["check"]["classes"] = json!(["ci", "backfill", "batch"]);
         wv["profiles"]["check"]["placements"] = json!(["foreground", "background"]);
+        // A second profile, cold in the sweep below, so the
+        // Requirements cases can tell a subset from a full house.
+        wv["profiles"]["other"] = json!({"argv": ["/guest"],
+            "classes": ["ci", "batch"], "placements": ["foreground", "background"],
+            "executor": {"kind": "podman",
+                "image": format!("localhost/y@sha256:{}", "b".repeat(64))}});
         let w: WorkerConfig = serde_json::from_value(wv).unwrap();
         snapshot(&w, &BTreeMap::new());
         let now_ms = crate::now_ms();
+        // The rendered cron ad carries a real sweep: `check` warm,
+        // `other` cold, keys from the config itself. Its date is
+        // this moment, which the capacity cases don't lean on; the
+        // Requirements cases redate it against the evaluator's own
+        // clock below, since a hot host can spend the readiness
+        // window starting the container.
+        std::fs::write(
+            w.state_dir.join("capacity/readiness.json"),
+            json!({"observed_secs": now_ms / 1000, "profiles": {
+                "check": {"key": w.profiles["check"].executor.image_probe_key(),
+                          "reason": null},
+                "other": {"key": w.profiles["other"].executor.image_probe_key(),
+                          "reason": "image-absent"}}})
+            .to_string(),
+        )
+        .unwrap();
         let now = (now_ms / 1000) as i64;
         let fact = governor::GovernorFact {
             schema: "farmd/governor-fact/v1".into(),
@@ -3577,6 +4165,12 @@ mod tests {
         );
         assert!(machine["FarmProfiles"].contains("check:ci:foreground:none"));
         assert!(machine["FarmProfiles"].contains("check:batch:background:none"));
+        assert_eq!(machine["FarmReadyProfiles"], "\"check\"", "{machine:?}");
+        assert_eq!(
+            machine["FarmUnreadyProfiles"], "\"other:image-absent\"",
+            "{machine:?}"
+        );
+        assert_eq!(machine["FarmReadyObserved"], now.to_string(), "{machine:?}");
 
         // Staleness is the generator's parameter, and an hour keeps
         // podman startup on a hot machine from becoming part of the
@@ -4089,8 +4683,23 @@ mod tests {
         // matchmaking scopes it: the job is MY, the machine TARGET,
         // and an unqualified name the job doesn't carry resolves
         // against the machine. The machine is the rendered node ad
-        // plus the slot shape HTCondor itself advertises.
-        let slot = with(node, &[("PartitionableSlot", Some("True".into()))]);
+        // with the rendered cron ad over it, plus the slot shape
+        // HTCondor itself advertises, since readiness is a cron
+        // term and a fixture without one couldn't tell a warm
+        // digest from the legacy absence. Its date spells `time()`
+        // rather than the fixture's moment: the readiness window
+        // is three minutes by design, and a hot host can spend
+        // that starting the evaluator, which would judge the load
+        // and not the expression. The stale and future cases sit
+        // hours out on the same clock, and the window's exact
+        // edges belong to the capacity test, where no clock moves.
+        let slot = with(
+            machine.clone(),
+            &[
+                ("PartitionableSlot", Some("True".into())),
+                ("FarmReadyObserved", Some("time()".into())),
+            ],
+        );
         let job_my = with(Ad::new(), &[("FarmClass", s("ci"))]);
         let r = |over: &[(&str, Option<String>)]| with(slot.clone(), over);
         add(
@@ -4173,6 +4782,68 @@ mod tests {
             ]),
             "true",
         );
+        // Readiness beside the static token. The rendered ad is
+        // already a subset -- `check` warm, `other` cold -- so the
+        // exact cases above are the warm half, and these move the
+        // one term each. Undefined is the old cron and passes; a
+        // ready list without its date stays undefined rather than
+        // passing, since only the whole absence is legacy.
+        add(
+            "requirements-readiness-other-only",
+            &req_fg,
+            job_my.clone(),
+            r(&[
+                ("FarmReadyProfiles", s("other")),
+                ("FarmUnreadyProfiles", s("check:image-absent")),
+            ]),
+            "false",
+        );
+        add(
+            "requirements-readiness-empty",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmReadyProfiles", s(""))]),
+            "false",
+        );
+        add(
+            "requirements-readiness-stale",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmReadyObserved", Some("time() - 7200".into()))]),
+            "false",
+        );
+        add(
+            "requirements-readiness-future",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmReadyObserved", Some("time() + 3600".into()))]),
+            "false",
+        );
+        add(
+            "requirements-readiness-zero-date",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmReadyObserved", n(0))]),
+            "false",
+        );
+        add(
+            "requirements-readiness-undefined-legacy",
+            &req_fg,
+            job_my.clone(),
+            r(&[
+                ("FarmReadyProfiles", None),
+                ("FarmUnreadyProfiles", None),
+                ("FarmReadyObserved", None),
+            ]),
+            "true",
+        );
+        add(
+            "requirements-readiness-undated",
+            &req_fg,
+            job_my.clone(),
+            r(&[("FarmReadyObserved", None)]),
+            "undefined",
+        );
         let bg_my = with(Ad::new(), &[("FarmClass", s("batch"))]);
         add(
             "requirements-background-exact",
@@ -4184,9 +4855,29 @@ mod tests {
         add(
             "requirements-background-no-legacy",
             &req_bg,
-            bg_my,
+            bg_my.clone(),
             r(&[("FarmProfiles", s("check:batch:none"))]),
             "false",
+        );
+        // Both startds publish the same sweep through the same
+        // mount, so background work meets the same cold store.
+        add(
+            "requirements-background-readiness-empty",
+            &req_bg,
+            bg_my.clone(),
+            r(&[("FarmReadyProfiles", s(""))]),
+            "false",
+        );
+        add(
+            "requirements-background-readiness-undefined-legacy",
+            &req_bg,
+            bg_my,
+            r(&[
+                ("FarmReadyProfiles", None),
+                ("FarmUnreadyProfiles", None),
+                ("FarmReadyObserved", None),
+            ]),
+            "true",
         );
         assert_eq!(
             cases.iter().map(|c| c.0).collect::<BTreeSet<_>>().len(),

@@ -25,6 +25,37 @@ type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;
 /// directory ancestry. The size is the whole question that varies,
 /// so profiles that share one share a probe.
 type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
+/// Cached image probes by profile name. Only the verdict matters
+/// here — a job still meets the full fresh preflight, which derives
+/// the inspection again — so a warm entry carries no digest or path,
+/// and a cold one carries the probe's own error for admission to
+/// repeat verbatim. Host and `oci-runner` profiles have no entry.
+type ImageProbes = BTreeMap<String, Result<(), String>>;
+
+/// The image probes beside the moment a job's preflight last
+/// corrected one. A background probe that started before that
+/// correction judged an older store than the job did, however late
+/// it finishes, so it may not overwrite the correction; the next
+/// round starts after it and speaks normally.
+#[derive(Default)]
+struct ImageCache {
+    results: ImageProbes,
+    corrected: BTreeMap<String, Instant>,
+}
+impl ImageCache {
+    fn record(&mut self, profiles: &[String], started: Instant, result: &Result<(), String>) {
+        for name in profiles {
+            if self.corrected.get(name).is_some_and(|at| started <= *at) {
+                continue;
+            }
+            self.results.insert(name.clone(), result.clone());
+        }
+    }
+    fn correct(&mut self, profile: &str, error: String) {
+        self.corrected.insert(profile.to_string(), Instant::now());
+        self.results.insert(profile.to_string(), Err(error));
+    }
+}
 
 /// What one poll learned about this host, taken before admission
 /// touches the accounting lock. A device open and an NSS lookup are
@@ -34,6 +65,11 @@ type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
 struct HostProbes {
     devices: DeviceProbes,
     identities: IdentityProbes,
+    /// The background image probes as they stood at the snapshot.
+    /// Cloned, never refreshed here: a runtime CLI can wedge for the
+    /// probe's whole bound per store, and neither the poll loop nor
+    /// the accounting lock may wait on that.
+    images: ImageProbes,
     /// `CONTAINER_HOST` as the snapshot found it, carried along so
     /// the probes and the shape checks can't disagree about it.
     container_host: bool,
@@ -118,6 +154,45 @@ fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> O
             )),
         })
     })
+}
+
+/// Why this profile refuses a job over its pinned image, if so: the
+/// cached probe's error verbatim, or no probe yet. A missing probe
+/// refuses rather than guessing, exactly as a missing device probe
+/// does; host work has no image, and `oci-runner` refuses every job
+/// in preflight by its own name, so neither is judged here.
+fn image_refusal(name: &str, profile: &Profile, probes: &ImageProbes) -> Option<String> {
+    if !profile.executor.probes_image() {
+        return None;
+    }
+    match probes.get(name) {
+        Some(Ok(_)) => None,
+        Some(Err(e)) => Some(e.clone()),
+        None => Some(format!(
+            "image-unprobed: profile {name} has no cached image probe; refusing rather than guessing"
+        )),
+    }
+}
+
+/// Record a preflight image error against every profile that shares
+/// the job profile's probe key. The inspection judged exactly the
+/// runtime, store, and digest they share, so leaving a sibling warm
+/// would only spend one could-not-run per sibling learning the
+/// same fact again.
+fn correct_image_profiles(
+    cfg: &WorkerConfig,
+    cache: &mut ImageCache,
+    profile: &Profile,
+    error: &str,
+) {
+    let Some(key) = profile.executor.image_probe_key() else {
+        return;
+    };
+    for (name, p) in &cfg.profiles {
+        if p.executor.image_probe_key().as_deref() == Some(key.as_str()) {
+            cache.correct(name, error.to_string());
+        }
+    }
 }
 
 /// A configured tier resolved as far as the filesystem allows at load:
@@ -627,6 +702,9 @@ struct Ctx {
     /// The identity host probes on the same terms, in their own cache
     /// so a stale one doesn't also re-open every device.
     identities: Arc<Mutex<(Option<Instant>, IdentityProbes)>>,
+    /// Image probes from the background thread, corrected in place
+    /// when a job's own preflight proves one stale.
+    images: Arc<Mutex<ImageCache>>,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
 }
@@ -665,6 +743,66 @@ fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
     out
 }
 
+/// The configured image probes, one per distinct runtime, store, and
+/// digest: profiles that differ only in argv, limits, or grants
+/// share a probe, because none of that changes whether the digest
+/// is in the store. First-seen order, so the round is deterministic.
+fn image_probe_groups(cfg: &WorkerConfig) -> Vec<(Vec<String>, executor::Executor)> {
+    let mut groups: Vec<(String, Vec<String>, executor::Executor)> = vec![];
+    for (name, p) in &cfg.profiles {
+        let Some(key) = p.executor.image_probe_key() else {
+            continue;
+        };
+        match groups.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, names, _)) => names.push(name.clone()),
+            None => groups.push((key, vec![name.clone()], p.executor.clone())),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, names, ex)| (names, ex))
+        .collect()
+}
+
+/// Probe every pinned image on a background thread: once at once,
+/// then on a minute's cadence from each round's start. The thread is
+/// the point. A device open and an NSS lookup ride the poll loop's
+/// caches because they are local reads, but a runtime CLI can wedge
+/// for the probe's whole fifteen seconds per store, and a claim poll
+/// that waited on that would stop renewing this worker's presence
+/// for work it could run. Each group lands in the cache as it
+/// finishes, so one wedged store doesn't hold another store's
+/// verdict back, and until a profile's first result it advertises
+/// cold and claims nothing. The config is fixed for the life of the
+/// process — nothing reloads it — so the groups are settled here. A
+/// thread that won't spawn leaves container profiles cold rather
+/// than guessed warm, and says so.
+fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
+    let groups = image_probe_groups(cfg);
+    if groups.is_empty() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("image-probe".into())
+        .spawn(move || loop {
+            let round = Instant::now();
+            for (names, ex) in &groups {
+                let started = Instant::now();
+                let result = ex.probe_image().map(|_| ());
+                lock_recover(&cache).record(names, started, &result);
+            }
+            // A round of wedged stores can outlast the minute; the
+            // next one then starts at once, since its verdicts are
+            // already that old.
+            std::thread::sleep(Duration::from_secs(60).saturating_sub(round.elapsed()));
+        });
+    if let Err(e) = spawned {
+        eprintln!(
+            "farmd worker: image probe thread didn't spawn: {e}; container profiles stay cold"
+        );
+    }
+}
+
 /// The cached probes, refreshed when stale. Nothing configured probes
 /// nothing at all. `CONTAINER_HOST` is read on every snapshot, ahead
 /// of the caches: it is known before a claim, so a service-configured
@@ -682,10 +820,17 @@ fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
 /// minute, which is what the device cache already did.
 fn host_snapshot(ctx: &Ctx) -> HostProbes {
     let container_host = executor::container_host_set();
+    // The image probes ride along under a service too: the probe
+    // goes through the same CLI and endpoint a job would, so its
+    // verdict is about the store that would actually run the job,
+    // while the device and identity shape checks keep refusing the
+    // profiles a service can't honour.
+    let images = lock_recover(&ctx.images).results.clone();
     if container_host {
         return HostProbes {
             devices: probe_configured_devices(&ctx.cfg, true),
             identities: IdentityProbes::new(),
+            images,
             container_host,
         };
     }
@@ -714,6 +859,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
     HostProbes {
         devices,
         identities,
+        images,
         container_host,
     }
 }
@@ -1040,6 +1186,14 @@ fn admit(
         };
         executor::build_mount_tmpfs(payload).err()
     });
+    // The second gate behind the advertisement. This worker's own
+    // server won't grant a cold profile, but a relayed or buggy one
+    // might, and the snapshot that advertised is the same one read
+    // here, so refusing costs a map lookup and never a runtime call
+    // under the accounting lock. It speaks after the shape refusals,
+    // which name rules no image pull would fix, and the refusal
+    // report requeues the job without consuming an attempt.
+    let image = profile.and_then(|p| image_refusal(&job.spec.profile, p, &probes.images));
     let refusal = if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref()) {
         // Classification first, before veto or capacity: fixing the
         // box must not read as fixing where the content may go.
@@ -1080,6 +1234,8 @@ fn admit(
         seccomp
     } else if build.is_some() {
         build
+    } else if image.is_some() {
+        image
     } else if !job
         .spec
         .requirements
@@ -1253,11 +1409,16 @@ pub fn run(
         bundles,
         devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
         identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
+        images: Arc::new(Mutex::new(ImageCache::default())),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
+    // After custody is reaped, beside the manifest thread: the first
+    // round runs at once, and container profiles advertise cold
+    // until their store answers.
+    start_image_probes(&ctx.cfg, ctx.images.clone());
     {
         let (cfg2, out) = (ctx.cfg.clone(), ctx.manifests.clone());
         if let Err(e) = std::thread::Builder::new().spawn(move || {
@@ -1279,12 +1440,13 @@ pub fn run(
     let mut claim_errors: u32 = 0;
     loop {
         let probes = host_snapshot(&ctx);
-        let ad = advertise(
+        let ad = advertise_probed(
             &ctx.cfg,
             &running.lock().unwrap(),
             ctx.governor.as_ref(),
             &generated_labels(&ctx.cfg, &probes.devices),
             &ctx.manifests.lock().unwrap(),
+            &probes.images,
         );
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
@@ -1409,12 +1571,27 @@ pub fn run(
     }
 }
 
+/// An advertisement with no image probes behind it, for judging a
+/// config's shape before a worker exists: container profiles read
+/// cold there, which is what an unprobed profile is. The poll loop
+/// always goes through `advertise_probed` with its snapshot.
 pub(crate) fn advertise(
     cfg: &WorkerConfig,
     running: &[RunningJob],
     gov: Option<&Arc<governor::Runtime>>,
     generated: &[String],
     manifests: &BTreeMap<String, ManifestAd>,
+) -> Advertisement {
+    advertise_probed(cfg, running, gov, generated, manifests, &ImageProbes::new())
+}
+
+fn advertise_probed(
+    cfg: &WorkerConfig,
+    running: &[RunningJob],
+    gov: Option<&Arc<governor::Runtime>>,
+    generated: &[String],
+    manifests: &BTreeMap<String, ManifestAd>,
+    images: &ImageProbes,
 ) -> Advertisement {
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists());
     // Raw declarations. The accounted sum inside the governed arm
@@ -1501,6 +1678,13 @@ pub(crate) fn advertise(
                 } else {
                     vec![]
                 },
+                // Every profile stays advertised, cold included, so
+                // submit queues work this worker is configured for
+                // instead of calling it unfittable; claiming is what
+                // skips a cold one. `can_claim` doesn't move either,
+                // or a cold-only worker would stop polling and never
+                // report the probe that warmed it.
+                image_ready: !p.executor.probes_image() || matches!(images.get(n), Some(Ok(_))),
                 manifest: manifests.get(n).cloned(),
             })
             .collect(),
@@ -2993,6 +3177,17 @@ fn execute(
                 // the same could-not-run.
                 lock_recover(&ctx.identities).0 = None;
             }
+            if e.starts_with("image-") && profile.executor.probes_image() {
+                // The full fresh preflight just judged the store the
+                // background probe called warm — the image left, or
+                // was replaced badly, since that round. Record its
+                // error against this profile and its probe siblings
+                // at once, so the next poll advertises them cold
+                // instead of claiming another job into the same
+                // could-not-run, and so a probe already in flight
+                // can't overwrite the newer fact.
+                correct_image_profiles(&ctx.cfg, &mut lock_recover(&ctx.images), profile, &e);
+            }
             // Plan records custody only on its success path.
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
@@ -3855,6 +4050,8 @@ mod tests {
         );
         let host = |devices: &DeviceProbes| HostProbes {
             devices: devices.clone(),
+            // Warm, so the device verdicts below are what speaks.
+            images: [("kvm".into(), Ok(())), ("plain".into(), Ok(()))].into(),
             ..Default::default()
         };
         let (ok_host, bad_host, service_host) = (host(&ok), host(&bad), host(&service));
@@ -4062,6 +4259,9 @@ mod tests {
         };
         let service = HostProbes {
             container_host: true,
+            // Only the plain profile is warm: the shape refusals
+            // below must speak before an unprobed image would.
+            images: [("plain".into(), Ok(()))].into(),
             ..Default::default()
         };
         let mut running = vec![];
@@ -4108,6 +4308,184 @@ mod tests {
     }
 
     #[test]
+    fn image_admission_refuses_from_the_snapshot_without_accounting() {
+        // The second gate behind the advertisement: this worker's own
+        // server won't grant a cold profile, but admission reads the
+        // same snapshot anyway, so a relayed grant can't burn an
+        // attempt on an image the store doesn't hold. Only a warm
+        // probe admits, the probe's error repeats verbatim, and the
+        // profiles with no image question are never judged here.
+        let state = cache_state("image-admission");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let mut cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": state.join("w"), "slots": 2, "cpus": 4,
+            "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+            "profiles": {
+                "boxed": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image}},
+                "twin": {"argv": ["/other"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image, "pids": 32}},
+                "other": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "docker", "image": image}},
+                "plain": {"argv": ["/bin/true"], "classes": ["ci"]},
+                "oci": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "oci-runner", "image": image,
+                        "binary": "/nonexistent/oci-runner"}}}}))
+        .unwrap();
+        let job = |profile: &str| -> Job {
+            serde_json::from_value(json!({
+            "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+            "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+            "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+            "log_truncated": false, "artifacts": [], "missing_outputs": [],
+            "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+            "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": profile,
+                "input": {"kind": "none"},
+                "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": 67_108_864u64,
+                    "disk_bytes": 0, "exclusive": false},
+                "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let probed = |result: Result<(), String>| HostProbes {
+            images: [("boxed".into(), result)].into(),
+            ..Default::default()
+        };
+        let absent = format!(
+            "image-absent: {image} is not in the podman store and farmd never pulls: no such image"
+        );
+        // Cold, absent-runtime, and unprobed each refuse with no
+        // accounting and no attempt directory; a cached error isn't
+        // reworded on its way through admission.
+        for (probes, why) in [
+            (probed(Err(absent.clone())), absent.as_str()),
+            (
+                probed(Err(
+                    "runtime-absent: podman binary \"/nonexistent/podman\": no such file".into(),
+                )),
+                "runtime-absent: podman binary \"/nonexistent/podman\": no such file",
+            ),
+            (
+                HostProbes::default(),
+                "image-unprobed: profile boxed has no cached image probe; refusing rather than guessing",
+            ),
+        ] {
+            let mut running = vec![];
+            match admit(&cfg, None, &mut running, &job("boxed"), 1, &probes) {
+                Admission::Refused(e) => assert_eq!(e, why),
+                _ => panic!("admitted over {why}"),
+            }
+            assert!(running.is_empty(), "{why}: accounting inserted");
+            assert!(
+                !state.join("w/attempts").exists(),
+                "{why}: an attempt directory appeared"
+            );
+        }
+        // Warm admits. A host profile and the oci-runner carry no
+        // probe at all and still admit, because the runner refuses
+        // in preflight by its own name rather than as a cold image.
+        for (profile, probes) in [
+            ("boxed", probed(Ok(()))),
+            ("plain", HostProbes::default()),
+            ("oci", HostProbes::default()),
+        ] {
+            let mut running = vec![];
+            assert!(
+                matches!(
+                    admit(&cfg, None, &mut running, &job(profile), 1, &probes),
+                    Admission::Admitted(_, _)
+                ),
+                "{profile} didn't admit"
+            );
+        }
+        // A veto still outranks a cold image: fixing the store must
+        // not read as fixing why this box takes nothing.
+        std::fs::write(state.join("veto"), "").unwrap();
+        cfg.veto_file = Some(state.join("veto"));
+        let mut running = vec![];
+        match admit(
+            &cfg,
+            None,
+            &mut running,
+            &job("boxed"),
+            1,
+            &probed(Err(absent)),
+        ) {
+            Admission::Refused(e) => assert!(e.starts_with("vetoed here"), "{e}"),
+            _ => panic!("a vetoed worker admitted"),
+        }
+        cfg.veto_file = None;
+
+        // The advertisement keeps every profile and keeps claiming:
+        // cold is a per-profile fact the server schedules around,
+        // not a worker that goes quiet.
+        let images: ImageProbes = [("boxed".into(), Ok(()))].into();
+        let ad = advertise_probed(&cfg, &[], None, &[], &BTreeMap::new(), &images);
+        assert!(ad.can_claim, "a partly cold worker stopped polling");
+        assert_eq!(
+            ad.profiles
+                .iter()
+                .map(|p| (p.name.as_str(), p.image_ready))
+                .collect::<Vec<_>>(),
+            [
+                ("boxed", true),
+                ("oci", true),
+                ("other", false),
+                ("plain", true),
+                ("twin", false),
+            ],
+            "unprobed reads cold, host and oci-runner don't"
+        );
+        validate_ad(&ad).unwrap();
+
+        // One probe per store and digest, however the profiles around
+        // them differ, and no group for a profile without an image.
+        assert_eq!(
+            image_probe_groups(&cfg)
+                .iter()
+                .map(|(names, _)| names.clone())
+                .collect::<Vec<_>>(),
+            [
+                vec!["boxed".to_string(), "twin".into()],
+                vec!["other".into()]
+            ]
+        );
+        // A preflight correction outlives a probe that started before
+        // it, for that profile alone; a round that starts after the
+        // correction speaks normally again.
+        let mut cache = ImageCache::default();
+        let before = Instant::now();
+        cache.record(&["boxed".into()], before, &Ok(()));
+        cache.correct("boxed", "image-absent: gone since the probe".into());
+        cache.record(&["boxed".into(), "twin".into()], before, &Ok(()));
+        assert_eq!(
+            cache.results.get("boxed"),
+            Some(&Err("image-absent: gone since the probe".to_string())),
+            "an in-flight probe overwrote the correction"
+        );
+        assert_eq!(cache.results.get("twin"), Some(&Ok(())));
+        cache.record(
+            &["boxed".into()],
+            Instant::now() + Duration::from_millis(1),
+            &Ok(()),
+        );
+        assert_eq!(cache.results.get("boxed"), Some(&Ok(())));
+        // The correction itself reaches every profile sharing the
+        // probe, and no other store.
+        correct_image_profiles(
+            &cfg,
+            &mut cache,
+            &cfg.profiles["boxed"],
+            "image-absent: gone",
+        );
+        assert_eq!(
+            cache.results.get("twin"),
+            Some(&Err("image-absent: gone".to_string()))
+        );
+        assert!(!cache.results.contains_key("other"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
     fn build_mount_admission_refuses_a_swallowed_payload_without_accounting() {
         // #3112 farmd-executor-idmap: /build keeps a heap-and-init
         // reserve back from the payload, and whether a declaration
@@ -4144,7 +4522,10 @@ mod tests {
             .unwrap()
         };
         let gov = governor::test_runtime(&state);
-        let host = HostProbes::default();
+        let host = HostProbes {
+            images: [("build".into(), Ok(())), ("plain".into(), Ok(()))].into(),
+            ..Default::default()
+        };
         // Governed, 256 MiB declared is a 128 MiB payload: the
         // reserve floor alone would take it whole.
         let mut running = vec![];
