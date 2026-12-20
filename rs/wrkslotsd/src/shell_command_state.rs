@@ -274,7 +274,7 @@ fn shell_launch(
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         )?;
-        if isolation != "cgroup"
+        if settings.isolation != "cgroup"
             && crate::active_state::configured_eden_backing_root(cfg, &backing).is_some()
         {
             if cfg.worktrees_image_state != "mounted" {
