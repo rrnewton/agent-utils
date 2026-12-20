@@ -16,13 +16,21 @@ the change that earns it, with every version copy (manifests, runtime constants,
   writable view in the same words whether Python or Rust is asked,
   while cgroup and a closed set keep their own answers. A host
   backing stays masked, a checkout alias can't overlap either path,
-  and only a real entry creates a missing cache — a printed plan
-  names that cache in its writable set, so the expectations it hands
-  back are the ones the entry accepts. `create` refuses a link on
-  the configured path instead of recording the store it points at,
-  while warning about a cache only a file-system launch can't use,
-  and a seeding dry run reports the refusal `--yes` would give,
-  staging and active slots included.
+  and only a real entry creates a missing cache, after the full spec
+  and, for root, sudo have passed — a printed plan names that cache in its
+  writable set, so the expectations it hands back are the ones the
+  entry accepts. `create` identifies a configured entry before it
+  judges only that entry, so a damaged neighbour costs a healthy one
+  nothing, and it refuses a link on the configured path instead of
+  recording the store it points at, while warning once about a cache
+  only a file-system launch can't use. A seeding dry run reports the
+  refusal `--yes` would give, the source's remote upstream included
+  as the last blocker, so `--clean-staging` can't delete inspected
+  staging before a missing or local default refuses. Rust's image
+  status and doctor read a configuration that names a backing
+  through a reader for the normalized pairs, and doctor reports the
+  Eden backing and discovery findings Python does, which a
+  real-configuration differential over both commands holds them to.
 
 ## [0.22.0] - 2026-12-20
 

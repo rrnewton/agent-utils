@@ -1541,7 +1541,7 @@ fn status_cli_once(
         return Ok((
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&envelope)
+                serde_json::to_string_pretty(&crate::batch_text::sort_keys(&envelope))
                     .map_err(|error| format!("cannot encode status: {error}"))?
             ),
             exit_code,

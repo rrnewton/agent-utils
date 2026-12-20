@@ -4246,9 +4246,17 @@ def run(
     """Replace this process with ``command`` boxed to the slot (or coordinator box).
 
     Returns only for ``print_only``. ``prepare_view`` runs only for a
-    real file-system entry, after the request has been judged and
-    before sudo or private state, so a print, a cgroup run and every
-    refusal above it write nothing (#1567).
+    real file-system entry, and only once the refusals this route
+    orders ahead of it have passed: the handler's options and
+    reservation, the store, the alias and home, the coordinator-box
+    refusal, the full spec, and sudo for root (#1567). The spec built
+    for those refusals is discarded, because the helper's spec is
+    rebuilt from the repaired view below, and building it first means
+    a spec problem now refuses ahead of sudo on this route. That's
+    not a promise that nothing later fails: the private state, the
+    slice limits, the helper and the exec all run after the callback
+    and can still fail beside whatever it created. A print and a
+    cgroup run never call it at all.
     """
 
     isolation = settings.isolation
@@ -4293,9 +4301,16 @@ def run(
             "`wrkslots run` outside the box"
         )
     if prepare_view is not None and isolation != "cgroup":
-        view = prepare_view(view)
+        # The whole spec, for its refusals alone: an unreadable home
+        # or a bad spec directory used to surface after the callback
+        # had already created the cache. Gated on the callback, since
+        # that's the write being ordered -- a coordinator box passes
+        # none and keeps the order it always had.
+        build_spec(view, settings, home, workdir)
     if isolation == "root":
         check_sudo()
+    if prepare_view is not None and isolation != "cgroup":
+        view = prepare_view(view)
     if isolation != "cgroup":
         try:
             prepare_state(view, settings, home)
@@ -4527,9 +4542,18 @@ def enter_in_place(
     and again from the spec about to be written; any difference refuses and
     nothing is executed. ``expected_masks`` (the ``masks`` object a ``--print``
     reported) is compared the same way, at the same two points, separately.
-    ``prepare_view`` runs after those first comparisons and before
-    sudo, which is where a missing Eden cache the plan already named
-    gets created (#1567). With ``git_config_policy="isolated"`` the
+    One spec is built for those first comparisons whether or not
+    expectations came with the request, so an entry without them
+    doesn't skip the spec's refusals; ``prepare_view`` then runs for
+    a writable set after sudo, which is where a missing Eden cache
+    the plan already named gets created (#1567). The refusals ordered
+    ahead of it are
+    the handler's options and reservation, the scope, the store, the
+    alias and home, the full spec, both expectations and sudo, and a
+    spec problem therefore refuses ahead of sudo. The private state,
+    the helper and the exec still follow it and can fail beside
+    whatever it created; no slice limit is applied here at all.
+    With ``git_config_policy="isolated"`` the
     helper masks the fixed Git configuration locations strictly and confirms them inside the view before
     the command starts. Returns only by raising.
     """
@@ -4551,23 +4575,18 @@ def enter_in_place(
     _check_home(home)
     workdir = cwd or view.slot_path
     planned = planned_created_sources(view, settings)
-    if expected_writable is not None:
-        # Before anything is written: the same set the --print report derived.
-        _check_expected_writable(
-            writable_set(build_spec(view, settings, home, workdir, slot_writable=slot_writable,
-                                    git_config_policy=git_config_policy),
-                         created_sources=planned),
-            expected_writable,
-        )
-    if expected_masks is not None:
-        _check_expected_masks(
-            mask_report(build_spec(view, settings, home, workdir, slot_writable=slot_writable,
-                                   git_config_policy=git_config_policy)),
-            expected_masks,
-        )
+    # One spec, unconditionally, and both comparisons from it (each
+    # check passes an absent expectation). Building it only for an
+    # expectation let an entry without one create the cache on its
+    # way to an unreadable home, and building it twice could compare
+    # two different reads of the same home.
+    spec = build_spec(view, settings, home, workdir, slot_writable=slot_writable,
+                      git_config_policy=git_config_policy)
+    _check_expected_writable(writable_set(spec, created_sources=planned), expected_writable)
+    _check_expected_masks(mask_report(spec), expected_masks)
+    check_sudo(deadline_ns=deadline_ns)
     if prepare_view is not None and slot_writable:
         view = prepare_view(view)
-    check_sudo(deadline_ns=deadline_ns)
     try:
         prepare_state(view, settings, home)
     except OSError as exc:

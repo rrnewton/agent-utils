@@ -3134,6 +3134,11 @@ pub(crate) fn load_config_with_sha(
     // warn once per project root per process, on stderr only, as
     // the Python loader does after its mount attempt. The Rust
     // loader never mounts, so the reason is the classified state.
+    // That state comes from the host table, as Python's
+    // `current_state` has it: a peer namespace's own table could
+    // warn about an image doctor then reports mounted. An unreadable
+    // host table refuses, again as Python does. `load_cfg` keeps its
+    // own state for replay; only this warning moves.
     if wt_value.is_object() {
         let direct = wt_value.get("mount_at").and_then(Value::as_str) == Some("worktrees_dir");
         let mount_dir = if direct {
@@ -3141,9 +3146,7 @@ pub(crate) fn load_config_with_sha(
         } else {
             crate::worktrees_image::image_mount_dir(&control)
         };
-        let entries = std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|text| crate::image_mounts::parse_mountinfo(&text))
-            .unwrap_or_default();
+        let entries = crate::image_dispatch::host_mount_entries()?;
         let exists = mount_dir.is_dir();
         let empty = if exists {
             std::fs::read_dir(&mount_dir)

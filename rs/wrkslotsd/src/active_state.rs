@@ -1615,6 +1615,68 @@ fn eden_cache_problem(cache: &Path) -> Option<String> {
     None
 }
 
+/// Why the configured lexical store isn't real directories, in
+/// launch words, mirroring Python `_eden_store_shape_problem`.
+///
+/// `missing_ok` is for callers that give a missing store their own
+/// remedy -- doctor names the seed verb -- while a link anywhere on
+/// the path is never theirs to follow.
+pub(crate) fn eden_store_shape_problem(
+    mount: &Path,
+    root: &Path,
+    lexical: &Path,
+    missing_ok: bool,
+) -> Option<String> {
+    for (path, what) in [
+        (mount, "image mount"),
+        (root, "Eden backing root"),
+        (lexical, "Eden backing"),
+    ] {
+        if missing_ok && std::fs::symlink_metadata(path).is_err() {
+            // A missing root or backing is the seed verb's business;
+            // anything below it can't be judged, and can't exist.
+            return None;
+        }
+        if !real_directory(path) {
+            return Some(format!(
+                "{what} {} is missing or linked; seed or repair the in-image backing first",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Why `path` is not a self-contained Sapling backing repo, or
+/// None, mirroring Python `eden.backing_repo_problem`.
+///
+/// Filesystem-only, with no sl or Eden execution, so doctor and
+/// status can judge a store without a daemon.
+pub(crate) fn backing_repo_problem(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return Some(format!("eden backing repo not seeded: {}", path.display()));
+    }
+    if path.is_symlink() || !path.is_dir() {
+        return Some(format!(
+            "eden backing repo is not a directory: {}",
+            path.display()
+        ));
+    }
+    if !path.join(".hg/requires").is_file() || !path.join(".hg/store").is_dir() {
+        return Some(format!(
+            "not a Sapling backing repo: {} (no .hg/requires or .hg/store)",
+            path.display()
+        ));
+    }
+    if path.join(".hg/sharedpath").exists() {
+        return Some(format!(
+            "eden backing repo is a shared clone, not a self-contained store: {}",
+            path.display()
+        ));
+    }
+    None
+}
+
 /// One answer about a configured store: `(writable, cache, problem)`,
 /// mirroring Python `_writable_eden` exactly (#1567).
 ///
@@ -1666,17 +1728,8 @@ pub(crate) fn writable_eden(
             cfg.worktrees_image_state
         ));
     }
-    for (path, what) in [
-        (&mount, "image mount"),
-        (root, "Eden backing root"),
-        (&lexical, "Eden backing"),
-    ] {
-        if !real_directory(path) {
-            return problem(format!(
-                "{what} {} is missing or linked; seed or repair the in-image backing first",
-                path.display()
-            ));
-        }
+    if let Some(shape) = eden_store_shape_problem(&mount, root, &lexical, false) {
+        return problem(shape);
     }
     if !directory_writable(&lexical) {
         return problem(format!(

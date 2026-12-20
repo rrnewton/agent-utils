@@ -624,7 +624,8 @@ pub(crate) fn retirement_queue(
         let payload = json!({"schema": 1, "pending": pending});
         return Ok(format!(
             "{}\n",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
+            serde_json::to_string_pretty(&crate::batch_text::sort_keys(&payload))
+                .unwrap_or_default()
         ));
     }
     let mut out = format!("pending={}\n", candidates.len());

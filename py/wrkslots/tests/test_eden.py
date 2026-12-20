@@ -4335,11 +4335,18 @@ def test_seed_clone_argv_and_default_rewrite(tmp_path: Path) -> None:
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
         calls.append(tuple(argv))
         if tuple(argv[:2]) == ("sl", "clone"):
+            assert tuple(argv) == (
+                "sl", "clone", "-U", "fb:source-repo", str(staging)
+            )
             _fake_backing(Path(argv[-1]), default=str(source))
             return 0, "", ""
         return 0, "a" * 40 + "\n", ""
 
-    eden.seed_backing_repo(run, source, staging, cachepath)
+    # The caller judged fb:source-repo under its lock; the source has
+    # since turned local and shared, and the clone doesn't re-read it.
+    (source / ".hg" / "hgrc").write_text("[paths]\ndefault = /host/backing\n")
+    (source / ".hg" / "sharedpath").write_text("/elsewhere\n")
+    eden.seed_backing_repo(run, source, staging, cachepath, "fb:source-repo")
 
     # Lazy: clones the source's upstream, never the source checkout.
     assert calls[0] == ("sl", "clone", "-U", "fb:source-repo", str(staging))
@@ -4369,7 +4376,9 @@ def test_seed_proof_passes_lazy_clone_and_refuses_empty_one(tmp_path: Path) -> N
         assert "last(public())" in argv
         return 0, "b" * 40 + "\n", ""
 
-    eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    eden.seed_backing_repo(
+        run, source, staging, tmp_path / "cache", "fb:source-repo"
+    )
 
     empty = tmp_path / "empty"
 
@@ -4380,32 +4389,60 @@ def test_seed_proof_passes_lazy_clone_and_refuses_empty_one(tmp_path: Path) -> N
         return 0, "", ""
 
     with pytest.raises(eden.EdenError, match="does not read standalone"):
-        eden.seed_backing_repo(run_empty, source, empty, tmp_path / "cache")
+        eden.seed_backing_repo(
+            run_empty, source, empty, tmp_path / "cache", "fb:source-repo"
+        )
 
 
 def test_seed_refuses_when_clone_stays_pointed_at_source(tmp_path: Path) -> None:
     source = _fake_backing(tmp_path / "source", default=None)
     staging = tmp_path / "staging"
+    calls: list[tuple[str, ...]] = []
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        calls.append(tuple(argv))
         if tuple(argv[:2]) == ("sl", "clone"):
             _fake_backing(Path(argv[-1]), default=str(source))
             return 0, "", ""
         return 0, "a" * 40 + "\n", ""
 
-    with pytest.raises(eden.EdenError, match="no \\[paths\\] default"):
-        eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    # The backstop, in the words the handler's blocker gives: no
+    # staging stands yet, so none was kept for inspection.
+    assert eden.seed_upstream_problem(source, None) == (
+        f"backing source {source} records no [paths] default; a lazy "
+        "seed needs a remote upstream to clone from"
+    )
+    with pytest.raises(eden.EdenError) as caught:
+        eden.seed_backing_repo(run, source, staging, tmp_path / "cache", None)
+    assert str(caught.value) == eden.seed_upstream_problem(source, None)
+    assert "staging kept" not in str(caught.value)
+    assert calls == [] and not staging.exists()
 
 
 def test_seed_refuses_a_local_default_path(tmp_path: Path) -> None:
     source = _fake_backing(tmp_path / "source", default="/host/backing")
     staging = tmp_path / "staging"
+    calls: list[tuple[str, ...]] = []
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        calls.append(tuple(argv))
         return 0, "", ""
 
-    with pytest.raises(eden.EdenError, match="local path"):
-        eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+    assert eden.seed_upstream_problem(source, "fb:source-repo") is None
+    assert eden.seed_upstream_problem(source, "/host/backing") == (
+        f"backing source {source} default path '/host/backing' is a "
+        "local path, not a remote; a lazy seed clones the upstream, "
+        "so name a remote there first"
+    )
+    with pytest.raises(eden.EdenError) as caught:
+        eden.seed_backing_repo(
+            run, source, staging, tmp_path / "cache", "/host/backing"
+        )
+    assert str(caught.value) == eden.seed_upstream_problem(
+        source, "/host/backing"
+    )
+    assert "staging kept" not in str(caught.value)
+    assert calls == [] and not staging.exists()
 
 
 def test_create_eden_refuses_backing_mismatch_before_writing(

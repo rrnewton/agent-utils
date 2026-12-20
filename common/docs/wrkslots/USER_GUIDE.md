@@ -3976,12 +3976,18 @@ With a worktrees image, `configuration.worktrees_image.eden_backing_repo`
 names the in-image backing repositories `create --eden` may clone
 from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
---eden NAME=<name>` selects one by its configured name (or resolved
-in-image path); anything else refuses and lists the configured
-entries. A link anywhere on the configured path refuses `create`,
-since the resolved path would record a host or neighbouring store
-nobody asked for; a linked or read-only lazy cache only warns,
-because a `cgroup` lane can still use that store. Boxed lanes bind a
+--eden NAME=<name>` selects one by its configured name, its suffix, or
+its in-image path; anything else refuses and lists the configured
+entries by those paths, and a damaged neighbour doesn't refuse the
+entry you asked for; configured names win first, so a name never
+loses to another entry's suffix. A link anywhere on the configured
+path `create` identifies refuses it, since the resolved path would
+record a host or neighbouring store nobody asked for. A configured
+store named by its own name or path is the exception: it wins over a
+neighbour's link pointing at it, while a store nobody configured
+still identifies the link and refuses. A linked or read-only lazy
+cache only warns once, because a `cgroup` lane can still use that
+store. Boxed lanes bind a
 configured in-image backing and its lazy cache writable, so Sapling
 works there; a host backing stays masked, and a configured store
 that's linked, missing, read-only or in an unmounted image refuses a

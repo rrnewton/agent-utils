@@ -301,8 +301,9 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "#1804). With several backings configured, --name selects one. "
             "This is a coordinator operation: run it deliberately, never "
             "from a lane. The default is a dry run: it measures the "
-            "source, and prints the exact clone command and report "
-            "fields, writing nothing; --yes performs the lazy clone into "
+            "source, and prints the report fields and, when the source "
+            "records a remote upstream, the exact clone command, "
+            "writing nothing; --yes performs the lazy clone into "
             "a staging directory, sets its remotefilelog cachepath to "
             "the in-image cache, proves the clone stands alone (a "
             "standalone sl log read, no shared-store reference), and "
@@ -1359,7 +1360,7 @@ def _active_eden_slots(config: "cli.Config", final: Path) -> list[str]:
 
 def _eden_seed_blocker(
     root: Path, final: Path, seed_problem: str | None, leftovers: list[str],
-    *, clean_staging: bool, in_use: list[str],
+    *, clean_staging: bool, in_use: list[str], source_problem: str | None,
 ) -> str | None:
     """The refusal ``--yes`` would give, in the order it would give it.
 
@@ -1367,7 +1368,13 @@ def _eden_seed_blocker(
     Reporting only the shape problem let a dry run say "would seed"
     beside staging or an active slot that ``--yes`` refuses, and
     judging leftovers first sent an operator to inspect staging
-    before hearing that the cache was linked.
+    before hearing that the cache was linked. The source comes last,
+    after the active slots, the store, a seeded destination, the
+    leftovers and a malformed one, so every destination refusal
+    keeps the precedence it already had (#1567); it still lands
+    before anything is created or cleaned, which is what stops a
+    source with no remote upstream from deleting the staging the
+    operator was asked to inspect.
     """
 
     if in_use:
@@ -1390,7 +1397,23 @@ def _eden_seed_blocker(
                 f"leftover seed staging {root / item} is linked or not a "
                 "directory; remove it by hand before seeding"
             )
-    return None
+    return source_problem
+
+
+def _eden_seed_command(
+    default_path: str | None, upstream_problem: str | None, staging: Path
+) -> list[str] | None:
+    """The clone a seed would run, or None when there's no remote to clone.
+
+    None means exactly that the upstream isn't a valid remote: a
+    destination refusal, or a source that stopped being a backing
+    beside a remote default, still names the command the report is
+    about.
+    """
+
+    if upstream_problem is not None or default_path is None:
+        return None
+    return ["sl", "clone", "-U", default_path, str(staging)]
 
 
 def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
@@ -1447,12 +1470,16 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     leftovers = _eden_staging_leftovers(root, name)
     seed_problem = _eden_seed_problem(mount_point, root, final, cachepath)
     in_use = _active_eden_slots(config, final)
+    facts = eden.backing_facts(source)
+    default_obj = facts["default_path"]
+    default_path = default_obj if isinstance(default_obj, str) else None
+    upstream_problem = eden.seed_upstream_problem(source, default_path)
     blocker = _eden_seed_blocker(
         root, final, seed_problem, leftovers,
         clean_staging=bool(args.clean_staging), in_use=in_use,
+        source_problem=upstream_problem,
     )
     source_bytes, source_files = eden.measure_tree(source)
-    facts = eden.backing_facts(source)
     try:
         free_before = shutil.disk_usage(mount_point).free
     except OSError:
@@ -1467,15 +1494,15 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
             str(item)
             for item in cast("tuple[str, ...]", facts["requires"])
         ],
-        "upstream_default_path": facts["default_path"],
+        "upstream_default_path": default_path,
         "destination": str(final),
         "already_seeded": _real_directory(final),
         "problem": blocker,
         "staging_leftovers": leftovers,
         "image_free_bytes_before": free_before,
-        "seed_command": [
-            "sl", "clone", "-U", str(facts["default_path"]), str(root / staging_name)
-        ],
+        "seed_command": _eden_seed_command(
+            default_path, upstream_problem, root / staging_name
+        ),
         "hgcache_path": str(cachepath),
         "note": (
             "a lazy store still fetches content from its upstream on demand, "
@@ -1497,9 +1524,16 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
                 fate = "would remove" if args.clean_staging and blocker is None else "left in place"
                 print(f"staging_leftovers={', '.join(leftovers)} ({fate})")
             print(f"source_bytes={source_bytes} source_files={source_files}")
-            print(f"lazy_store={facts['lazy']} upstream={facts['default_path']}")
+            print(f"lazy_store={facts['lazy']} upstream={default_path}")
             print(f"image_free_bytes={free_before}")
-            print(f"command: {' '.join(report['seed_command'])}")  # type: ignore[arg-type]
+            seed_command = _eden_seed_command(
+                default_path, upstream_problem, root / staging_name
+            )
+            print(
+                f"command: {' '.join(seed_command)}"
+                if seed_command is not None
+                else "command: none (the source records no remote upstream)"
+            )
             print(f"note: {report['note']}")
         return 0
     if blocker is not None:
@@ -1525,10 +1559,28 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
             )
         seed_problem = _eden_seed_problem(mount_point, root, final, cachepath)
         held_leftovers = _eden_staging_leftovers(root, name)
+        # The source is re-read with everything else, since its hgrc
+        # could have gained a local default while this seed waited.
+        # Whether it's still a backing comes before what its default
+        # says. This is the last read of the source: the clone takes
+        # the default judged here, so nothing the source does while
+        # the cache, the parents or the cleaning run can change it.
+        default_obj = eden.backing_facts(source)["default_path"]
+        default_path = default_obj if isinstance(default_obj, str) else None
+        upstream_problem = eden.seed_upstream_problem(source, default_path)
+        source_problem = eden.backing_repo_problem(source) or upstream_problem
+        report["upstream_default_path"] = default_path
+        report["seed_command"] = _eden_seed_command(
+            default_path, upstream_problem, root / staging_name
+        )
         # An unseen leftover keeps its own words, but only once the
-        # store itself hasn't already refused.
+        # store itself hasn't already refused. The source waits for
+        # the second call, where the destination sequence is
+        # complete: handing it over here would put it ahead of that
+        # unseen leftover and of the leftovers themselves.
         blocker = _eden_seed_blocker(
-            root, final, seed_problem, [], clean_staging=True, in_use=in_use
+            root, final, seed_problem, [], clean_staging=True, in_use=in_use,
+            source_problem=None,
         )
         if blocker is not None:
             raise _refuse(blocker)
@@ -1542,6 +1594,7 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
         blocker = _eden_seed_blocker(
             root, final, None, held_leftovers,
             clean_staging=bool(args.clean_staging), in_use=[],
+            source_problem=source_problem,
         )
         if blocker is not None:
             raise _refuse(blocker)
@@ -1574,7 +1627,9 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
                 for item in held_leftovers:
                     shutil.rmtree(root / item)
             staging = root / staging_name
-            eden.seed_backing_repo(cli._eden_runner, source, staging, cachepath)
+            eden.seed_backing_repo(
+                cli._eden_runner, source, staging, cachepath, default_path
+            )
             # A writer the mutation lock doesn't exclude gets one last
             # check: the rename never lands through a swapped suffix
             # or over a destination that appeared during the clone.
@@ -1622,7 +1677,7 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
             f"after={report['image_free_bytes_after']}"
         )
         print(f"qgroup_referenced_bytes={report['qgroup_referenced_bytes']}")
-        print(f"lazy_store={facts['lazy']} upstream={facts['default_path']}")
+        print(f"lazy_store={facts['lazy']} upstream={default_path}")
         print(f"note: {report['note']}")
     return 0
 
@@ -3212,11 +3267,18 @@ def _assert_reservation_box_cwd(config: object, cwd: Path) -> None:
 def _repair_eden_cache(config: "cli.Config", view: sandbox.SlotView) -> sandbox.SlotView:
     """Create a validated missing cache for an entry about to bind it.
 
-    ``sandbox.run`` and ``enter_in_place`` call this only after their
-    request has passed every refusal that doesn't need the cache, so
-    a bad option combination, a reservation refusal or a wrong scope
-    can't create one on its way out. The store is judged again here
-    rather than trusted from the view, since this is the write.
+    ``sandbox.run`` and ``enter_in_place`` call this only after the
+    refusals they order ahead of it have passed, where the route has
+    them: this handler's options and reservation, the scope, the
+    store, the alias and home, the full spec, the expectations and
+    sudo, so a bad option combination, a wrong scope, an unreadable
+    home or a sudo refusal can't create a cache on its way out
+    (#1567). It isn't the last thing that can fail, though. The
+    private state, the slice limits an ordinary run applies, the
+    helper and the exec all follow, and any of them can leave a
+    cache beside a launch that never happened; that cache sits in a
+    store this function just re-judged rather than trusted from the
+    view, since this is the write.
     """
 
     writable, cache, problem = _writable_eden(config, view.eden_backing, repair=True)
@@ -3231,9 +3293,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     config = _config(args)
     git_config_policy: str | None = getattr(args, "git_config_policy", None)
     # The view only validates. A real entry repairs a missing cache
-    # through the callback below, after this handler and the sandbox
-    # have judged the whole request; a print, a placement, a cgroup
-    # run, a closed set and every refusal write nothing.
+    # through the callback below, after the refusals the routes order
+    # ahead of it -- the options and reservation here, then the
+    # scope, the store, the alias and home, the full spec, the
+    # expectations and sudo, where the route has them. A print, a
+    # placement, a cgroup run and a closed set never reach it, and
+    # neither does any of those refusals; the private state, the
+    # slice limits, the helper and the exec come after it and can
+    # still fail beside the cache.
     view = slot_view(
         config, args.slot, args.slot_type,
         isolated_git=git_config_policy == "isolated",

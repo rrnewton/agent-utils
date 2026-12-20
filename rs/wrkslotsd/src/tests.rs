@@ -1701,16 +1701,14 @@ fn snapshot_config_digest_matches_python_with_a_worktrees_image() {
     one_event_log(&events);
     // One- and multi-entry lists (list order is the config's own, so an
     // unsorted list must digest unsorted in both editions) and a
-    // multi-entry map with distinct suffixes. The map keys are sorted:
-    // an unsorted map's order here depends on serde_json's
-    // `preserve_order`, which this crate does not declare, so that
-    // spelling may mismatch Python's insertion order and fall back to
-    // a full replay -- qualified at `snapshot_config_digest`, never
-    // claimed exact.
+    // multi-entry map with distinct suffixes, written unsorted: this
+    // crate declares serde_json's `preserve_order`, so the map must
+    // digest in Python's insertion order in a standalone build too.
     for backing in [
         "  eden_backing_repo: [repo-a]\n",
         "  eden_backing_repo: [repo-z, repo-a, repo-m]\n",
         "  eden_backing_repo:\n    alpha: team/alpha-store\n    zeta: zeta-store\n",
+        "  eden_backing_repo:\n    zeta: zeta-store\n    alpha: team/alpha-store\n",
     ] {
         let digest = write_snapshot_project(
             &events,

@@ -1,12 +1,12 @@
-//! Doctor findings composition parity (snapshot scope).
+//! Doctor findings composition: the snapshot scope, plus the full
+//! command's ported findings.
 //!
-//! Composes the tolerant per-record status diagnosis with the
-//! operational findings the existing doctor derives without authorizing
-//! mutation: invalid holds, dead owners, unfinished journals,
-//! interrupted atomic writes, and an active-slot cap breach. Registry
-//! storage inconsistencies, slot-image attachment findings, and
-//! event-derived owner releases stay with the existing `doctor`.
-//! Read-only.
+//! `parse_doctor` composes the tolerant per-record status diagnosis
+//! with the snapshot findings, while `doctor_cli` adds storage,
+//! identity, image, harness, Eden, and journal findings in Python's
+//! order. It doesn't claim whole-doctor parity; `doctor_cli` names
+//! the groups that stay with Python. Read-only, except that the
+//! Eden discovery probes run `sl` and `git` the way Python's do.
 
 use std::path::{Path, PathBuf};
 
@@ -60,6 +60,460 @@ fn note(kind: &str, slot: Option<&str>, machine: Option<&str>, detail: String) -
         "detail": detail,
         "remedy": REMEDY,
     })
+}
+
+/// One Eden probe: argv in, `(returncode, stdout, stderr)` out,
+/// mirroring Python's `eden.Runner`. Doctor takes runners as
+/// parameters so its tests never need a real Sapling or manager.
+type EdenRunner<'a> = &'a dyn Fn(&[String]) -> Result<(i32, String, String)>;
+
+fn run_eden_command(
+    argv: &[String],
+    remove_reader_lock: bool,
+    close_stdin: bool,
+) -> Result<(i32, String, String)> {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+    let Some((program, args)) = argv.split_first() else {
+        return Err("cannot run an empty Eden probe".to_string());
+    };
+    let mut command = Command::new(program);
+    command.args(args);
+    if remove_reader_lock {
+        command.env_remove("WRKSLOTS_HELD_READER_LOCK");
+    }
+    // `output` would close stdin by itself; Python's ordinary
+    // runner inherits it, and only the manager runner closes it.
+    command.stdin(if close_stdin {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
+    // No timeout, as in Python: doctor's probes aren't the bounded
+    // identity-drift Git reads, and a missing `sl` propagates the
+    // way Python's traceback does rather than reading as a finding.
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let code = output
+        .status
+        .code()
+        .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
+    Ok((
+        code,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+/// Python `_eden_runner` without a timeout: the caller's
+/// environment, minus the reader-lock re-entrancy token.
+fn eden_runner(argv: &[String]) -> Result<(i32, String, String)> {
+    run_eden_command(argv, true, false)
+}
+
+/// The transient user-manager service that runs one probe in the
+/// host mount namespace, mirroring Python `_eden_host_runner`.
+fn eden_host_argv(probe_slice: Option<&str>, argv: &[String]) -> Vec<String> {
+    let mut command: Vec<String> = [
+        "systemd-run",
+        "--user",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "-p",
+        "PrivateMounts=no",
+    ]
+    .iter()
+    .map(|item| item.to_string())
+    .collect();
+    if let Some(slice) = probe_slice {
+        command.push("-p".to_string());
+        command.push(format!("Slice={slice}"));
+    }
+    command.push("--".to_string());
+    command.extend(argv.iter().cloned());
+    command
+}
+
+/// Python `_eden_manager_runner`: stdin is /dev/null, because a
+/// transient probe service must never read the caller's terminal,
+/// and the environment stands as it is.
+fn eden_host_runner(probe_slice: Option<&str>, argv: &[String]) -> Result<(i32, String, String)> {
+    run_eden_command(&eden_host_argv(probe_slice, argv), false, true)
+}
+
+/// Whether `path` is `root` or lives beneath it, lexically,
+/// mirroring Python `eden.is_inside`.
+fn eden_is_inside(path: &str, root: &str) -> bool {
+    path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
+}
+
+fn eden_realpath(path: &Path) -> String {
+    crate::config_validate::resolve_existing_prefix(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Why `mount` does not discover as itself, or None when it does,
+/// mirroring Python `_eden_discovery_problem`. The answers are
+/// judged as exact strings here; only the in-image proof
+/// canonicalizes them.
+fn eden_discovery_problem(mount: &str, runner: EdenRunner<'_>) -> Result<Option<String>> {
+    let argv = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    let (rc, stdout, stderr) = runner(&argv(&["sl", "--cwd", mount, "root"]))?;
+    if rc != 0 {
+        let detail = [stderr.trim(), stdout.trim(), "sl root failed"]
+            .into_iter()
+            .find(|item| !item.is_empty())
+            .unwrap_or_default();
+        return Ok(Some(format!(
+            "sl root does not answer at Eden mount {mount}: {detail}"
+        )));
+    }
+    let reported = stdout.trim();
+    if reported != mount {
+        return Ok(Some(format!(
+            "sl root at Eden mount {mount} reports {}; mutating through it would move the outer checkout",
+            crate::storage_state::py_repr(reported)
+        )));
+    }
+    let git_marker = Path::new(mount).join(".git");
+    if git_marker.exists() || git_marker.is_symlink() {
+        let (rc, stdout, stderr) =
+            runner(&argv(&["git", "-C", mount, "rev-parse", "--show-toplevel"]))?;
+        if rc != 0 {
+            let detail = [stderr.trim(), stdout.trim(), "git rev-parse failed"]
+                .into_iter()
+                .find(|item| !item.is_empty())
+                .unwrap_or_default();
+            return Ok(Some(format!(
+                "git toplevel does not answer at Eden mount {mount}: {detail}"
+            )));
+        }
+        let reported = stdout.trim();
+        if reported != mount {
+            return Ok(Some(format!(
+                "git toplevel at Eden mount {mount} reports {}; mutating through it would move the outer checkout",
+                crate::storage_state::py_repr(reported)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Prove `mount` discovers as itself in both sl forms, mirroring
+/// Python `eden.discovery_proof`: `(proven, detail)`, first
+/// failure wins, and there's no Git probe on this route.
+fn eden_discovery_proof(mount: &str, runner: EdenRunner<'_>) -> Result<(bool, String)> {
+    let canonical = eden_realpath(Path::new(mount));
+    for (form, argv) in [
+        ("sl -R", vec!["sl", "-R", mount, "root"]),
+        ("sl --cwd", vec!["sl", "--cwd", mount, "root"]),
+    ] {
+        let argv: Vec<String> = argv.iter().map(|item| item.to_string()).collect();
+        let (rc, stdout, stderr) = runner(&argv)?;
+        if rc != 0 {
+            let detail = [stderr.trim(), stdout.trim(), "sl root failed"]
+                .into_iter()
+                .find(|item| !item.is_empty())
+                .unwrap_or_default();
+            return Ok((
+                false,
+                format!("{form} root does not answer at {mount}: {detail}"),
+            ));
+        }
+        let reported = eden_realpath(Path::new(stdout.trim()));
+        if reported != canonical {
+            return Ok((
+                false,
+                format!(
+                    "{form} root at {mount} reports {}, not the mount itself",
+                    crate::storage_state::py_repr(&reported)
+                ),
+            ));
+        }
+    }
+    Ok((true, canonical))
+}
+
+/// Whether `mount` is an in-image Eden mount, mirroring Python
+/// `_eden_mount_in_image` exactly: the binds mount directory is
+/// judged in every layout, so a direct layout's mounts read as
+/// outer ones here too.
+fn eden_mount_in_image(cfg: &crate::active_state::Cfg, mount: &Path) -> bool {
+    cfg.eden_in_image_mounts
+        && eden_is_inside(
+            &eden_realpath(mount),
+            &eden_realpath(&crate::worktrees_image::image_mount_dir(&cfg.control)),
+        )
+}
+
+fn eden_checkouts<'a>(
+    cfg: &crate::active_state::Cfg,
+    records: &[&'a Value],
+) -> Vec<(&'a Value, &'a Value)> {
+    let mut found = Vec::new();
+    for record in records {
+        if record.get("machine").and_then(Value::as_str) != Some(cfg.machine.as_str()) {
+            continue;
+        }
+        for checkout in record
+            .get("checkouts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+                found.push((*record, checkout));
+            }
+        }
+    }
+    found
+}
+
+/// Doctor re-check: live Eden mounts must discover as themselves
+/// (#1555), mirroring Python `_eden_discovery_doctor_findings`.
+/// Only the selected machine is judged, even under
+/// `--all-machines`, and a mount that isn't a directory is skipped
+/// without a word.
+fn eden_discovery_findings(
+    cfg: &crate::active_state::Cfg,
+    records: &[&Value],
+    runner: EdenRunner<'_>,
+    host_runner: EdenRunner<'_>,
+) -> Result<Vec<Value>> {
+    let mut findings = Vec::new();
+    for (record, checkout) in eden_checkouts(cfg, records) {
+        let raw = checkout
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mount = crate::finish_write::stored_path(cfg, raw, "checkout path")?;
+        if !mount.is_dir() {
+            continue;
+        }
+        let mount_text = mount.to_string_lossy().into_owned();
+        let (problem, prefix) = if eden_mount_in_image(cfg, &mount) {
+            // An in-image mismatch is an ERROR, judged by the
+            // host-namespace proof, not the caller's namespace view.
+            let (proven, detail) = eden_discovery_proof(&mount_text, host_runner)?;
+            (
+                if proven { None } else { Some(detail) },
+                "ERROR: in-image Eden mount: ",
+            )
+        } else {
+            (eden_discovery_problem(&mount_text, runner)?, "")
+        };
+        if let Some(problem) = problem {
+            let mut finding = note(
+                "eden-discovery-mismatch",
+                record.get("slot").and_then(Value::as_str),
+                record.get("machine").and_then(Value::as_str),
+                format!(
+                    "{prefix}{problem}; use 'sl -R {}' until the mount discovers as itself again",
+                    mount.display()
+                ),
+            );
+            finding["checkout"] = checkout.get("name").cloned().unwrap_or(Value::Null);
+            findings.push(finding);
+        }
+    }
+    Ok(findings)
+}
+
+/// One backing's leftover seed staging, by its exact generated
+/// shape, mirroring Python `_eden_staging_leftovers`: seeding's own
+/// scan, so doctor can't claim staging seeding wouldn't. A root
+/// that isn't a real directory holds nothing, while an unreadable
+/// real root propagates.
+fn eden_staging_leftovers(root: &Path, name: &str) -> Result<Vec<String>> {
+    if !crate::active_state::real_directory(root) {
+        return Ok(Vec::new());
+    }
+    let prefix = format!(".seeding-{name}-");
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir(root)
+        .map_err(|error| format!("cannot list Eden backing root {}: {error}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("cannot list Eden backing root {}: {error}", root.display())
+        })?;
+        let item = entry.file_name().to_string_lossy().into_owned();
+        if let Some(token) = item.strip_prefix(&prefix) {
+            if token.chars().count() == 8
+                && token
+                    .chars()
+                    .all(|item| item.is_ascii_digit() || ('a'..='f').contains(&item))
+            {
+                found.push(item);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Doctor findings for the in-image Eden backing (#1567),
+/// read-only, mirroring Python `_eden_backing_doctor_findings`.
+///
+/// The configured store comes first -- one unmounted finding, or a
+/// first problem per entry in configuration order, then the sorted
+/// union of seed staging -- and Eden repositories recorded inside
+/// slot storage come last, whether or not an image is configured
+/// or mounted. Doctor never creates the cache it judges.
+fn eden_backing_findings(
+    cfg: &crate::active_state::Cfg,
+    settings: Option<&crate::worktrees_image::WorktreesImageSettings>,
+    records: &[&Value],
+) -> Result<Vec<Value>> {
+    let mut findings = Vec::new();
+    if let Some(settings) = settings {
+        if let Some(entries) = settings
+            .eden_backing_repos
+            .as_ref()
+            .filter(|entries| !entries.is_empty())
+        {
+            let names = entries
+                .iter()
+                .map(|(name, _suffix)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if cfg.worktrees_image_state != crate::worktrees_image::MOUNTED {
+                findings.push(note(
+                    "eden-backing",
+                    None,
+                    Some(cfg.machine.as_str()),
+                    format!(
+                        "configuration.worktrees_image.eden_backing_repo={} cannot be checked: worktrees image is {}; remedy: wrkslots worktrees-image mount",
+                        crate::storage_state::py_repr(&names),
+                        cfg.worktrees_image_state
+                    ),
+                ));
+            } else {
+                let mount_point = settings.mount_point(&cfg.control, &cfg.worktrees);
+                let backing_root = mount_point.join(crate::worktrees_image::EDEN_BACKING_SUBDIR);
+                for (_name, suffix) in entries {
+                    // The lexical path, judged the way a launch
+                    // judges it: a resolved reading followed a
+                    // linked root onto the host and called the store
+                    // healthy (#1567).
+                    let lexical = backing_root.join(suffix);
+                    if let Some(shape) = crate::active_state::eden_store_shape_problem(
+                        &mount_point,
+                        &backing_root,
+                        &lexical,
+                        true,
+                    ) {
+                        findings.push(note(
+                            "eden-backing",
+                            None,
+                            Some(cfg.machine.as_str()),
+                            shape,
+                        ));
+                        continue;
+                    }
+                    if let Some(problem) = crate::active_state::backing_repo_problem(&lexical) {
+                        // A destination that already stands isn't
+                        // seeded past, so the seed verb alone would
+                        // send the operator to a refusal.
+                        let detail = if std::fs::symlink_metadata(&lexical).is_ok() {
+                            format!(
+                                "{problem}; remedy: inspect it and remove it by hand first, because seeding refuses an existing destination, then wrkslots worktrees-image seed-eden-backing --from <host backing repo>"
+                            )
+                        } else {
+                            format!(
+                                "{problem}; remedy: wrkslots worktrees-image seed-eden-backing --from <host backing repo>"
+                            )
+                        };
+                        findings.push(note(
+                            "eden-backing",
+                            None,
+                            Some(cfg.machine.as_str()),
+                            detail,
+                        ));
+                        continue;
+                    }
+                    let (_writable, _cache, launch_problem) =
+                        crate::active_state::writable_eden(cfg, Some(&lexical), false);
+                    if let Some(launch_problem) = launch_problem {
+                        findings.push(note(
+                            "eden-backing",
+                            None,
+                            Some(cfg.machine.as_str()),
+                            launch_problem,
+                        ));
+                    }
+                }
+                let mut staging = std::collections::BTreeSet::new();
+                for (name, _suffix) in entries {
+                    staging.extend(eden_staging_leftovers(&backing_root, name)?);
+                }
+                for item in staging {
+                    let entry = backing_root.join(&item);
+                    let detail = if crate::active_state::real_directory(&entry) {
+                        format!(
+                            "interrupted seed staging left at {}; inspect it, then rerun seed-eden-backing --yes --clean-staging",
+                            entry.display()
+                        )
+                    } else {
+                        format!(
+                            "interrupted seed staging left at {} is linked or not a directory; remove it by hand before seeding",
+                            entry.display()
+                        )
+                    };
+                    findings.push(note(
+                        "eden-backing",
+                        None,
+                        Some(cfg.machine.as_str()),
+                        detail,
+                    ));
+                }
+            }
+        }
+    }
+    for (record, checkout) in eden_checkouts(cfg, records) {
+        let repository = checkout
+            .get("repository")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // The in-image root is exempt whenever a section applies on
+        // this host, as Python has it: no configured backing and an
+        // unmounted image don't change where that root belongs.
+        if let Some(settings) = settings {
+            let backing_root = settings
+                .mount_point(&cfg.control, &cfg.worktrees)
+                .join(crate::worktrees_image::EDEN_BACKING_SUBDIR);
+            if Path::new(repository).parent() == Some(backing_root.as_path())
+                || eden_is_inside(repository, &backing_root.to_string_lossy())
+            {
+                continue;
+            }
+        }
+        let mut roots = vec![cfg.worktrees.clone()];
+        roots.extend(crate::active_state::validate_bases(cfg));
+        for root_path in roots {
+            if eden_is_inside(repository, &root_path.to_string_lossy()) {
+                let mut finding = note(
+                    "eden-backing",
+                    record.get("slot").and_then(Value::as_str),
+                    record.get("machine").and_then(Value::as_str),
+                    format!(
+                        "Eden backing repository {repository} lives inside slot storage; backings belong outside slots (host store or the in-image .eden-backing root)"
+                    ),
+                );
+                finding["checkout"] = checkout.get("name").cloned().unwrap_or(Value::Null);
+                findings.push(finding);
+                break;
+            }
+        }
+    }
+    Ok(findings)
 }
 
 fn glob_match(pattern: &str, name: &str) -> bool {
@@ -413,12 +867,18 @@ fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> O
 
 /// The Python `doctor` command's output, envelope and human form.
 ///
-/// Unlike the scoped [`parse_doctor`], this composes every finding the
-/// Python doctor reports — registry storage inconsistencies first,
-/// then per-record operational notes including event-derived owner
-/// releases, slot-image attachment findings, journals, interrupted
-/// atomic writes, and the cap breach — and the full envelope
-/// (`schema`, roots, `event_counts`).
+/// Unlike the scoped [`parse_doctor`], this composes the ported
+/// findings in the Python doctor's order — registry storage
+/// inconsistencies first, then per-record operational notes
+/// including event-derived owner releases, identity drift,
+/// slot-image attachment findings, journals, interrupted atomic
+/// writes, the cap breach, harness checkouts, Eden discovery and
+/// backing, validation exclusion, and interrupted mutations — and
+/// the envelope (`schema`, roots, `event_counts`). Whole-doctor
+/// parity isn't claimed: proof-mirror, shared-submodule,
+/// worktree-config, Eden-cap (with its `eden` section and the rows'
+/// `eden_discovery` field), partial scan, and kache findings stay
+/// with Python.
 pub(crate) fn doctor_cli(
     root: Option<&Path>,
     machine_override: Option<&str>,
@@ -556,7 +1016,7 @@ fn doctor_quick(
         }
         return Ok(format!(
             "{}\n",
-            serde_json::to_string_pretty(&quick_envelope)
+            serde_json::to_string_pretty(&crate::batch_text::sort_keys(&quick_envelope))
                 .map_err(|error| format!("cannot encode doctor: {error}"))?
         ));
     }
@@ -603,8 +1063,23 @@ fn doctor_cli_once(
     human: bool,
 ) -> Result<String> {
     let doctor_started = std::time::Instant::now();
-    let (cfg, selected) = load_cfg(root, machine_override)?;
+    let (mut cfg, selected) = load_cfg(root, machine_override)?;
     let config = load_config(root, machine_override)?;
+    // The section is parsed once, from the normalized config, and
+    // its state comes from the host mount table the way Python
+    // classifies it at load. `load_cfg` reads `/proc/self`, so
+    // doctor's own `cfg` carries the host answer for the scope line
+    // and every Eden finding alike; the loader itself doesn't move.
+    let wt_settings = match config.get("worktrees_image").filter(|v| v.is_object()) {
+        Some(raw) => Some(crate::worktrees_image::settings_from_normalized_obj(raw)?),
+        None => None,
+    };
+    if let Some(settings) = &wt_settings {
+        let entries = crate::image_dispatch::host_mount_entries()?;
+        cfg.worktrees_image_state =
+            crate::worktrees_image::current_state(settings, &cfg.control, &cfg.worktrees, &entries)
+                .to_string();
+    }
     let cap = config
         .get("max_active_slots")
         .cloned()
@@ -816,6 +1291,30 @@ fn doctor_cli_once(
         }
     }
     findings.extend(harness_findings(&cfg, &records_all));
+    // Eden discovery, then backing, in Python's order. Only the
+    // selected machine is judged, even under `--all-machines`, and
+    // the records keep shard order.
+    let eden_records: Vec<&Value> = records_all
+        .iter()
+        .filter(|record| record.get("machine").and_then(Value::as_str) == Some(selected.as_str()))
+        .collect();
+    let probe_slice = config
+        .get("eden_probe_slice")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ordinary = |argv: &[String]| eden_runner(argv);
+    let host = |argv: &[String]| eden_host_runner(probe_slice.as_deref(), argv);
+    findings.extend(eden_discovery_findings(
+        &cfg,
+        &eden_records,
+        &ordinary,
+        &host,
+    )?);
+    findings.extend(eden_backing_findings(
+        &cfg,
+        wt_settings.as_ref(),
+        &eden_records,
+    )?);
     for detail in crate::validation_exclusion::doctor_details(&cfg) {
         let mut finding = note("validation-exclusion-root", None, Some(&selected), detail);
         finding["remedy"] = json!(
@@ -953,25 +1452,8 @@ fn doctor_cli_once(
         .and_then(Value::as_str)
     {
         Some(format!("skipped: {reason}"))
-    } else if let Some(raw_settings) = config.get("worktrees_image").filter(|v| v.is_object()) {
-        crate::worktrees_image::settings_from_obj(raw_settings)
-            .ok()
-            .map(|settings| {
-                // Python doctor's state comes from current_state,
-                // classifying the settings' own mount point.
-                let entries = std::fs::read_to_string("/proc/self/mountinfo")
-                    .map(|text| crate::image_mounts::parse_mountinfo(&text))
-                    .unwrap_or_default();
-                format!(
-                    "applies: state={}",
-                    crate::worktrees_image::current_state(
-                        &settings,
-                        &cfg.control,
-                        &cfg.worktrees,
-                        &entries
-                    )
-                )
-            })
+    } else if wt_settings.is_some() {
+        Some(format!("applies: state={}", cfg.worktrees_image_state))
     } else {
         None
     };
@@ -1031,7 +1513,7 @@ fn doctor_cli_once(
         }
         return Ok(format!(
             "{}\n",
-            serde_json::to_string_pretty(&envelope)
+            serde_json::to_string_pretty(&crate::batch_text::sort_keys(&envelope))
                 .map_err(|error| format!("cannot encode doctor: {error}"))?
         ));
     }
@@ -1273,4 +1755,472 @@ fn identity_drift_findings(
         }
     }
     Ok(findings)
+}
+
+#[cfg(test)]
+mod eden_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    const DRIVER: &str = r####"import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WRKSLOTS_PY_ROOT"])
+from wrkslots import cli, worktreesimage
+worktreesimage.current_state = lambda *a: worktreesimage.MOUNTED
+worktreesimage.quota_mode_at = lambda *a: "simple"
+answers = {}
+for case in json.loads(Path(sys.argv[1]).read_text()):
+    root = Path(case["root"])
+    settings = worktreesimage.WorktreesImageSettings(
+        relative_path="worktrees.img", size_bytes=1024**3,
+        eden_backing_repos=tuple(
+            worktreesimage.EdenBacking(name, suffix)
+            for name, suffix in case["entries"]))
+    config = cli.Config(
+        config_path=root / ".wrkslots.yml", root=root,
+        worktrees=root / "worktrees", control=root / "worktrees",
+        machine="node-a", default_remote="origin",
+        default_landed_ref="refs/remotes/origin/main",
+        heartbeat_ttl_seconds=60, liveness_command=root / "live.py",
+        worktrees_image=settings, worktrees_image_state="mounted")
+    answers[case["label"]] = {
+        "findings": cli._eden_backing_doctor_findings(config, []),
+        "eden_backing": worktreesimage.status_report(
+            root, config.control, config.worktrees, settings)["eden_backing"]}
+print(json.dumps(answers))
+"####;
+
+    fn fake_backing(path: &Path) {
+        std::fs::create_dir_all(path.join(".hg/store")).unwrap();
+        std::fs::write(path.join(".hg/requires"), "remotefilelog\nstore\n").unwrap();
+        std::fs::write(path.join(".hg/store/requires"), "lazychangelog\n").unwrap();
+    }
+
+    fn leftover(root: &Path, name: &str) {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("keep"), "evidence").unwrap();
+    }
+
+    /// The mounted store in every shape the #1567 reviews drove,
+    /// through Python's `_eden_backing_doctor_findings` and
+    /// `status_report` as the oracle, whole. There's no environment
+    /// mount seam and this doesn't add one, so a CLI differential
+    /// can't see these shapes without mounting btrfs; the unmounted
+    /// CLI cases cover the wiring instead.
+    #[test]
+    fn eden_backing_mounted_shapes_match_python() {
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, usize);
+        let cases: Vec<Case> = vec![
+            ("healthy", vec![("repo", "repo")], 0),
+            ("missing-cache", vec![("repo", "repo")], 0),
+            ("missing-mount", vec![("repo", "repo")], 1),
+            ("missing-root", vec![("repo", "repo")], 1),
+            ("missing-backing", vec![("repo", "repo")], 1),
+            ("empty-destination", vec![("repo", "repo")], 1),
+            ("shared-clone", vec![("repo", "repo")], 1),
+            ("linked-root", vec![("repo", "repo")], 1),
+            ("internal-link", vec![("repo", "repo")], 1),
+            ("nested-internal", vec![("repo", "team/repo")], 1),
+            ("nested-host", vec![("repo", "team/repo")], 1),
+            ("file-backing", vec![("repo", "repo")], 1),
+            ("broken-backing", vec![("repo", "repo")], 1),
+            ("linked-cache", vec![("repo", "repo")], 1),
+            ("file-cache", vec![("repo", "repo")], 1),
+            ("readonly-backing", vec![("repo", "repo")], 1),
+            ("readonly-cache", vec![("repo", "repo")], 1),
+            ("readonly-mount-missing-cache", vec![("repo", "repo")], 1),
+            ("staging", vec![("repo", "repo")], 3),
+            (
+                "several-entries",
+                vec![
+                    ("repo-z", "repo-z"),
+                    ("repo-a", "repo-a"),
+                    ("repo-m", "repo-m"),
+                ],
+                4,
+            ),
+        ];
+        let base =
+            std::env::temp_dir().join(format!("wrkslots-eden-doctor-1567-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let mut manifest = Vec::new();
+        let mut mine = serde_json::Map::new();
+        let mut readonly: Vec<PathBuf> = Vec::new();
+        for (label, entries, want) in &cases {
+            let root = base.join(label).join("project");
+            let worktrees = root.join("worktrees");
+            let mount = worktrees.join(".slots-image");
+            let backing_root = mount.join(".eden-backing");
+            let cache = mount.join(".hgcache");
+            let repo = backing_root.join(entries[0].1);
+            std::fs::create_dir_all(&worktrees).unwrap();
+            if *label != "missing-mount" {
+                std::fs::create_dir_all(&mount).unwrap();
+            }
+            match *label {
+                "missing-mount" | "missing-root" => {}
+                "missing-backing" => {
+                    std::fs::create_dir_all(&backing_root).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "empty-destination" => {
+                    std::fs::create_dir_all(&repo).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "linked-root" => {
+                    let host = base.join(label).join("hostroot");
+                    fake_backing(&host.join("repo"));
+                    leftover(&host, ".seeding-repo-aaaa1111");
+                    std::fs::create_dir_all(&cache).unwrap();
+                    std::os::unix::fs::symlink(&host, &backing_root).unwrap();
+                }
+                "internal-link" => {
+                    fake_backing(&backing_root.join("other"));
+                    std::os::unix::fs::symlink(backing_root.join("other"), &repo).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "nested-internal" | "nested-host" => {
+                    let target = if *label == "nested-internal" {
+                        backing_root.join("other")
+                    } else {
+                        base.join(label).join("host")
+                    };
+                    fake_backing(&target.join("repo"));
+                    std::fs::create_dir_all(&backing_root).unwrap();
+                    std::os::unix::fs::symlink(&target, backing_root.join("team")).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "file-backing" => {
+                    std::fs::create_dir_all(&backing_root).unwrap();
+                    std::fs::write(&repo, "x").unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "broken-backing" => {
+                    std::fs::create_dir_all(&backing_root).unwrap();
+                    std::os::unix::fs::symlink(base.join(label).join("gone"), &repo).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+                "several-entries" => {
+                    std::fs::create_dir_all(backing_root.join("repo-z")).unwrap();
+                    fake_backing(&backing_root.join("repo-m"));
+                    std::fs::create_dir_all(&cache).unwrap();
+                    leftover(&backing_root, ".seeding-repo-z-bbbb2222");
+                    leftover(&backing_root, ".seeding-repo-a-aaaa1111");
+                }
+                _ => {
+                    fake_backing(&repo);
+                    if *label != "missing-cache" && *label != "readonly-mount-missing-cache" {
+                        std::fs::create_dir_all(&cache).unwrap();
+                    }
+                }
+            }
+            match *label {
+                "shared-clone" => {
+                    std::fs::write(repo.join(".hg/sharedpath"), "/elsewhere\n").unwrap()
+                }
+                "linked-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    let host = base.join(label).join("host");
+                    std::fs::create_dir_all(&host).unwrap();
+                    std::os::unix::fs::symlink(&host, &cache).unwrap();
+                }
+                "file-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::fs::write(&cache, "x").unwrap();
+                }
+                "readonly-backing" => {
+                    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o555))
+                        .unwrap();
+                    readonly.push(repo.clone());
+                }
+                "readonly-cache" => {
+                    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555))
+                        .unwrap();
+                    readonly.push(cache.clone());
+                }
+                "readonly-mount-missing-cache" => {
+                    std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o555))
+                        .unwrap();
+                    readonly.push(mount.clone());
+                }
+                "staging" => {
+                    leftover(&backing_root, ".seeding-repo-aaaa1111");
+                    leftover(&backing_root, ".seeding-repo-2-aaaa1111");
+                    for decoy in [
+                        ".seeding-repo-zzzz",
+                        ".seeding-repo-zzzz1111",
+                        ".seeding-repo-AAAA1111",
+                    ] {
+                        std::fs::create_dir(backing_root.join(decoy)).unwrap();
+                    }
+                    let host = base.join(label).join("hoststaging");
+                    std::fs::create_dir_all(&host).unwrap();
+                    std::os::unix::fs::symlink(&host, backing_root.join(".seeding-repo-bbbb2222"))
+                        .unwrap();
+                    std::fs::write(backing_root.join(".seeding-repo-cccc3333"), "x").unwrap();
+                }
+                _ => {}
+            }
+            if label.starts_with("readonly") {
+                let held = readonly.last().expect("read-only path");
+                if rustix::fs::access(held, rustix::fs::Access::WRITE_OK).is_ok() {
+                    // Root writes through 0o555, so this shape isn't
+                    // read-only for the process judging it.
+                    continue;
+                }
+            }
+            let settings = crate::worktrees_image::WorktreesImageSettings {
+                relative_path: "worktrees.img".to_string(),
+                size_bytes: 1_073_741_824,
+                filesystem: "btrfs".to_string(),
+                mount: "kernel".to_string(),
+                slot_quota_bytes: None,
+                machines: None,
+                mount_at: "binds".to_string(),
+                quota_mode: "simple".to_string(),
+                eden_backing_repos: Some(
+                    entries
+                        .iter()
+                        .map(|(name, suffix)| (name.to_string(), suffix.to_string()))
+                        .collect(),
+                ),
+            };
+            let mut cfg = crate::active_state::test_cfg(root.clone());
+            cfg.eden_backing_root = Some(backing_root.clone());
+            cfg.eden_backing_paths = entries
+                .iter()
+                .map(|(_name, suffix)| backing_root.join(suffix))
+                .collect();
+            cfg.worktrees_image_state = "mounted".to_string();
+            let findings = eden_backing_findings(&cfg, Some(&settings), &[]).expect("findings");
+            assert_eq!(findings.len(), *want, "{label}: {findings:?}");
+            assert_eq!(
+                std::fs::symlink_metadata(&cache).is_ok(),
+                !matches!(
+                    *label,
+                    "missing-cache"
+                        | "missing-mount"
+                        | "missing-root"
+                        | "readonly-mount-missing-cache"
+                ),
+                "{label}: doctor created or removed the cache"
+            );
+            let mounted = [crate::image_mounts::MountEntry {
+                mount_point: mount.clone(),
+                fstype: "btrfs".to_string(),
+                source: "/dev/loop0".to_string(),
+                device: "0:7".to_string(),
+                root: "/".to_string(),
+                propagation: String::new(),
+                options: String::new(),
+            }];
+            let ctx = crate::worktrees_image::WtCtx {
+                root: &root,
+                control: &worktrees,
+                worktrees: &worktrees,
+                entries: &mounted,
+                skipped: None,
+            };
+            let report =
+                crate::worktrees_image::status_report_with_quota(&ctx, &settings, Some("simple"));
+            mine.insert(
+                label.to_string(),
+                json!({"findings": findings, "eden_backing": report["eden_backing"]}),
+            );
+            manifest.push(json!({
+                "label": label,
+                "root": root.to_string_lossy(),
+                "entries": entries,
+            }));
+        }
+        let manifest_path = base.join("manifest.json");
+        std::fs::write(&manifest_path, Value::Array(manifest).to_string()).unwrap();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(DRIVER)
+            .arg(&manifest_path)
+            .env("WRKSLOTS_PY_ROOT", repo_root.join("py"))
+            .output()
+            .expect("python oracle runs");
+        for path in &readonly {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+        assert!(
+            output.status.success(),
+            "python oracle: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let python: Value = serde_json::from_slice(&output.stdout).expect("python answers");
+        for (label, answer) in &mine {
+            assert_eq!(python.get(label), Some(answer), "{label}");
+        }
+        assert_eq!(python.as_object().map(|map| map.len()), Some(mine.len()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eden_staging_unreadable_root_propagates() {
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-eden-doctor-unreadable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::read_dir(&base).is_err() {
+            assert!(eden_staging_leftovers(&base, "repo").is_err());
+        }
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A root that isn't a real directory holds nothing, quietly.
+        assert_eq!(
+            eden_staging_leftovers(&base.join("gone"), "repo").unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eden_runners_mirror_python() {
+        assert_eq!(
+            eden_host_argv(
+                Some("app.slice"),
+                &["sl".into(), "-R".into(), "/m".into(), "root".into()]
+            ),
+            [
+                "systemd-run",
+                "--user",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "-p",
+                "PrivateMounts=no",
+                "-p",
+                "Slice=app.slice",
+                "--",
+                "sl",
+                "-R",
+                "/m",
+                "root"
+            ]
+        );
+        assert_eq!(
+            eden_host_argv(None, &["sl".into()]),
+            [
+                "systemd-run",
+                "--user",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "-p",
+                "PrivateMounts=no",
+                "--",
+                "sl"
+            ]
+        );
+        // A signalled child is its negative signal, and a missing
+        // program propagates instead of reading as a finding.
+        let (rc, _out, _err) =
+            eden_runner(&["sh".into(), "-c".into(), "kill -TERM $$".into()]).unwrap();
+        assert_eq!(rc, -15);
+        assert!(eden_runner(&["wrkslots-no-such-sl-1567".into()]).is_err());
+        // The ordinary runner drops the reader-lock token and keeps
+        // the rest of the environment; the manager runner's shape
+        // (no removal, stdin closed) keeps both, and `cat` meeting
+        // EOF at once is the closed stdin. The re-entry claim is
+        // taken first, so setting the token here can't poison it for
+        // a test running beside this one.
+        crate::ensure_states::take_reader_reentry_claim();
+        std::env::set_var("WRKSLOTS_HELD_READER_LOCK", "held-1567");
+        std::env::set_var("WRKSLOTS_EDEN_PROBE_TEST_1567", "kept");
+        let show = "printf %s \"$WRKSLOTS_HELD_READER_LOCK/$WRKSLOTS_EDEN_PROBE_TEST_1567\"";
+        let ordinary = eden_runner(&["sh".into(), "-c".into(), show.into()]);
+        let host = run_eden_command(
+            &["sh".into(), "-c".into(), format!("cat; {show}")],
+            false,
+            true,
+        );
+        std::env::remove_var("WRKSLOTS_HELD_READER_LOCK");
+        std::env::remove_var("WRKSLOTS_EDEN_PROBE_TEST_1567");
+        assert_eq!(ordinary.unwrap().1, "/kept");
+        assert_eq!(host.unwrap().1, "held-1567/kept");
+        // First failure wins in the in-image proof, and Git never runs.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |argv: &[String]| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok((1, String::new(), String::new()))
+        };
+        let (proven, detail) = eden_discovery_proof("/mount", &runner).unwrap();
+        assert!(!proven);
+        assert_eq!(
+            detail,
+            "sl -R root does not answer at /mount: sl root failed"
+        );
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn eden_slot_storage_covers_validate_bases_and_the_direct_exemption() {
+        let root = PathBuf::from("/tmp/wrkslots-eden-doctor-storage");
+        let mut cfg = crate::active_state::test_cfg(root.clone());
+        cfg.worktrees = root.join("worktrees/slots");
+        cfg.control = root.join("worktrees");
+        let record = |slot: &str, repository: PathBuf| {
+            json!({"slot": slot, "machine": "node-a", "checkouts": [
+                {"name": "main", "vcs": "eden",
+                 "path": format!("worktrees/slots/{slot}/checkout"),
+                 "repository": repository.to_string_lossy()}]})
+        };
+        let records = [
+            record("val", root.join("worktrees/validate/val/backing")),
+            record("sibling", root.join("worktrees/slots-2/backing")),
+            record("direct", cfg.worktrees.join(".eden-backing/repo")),
+        ];
+        let refs: Vec<&Value> = records.iter().collect();
+        // No section: the validate base counts, a prefix sibling
+        // doesn't, and nothing exempts the direct spelling.
+        let findings = eden_backing_findings(&cfg, None, &refs).unwrap();
+        assert_eq!(
+            findings
+                .iter()
+                .map(|item| item["slot"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ["val", "direct"]
+        );
+        // A direct section with no configured backing still exempts
+        // its own root, as Python has it.
+        let settings = crate::worktrees_image::WorktreesImageSettings {
+            relative_path: "worktrees.img".to_string(),
+            size_bytes: 1_073_741_824,
+            filesystem: "btrfs".to_string(),
+            mount: "kernel".to_string(),
+            slot_quota_bytes: None,
+            machines: None,
+            mount_at: "worktrees_dir".to_string(),
+            quota_mode: "simple".to_string(),
+            eden_backing_repos: None,
+        };
+        let findings = eden_backing_findings(&cfg, Some(&settings), &refs).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["slot"], "val");
+        // A stored path the loader would refuse propagates, rather
+        // than reading as a mount that isn't there.
+        let bad = [json!({"slot": "bad", "machine": "node-a", "checkouts": [
+            {"name": "main", "vcs": "eden", "path": "../escape",
+             "repository": "/backing"}]})];
+        let runner = |_argv: &[String]| Ok((0, String::new(), String::new()));
+        assert!(
+            eden_discovery_findings(&cfg, &bad.iter().collect::<Vec<_>>(), &runner, &runner)
+                .is_err()
+        );
+    }
 }

@@ -19,7 +19,7 @@ import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Iterator, cast
+from typing import Callable, Iterator, Sequence, cast
 
 import pytest
 
@@ -62,6 +62,19 @@ def _config(base: Path, suffix: str = "repo", state: str = "mounted") -> cli.Con
             eden_backing_repos=(worktreesimage.EdenBacking("repo", suffix),),
         ),
         worktrees_image_state=state,
+    )
+
+
+def _entries_config(
+    base: Path, entries: tuple[worktreesimage.EdenBacking, ...]
+) -> cli.Config:
+    config = _config(base)
+    assert config.worktrees_image is not None
+    return dataclasses.replace(
+        config,
+        worktrees_image=dataclasses.replace(
+            config.worktrees_image, eden_backing_repos=entries
+        ),
     )
 
 
@@ -438,17 +451,21 @@ class _Seed:
     cache: Path
     events: list[str]
     fsynced: list[Path]
+    cloned: list[Path]
+    argvs: list[list[str]]
 
     def report(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads(self.output))
 
 
-def _fake_backing(root: Path) -> None:
+def _fake_backing(root: Path, default: str | None = "fb:source-repo") -> None:
     (root / ".hg/store").mkdir(parents=True)
     (root / ".hg/requires").write_text("remotefilelog\nstore\n")
     (root / ".hg/store/requires").write_text("lazychangelog\n")
     (root / ".hg/store/data.bin").write_bytes(b"x" * 100)
-    (root / ".hg/hgrc").write_text("[paths]\ndefault = fb:source-repo\n")
+    (root / ".hg/hgrc").write_text(
+        "" if default is None else f"[paths]\ndefault = {default}\n"
+    )
 
 
 def _leftover(root: Path, token: str = "aaaa1111", name: str = "repo") -> Path:
@@ -462,8 +479,9 @@ def _seed_case(
     base: Path, *, suffix: str = "repo", yes: bool = True, clean: bool = False,
     fmt: str = "json", prep: SeedHook | None = None,
     during_lock: SeedHook | None = None, during_clone: SeedHook | None = None,
+    during_ensure_root: SeedHook | None = None,
     cache_race: str | None = None, mounted: str = "mounted",
-    in_use: bool = False,
+    in_use: bool = False, default: str | None = "fb:source-repo",
 ) -> _Seed:
     """Drive the real seeding handler; stub the lock, registry and Sapling."""
     base.mkdir(parents=True, exist_ok=True)
@@ -471,11 +489,13 @@ def _seed_case(
     mount, root, final, cache = _store(base, suffix)
     mount.mkdir(parents=True)
     source = base / "source"
-    _fake_backing(source)
+    _fake_backing(source, default)
     if prep is not None:
         prep(base, mount, root, final, cache)
     events: list[str] = []
     fsynced: list[Path] = []
+    cloned: list[Path] = []
+    argvs: list[list[str]] = []
 
     @contextlib.contextmanager
     def locks(_config: object, _wait: object) -> Iterator[None]:
@@ -486,14 +506,26 @@ def _seed_case(
 
     def ensure_root(_mount: Path) -> Path:
         events.append("ensure_root")
+        if during_ensure_root is not None:
+            during_ensure_root(base, mount, root, final, cache)
         root.mkdir(exist_ok=True)
         return root
 
-    def clone(_runner: object, _source: Path, staging: Path, held: Path) -> None:
-        events.append(f"clone(cache_dir={held.is_dir() and not held.is_symlink()})")
-        if during_clone is not None:
-            during_clone(base, mount, root, final, cache)
-        _fake_backing(staging)
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        # Sapling alone is stubbed: the real clone builds the argv,
+        # rewrites the default and proves the staging standalone.
+        argvs.append(list(argv))
+        if list(argv[:2]) == ["sl", "clone"]:
+            staging = Path(argv[-1])
+            cloned.append(staging)
+            events.append(
+                f"clone(cache_dir={cache.is_dir() and not cache.is_symlink()})"
+            )
+            if during_clone is not None:
+                during_clone(base, mount, root, final, cache)
+            _fake_backing(staging, str(source))
+            return 0, "", ""
+        return 0, "a" * 40 + "\n", ""
 
     real_ensure = imagecmd._ensure_seed_directory
 
@@ -517,7 +549,7 @@ def _seed_case(
         (worktreesimage, "ensure_eden_backing_root", ensure_root),
         (worktreesimage, "current_state", lambda *_a: mounted),
         (worktreesimage, "qgroup_referenced_bytes", lambda *_a: 0),
-        (eden, "seed_backing_repo", clone),
+        (cli, "_eden_runner", runner),
         (imagecmd, "_ensure_seed_directory", ensure_directory),
         (imagecmd, "_fsync_directory", fsynced.append),
     ]
@@ -541,7 +573,7 @@ def _seed_case(
             if path.is_dir() and not path.is_symlink():
                 path.chmod(0o755)
     return _Seed(result, output.getvalue(), base, mount, root, final, cache,
-                 events, fsynced)
+                 events, fsynced, cloned, argvs)
 
 
 def test_seed_nested_and_clean_seen_leftovers(tmp_path: Path) -> None:
@@ -1017,3 +1049,638 @@ def test_seed_read_only_parent_over_a_writable_child(tmp_path: Path) -> None:
     (held.root / "team").chmod(0o755)
     assert held.result == "rc=0", held.result
     assert (held.final / ".hg/requires").is_file()
+
+
+def test_seed_dry_run_judges_the_source_upstream_last(tmp_path: Path) -> None:
+    # Delta 15's probe: the dry run said "would seed" beside
+    # upstream=None and the JSON named `sl clone -U None`.
+    human = _seed_case(tmp_path / "human", yes=False, fmt="human", default=None)
+    assert human.result == "rc=0"
+    assert "would refuse" in human.output and "would seed" not in human.output
+    assert "records no [paths] default" in human.output
+    assert "command: none (the source records no remote upstream)" in human.output
+    assert "sl clone" not in human.output
+    assert "staging kept" not in human.output
+    for name, default, fragment in (
+        ("none", None, "records no [paths] default"),
+        ("local", "/host/backing", "is a local path, not a remote"),
+    ):
+        held = _seed_case(tmp_path / name, yes=False, default=default)
+        report = held.report()
+        assert report["seed_command"] is None, report
+        assert report["upstream_default_path"] == default
+        assert fragment in str(report["problem"]), report
+        assert "staging kept" not in str(report["problem"])
+        assert held.events == [] and not os.path.lexists(held.cache)
+
+    def linked_cache(base: Path, _m: Path, _r: Path, _f: Path, cache: Path) -> None:
+        (base / "host").mkdir()
+        cache.symlink_to(base / "host", target_is_directory=True)
+
+    def present(_b: Path, _m: Path, _r: Path, final: Path, cache: Path) -> None:
+        final.mkdir(parents=True)
+        cache.mkdir()
+
+    def file_leftover(_b: Path, _m: Path, root: Path, _f: Path, _c: Path) -> None:
+        root.mkdir()
+        (root / ".seeding-repo-aaaa1111").write_text("x")
+
+    def leftover(_b: Path, _m: Path, root: Path, _f: Path, _c: Path) -> None:
+        _leftover(root)
+
+    # Every destination refusal keeps its precedence over a bad
+    # source, in the order the blocker has always given them.
+    # (case, clean, in_use, prep, the refusal that wins)
+    cases: tuple[tuple[str, bool, bool, SeedHook | None, str], ...] = (
+        ("leftover", False, False, leftover, "leftover seed staging"),
+        ("active", False, True, None, "active Eden slots"),
+        ("cache", False, False, linked_cache, "Eden cache"),
+        ("seeded", False, False, present, "already seeded"),
+        ("malformed", True, False, file_leftover, "remove it by hand"),
+    )
+    for name, clean, in_use, prep, want in cases:
+        held = _seed_case(
+            tmp_path / name, yes=False, default=None, prep=prep,
+            clean=clean, in_use=in_use,
+        )
+        assert want in str(held.report()["problem"]), (name, held.report())
+        assert held.report()["seed_command"] is None
+    # None means exactly the upstream, so a destination refusal
+    # beside a remote still names the command.
+    active = _seed_case(tmp_path / "active-remote", yes=False, in_use=True)
+    command = cast(list[str], active.report()["seed_command"])
+    assert command[:4] == ["sl", "clone", "-U", "fb:source-repo"]
+    assert Path(command[4]).parent == active.root
+
+
+def test_seed_bad_upstream_deletes_and_creates_nothing(tmp_path: Path) -> None:
+    def leftover(_b: Path, _m: Path, root: Path, _f: Path, _c: Path) -> None:
+        _leftover(root)
+
+    # The probe case exactly: nested, --yes --clean-staging, no
+    # default. It deleted keep, created team and the cache, and only
+    # then refused.
+    for name, default in (("none", None), ("local", "/host/backing")):
+        held = _seed_case(
+            tmp_path / name, suffix="team/repo", clean=True, default=default,
+            prep=leftover,
+        )
+        assert "upstream" in held.result or "local path" in held.result, held.result
+        assert "staging kept" not in held.result
+        assert (held.root / ".seeding-repo-aaaa1111/keep").is_file()
+        assert held.events == [], held.events
+        assert not os.path.lexists(held.root / "team")
+        assert not os.path.lexists(held.cache)
+
+    def rewrite(value: str) -> SeedHook:
+        def during(base: Path, _m: Path, _r: Path, _f: Path, _c: Path) -> None:
+            (base / "source/.hg/hgrc").write_text(
+                f"[paths]\ndefault = {value}\n"
+            )
+
+        return during
+
+    # A default that turns local while the seed waits for the lock is
+    # re-read there, before the root, the cache or any cleaning.
+    held = _seed_case(
+        tmp_path / "turned", suffix="team/repo", clean=True, prep=leftover,
+        during_lock=rewrite("/host/backing"),
+    )
+    assert "is a local path, not a remote" in held.result, held.result
+    assert held.events == ["lock"], held.events
+    assert (held.root / ".seeding-repo-aaaa1111/keep").is_file()
+    assert not os.path.lexists(held.root / "team")
+    assert not os.path.lexists(held.cache)
+
+    def unseen_and_local(
+        base: Path, mount: Path, root: Path, final: Path, cache: Path
+    ) -> None:
+        rewrite("/host/backing")(base, mount, root, final, cache)
+        _leftover(root, "bbbb2222")
+
+    # An unseen leftover still precedes the source under the lock.
+    unseen = _seed_case(
+        tmp_path / "unseen", clean=True, during_lock=unseen_and_local
+    )
+    assert "appeared" in unseen.result, unseen.result
+    assert (unseen.root / ".seeding-repo-bbbb2222/keep").is_file()
+    assert unseen.events == ["lock"]
+
+    # And a remote that changes under the lock is the one the report
+    # names, command included, exactly as the real clone ran it.
+    moved = _seed_case(
+        tmp_path / "moved", during_lock=rewrite("fb:other-repo")
+    )
+    assert moved.result == "rc=0", moved.result
+    assert moved.report()["upstream_default_path"] == "fb:other-repo"
+    assert moved.report()["seed_command"] == [
+        "sl", "clone", "-U", "fb:other-repo", str(moved.cloned[0])
+    ]
+    assert moved.argvs == [
+        ["sl", "clone", "-U", "fb:other-repo", str(moved.cloned[0])],
+        ["sl", "-R", str(moved.cloned[0]), "log", "-r",
+         "last(public())", "-T", "{node}"],
+    ]
+    assert eden.backing_facts(moved.final)["default_path"] == "fb:other-repo"
+    plain = _seed_case(tmp_path / "plain")
+    assert plain.report()["seed_command"] == [
+        "sl", "clone", "-U", "fb:source-repo", str(plain.cloned[0])
+    ]
+
+    def shared(base: Path, _m: Path, _r: Path, _f: Path, _c: Path) -> None:
+        (base / "source/.hg/sharedpath").write_text("/elsewhere\n")
+
+    # The re-read asks whether the source is still a backing at all,
+    # not only what its default says.
+    broken = _seed_case(tmp_path / "shared", during_lock=shared)
+    assert "shared clone" in broken.result, broken.result
+    assert broken.events == ["lock"] and not os.path.lexists(broken.cache)
+
+    def turns_local_and_shared(
+        base: Path, mount: Path, root: Path, final: Path, cache: Path
+    ) -> None:
+        rewrite("/host/backing")(base, mount, root, final, cache)
+        shared(base, mount, root, final, cache)
+
+    # After the judgement, though, the source can't change the
+    # outcome: one that turns local and shared while the root, the
+    # cache, the parents and the cleaning run still clones the remote
+    # that was judged, instead of costing the inspected staging and
+    # then refusing on a re-read.
+    raced = _seed_case(
+        tmp_path / "raced-source", suffix="team/repo", clean=True,
+        prep=leftover, during_ensure_root=turns_local_and_shared,
+    )
+    assert raced.result == "rc=0", raced.result
+    assert raced.argvs[0] == [
+        "sl", "clone", "-U", "fb:source-repo", str(raced.cloned[0])
+    ]
+    assert raced.report()["upstream_default_path"] == "fb:source-repo"
+    assert raced.report()["seed_command"] == raced.argvs[0]
+    assert eden.backing_facts(raced.final)["default_path"] == "fb:source-repo"
+    assert not os.path.lexists(raced.root / ".seeding-repo-aaaa1111")
+
+
+def test_create_identifies_one_entry_before_judging_it(tmp_path: Path) -> None:
+    # A first entry escaping through a nested host link, and a
+    # second, healthy one. Resolving every entry up front refused
+    # the healthy one and an unmatched name alike.
+    config = _entries_config(tmp_path, (
+        worktreesimage.EdenBacking("bad", "team/bad"),
+        worktreesimage.EdenBacking("good", "crew/good"),
+    ))
+    mount, root, _final, cache = _store(tmp_path)
+    mount.mkdir(parents=True)
+    _fake_backing(tmp_path / "host/bad")
+    root.mkdir()
+    (root / "team").symlink_to(tmp_path / "host", target_is_directory=True)
+    _fake_backing(root / "crew/good")
+    cache.mkdir()
+    for given in ("good", "crew/good", str(root / "crew/good")):
+        assert cli._resolve_eden_backing(config, given) == str(root / "crew/good")
+    (tmp_path / "elsewhere").mkdir()
+    for given in ("nope", str(tmp_path / "elsewhere")):
+        with pytest.raises(cli.Refusal) as caught:
+            cli._resolve_eden_backing(config, given)
+        detail = str(caught.value)
+        assert f"bad ({root}/team/bad), good ({root}/crew/good)" in detail, detail
+        assert "resolves outside" not in detail
+        assert str(tmp_path / "host") not in detail
+    # The matched entry still gets its escape check, by name and by
+    # the host store its link points at.
+    for given in ("bad", "team/bad", str(root / "team/bad"),
+                  str(tmp_path / "host/bad")):
+        with pytest.raises(cli.Refusal, match="resolves outside"):
+            cli._resolve_eden_backing(config, given)
+
+    # An internal link named by its resolved target refuses by the
+    # configured lexical path, while a configured target named
+    # exactly beats the link that points at it.
+    for name, entries, want in (
+        ("internal", (worktreesimage.EdenBacking("repo", "repo"),), None),
+        ("exact", (worktreesimage.EdenBacking("repo", "repo"),
+                   worktreesimage.EdenBacking("other", "other")), "other"),
+    ):
+        base = tmp_path / name
+        held = _entries_config(base, entries)
+        held_mount, held_root, lexical, held_cache = _store(base)
+        held_mount.mkdir(parents=True)
+        _fake_backing(held_root / "other")
+        lexical.symlink_to(held_root / "other", target_is_directory=True)
+        held_cache.mkdir()
+        if want is None:
+            with pytest.raises(cli.Refusal) as caught:
+                cli._resolve_eden_backing(held, str(held_root / "other"))
+            assert str(caught.value) == (
+                f"Eden backing {lexical} is missing or linked; seed or "
+                "repair the in-image backing first"
+            )
+        else:
+            assert cli._resolve_eden_backing(
+                held, str(held_root / "other")
+            ) == str(held_root / "other")
+            with pytest.raises(cli.Refusal, match="missing or linked"):
+                cli._resolve_eden_backing(held, "repo")
+
+
+def test_create_names_and_spellings_beat_a_damaged_neighbour(
+    tmp_path: Path,
+) -> None:
+    damaged = worktreesimage.EdenBacking("a", "repo")
+    healthy = worktreesimage.EdenBacking("repo", "other")
+    for label, entries in (
+        ("damaged-first", (damaged, healthy)),
+        ("healthy-first", (healthy, damaged)),
+    ):
+        base = tmp_path / label
+        config = _entries_config(base, entries)
+        mount, root, _final, cache = _store(base)
+        mount.mkdir(parents=True)
+        _fake_backing(base / "host")
+        root.mkdir()
+        (root / "repo").symlink_to(base / "host", target_is_directory=True)
+        _fake_backing(root / "other")
+        cache.mkdir()
+        # "repo" is the healthy entry's name and the damaged one's
+        # suffix; names win across the whole configuration.
+        assert cli._resolve_eden_backing(config, "repo") == str(root / "other")
+        with pytest.raises(cli.Refusal, match="resolves outside|linked"):
+            cli._resolve_eden_backing(config, "a")
+
+    base = Path(os.path.realpath(tmp_path)) / "spelling"
+    config = _entries_config(base, (
+        worktreesimage.EdenBacking("repo", "repo"),
+        worktreesimage.EdenBacking("other", "other"),
+    ))
+    mount, root, _final, cache = _store(base)
+    mount.mkdir(parents=True)
+    _fake_backing(root / "other")
+    (root / "repo").symlink_to(root / "other", target_is_directory=True)
+    cache.mkdir()
+    (base / "alias").symlink_to(root, target_is_directory=True)
+    for given in (
+        str(root / "other") + "/",
+        f"{root}/./other",
+        f"{root}/crew/../other",
+        # Reached through a linked parent, so only the resolved pass
+        # can identify it; the entry standing there still wins over
+        # the earlier link pointing at it.
+        str(base / "alias/other"),
+    ):
+        assert cli._resolve_eden_backing(config, given) == str(root / "other"), given
+    # The link itself, and an unconfigured store it points at in the
+    # case above, still refuse; relative spellings and an absolute
+    # path nobody configured stay unmatched.
+    with pytest.raises(cli.Refusal, match="missing or linked"):
+        cli._resolve_eden_backing(config, "repo")
+    for given in ("other/", "./other", str(base / "nope/x")):
+        with pytest.raises(cli.Refusal, match="does not match any"):
+            cli._resolve_eden_backing(config, given)
+
+
+def test_existing_destination_names_the_removal_before_the_seed(
+    tmp_path: Path,
+) -> None:
+    # Empty: the seed verb alone sent the operator to a refusal,
+    # because seeding refuses a destination that already stands.
+    base = tmp_path / "empty"
+    config = _config(base)
+    mount, _root, final, _cache = _store(base)
+    mount.mkdir(parents=True)
+    final.mkdir(parents=True)
+    problem = (
+        f"not a Sapling backing repo: {final} "
+        "(no .hg/requires or .hg/store)"
+    )
+    with pytest.raises(cli.Refusal) as caught:
+        cli._resolve_eden_backing(config, "repo")
+    assert str(caught.value) == (
+        f"{problem}; inspect it and remove it by hand first, because "
+        "seeding refuses an existing destination, then seed it with "
+        "'wrkslots worktrees-image seed-eden-backing --from <host "
+        "backing repo>' (dry run by default), then retry"
+    )
+    assert [str(item["detail"]) for item in
+            cli._eden_backing_doctor_findings(config, [])] == [
+        f"{problem}; remedy: inspect it and remove it by hand first, "
+        "because seeding refuses an existing destination, then "
+        "wrkslots worktrees-image seed-eden-backing --from <host "
+        "backing repo>"
+    ]
+    # Missing keeps the old words byte for byte.
+    base = tmp_path / "missing"
+    config = _config(base)
+    mount, _root, final, _cache = _store(base)
+    mount.mkdir(parents=True)
+    with pytest.raises(cli.Refusal) as caught:
+        cli._resolve_eden_backing(config, "repo")
+    assert str(caught.value) == (
+        f"eden backing repo not seeded: {final}; seed it with "
+        "'wrkslots worktrees-image seed-eden-backing --from <host "
+        "backing repo>' (dry run by default), then retry"
+    )
+    assert [str(item["detail"]) for item in
+            cli._eden_backing_doctor_findings(config, [])] == [
+        f"eden backing repo not seeded: {final}; remedy: wrkslots "
+        "worktrees-image seed-eden-backing --from <host backing repo>"
+    ]
+
+
+def test_doctor_claims_only_seeding_staging(tmp_path: Path) -> None:
+    # A linked root: only the root finding, never the staging that
+    # exists on the host alone, and create refuses the root by name
+    # and by the host store too.
+    base = tmp_path / "linked"
+    config = _config(base)
+    mount, root, _final, cache = _store(base)
+    mount.mkdir(parents=True)
+    _fake_backing(base / "hostroot/repo")
+    _leftover(base / "hostroot")
+    cache.mkdir()
+    root.symlink_to(base / "hostroot", target_is_directory=True)
+    assert [str(item["detail"]) for item in
+            cli._eden_backing_doctor_findings(config, [])] == [
+        f"Eden backing root {root} is missing or linked; seed or "
+        "repair the in-image backing first"
+    ]
+    for given in ("repo", str(base / "hostroot/repo")):
+        with pytest.raises(cli.Refusal, match="Eden backing root"):
+            cli._resolve_eden_backing(config, given)
+
+    # The exact token beside every decoy the prefix match claimed,
+    # with a remedy seeding would actually accept for each shape.
+    base = tmp_path / "staging"
+    config = _config(base)
+    mount, root, final, cache = _store(base)
+    mount.mkdir(parents=True)
+    _fake_backing(final)
+    cache.mkdir()
+    _leftover(root)
+    _leftover(root, "aaaa1111", "repo-2")
+    for decoy in (".seeding-repo-zzzz", ".seeding-repo-zzzz1111",
+                  ".seeding-repo-AAAA1111"):
+        (root / decoy).mkdir()
+    (base / "hoststaging").mkdir()
+    (root / ".seeding-repo-bbbb2222").symlink_to(
+        base / "hoststaging", target_is_directory=True
+    )
+    (root / ".seeding-repo-cccc3333").write_text("x")
+    details = [str(item["detail"]) for item in
+               cli._eden_backing_doctor_findings(config, [])]
+    assert details == [
+        f"interrupted seed staging left at {root}/.seeding-repo-aaaa1111; "
+        "inspect it, then rerun seed-eden-backing --yes --clean-staging",
+        f"interrupted seed staging left at {root}/.seeding-repo-bbbb2222 "
+        "is linked or not a directory; remove it by hand before seeding",
+        f"interrupted seed staging left at {root}/.seeding-repo-cccc3333 "
+        "is linked or not a directory; remove it by hand before seeding",
+    ], details
+    # Several entries give one sorted union, and an entry's own
+    # staging isn't its neighbour's decoy any more.
+    base = tmp_path / "union"
+    config = _entries_config(base, (
+        worktreesimage.EdenBacking("repo", "repo"),
+        worktreesimage.EdenBacking("repo-2", "repo-2"),
+    ))
+    mount, root, final, cache = _store(base)
+    mount.mkdir(parents=True)
+    _fake_backing(final)
+    _fake_backing(root / "repo-2")
+    cache.mkdir()
+    _leftover(root, "dddd4444", "repo-2")
+    _leftover(root)
+    details = [str(item["detail"]) for item in
+               cli._eden_backing_doctor_findings(config, [])]
+    assert [detail.split(" at ")[1].split(";")[0] for detail in details] == [
+        f"{root}/.seeding-repo-2-dddd4444", f"{root}/.seeding-repo-aaaa1111",
+    ], details
+
+
+def test_create_warns_once_and_provisioning_asks_for_silence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    mount, _root, final, cache = _store(tmp_path)
+    mount.mkdir(parents=True)
+    _fake_backing(final)
+    (tmp_path / "host").mkdir()
+    cache.symlink_to(tmp_path / "host", target_is_directory=True)
+    args = argparse.Namespace(eden=["main=repo"], eden_rev=[])
+    assert cli._eden_create_plan(config, args)[1] == str(final)
+    assert capsys.readouterr().err.count("warning:") == 1
+    # The recheck still runs and still answers; only the printing goes.
+    assert cli._eden_create_plan(config, args, warn=False)[1] == str(final)
+    assert capsys.readouterr().err == ""
+    asked: list[bool] = []
+
+    def spy(
+        _config: cli.Config, _args: argparse.Namespace, *, warn: bool = True
+    ) -> tuple[str, str, str | None]:
+        asked.append(warn)
+        raise cli.Refusal("planned")
+
+    monkeypatch.setattr(cli, "_eden_create_plan", spy)
+    with pytest.raises(cli.Refusal, match="planned"):
+        cli._provision_eden_slot(config, args, tmp_path / "slot")
+    assert asked == [False]
+
+
+def _counted_repair(
+    config: cli.Config, events: list[str]
+) -> Callable[[sandbox.SlotView], sandbox.SlotView]:
+    def repair(held: sandbox.SlotView) -> sandbox.SlotView:
+        events.append("repair")
+        return imagecmd._repair_eden_cache(config, held)
+
+    return repair
+
+
+def _refuse_sudo(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
+    def refuse(**_kwargs: object) -> None:
+        events.append("sudo")
+        raise sandbox.SandboxError("no passwordless sudo")
+
+    monkeypatch.setattr(sandbox, "check_sudo", refuse)
+
+
+def test_run_builds_the_spec_and_checks_sudo_before_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.getuid() == 0:
+        pytest.skip("root reads through 0o111")
+    monkeypatch.setattr(shutil, "which", lambda _n: "/usr/bin/systemd-run")
+    monkeypatch.setattr(sandbox, "apply_slice_limits", lambda *_a: [])
+    monkeypatch.setattr(sandbox, "place_in_scope", lambda *_a: True)
+
+    # HOME=/ and an unreadable home (execute only, so the spec
+    # reaches its own listing refusal) land ahead of sudo now, with
+    # no cache either way.
+    for name, home, message in (
+        ("slash", "/", "HOME=/"),
+        ("unreadable", None, "cannot list .HOME"),
+    ):
+        base = tmp_path / name
+        config, view, cache = _store_view(base)
+        events: list[str] = []
+        _stub_entry(monkeypatch, events)
+        monkeypatch.setenv("HOME", home or str(base / "home"))
+        if home is None:
+            (base / "home").chmod(0o111)
+        try:
+            with pytest.raises(sandbox.SandboxError, match=message):
+                sandbox.run(
+                    view, sandbox.SandboxSettings(isolation="root"), ["true"],
+                    prepare_view=_counted_repair(config, events),
+                )
+        finally:
+            (base / "home").chmod(0o755)
+        assert events == [], (name, events)
+        assert not os.path.lexists(cache), name
+
+    base = tmp_path / "sudo"
+    config, view, cache = _store_view(base)
+    events = []
+    _stub_entry(monkeypatch, events)
+    _refuse_sudo(monkeypatch, events)
+    monkeypatch.setenv("HOME", str(base / "home"))
+    with pytest.raises(sandbox.SandboxError, match="no passwordless sudo"):
+        sandbox.run(
+            view, sandbox.SandboxSettings(isolation="root"), ["true"],
+            prepare_view=_counted_repair(config, events),
+        )
+    assert events == ["sudo"] and not os.path.lexists(cache)
+
+    # The healthy root entry still repairs, after sudo and before the
+    # private state, and cgroup builds no spec at all.
+    base = tmp_path / "real"
+    config, view, cache = _store_view(base)
+    events = []
+    _stub_entry(monkeypatch, events)
+    monkeypatch.setenv("HOME", str(base / "home"))
+    with pytest.raises(RuntimeError, match="entered"):
+        sandbox.run(
+            view, sandbox.SandboxSettings(isolation="root"), ["true"],
+            prepare_view=_counted_repair(config, events),
+        )
+    assert events == ["sudo", "repair", "prepare"], events
+    assert cache.is_dir()
+    base = tmp_path / "cgroup"
+    config, view, cache = _store_view(base)
+    events = []
+    _stub_entry(monkeypatch, events)
+    monkeypatch.setattr(os, "chdir", lambda _p: None)
+
+    def execed(*_a: object) -> None:
+        raise RuntimeError("entered")
+
+    monkeypatch.setattr(os, "execvpe", execed)
+    monkeypatch.setenv("HOME", "/")
+    with pytest.raises(RuntimeError, match="entered"):
+        sandbox.run(
+            view, sandbox.SandboxSettings(isolation="cgroup"), ["true"],
+            prepare_view=_counted_repair(config, events),
+        )
+    assert events == [] and not os.path.lexists(cache)
+
+
+def test_enter_without_expectations_still_builds_the_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.getuid() == 0:
+        pytest.skip("root reads through 0o111")
+    settings = sandbox.SandboxSettings(isolation="root")
+    expected = sandbox.SlicePlacement(None, "all.slice", "slot.slice")
+
+    def enter(
+        config: cli.Config, view: sandbox.SlotView, events: list[str],
+        writable: dict[str, object] | None = None,
+        masks: dict[str, object] | None = None,
+    ) -> None:
+        sandbox.enter_in_place(
+            view, settings, ["true"], unit="run-1.scope", expected=expected,
+            expected_writable=writable, expected_masks=masks,
+            prepare_view=_counted_repair(config, events),
+        )
+
+    # No expectations: the spec's refusals and sudo both land before
+    # the cache, which is the entry the review found creating it on
+    # its way to an unreadable home.
+    base = tmp_path / "unreadable"
+    config, view, cache = _store_view(base)
+    events: list[str] = []
+    _stub_entry(monkeypatch, events)
+    monkeypatch.setenv("HOME", str(base / "home"))
+    (base / "home").chmod(0o111)
+    try:
+        with pytest.raises(sandbox.SandboxError, match="cannot list .HOME"):
+            enter(config, view, events)
+    finally:
+        (base / "home").chmod(0o755)
+    assert events == ["scope"], events
+    assert not os.path.lexists(cache)
+
+    base = tmp_path / "sudo"
+    config, view, cache = _store_view(base)
+    events = []
+    _stub_entry(monkeypatch, events)
+    _refuse_sudo(monkeypatch, events)
+    monkeypatch.setenv("HOME", str(base / "home"))
+    with pytest.raises(sandbox.SandboxError, match="no passwordless sudo"):
+        enter(config, view, events)
+    assert events == ["scope", "sudo"] and not os.path.lexists(cache)
+
+    # With a printed plan's expectations the order is the same, and a
+    # wrong expectation still refuses ahead of sudo.
+    base = tmp_path / "plan"
+    config, view, cache = _store_view(base)
+    events = []
+    _stub_entry(monkeypatch, events)
+    monkeypatch.setenv("HOME", str(base / "home"))
+    plan = sandbox.in_scope_plan(
+        view, settings, ["true"], unit="run-1.scope", expected=expected
+    )
+    writable = cast(dict[str, object], plan["writable"])
+    masks = cast(dict[str, object], plan["masks"])
+    events.clear()
+    _refuse_sudo(monkeypatch, events)
+    with pytest.raises(sandbox.SandboxError, match="no passwordless sudo"):
+        enter(config, view, events, writable, masks)
+    assert events == ["scope", "sudo"] and not os.path.lexists(cache)
+    events.clear()
+    with pytest.raises(sandbox.SandboxError, match="differs from the expected"):
+        enter(config, view, events, {}, masks)
+    assert events == ["scope"] and not os.path.lexists(cache)
+
+
+def test_real_slot_view_validates_without_creating_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The seam the review mutated without a test noticing: slot_view
+    # itself, with only the registry stubbed, so repair=True there
+    # creates the cache and fails this.
+    config = _config(tmp_path)
+    mount, _root, final, cache = _store(tmp_path)
+    mount.mkdir(parents=True)
+    _fake_backing(final)
+    (tmp_path / "slots/s/checkout").mkdir(parents=True)
+    record = SimpleNamespace(
+        slot="s", slot_type="agent",
+        checkouts=[SimpleNamespace(
+            name="main", vcs="eden", path="slots/s/checkout",
+            repository=str(final), head="",
+        )],
+    )
+    monkeypatch.setattr(
+        cli, "_load_active",
+        lambda _c: SimpleNamespace(slots=[record], machine="node-a"),
+    )
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    view = imagecmd.slot_view(config, "s", None)
+    assert view.slot_path == tmp_path / "slots/s"
+    assert view.eden_checkout == tmp_path / "slots/s/checkout"
+    assert view.eden_backing == final
+    assert view.eden_backing_writable is True
+    assert view.eden_cache == cache
+    assert view.eden_problem is None
+    assert not os.path.lexists(cache), "building a view created the cache"
