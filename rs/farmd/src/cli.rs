@@ -1526,42 +1526,51 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Open the dashboard for real: spawn this binary's loopback page
-/// with the tray's own options, read its one JSON line, and hand
-/// the URL to the system opener. The token rides that line and the
-/// browser, never a menu.
+/// Open the dashboard for real, once: spawn this binary's loopback
+/// page, then hand the system opener a private redirect file. The
+/// token never rides argv, where any local user could read it.
 fn open_dashboard(args: &[String]) {
-    use std::io::{BufRead, BufReader};
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Ok(mut child) = std::process::Command::new(exe)
-        .arg("dashboard")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-    else {
-        return;
-    };
-    let Some(out) = child.stdout.take() else {
-        return;
-    };
-    let mut line = String::new();
-    if BufReader::new(out).read_line(&mut line).is_err() {
-        return;
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-        return;
-    };
-    if let Some(url) = v["dashboard"].as_str() {
-        let _ = std::process::Command::new(if cfg!(windows) {
-            "explorer"
-        } else {
-            "xdg-open"
-        })
-        .arg(url)
-        .spawn();
-    }
-    // The dashboard serves until stopped; detaching is the point.
-    std::mem::forget(child);
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Ok(mut child) = std::process::Command::new(exe)
+            .arg("dashboard")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(out) = child.stdout.take() else {
+            return;
+        };
+        let mut line = String::new();
+        if BufReader::new(out).read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            return;
+        };
+        let Some(url) = v["dashboard"].as_str() else {
+            return;
+        };
+        let path =
+            std::env::temp_dir().join(format!("farmd-dashboard-{}.html", std::process::id()));
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        else {
+            return;
+        };
+        let _ = write!(f, "<meta http-equiv=refresh content='0;{url}'>");
+        drop(f);
+        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+        std::mem::forget(child);
+    });
 }
