@@ -4,9 +4,7 @@
 //! nothing. Little-endian, protocol 1, no file descriptors.
 
 pub(crate) fn align(buf: &mut Vec<u8>, n: usize) {
-    while !buf.len().is_multiple_of(n) {
-        buf.push(0);
-    }
+    buf.resize(buf.len().div_ceil(n) * n, 0);
 }
 pub(crate) fn put_u32(buf: &mut Vec<u8>, v: u32) {
     align(buf, 4);
@@ -175,7 +173,7 @@ impl Reader<'_> {
                 self.align(8);
                 let close = if c == '(' { ')' } else { '}' };
                 let mut at = 1;
-                while sig[at..].chars().next() != Some(close) {
+                while !sig[at..].starts_with(close) {
                     let (w, _) = self.skip_one(&sig[at..])?;
                     at += w;
                 }
@@ -192,7 +190,7 @@ fn type_width(sig: &str) -> Result<(usize, ()), String> {
         '(' | '{' => {
             let close = if c == '(' { ')' } else { '}' };
             let mut at = 1;
-            while sig[at..].chars().next() != Some(close) {
+            while !sig[at..].starts_with(close) {
                 at += type_width(&sig[at..])?.0;
             }
             Ok((at + 1, ()))

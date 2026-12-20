@@ -300,7 +300,7 @@ fn each_fixture_renders_its_state_with_the_local_panels_current() {
 }
 
 #[test]
-fn tray_once_prints_the_state_and_a_bare_tray_refuses_by_name() {
+fn tray_once_prints_the_state_and_a_bare_tray_needs_a_bus() {
     for (name, color, icon) in [
         ("busy", "green", "busy"),
         ("degraded", "amber", "degraded"),
@@ -323,10 +323,15 @@ fn tray_once_prints_the_state_and_a_bare_tray_refuses_by_name() {
         assert_eq!(menu[0]["default"], true);
         assert!(!stdout.contains("http") && !stdout.contains("token"));
     }
-    let (code, _stdout, stderr) = run(&["tray", "--fixture", fixture("busy").to_str().unwrap()]);
-    assert_eq!(code, 1);
-    assert!(stderr.contains("tray-platform-unimplemented"), "{stderr}");
-    assert!(stderr.contains("Windows"), "{stderr}");
+    // A bare tray is the Linux adapter, and a box with no session
+    // bus refuses by name rather than drawing nothing.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_farmd"))
+        .args(["tray", "--fixture", fixture("busy").to_str().unwrap()])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tray-no-session-bus"));
 }
 
 #[test]
@@ -419,7 +424,7 @@ fn the_listen_address_and_the_fixture_are_refused_by_name() {
     let (code, stdout, _) = run(&["tray", "--help"]);
     assert_eq!(code, 0);
     let help = flat(&stdout);
-    assert!(help.contains("tray-platform-unimplemented"), "{stdout}");
+    assert!(help.contains("StatusNotifierItem"), "{stdout}");
     for said in [
         "--config adds",
         "--fixture",
