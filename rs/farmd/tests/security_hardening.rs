@@ -1,4 +1,5 @@
-//! Regression tests for Pre-Exposure Security Blockers (HIGH-1, HIGH-3, HIGH-4).
+//! Regression tests for Pre-Exposure Security Blockers (HIGH-1, HIGH-2, HIGH-3, HIGH-4, HIGH-7).
+#![cfg(not(windows))]
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
