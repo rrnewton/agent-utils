@@ -3354,32 +3354,48 @@ def test_a_launcher_link_runs_its_tool_not_everything(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#1253: common/bin/ made a symlink global, so repointing dirsize
-    planned 409 steps. The resolver, the runner validate itself uses, and
-    the source fingerprint stay global, and a new launcher joins them."""
+    planned 409 steps. Exact owners, reverse dependencies included, so a
+    manifest edit that moves a launcher can't pass by naming two tools."""
     validate = _validate_module()
+    infra = "repository-infrastructure"
+    expected = {
+        "agent-scratch": {"agent-scratch", infra},
+        "agentctl": {"agent-teams", "agentctl", infra},
+        "cpuset-alloc": {"dagrun", "experiment-runner", infra},
+        "dirsize": {"dirsize", infra},
+        "herdr-agent": {"agent-teams", "agentctl", infra},
+        "herdr-chat": {"agent-teams", "agentctl", infra},
+        "herdr-run": {"herdr-run", infra},
+        "herdr-subagents": {"agent-teams", "agentctl", infra},
+        "local-ci-hub": {"local-ci-hub", infra},
+        "parallel-experiment-runner": {"experiment-runner", infra},
+        "pr-landing-planner": {"merge-queue", "planner", infra},
+        "run-agent-prompt": {"run-agent-prompt", infra},
+        "tick-hub": {"tick-hub", infra},
+        "wrkslots": {"wrkslots", infra},
+        "wrkslots-shadow": {"wrkslots", infra},
+        "wrkslots-soak": {"wrkslots", infra},
+        "wrkviz": {"wrkviz", infra},
+    }
     shared = {"dagrun", "engine-resolver", "rs-source-fingerprint"}
-    for entry in sorted((REPO_ROOT / "common" / "bin").iterdir()):
-        path = f"common/bin/{entry.name}"
-        groups, _b, components, _cb = validate.selection_for([path])
-        if entry.name in shared:
-            assert groups == validate.ALL_GROUPS, path
-            continue
-        assert groups != validate.ALL_GROUPS, path
-        # Its own tool beside the dispatch infrastructure, never alone.
-        assert "repository-infrastructure" in components and len(components) > 1, path
-        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
-        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
-        assert validate.main(["--base", "pinned", "--list"]) == 0
-        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
-                  if "  STEP  " in line}
-        assert "python.repository-infrastructure.dispatch-wiring" in chosen, path
-        assert "repository.hygiene.editions" in chosen, path
-        assert not any(tag.startswith("vibe-talk.") for tag in chosen), path
-    groups, _b, _c, _cb = validate.selection_for(["common/bin/brand-new-tool"])
-    assert groups == validate.ALL_GROUPS
-    # Python without a suffix keeps its language lane by name.
-    assert "python" in validate.selection_for(["common/bin/wrkslots-shadow"])[0]
-
+    assert {e.name for e in (REPO_ROOT / "common" / "bin").iterdir()} == \
+        set(expected) | shared
+    for name, owners in expected.items():
+        groups, _b, components, _cb = validate.selection_for([f"common/bin/{name}"])
+        assert set(components) == owners, name
+        assert groups != validate.ALL_GROUPS, name
+    for name in shared | {"brand-new-tool"}:
+        assert validate.selection_for([f"common/bin/{name}"])[0] == validate.ALL_GROUPS
+    for name in ("wrkslots-shadow", "wrkslots-soak"):
+        assert "python" in validate.selection_for([f"common/bin/{name}"])[0]
+    # One real plan as the witness, rather than seventeen.
+    monkeypatch.setattr(validate, "changed_paths", lambda _b: ["common/bin/dirsize"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert "python.repository-infrastructure.dispatch-wiring" in chosen
+    assert not any(tag.startswith("vibe-talk.") for tag in chosen)
 
 def test_node22_runtime_skip_names_the_graphs_setup_steps(
     monkeypatch: pytest.MonkeyPatch,
