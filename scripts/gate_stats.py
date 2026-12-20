@@ -643,6 +643,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
                 if isinstance(chain, dict)).most_common()],
         "gates_without_toolchain": sum(
             not isinstance(r.get("toolchain"), dict) for r in gates),
+        "concurrency": _concurrency(gates + exclusive),
+        "queue_depth": _concurrency(gates + exclusive, queued=True),
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
@@ -665,6 +667,40 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             "count as unknown, not as either answer",
         ],
     }
+
+
+
+def _concurrency(chosen: list[Row], *, queued: bool = False) -> dict[str, object]:
+    """How many payloads overlapped, from ledger intervals (#3246).
+
+    Refusals never admitted, so they aren't here. Nested phases run
+    inside a parent's interval by construction, which the report says
+    rather than pretending this measures independent lanes. Queue depth
+    uses enqueue to finish instead, and rows without a queued time
+    can't answer it.
+    """
+    events: list[tuple[float, int]] = []
+    intervals = 0
+    for row in chosen:
+        begin = parse_iso(row.get("queued_utc")) if queued else parse_iso(row.get("started_utc"))
+        finish = parse_iso(row.get("finished_utc"))
+        if begin is None or finish is None or finish < begin:
+            continue
+        intervals += 1
+        events.extend([(begin, 1), (finish, -1)])
+    events.sort(key=lambda x: (x[0], x[1]))
+    depth = peak = 0
+    seconds: dict[int, float] = {}
+    for (ts, delta), (next_ts, _next) in zip(events, events[1:] + events[-1:]):
+        depth += delta
+        peak = max(peak, depth)
+        if depth and next_ts > ts:
+            seconds[depth] = seconds.get(depth, 0.0) + next_ts - ts
+    total = sum(seconds.values())
+    return {"intervals": intervals, "peak": peak,
+            "seconds_at_depth": {str(k): round(v, 1) for k, v in sorted(seconds.items())},
+            "mean_when_busy": round(sum(k * v for k, v in seconds.items()) / total, 2)
+            if total else None}
 
 
 def render_timing(report: dict[str, object]) -> str:
@@ -742,6 +778,12 @@ def render_timing(report: dict[str, object]) -> str:
         lines += [f"| `{x['step']}` | {x['runs']}/{x['of']} | "
                   f"{_fmt(x['tail_alone']['p50_s'], 's')} |" for x in latest_rows]
         lines.append("")
+    conc, queue = report.get("concurrency"), report.get("queue_depth")
+    if isinstance(conc, dict) and isinstance(queue, dict):
+        lines += [f"Payloads in flight peaked at {conc['peak']} across "
+                  f"{conc['intervals']} intervals (mean {conc['mean_when_busy']} when busy); "
+                  f"queue depth peaked at {queue['peak']}. Nested phases count "
+                  "inside their parent, so this isn't independent lanes.", ""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
