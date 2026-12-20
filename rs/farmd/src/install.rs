@@ -685,10 +685,13 @@ pub(crate) fn run_progress(
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Report, String> {
     validate(request)?;
-    let _lock;
+    let _locks;
     let items = artifacts(request, self_bytes)?;
     if mode == "apply" {
-        _lock = install_lock(&request.config_dir)?;
+        _locks = (
+            install_lock(&request.config_dir)?,
+            install_lock(&request.prefix)?,
+        );
         recover(request, &items)?;
     }
     let planned = actions(&items);
