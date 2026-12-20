@@ -886,9 +886,8 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
     dashboard::serve(dashboard_provider(&o)?, &listen)
 }
 
-/// `farmd tray`: the typed state with `--once`, and a named refusal
-/// without it. Neither adapter exists yet, and a command that
-/// started and drew nothing would be reported as done.
+/// `farmd tray`: the typed state with `--once`, JSON lines with
+/// `--stream`, and the Linux StatusNotifierItem without either.
 fn tray_cli(rest: &[String]) -> Result<(), String> {
     let o = dashboard_opts(rest, &["polls"], &["once", "stream"])?;
     if o.flag("stream") && !o.flag("once") {
@@ -905,10 +904,11 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         return tray::run_loop_opening(
             adapter.as_mut(),
             move || match &source {
-                TraySource::Fixture(h) => Ok(tray::state(h)),
+                TraySource::Fixture(h) => Ok((tray::state(h), dashboard::health_busy(h))),
                 TraySource::Live(live) => {
                     let (timeout, cfg, choice) = &**live;
-                    fetch_health(choice, cfg.as_ref(), *timeout).map(|(h, _)| tray::state(&h))
+                    fetch_health(choice, cfg.as_ref(), *timeout)
+                        .map(|(h, _)| (tray::state(&h), dashboard::health_busy(&h)))
                 }
             },
             None,

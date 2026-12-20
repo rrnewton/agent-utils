@@ -100,7 +100,8 @@ def main() -> int:
                     if token.read_text().strip() in text:
                         failures.append(f"{label}: the token reached the page")
                     page.screenshot(path=str(args.out / f"install-planned-{label}.png"), full_page=True)
-                    if label == "desktop":
+                    if label == "narrow":
+                        page.set_viewport_size({"width": 1280, "height": 900})
                         page.click("#apply")
                         page.wait_for_function(
                             "() => document.getElementById('summary').textContent.includes('Installed')",

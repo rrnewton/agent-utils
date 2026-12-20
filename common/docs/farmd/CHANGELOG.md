@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.9] - 2026-12-19
+
+### Fixed
+
+- Tray actions queue behind the poll floor, calls check path and signature, installer modes ignore the umask and refuse root, and the unbuilt Windows file leaves until its client-core port (#3105 farmd-tray-dashboard).
+
 ## [0.37.8] - 2026-12-19
 
 ### Fixed
@@ -63,7 +69,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
   user unit with its enabled link, transactionally and idempotently.
   Credentials stay out, status is read-only, and `tray --stream`
   prints one JSON line per real health poll under the dashboard's
-  poll contract. No tray adapter stands in this change.
+  poll contract. The Linux tray rides in beside it; Windows waits for its client-core port, and no unbuilt Windows file stands in the tree.
 
 ## [0.36.5] - 2026-12-19
 

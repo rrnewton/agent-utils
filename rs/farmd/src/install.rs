@@ -163,6 +163,11 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
 }
 
 fn validate(request: &Request) -> Result<(), String> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(
+            "install-root: farmd installs for one user; run it as that user, not root".into(),
+        );
+    }
     if request.schema != REQUEST_SCHEMA {
         return Err(format!(
             "bad-install-request: schema must be {REQUEST_SCHEMA}"
@@ -171,6 +176,25 @@ fn validate(request: &Request) -> Result<(), String> {
     absolute(&request.prefix, "prefix")?;
     absolute(&request.config_dir, "config_dir")?;
     absolute(&request.units_dir, "units_dir")?;
+    for (path, what) in [
+        (&request.prefix, "prefix"),
+        (&request.config_dir, "config_dir"),
+        (&request.units_dir, "units_dir"),
+    ] {
+        let mut at = PathBuf::new();
+        for part in path.components() {
+            at.push(part);
+            if at
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "bad-install-request: {what} crosses a symlink at {}",
+                    at.display()
+                ));
+            }
+        }
+    }
     validate_client(&request.client)
 }
 
@@ -225,6 +249,7 @@ struct JournalEntry {
     path: PathBuf,
     backup: PathBuf,
     had_existing: bool,
+    staged: Option<PathBuf>,
 }
 
 fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
@@ -275,13 +300,37 @@ fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
             return Err("install-journal: a backup doesn't sit beside its artifact".into());
         }
     }
+    // Duplicates would let one entry restore what another removed.
+    let mut seen = std::collections::BTreeSet::new();
+    if journal.entries.iter().any(|e| !seen.insert(&e.path)) {
+        return Err("install-journal: duplicate artifacts; nothing was touched".into());
+    }
     for entry in &journal.entries {
+        if let Some(staged) = &entry.staged {
+            if staged.parent() != entry.path.parent()
+                || !staged
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".farmd-install-"))
+            {
+                return Err(
+                    "install-journal: a staged file doesn't sit beside its artifact".into(),
+                );
+            }
+            if staged.symlink_metadata().is_ok() {
+                std::fs::remove_file(staged)
+                    .map_err(|e| format!("install recovery {}: {e}", staged.display()))?;
+            }
+        }
         if entry.backup.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(&entry.path);
+            if entry.path.symlink_metadata().is_ok() {
+                std::fs::remove_file(&entry.path)
+                    .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
+            }
             std::fs::rename(&entry.backup, &entry.path)
                 .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
-        } else if !entry.had_existing {
-            let _ = std::fs::remove_file(&entry.path);
+        } else if !entry.had_existing && entry.path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&entry.path)
+                .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
         }
     }
     std::fs::remove_file(&path).map_err(|e| format!("install journal: {e}"))?;
@@ -394,8 +443,10 @@ fn commit(
             .path
             .parent()
             .ok_or("install: destination has no parent")?;
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("install mkdir {}: {e}", dir.display()))?;
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            cleanup(&staged);
+            return Err(format!("install mkdir {}: {e}", dir.display()));
+        }
         if a.bytes.is_none() && a.link.is_none() {
             staged.push(None);
             continue;
@@ -413,6 +464,9 @@ fn commit(
                 f.write_all(bytes)
                     .and_then(|()| f.sync_all())
                     .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
+                // The umask doesn't get a vote on the final mode.
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(a.mode))
+                    .map_err(|e| format!("install stage {}: {e}", tmp.display()))?;
             } else if let Some(target) = &a.link {
                 std::os::unix::fs::symlink(target, &tmp)
                     .map_err(|e| format!("install stage link {}: {e}", tmp.display()))?;
@@ -420,6 +474,7 @@ fn commit(
             Ok(())
         })();
         if let Err(e) = made {
+            let _ = std::fs::remove_file(&tmp);
             cleanup(&staged);
             return Err(e);
         }
@@ -442,6 +497,7 @@ fn commit(
                         .unwrap()
                         .join(format!(".farmd-backup-{stamp}-{i}")),
                     had_existing: a.path.symlink_metadata().is_ok(),
+                    staged: staged[i].clone(),
                 })
                 .collect(),
         };
@@ -511,14 +567,25 @@ fn commit(
     // The previous binary keeps the name install.sh taught people.
     for (i, a) in changed.iter().enumerate() {
         if let Some(backup) = &backups[i] {
-            if a.kind == "binary" {
-                let _ = std::fs::rename(backup, a.path.with_extension("prev"));
+            let done = if a.kind == "binary" {
+                std::fs::rename(backup, a.path.with_extension("prev"))
             } else {
-                let _ = std::fs::remove_file(backup);
-            }
+                std::fs::remove_file(backup)
+            };
+            done.map_err(|e| {
+                format!(
+                    "install cleanup {}: {e}; the journal stands",
+                    backup.display()
+                )
+            })?;
+        }
+        if let Ok(dir) = std::fs::File::open(a.path.parent().unwrap()) {
+            let _ = dir.sync_all();
         }
     }
-    let _ = std::fs::remove_file(&journal_path);
+    if journal_path.exists() {
+        std::fs::remove_file(&journal_path).map_err(|e| format!("install journal: {e}"))?;
+    }
     Ok(())
 }
 
@@ -762,6 +829,7 @@ mod tests {
                 path: binary.clone(),
                 backup,
                 had_existing: true,
+                staged: None,
             }],
         };
         atomic_write(
@@ -783,6 +851,7 @@ mod tests {
                 path: d.join("elsewhere"),
                 backup: d.join(".farmd-backup-x-0"),
                 had_existing: false,
+                staged: None,
             }],
         };
         atomic_write(
