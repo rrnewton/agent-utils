@@ -1116,6 +1116,63 @@ else:
 raise SystemExit(0)
 "##;
 
+const CATALOG_RUST_TOOLCHAIN_AGE: &str = r##"
+from datetime import date
+import re, sys, urllib.request
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+name, toolchain_file, max_lag_days, dist_url, skill = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].rstrip('/'), sys.argv[5],
+)
+def parse_toml(text):
+    if tomllib is not None:
+        return tomllib.loads(text)
+    raise RuntimeError("tomllib requires Python 3.11+")
+def fetch_manifest(channel):
+    url = f"{dist_url}/channel-rust-{channel}.toml"
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return parse_toml(resp.read().decode("utf-8"))
+try:
+    with open(toolchain_file, "r", encoding="utf-8") as fh:
+        cfg = parse_toml(fh.read())
+    pin = cfg["toolchain"]["channel"]
+    if not isinstance(pin, str):
+        raise ValueError("toolchain.channel must be a string")
+    nightly = re.fullmatch(r"nightly-(\d{4}-\d{2}-\d{2})", pin)
+    if nightly:
+        pinned_date = date.fromisoformat(nightly.group(1))
+    elif not re.fullmatch(r"\d+\.\d+\.\d+", pin):
+        raise ValueError(f"expected an exact stable version or dated nightly, found {pin!r}")
+    stable = fetch_manifest("stable")
+    stable_ver = stable["pkg"]["rust"]["version"].split()[0]
+    stable_date = date.fromisoformat(stable["date"])
+    if not nightly:
+        pinned_date = (
+            stable_date
+            if pin == stable_ver
+            else date.fromisoformat(fetch_manifest(pin)["date"])
+        )
+    lag_days = max(0, (stable_date - pinned_date).days)
+except Exception as error:
+    print(f"summary=could-not-check: {error}")
+    raise SystemExit(75)
+stale = lag_days > max_lag_days
+status = "stale" if stale else "ok"
+age_secs = lag_days * 86400
+threshold_secs = max_lag_days * 86400
+detail = f"pin {pin}, stable {stable_ver}, release-date lag {lag_days} days"
+print(f'HEALTH: {name} {status} age_secs={age_secs} threshold_secs={threshold_secs} detail="{detail}"')
+if stale:
+    print(
+        f"ACTION: {skill} pin={pin} stable={stable_ver} lag_days={lag_days} "
+        f'max_lag_days={max_lag_days} title="toolchain pin {pin} is {lag_days} days behind '
+        f'stable {stable_ver} (threshold {max_lag_days}d)"'
+    )
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1197,6 +1254,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         (
             "home-litter",
             &["home", "allowlist", "allowed", "dot_prefixes", "skill"],
+            604800,
+            30,
+        ),
+        (
+            "rust-toolchain-age",
+            &["toolchain_file", "max_lag_days", "dist_url", "skill"],
             604800,
             30,
         ),
@@ -1441,6 +1504,47 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         allowlist,
                         allowed_json,
                         dot_prefixes_json,
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
+        "rust-toolchain-age" => {
+            let toolchain_file = catalog_str(object, "toolchain_file", where_, "")?;
+            let max_lag_days = opt_int(object, "max_lag_days", 90, where_)?;
+            if max_lag_days <= 0 {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'max_lag_days' must be positive"
+                )));
+            }
+            let dist_url = catalog_str(
+                object,
+                "dist_url",
+                where_,
+                "https://static.rust-lang.org/dist",
+            )?;
+            if dist_url.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'dist_url' must not contain whitespace"
+                )));
+            }
+            let skill = catalog_str(object, "skill", where_, "rust-toolchain-age")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_RUST_TOOLCHAIN_AGE,
+                    &[
+                        name.clone(),
+                        toolchain_file,
+                        max_lag_days.to_string(),
+                        dist_url,
                         skill,
                     ],
                 ),
@@ -2718,6 +2822,106 @@ mod tests {
         for bad in [
             r#"{"checks":[{"use":"home-litter"}]}"#,
             r#"{"checks":[{"use":"home-litter","allowed":["work"],"dot_prefixes":["nodot"]}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rust_toolchain_age_compares_pin_against_dist_manifests() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("tick-hub-rust-age-{}-{nonce}", std::process::id()));
+        let dist = root.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("channel-rust-stable.toml"),
+            "date = \"2026-12-01\"\n[pkg.rust]\nversion = \"1.92.0 (deadbeef 2026-12-01)\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dist.join("channel-rust-1.91.0.toml"),
+            "date = \"2026-11-01\"\n[pkg.rust]\nversion = \"1.91.0 (aaaa 2026-11-01)\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dist.join("channel-rust-1.80.0.toml"),
+            "date = \"2025-07-01\"\n[pkg.rust]\nversion = \"1.80.0 (bbbb 2025-07-01)\"\n",
+        )
+        .unwrap();
+
+        let tc = root.join("rust-toolchain.toml");
+        let tc_str = tc.to_string_lossy();
+        let dist_url = format!("file://{}", dist.to_string_lossy());
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - {{use: rust-toolchain-age, toolchain_file: \"{tc_str}\", max_lag_days: 90, dist_url: \"{dist_url}\"}}\n"
+        );
+
+        // 1. Fresh pin (30 days lag <= 90) -> ok, 0 actions
+        std::fs::write(&tc, "[toolchain]\nchannel = \"1.91.0\"\n").unwrap();
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: rust-toolchain-age ok ") && l.contains("lag 30 days")));
+
+        // 2. Old pin (> 90 days lag) -> stale + ACTION
+        std::fs::write(&tc, "[toolchain]\nchannel = \"1.80.0\"\n").unwrap();
+        let stale = run_case(&cfg);
+        assert_eq!(stale.actions_emitted, 1);
+        assert!(stale
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: rust-toolchain-age stale ")));
+        assert!(stale
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: rust-toolchain-age pin=1.80.0 stable=1.92.0 ")));
+
+        // 3. Dated nightly -> lag calculated from nightly date
+        std::fs::write(&tc, "[toolchain]\nchannel = \"nightly-2026-11-20\"\n").unwrap();
+        let nightly = run_case(&cfg);
+        assert_eq!(nightly.actions_emitted, 0);
+        assert!(nightly
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: rust-toolchain-age ok ") && l.contains("lag 11 days")));
+
+        // 4. Floating channel ("stable") -> NO_RESULT (exit 75)
+        std::fs::write(&tc, "[toolchain]\nchannel = \"stable\"\n").unwrap();
+        let floating = run_case(&cfg);
+        assert!(floating
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: rust-toolchain-age ")));
+
+        // 5. Invalid config refused
+        for bad in [
+            r#"{"checks":[{"use":"rust-toolchain-age"}]}"#,
+            r#"{"checks":[{"use":"rust-toolchain-age","toolchain_file":"/tmp/x","max_lag_days":0}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }

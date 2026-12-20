@@ -63,6 +63,15 @@ last-fired epochs, master switch, or flags; an empty fired map is
 never-fired for every reminder. It takes no gate runner or file-age probe
 and borrows the fired map shared, so it cannot run a gate or write state.
 
+## Rust toolchain age catalog check
+
+`rust-toolchain-age` reads `toolchain.channel` from `toolchain_file`
+(`rust-toolchain.toml`), compares its release date against the current stable
+release manifest at `dist_url` (default `https://static.rust-lang.org/dist`),
+and relays `HEALTH:` plus `ACTION: rust-toolchain-age` when the lag exceeds
+`max_lag_days` (default `90`). Unpinned channels or unreadable manifests exit
+75 (`NO_RESULT`).
+
 ## Configuration
 
 Configuration is strict JSON or YAML with reminders, common checks, and freshness checks:
