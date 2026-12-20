@@ -85,6 +85,7 @@ pub(crate) mod health;
 pub(crate) mod tray;
 /// The typed installer backend a GUI calls (`farmd install`).
 pub(crate) mod install;
+pub(crate) mod tray_dbus;
 #[cfg(windows)]
 pub(crate) mod tray_windows;
 
