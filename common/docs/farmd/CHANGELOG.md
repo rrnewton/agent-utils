@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.36.2] - 2026-12-19
+
+### Added
+
+- A Windows tray adapter declares its `Shell_NotifyIconW` bindings in tree, so it adds no dependency and no worker; nothing has run it yet (#3105 farmd-tray-dashboard).
+
 ## [0.36.1] - 2026-12-19
 
 ### Added
