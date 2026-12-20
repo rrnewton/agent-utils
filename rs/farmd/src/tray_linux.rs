@@ -291,7 +291,11 @@ impl LinuxTray {
                 self.reply(m, "u(ia{sv}av)", &b)
             }
             (Some("com.canonical.dbusmenu"), Some("Event")) => {
-                if m.body.len() >= 4 {
+                let clicked = m.body.get(4..8).is_some_and(|n| {
+                    let n = u32::from_le_bytes(n.try_into().unwrap()) as usize;
+                    m.body.get(8..8 + n) == Some(b"clicked".as_slice())
+                });
+                if clicked && m.body.len() >= 4 {
                     let id = i32::from_le_bytes(m.body[..4].try_into().unwrap());
                     if let Some(item) = usize::try_from(id - 1)
                         .ok()
@@ -311,14 +315,15 @@ impl LinuxTray {
     fn wait_inner(&mut self, delay: std::time::Duration) -> Option<String> {
         let end = std::time::Instant::now() + delay;
         loop {
-            let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
-                return self.take_action();
-            };
+            if let Some(a) = self.take_action() {
+                return Some(a);
+            }
+            let left = end.checked_duration_since(std::time::Instant::now())?;
             self.stream
                 .set_read_timeout(Some(left.min(std::time::Duration::from_millis(200))))
                 .ok();
             if self.pump().is_err() {
-                return Some("quit-tray".into());
+                self.incoming.clear();
             }
         }
     }
@@ -416,6 +421,10 @@ mod tests {
                                 fields.push(5);
                                 put_sig(&mut fields, "u");
                                 put_u32(&mut fields, m.serial);
+                                align(&mut fields, 8);
+                                fields.push(7);
+                                put_sig(&mut fields, "s");
+                                put_str(&mut fields, ":1.42");
                                 let mut out = vec![b'l', 2, 0, 1];
                                 out.extend(0u32.to_le_bytes());
                                 out.extend((100 + replied as u32).to_le_bytes());

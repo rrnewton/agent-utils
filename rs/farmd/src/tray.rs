@@ -232,10 +232,18 @@ pub(crate) fn run_loop_opening(
                 d
             }
         };
-        match adapter.wait(delay).as_deref() {
-            Some("quit-tray") => return Ok(()),
-            Some("open-dashboard") => open(),
-            _ => {}
+        // Actions happen at click time; the floor governs fetches.
+        let end = std::time::Instant::now() + delay;
+        loop {
+            let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match adapter.wait(left).as_deref() {
+                Some("quit-tray") => return Ok(()),
+                Some("open-dashboard") => open(),
+                Some(_) => {}
+                None => break,
+            }
         }
     }
 }

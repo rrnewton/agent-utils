@@ -1130,8 +1130,7 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
 fn open_dashboard(args: &[String]) {
     use std::io::{BufRead, BufReader, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
-    static OPEN: std::sync::Once = std::sync::Once::new();
-    OPEN.call_once(|| {
+    {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
@@ -1156,8 +1155,11 @@ fn open_dashboard(args: &[String]) {
         let Some(url) = v["dashboard"].as_str() else {
             return;
         };
-        let path =
-            std::env::temp_dir().join(format!("farmd-dashboard-{}.html", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "farmd-dashboard-{}-{}.html",
+            std::process::id(),
+            crate::now_ms()
+        ));
         let Ok(mut f) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1169,6 +1171,10 @@ fn open_dashboard(args: &[String]) {
         let _ = write!(f, "<meta http-equiv=refresh content='0;{url}'>");
         drop(f);
         let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-        std::mem::forget(child);
-    });
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let _ = std::fs::remove_file(&path);
+            let _ = child.wait();
+        });
+    }
 }
