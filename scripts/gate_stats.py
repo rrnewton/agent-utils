@@ -517,6 +517,15 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
     return {"runs_with_journals": runs, "of_gates": len(gates),
             "damaged_journals": damaged, "slowest_median": slowest,
             "most_total_time": total,
+            "by_namespace": [
+                {"namespace": name, "steps": len(steps),
+                 "executions": sum(len(v) for v in steps.values()),
+                 "wall": dist([x for v in steps.values() for x in v])}
+                for name, steps in sorted(
+                    {name: {s: v for s, v in durations.items()
+                            if s.split(".")[0] == name}
+                     for name in {s.split(".")[0] for s in durations}}.items(),
+                    key=lambda kv: -sum(sum(v) for v in kv[1].values()))],
             "latest_ending": [{"step": step, "runs": count, "of": runs,
                                "tail_alone": dist(tails[step])}
                               for step, count in latest.most_common(15)]}
@@ -635,7 +644,7 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "journals": journal_steps(journals, gates)
         if journals is not None else {"runs_with_journals": 0,
                                       "slowest_median": [], "most_total_time": [],
-                                      "latest_ending": []},
+                                      "latest_ending": [], "by_namespace": []},
         "toolchains": [
             {"versions": dict(v), "gates": n} for v, n in Counter(
                 tuple(sorted((k, x if isinstance(x, str) else None) for k, x in chain.items()))
@@ -790,6 +799,16 @@ def render_timing(report: dict[str, object]) -> str:
     if isinstance(chains, list) and chains:
         lines += ["## Toolchains", ""]
         lines += [f"- {x['gates']} gates: {x['versions']}" for x in chains] + [""]
+    if isinstance(journals, dict) and journals.get("by_namespace"):
+        lines += ["## Work by step namespace", "",
+                  "Namespaces aren't components: a cross step can test two tools, "
+                  "and the journal doesn't carry component labels.", "",
+                  "| Namespace | Steps | Executions | Total wall |",
+                  "|---|---:|---:|---:|"]
+        rows_ns = journals["by_namespace"]
+        assert isinstance(rows_ns, list)
+        lines += [f"| {x['namespace']} | {x['steps']} | {x['executions']} | "
+                  f"{_fmt(x['wall']['sum_s'], 's')} |" for x in rows_ns] + [""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
