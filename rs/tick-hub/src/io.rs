@@ -1173,6 +1173,84 @@ if stale:
 raise SystemExit(0)
 "##;
 
+const CATALOG_SYSTEMD_TIMER_HEALTH: &str = r##"
+import glob, os, subprocess, sys, time
+name, unit_dir, unit_glob, max_age_secs, require_present, check_exec, systemctl_bin, skill = (
+    sys.argv[1], os.path.expanduser(sys.argv[2]), sys.argv[3],
+    int(sys.argv[4]), sys.argv[5] == "1", sys.argv[6] == "1", sys.argv[7], sys.argv[8],
+)
+timers = sorted(glob.glob(os.path.join(unit_dir, unit_glob)))
+if not timers:
+    safe_dir = unit_dir.replace("\\", "\\\\").replace('"', '\\"')
+    safe_glob = unit_glob.replace("\\", "\\\\").replace('"', '\\"')
+    detail = f"no timer matching {safe_glob} in {safe_dir}"
+    print(f'HEALTH: {name} missing age_secs=NA threshold_secs={max_age_secs} detail="{detail}"')
+    if require_present:
+        print(f"ERROR: {name}: {detail}")
+        print(f'ACTION: {skill} status=missing timers=0 title="{detail}"')
+    raise SystemExit(0)
+problems = []
+ages = []
+now = int(time.time())
+for timer_path in timers:
+    timer_name = os.path.basename(timer_path)
+    service_name = timer_name[:-len(".timer")] + ".service" if timer_name.endswith(".timer") else timer_name + ".service"
+    try:
+        active = subprocess.run(
+            [systemctl_bin, "--user", "is-active", timer_name],
+            capture_output=True, text=True, errors="replace",
+        )
+        show = subprocess.run(
+            [systemctl_bin, "--user", "show", service_name, "--timestamp=unix",
+             "-p", "Result", "-p", "ExecMainExitTimestamp"],
+            capture_output=True, text=True, errors="replace",
+        )
+    except OSError as error:
+        print(f"summary=could-not-check: {error}")
+        raise SystemExit(75)
+    if show.returncode != 0:
+        err = ((show.stderr or show.stdout).strip().splitlines() or ["systemctl show failed"])[0][:200]
+        print(f"summary=could-not-check: {err}")
+        raise SystemExit(75)
+    state = active.stdout.strip()
+    if state != "active":
+        problems.append(f"{timer_name} is {state or 'unknown'}")
+    props = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
+    stamp = props.get("ExecMainExitTimestamp", "").lstrip("@").strip()
+    if stamp.isdigit() and int(stamp) > 0:
+        ages.append(max(0, now - int(stamp)))
+    else:
+        problems.append(f"{service_name} has not finished a pass")
+    result = props.get("Result", "success").strip()
+    if result and result != "success":
+        problems.append(f"{service_name} last result {result}")
+    if check_exec:
+        service_path = os.path.join(unit_dir, service_name)
+        if os.path.isfile(service_path):
+            try:
+                with open(service_path, encoding="utf-8", errors="replace") as fh:
+                    unit_text = fh.read()
+            except OSError as error:
+                problems.append(f"{service_name} unreadable ({error})")
+                unit_text = ""
+            exec_line = next((ln for ln in unit_text.splitlines() if ln.startswith("ExecStart=")), "")
+            binary = exec_line[len("ExecStart="):].strip().lstrip("-+@!:").split(" ", 1)[0]
+            if not binary or not os.path.exists(binary):
+                problems.append(f"{service_name} runs missing binary {binary or '(none)'}")
+age = max(ages) if ages else None
+if age is not None and age > max_age_secs:
+    problems.append(f"last pass {age}s ago (> {max_age_secs}s)")
+status = "stale" if problems else "ok"
+age_str = str(age) if age is not None else "NA"
+detail = "; ".join(problems) if problems else f"{len(timers)} timer(s) active, last pass {age_str}s ago"
+safe_detail = detail.replace("\\", "\\\\").replace('"', '\\"')
+print(f'HEALTH: {name} {status} age_secs={age_str} threshold_secs={max_age_secs} detail="{safe_detail}"')
+if problems:
+    print(f"ERROR: {name}: {detail}")
+    print(f'ACTION: {skill} status=stale timers={len(timers)} problems={len(problems)} title="{safe_detail}"')
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1261,6 +1339,20 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             "rust-toolchain-age",
             &["toolchain_file", "max_lag_days", "dist_url", "skill"],
             604800,
+            30,
+        ),
+        (
+            "systemd-timer-health",
+            &[
+                "unit_glob",
+                "unit_dir",
+                "max_age_secs",
+                "require_present",
+                "check_exec_exists",
+                "systemctl",
+                "skill",
+            ],
+            1800,
             30,
         ),
         (
@@ -1545,6 +1637,56 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         toolchain_file,
                         max_lag_days.to_string(),
                         dist_url,
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
+        "systemd-timer-health" => {
+            let unit_glob = catalog_str(object, "unit_glob", where_, "")?;
+            if unit_glob.contains('/')
+                || unit_glob.contains('\\')
+                || unit_glob.chars().any(is_whitespace)
+            {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'unit_glob' must be a filename glob without path separators or whitespace"
+                )));
+            }
+            let unit_dir = catalog_str(object, "unit_dir", where_, "~/.config/systemd/user")?;
+            let max_age_secs = opt_int(object, "max_age_secs", 3600, where_)?;
+            if max_age_secs <= 0 {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'max_age_secs' must be positive"
+                )));
+            }
+            let require_present = opt_bool(object, "require_present", true, where_)?;
+            let check_exec = opt_bool(object, "check_exec_exists", true, where_)?;
+            let systemctl = catalog_str(object, "systemctl", where_, "systemctl")?;
+            if systemctl.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'systemctl' must not contain whitespace"
+                )));
+            }
+            let skill = catalog_str(object, "skill", where_, "systemd-timer-health")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_SYSTEMD_TIMER_HEALTH,
+                    &[
+                        name.clone(),
+                        unit_dir,
+                        unit_glob,
+                        max_age_secs.to_string(),
+                        if require_present { "1" } else { "0" }.into(),
+                        if check_exec { "1" } else { "0" }.into(),
+                        systemctl,
                         skill,
                     ],
                 ),
@@ -2922,6 +3064,139 @@ mod tests {
         for bad in [
             r#"{"checks":[{"use":"rust-toolchain-age"}]}"#,
             r#"{"checks":[{"use":"rust-toolchain-age","toolchain_file":"/tmp/x","max_lag_days":0}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn systemd_timer_health_detects_missing_active_stale_and_broken_exec() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-timer-health-{}-{nonce}",
+            std::process::id()
+        ));
+        let units = root.join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        let fake_ctl = root.join("fake-systemctl");
+        let existing_bin = root.join("worker-bin");
+        std::fs::write(&existing_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let write_ctl = |active: &str, result: &str, stamp: u64, rc: i32| {
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$2\" = \"is-active\" ]; then echo \"{active}\"; exit 0; fi\n\
+                 if [ \"$2\" = \"show\" ]; then\n\
+                   if [ {rc} -ne 0 ]; then echo 'dbus down' >&2; exit {rc}; fi\n\
+                   echo \"Result={result}\"\n\
+                   echo \"ExecMainExitTimestamp=@{stamp}\"\n\
+                   exit 0\n\
+                 fi\n"
+            );
+            std::fs::write(&fake_ctl, script).unwrap();
+            let mut perms = std::fs::metadata(&fake_ctl).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_ctl, perms).unwrap();
+        };
+
+        let units_str = units.to_string_lossy();
+        let ctl_str = fake_ctl.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - {{use: systemd-timer-health, unit_dir: \"{units_str}\", unit_glob: \"demo-*.timer\", max_age_secs: 600, systemctl: \"{ctl_str}\"}}\n"
+        );
+
+        // 1. Missing timer -> HEALTH missing + ERROR + ACTION
+        write_ctl("active", "success", now_secs, 0);
+        let missing = run_case(&cfg);
+        assert_eq!(missing.actions_emitted, 1);
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: systemd-timer-health missing ")));
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ERROR: systemd-timer-health: ")));
+
+        // 2. Active + fresh + valid ExecStart -> ok, 0 actions
+        std::fs::write(units.join("demo-hygiene.timer"), "[Timer]\n").unwrap();
+        std::fs::write(
+            units.join("demo-hygiene.service"),
+            format!("[Service]\nExecStart={} --apply\n", existing_bin.display()),
+        )
+        .unwrap();
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: systemd-timer-health ok ")));
+
+        // 3. Stale timestamp + inactive -> stale + ERROR + ACTION
+        write_ctl("inactive", "exit-code", now_secs.saturating_sub(3600), 0);
+        let stale = run_case(&cfg);
+        assert_eq!(stale.actions_emitted, 1);
+        assert!(stale
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: systemd-timer-health stale ")
+                && l.contains("is inactive")
+                && l.contains("last result exit-code")));
+
+        // 4. Missing ExecStart binary -> stale
+        write_ctl("active", "success", now_secs, 0);
+        std::fs::write(
+            units.join("demo-hygiene.service"),
+            "[Service]\nExecStart=/no/such/binary --apply\n",
+        )
+        .unwrap();
+        let bad_bin = run_case(&cfg);
+        assert_eq!(bad_bin.actions_emitted, 1);
+        assert!(bad_bin
+            .lines
+            .iter()
+            .any(|l| l.contains("missing binary /no/such/binary")));
+
+        // 5. systemctl error -> NO_RESULT (exit 75)
+        write_ctl("active", "success", now_secs, 1);
+        let err = run_case(&cfg);
+        assert!(err
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: systemd-timer-health ")));
+
+        // 6. Bad config refused
+        for bad in [
+            r#"{"checks":[{"use":"systemd-timer-health"}]}"#,
+            r#"{"checks":[{"use":"systemd-timer-health","unit_glob":"../bad.timer"}]}"#,
+            r#"{"checks":[{"use":"systemd-timer-health","unit_glob":"a.timer","max_age_secs":0}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }

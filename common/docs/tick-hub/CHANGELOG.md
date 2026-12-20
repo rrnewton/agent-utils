@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.0] - 2026-12-20
+
+### Added
+
+- Catalog check `systemd-timer-health` checks matching systemd user timers for active status, recent successful service execution within `max_age_secs`, and existing `ExecStart=` binaries, relaying `HEALTH:`, `ERROR:`, and `ACTION: systemd-timer-health` (exit 75 on `systemctl` failure).
+
 ## [0.11.0] - 2026-12-20
 
 ### Added

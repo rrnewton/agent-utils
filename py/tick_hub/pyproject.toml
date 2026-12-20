@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tick-hub"
-version = "0.11.0"
+version = "0.12.0"
 description = "Evaluate cadenced reminders and health checks in one deterministic scheduled tick."
 readme = "README.md"
 requires-python = ">=3.10"
