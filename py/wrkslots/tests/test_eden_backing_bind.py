@@ -64,3 +64,13 @@ def test_writable_eden_direct(tmp_path: Path) -> None:
     (mount/".hgcache").symlink_to(tmp_path/"elsewhere")
     ok, _cache, problem = imagecmd._writable_eden(config, backing)
     assert not ok and problem is not None and "Eden cache" in problem
+
+def test_problem_refuses_writable_exempts_closed(tmp_path: Path) -> None:
+    import dataclasses
+    view = dataclasses.replace(_view(tmp_path, False), eden_problem="Eden cache is linked")
+    settings = sandbox.SandboxSettings(isolation="userns")
+    with pytest.raises(sandbox.SandboxError, match="linked"):
+        sandbox.build_spec(view, settings, tmp_path/"home", tmp_path/"checkout")
+    spec = sandbox.build_spec(view, settings, tmp_path/"home", tmp_path/"checkout",
+                              slot_writable=False)
+    assert str(view.eden_backing) in _masks(spec)
