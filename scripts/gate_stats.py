@@ -638,11 +638,12 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
                                       "latest_ending": []},
         "toolchains": [
             {"versions": dict(v), "gates": n} for v, n in Counter(
-                tuple(sorted((k, str(x)) for k, x in chain.items()))
+                tuple(sorted((k, x if isinstance(x, str) else None) for k, x in chain.items()))
                 for r in gates for chain in [r.get("toolchain")]
-                if isinstance(chain, dict)).most_common()],
+                if isinstance(chain, dict) and chain).most_common()],
         "gates_without_toolchain": sum(
-            not isinstance(r.get("toolchain"), dict) for r in gates),
+            not isinstance(r.get("toolchain"), dict) or not r.get("toolchain")
+            for r in gates),
         "concurrency": _concurrency(gates + exclusive),
         "queue_depth": _concurrency(gates + exclusive, queued=True),
         "missing": [
@@ -742,6 +743,7 @@ def render_timing(report: dict[str, object]) -> str:
     if isinstance(gate_pop, dict):
         lines += [f"Defer wait p50 {_fmt(gate_pop['defer_wait_mixed']['p50_s'], 's')} and "
                   f"memory wait p50 {_fmt(gate_pop['memory_wait_mixed']['p50_s'], 's')}; "
+                  f"(n={gate_pop['defer_wait_mixed']['n']}/{gate_pop['memory_wait_mixed']['n']}); "
                   "both mix pre-queue and in-queue time. Local-preflight unknown: "
                   f"{report['local_preflight_unknown']} gates.", ""]
     refused_pop = pops["preflight_refused"]
@@ -784,6 +786,10 @@ def render_timing(report: dict[str, object]) -> str:
                   f"{conc['intervals']} intervals (mean {conc['mean_when_busy']} when busy); "
                   f"queue depth peaked at {queue['peak']}. Nested phases count "
                   "inside their parent, so this isn't independent lanes.", ""]
+    chains = report.get("toolchains")
+    if isinstance(chains, list) and chains:
+        lines += ["## Toolchains", ""]
+        lines += [f"- {x['gates']} gates: {x['versions']}" for x in chains] + [""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
