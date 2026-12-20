@@ -146,6 +146,9 @@ impl Adapter for WindowsTray {
         self.added = true;
         Ok(())
     }
+    fn wait(&mut self, delay: std::time::Duration) -> Option<String> {
+        self.pump(delay)
+    }
 }
 impl Drop for WindowsTray {
     fn drop(&mut self) {
@@ -160,5 +163,48 @@ impl Drop for WindowsTray {
             unsafe { DestroyIcon(self.icon) };
         }
         unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    x: i32,
+    y: i32,
+    private: u32,
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PeekMessageW(m: *mut Msg, hwnd: isize, lo: u32, hi: u32, act: u32) -> i32;
+    fn TranslateMessage(m: *const Msg) -> i32;
+    fn DispatchMessageW(m: *const Msg) -> isize;
+}
+impl WindowsTray {
+    /// Pump clicks for `delay`. Left click opens, and the shell's
+    /// callback carries the event in lparam.
+    pub(crate) fn pump(&mut self, delay: std::time::Duration) -> Option<String> {
+        let end = std::time::Instant::now() + delay;
+        loop {
+            let mut m: Msg = unsafe { std::mem::zeroed() };
+            if unsafe { PeekMessageW(&mut m, self.hwnd, 0, 0, 1) } != 0 {
+                if m.message == WM_TRAY && (m.lparam as u32 == 0x0202 || m.lparam as u32 == 0x0205)
+                {
+                    return Some("open-dashboard".into());
+                }
+                unsafe {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m)
+                };
+                continue;
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

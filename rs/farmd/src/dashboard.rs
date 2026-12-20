@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) const DASHBOARD_SCHEMA: &str = "farmd/dashboard/v1";
 /// Health's poll contract, owned by the server rather than the
 /// page: tabs multiply, and a reload isn't a poll schedule.
-const POLL_FLOOR: Duration = Duration::from_secs(5);
-const POLL_CEILING: Duration = Duration::from_secs(60);
+pub(crate) const POLL_FLOOR: Duration = Duration::from_secs(5);
+pub(crate) const POLL_CEILING: Duration = Duration::from_secs(60);
 /// The only fetch failure the cache or a web surface ever holds: a
 /// raw error routinely names a config path.
 pub(crate) const SNAPSHOT_FAILED: &str = "dashboard-snapshot-failed";
@@ -484,7 +484,7 @@ fn poll_floor(d: &Dashboard, sick_before: u32) -> Duration {
 /// to be cached at all for the poll contract to mean anything:
 /// dropping it would let every tab refetch at once, which is the
 /// hammering the floor exists to prevent.
-fn failure_floor(sick_before: u32) -> Duration {
+pub(crate) fn failure_floor(sick_before: u32) -> Duration {
     scaled_floor(sick_before)
 }
 

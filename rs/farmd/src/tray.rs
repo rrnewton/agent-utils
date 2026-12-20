@@ -181,20 +181,9 @@ pub(crate) fn icon_rgba(state: &TrayState, size: u32) -> Vec<u8> {
     out
 }
 
-/// Poll cadence: health's contract is a five-second floor, backing
-/// off while the backend fails. The tray owns no second contract.
-pub(crate) const POLL_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
-pub(crate) const POLL_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Next delay after one poll. Success returns to the floor at once,
-/// because a tray that stays slow after recovery looks broken.
-pub(crate) fn next_delay(current: std::time::Duration, ok: bool) -> std::time::Duration {
-    if ok {
-        POLL_FLOOR
-    } else {
-        (current * 2).clamp(POLL_FLOOR, POLL_CEILING)
-    }
-}
+/// Health's cadence lives in dashboard.rs; the tray counts sick
+/// polls the same way rather than keeping a second schedule.
+pub(crate) use crate::dashboard::POLL_FLOOR;
 
 /// One tray process: poll, draw the whole state, sleep. Actions
 /// arrive from the adapter between polls; quitting stops only this
@@ -204,7 +193,15 @@ pub(crate) fn run_loop(
     mut poll: impl FnMut() -> Result<TrayState, String>,
     polls: Option<usize>,
 ) -> Result<(), String> {
-    let mut delay = POLL_FLOOR;
+    run_loop_opening(adapter, poll, polls, &mut || {})
+}
+pub(crate) fn run_loop_opening(
+    adapter: &mut dyn Adapter,
+    mut poll: impl FnMut() -> Result<TrayState, String>,
+    polls: Option<usize>,
+    open: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let mut sick = 0u32;
     let mut done = 0;
     loop {
         let (state, ok) = match poll() {
@@ -219,9 +216,18 @@ pub(crate) fn run_loop(
         if polls.is_some_and(|n| done >= n) {
             return Ok(());
         }
-        delay = next_delay(delay, ok);
-        if adapter.wait(delay).as_deref() == Some("quit-tray") {
-            return Ok(());
+        let delay = if ok {
+            sick = 0;
+            POLL_FLOOR
+        } else {
+            let d = crate::dashboard::failure_floor(sick);
+            sick += 1;
+            d
+        };
+        match adapter.wait(delay).as_deref() {
+            Some("quit-tray") => return Ok(()),
+            Some("open-dashboard") => open(),
+            _ => {}
         }
     }
 }
@@ -328,7 +334,7 @@ mod tests {
         );
         assert_eq!(
             a.waits.iter().map(|d| d.as_secs()).collect::<Vec<_>>(),
-            [10, 20, 5]
+            [5, 10, 5]
         );
         let mut a = Headless {
             quit: true,

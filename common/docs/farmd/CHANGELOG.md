@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.6] - 2026-12-19
+
+### Fixed
+
+- Tray arrays align from the message, replies and polls stay bounded, sick polls count on the dashboard's schedule, and Open dashboard hands its loopback URL to the system opener (#3105 farmd-tray-dashboard).
+
 ## [0.37.5] - 2026-12-19
 
 ### Fixed
