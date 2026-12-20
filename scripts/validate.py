@@ -103,6 +103,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -4342,6 +4343,13 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                     raw = graph_steps[str(tag)].get("labels")
                     step["labels"] = sorted(
                         x for x in raw if isinstance(x, str)) if isinstance(raw, list) else []
+                    # The packages this step actually tests, from its own
+                    # command (#3243). A step group isn't a package: dagrun
+                    # tests three and chat-subscription five.
+                    cmd = graph_steps[str(tag)].get("cmd")
+                    text = cmd if isinstance(cmd, str) else ""
+                    step["packages"] = sorted(set(re.findall(
+                        r"(?:^|\s)-p ([A-Za-z0-9][A-Za-z0-9_-]*)", text))) if "cargo test" in text else []
         if args.json:
             json_plan["change"] = (None if change is None else {
                 "before": change.before, "target": change.target,
