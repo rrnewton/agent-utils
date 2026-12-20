@@ -52,7 +52,18 @@ from typing import Callable, Optional, TypedDict
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
-DEFAULT_HISTORY = "/tmp/dev-agent-utils-gate-admission/history.jsonl"
+LEGACY_DIR = Path("/tmp/dev-agent-utils-gate-admission")
+DEFAULT_DIR = Path("~/.local/state/agent-utils/gate-admission")
+
+
+def default_history() -> str:
+    """Where gate.py writes admission history; the reader follows it."""
+    configured = os.environ.get("GATE_ADMISSION_DIR")
+    if configured:
+        return str(Path(configured) / "history.jsonl")
+    if LEGACY_DIR.is_dir() and not LEGACY_DIR.is_symlink():
+        return str(LEGACY_DIR / "history.jsonl")
+    return str(DEFAULT_DIR.expanduser() / "history.jsonl")
 DEFAULT_LEDGER = "~/.local/state/agent-utils/gate-ledger.jsonl"
 Row = dict[str, object]
 InDay = Callable[[Optional[float]], bool]
@@ -141,8 +152,12 @@ class FlakeAcc(TypedDict):
 
 
 
+MALFORMED = 0
+
+
 def load_jsonl(path: Path) -> list[Row]:
-    """JSON-lines records; missing file is empty, malformed lines are skipped."""
+    """JSON-lines records, counting what it had to skip."""
+    global MALFORMED
     if not path.exists():
         return []
     rows: list[Row] = []
@@ -152,9 +167,12 @@ def load_jsonl(path: Path) -> list[Row]:
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
+            MALFORMED += 1
             continue
         if isinstance(row, dict):
             rows.append(row)
+        else:
+            MALFORMED += 1
     return rows
 
 
@@ -200,7 +218,7 @@ def percentile(values: list[float], q: float) -> float | None:
 
 
 def dist(values: list[float]) -> Dist:
-    clean = [float(v) for v in values]
+    clean = [float(v) for v in values if math.isfinite(float(v))]
     return {
         "n": len(clean),
         "p50_s": percentile(clean, 0.5),
@@ -428,106 +446,151 @@ def render_markdown(report: Report) -> str:
 def timing(ledger: list[Row], first: str, last: str, host: str) -> dict[str, object]:
     """Timing over a range, from the ledger alone (#3246).
 
-    Every number carries its denominator, and the report names the host
-    it describes beside what it can't see. Journals would add per-step
-    timing, and that's the next slice rather than a guess here: a step's
-    failed count is in the ledger, its duration isn't.
+    Populations stay separate, because exclusive rows carry almost as
+    much queue wait as gates do. Duration is payload time and wait is
+    enqueue to admission; the report says what neither covers rather
+    than letting a reader sum them into a gate time nobody recorded.
     """
     start, _ = day_window(first)
     _, end = day_window(last)
 
     def inside(row: Row) -> bool:
-        ts = ledger_queued_ts(row) or parse_iso(row.get("started_utc"))
+        ts = ledger_queued_ts(row)
         return ts is not None and start <= ts < end
 
     rows = [r for r in ledger if inside(r)]
-    gates = [r for r in rows if r.get("kind") == "gate"
-             and r.get("verdict") != "aborted"]
+    gates = [r for r in rows if r.get("kind") == "gate"]
+    exclusive = [r for r in rows if r.get("kind") == "exclusive-rerun"]
+    refused = [r for r in rows if r.get("kind") == "preflight-refused"]
 
     def duration(row: Row) -> float | None:
         begin, finish = parse_iso(row.get("started_utc")), parse_iso(row.get("finished_utc"))
         return finish - begin if begin is not None and finish is not None \
             and finish >= begin else None
 
+    def population(chosen: list[Row]) -> dict[str, object]:
+        return {"runs": len(chosen),
+                "payload": dist([d for r in chosen if (d := duration(r)) is not None]),
+                "queue_wait": dist(_nums(chosen, "wait_s")),
+                "verdicts": dict(Counter(str(r.get("verdict")) for r in chosen))}
+
+    def steps_of(row: Row) -> int | None:
+        n = row.get("steps")
+        return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
+
     buckets: list[dict[str, object]] = []
-    for label, low, high in (("1-50", 1, 50), ("51-150", 51, 150),
-                             ("151-300", 151, 300), ("301+", 301, 10**9)):
-        chosen = [r for r in gates if (n := r.get("steps")) is not None
-                  and isinstance(n, int) and low <= n <= high]
-        buckets.append({
-            "steps": label, "gates": len(chosen),
-            "duration": dist([d for r in chosen if (d := duration(r)) is not None]),
-            "wait": dist(_nums(chosen, "wait_s")),
-            "verdicts": dict(Counter(str(r.get("verdict")) for r in chosen)),
-        })
-    unknown = [r for r in gates if not isinstance(r.get("steps"), int)
-               or r["steps"] < 1]  # type: ignore[operator]
-    if unknown:
-        buckets.append({
-            "steps": "unknown", "gates": len(unknown),
-            "duration": dist([d for r in unknown if (d := duration(r)) is not None]),
-            "wait": dist(_nums(unknown, "wait_s")),
-            "verdicts": dict(Counter(str(r.get("verdict")) for r in unknown)),
-        })
-    failed: Counter[str] = Counter()
-    for row in gates:
-        steps = row.get("failed_steps")
-        failed.update(str(x) for x in steps if isinstance(x, str)) \
-            if isinstance(steps, list) else None
-    waivers = [r for r in gates if isinstance(r.get("local_preflight"), str)
+    for label, chosen in (
+            ("0", [r for r in gates if steps_of(r) == 0]),
+            *[(label, [r for r in gates if (n := steps_of(r)) is not None
+                       and low <= n <= high])
+              for label, low, high in (("1-50", 1, 50), ("51-150", 51, 150),
+                                       ("151-300", 151, 300), ("301+", 301, 10**18))],
+            ("unknown", [r for r in gates if steps_of(r) is None])):
+        if chosen or label != "unknown":
+            buckets.append({"reported_completed_steps": label, **population(chosen)})
+    # Execution rates only where passed_steps proves a step ran, with
+    # counts deduplicated per gate; refusals get their own table.
+    executed = [r for r in gates if isinstance(r.get("passed_steps"), list)]
+
+    def step_counts(chosen: list[Row], denominator: str) -> list[dict[str, object]]:
+        failed: Counter[str] = Counter()
+        ran: Counter[str] = Counter()
+        for row in chosen:
+            raw_bad, raw_good = row.get("failed_steps"), row.get("passed_steps")
+            bad = {x for x in raw_bad if isinstance(x, str)} if isinstance(raw_bad, list) else set()
+            good = {x for x in raw_good if isinstance(x, str)} if isinstance(raw_good, list) else set()
+            failed.update(bad)
+            ran.update(bad | good)
+        return [{"step": step, "failed": count,
+                 "of": ran[step] if denominator == "executions" else len(chosen)}
+                for step, count in failed.most_common(15)]
+
+    required = [r for r in gates if r.get("local_preflight") != "not-required"]
+    waivers = [r for r in required if isinstance(r.get("local_preflight"), str)
                and str(r["local_preflight"]).startswith("skipped: --no-local-preflight")]
+    loads = _nums(gates, "load1_median")
     return {
         "schema": "agent-utils-gate-timing/v1",
         "host": host, "first_day": first, "last_day": last,
         "timezone": "America/New_York",
+        "basis": "admitted rows by queued time, refusals by started time; "
+                 "unfinished runs can't appear",
         "ledger_records": len(ledger), "records_in_range": len(rows),
+        "malformed_lines": MALFORMED,
+        "populations": {"gates": population(gates),
+                        "exclusive": population(exclusive),
+                        "preflight_refused": population(refused)},
         "gates": len(gates),
         "by_size": buckets,
-        "queue": {"wait": dist(_nums(gates, "wait_s")),
-                  "defer_wait": dist(_nums(gates, "defer_wait_s")),
-                  "memory_wait": dist(_nums(gates, "memory_wait_s"))},
         "preflight": dict(Counter(str(r.get("preflight")) for r in rows)),
-        "preflight_refused": sum(r.get("kind") == "preflight-refused" for r in rows),
-        "local_preflight_waivers": {"gates": len(waivers), "of": len(gates),
-                                    "rate": rate(len(waivers), len(gates))},
-        "reruns": sum(r.get("kind") == "exclusive-rerun" for r in rows),
-        "most_failed_steps": [{"step": step, "gates": count, "of": len(gates)}
-                              for step, count in failed.most_common(15)],
-        "load1_median": dist(_nums(gates, "load1_median")),
+        "local_preflight_waivers": {"gates": len(waivers), "of": len(required),
+                                    "rate": rate(len(waivers), len(required))},
+        "reruns": sum(r.get("rerun") is True for r in exclusive),
+        "exclusive_not_reruns": sum(r.get("rerun") is not True for r in exclusive),
+        "nested_phases": sum(r.get("nested_phase") is True for r in rows),
+        "failed_steps_executions": step_counts(executed, "executions"),
+        "gates_with_passed_steps": len(executed),
+        "failed_steps_refusals": step_counts(refused, "refusals"),
+        "load1_median": {"n": len(loads), "p50": percentile(loads, 0.5),
+                         "p90": percentile(loads, 0.9)},
         "missing": [
-            "other gate hosts and the farm keep their own ledgers",
+            "other gate hosts and the farm keep their own ledgers, so this "
+            "report can't name their time",
             "GitHub CI isn't in this ledger",
             "local validate records passes only, without duration",
-            "cache warmth and toolchain versions aren't recorded",
+            "cache warmth, toolchain versions, pip itself and the "
+            "interpreter patch aren't recorded",
             "per-step duration lives in journals, not here",
+            "hold wait and passing preflight aren't recorded, and defer "
+            "and memory waits overlap queue wait rather than adding to it",
+            "payload time stops before evidence copying and pruning",
+            "steps counts reported completions, not the planned size",
         ],
     }
 
 
 def render_timing(report: dict[str, object]) -> str:
+    pops = report["populations"]
+    assert isinstance(pops, dict)
     lines = [f"# Gate timing — {report['first_day']} to {report['last_day']} (ET)", "",
-             f"Host `{report['host']}` alone: {report['gates']} gates from "
-             f"{report['records_in_range']} ledger records in range, "
-             f"{report['ledger_records']} in the file.", "",
-             "| Steps | Gates | Duration p50 | p90 | Wait p50 | p90 |",
-             "|---|---:|---:|---:|---:|---:|"]
+             f"Host `{report['host']}` alone, {report['records_in_range']} ledger records "
+             f"in range of {report['ledger_records']} in the file. {report['basis']}.", "",
+             "| Population | Runs | Payload p50 | p90 | Queue wait p50 | p90 | Verdicts |",
+             "|---|---:|---:|---:|---:|---:|---|"]
+    for name, pop in pops.items():
+        d, w = pop["payload"], pop["queue_wait"]
+        verdicts = ", ".join(f"{k} {v}" for k, v in sorted(pop["verdicts"].items()))
+        lines.append(f"| {name} | {pop['runs']} | {_fmt(d['p50_s'], 's')} (n={d['n']}) | "
+                     f"{_fmt(d['p90_s'], 's')} | {_fmt(w['p50_s'], 's')} (n={w['n']}) | "
+                     f"{_fmt(w['p90_s'], 's')} | {verdicts} |")
+    lines += ["", "## Gates by reported completed steps", "",
+              "| Steps | Gates | Payload p50 | p90 | Queue wait p50 | p90 |",
+              "|---|---:|---:|---:|---:|---:|"]
     buckets = report["by_size"]
     assert isinstance(buckets, list)
     for bucket in buckets:
-        d, w = bucket["duration"], bucket["wait"]
-        lines.append(f"| {bucket['steps']} | {bucket['gates']} | "
-                     f"{_fmt(d['p50_s'], 's')} | {_fmt(d['p90_s'], 's')} | "
-                     f"{_fmt(w['p50_s'], 's')} | {_fmt(w['p90_s'], 's')} |")
+        d, w = bucket["payload"], bucket["queue_wait"]
+        lines.append(f"| {bucket['reported_completed_steps']} | {bucket['runs']} | "
+                     f"{_fmt(d['p50_s'], 's')} (n={d['n']}) | {_fmt(d['p90_s'], 's')} | "
+                     f"{_fmt(w['p50_s'], 's')} (n={w['n']}) | {_fmt(w['p90_s'], 's')} |")
     waivers = report["local_preflight_waivers"]
     assert isinstance(waivers, dict)
-    lines += ["", f"Preflight refusals: {report['preflight_refused']}. "
-              f"Local-preflight waivers: {waivers['gates']}/{waivers['of']} gates. "
-              f"Exclusive reruns: {report['reruns']}.", "",
-              "## Most failed steps", "", "| Step | Gates |", "|---|---:|"]
-    failed = report["most_failed_steps"]
-    assert isinstance(failed, list)
-    lines += [f"| `{x['step']}` | {x['gates']}/{x['of']} |" for x in failed] or ["| — | 0 |"]
-    lines += ["", "## What this can't see", ""]
+    load = report["load1_median"]
+    assert isinstance(load, dict)
+    lines += ["", f"Preflight: {report['preflight']}. Local-preflight waivers: "
+              f"{waivers['gates']}/{waivers['of']} gates where it applied. Reruns: "
+              f"{report['reruns']}, exclusive rows that weren't reruns: "
+              f"{report['exclusive_not_reruns']}, nested phases: {report['nested_phases']}. "
+              f"Load1 median p50 {_fmt(load['p50'])}.", ""]
+    for title, key in (("Failed steps per execution", "failed_steps_executions"),
+                       ("Failed steps in preflight refusals", "failed_steps_refusals")):
+        lines += [f"## {title}", "", "| Step | Failed |", "|---|---:|"]
+        failed = report[key]
+        assert isinstance(failed, list)
+        lines += [f"| `{x['step']}` | {x['failed']}/{x['of']} |" for x in failed] \
+            or ["| — | 0 |"]
+        lines.append("")
+    lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
     lines += [f"- {item}." for item in missing] + [""]
@@ -545,8 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     fmt = parser.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
     fmt.add_argument("--markdown", action="store_true", help="emit Markdown (the default)")
-    parser.add_argument("--history", default=os.environ.get("GATE_STATS_HISTORY", DEFAULT_HISTORY),
-                        help=f"admission history JSONL path (default {DEFAULT_HISTORY}, or $GATE_STATS_HISTORY)")
+    parser.add_argument("--history", default=os.environ.get("GATE_STATS_HISTORY") or default_history(),
+                        help="admission history JSONL path (default where gate.py writes it)")
     parser.add_argument("--ledger", default=os.environ.get("GATE_LEDGER", DEFAULT_LEDGER),
                         help=f"gate ledger JSONL path (default {DEFAULT_LEDGER}, or $GATE_LEDGER)")
     parser.add_argument("--output", default=None, help="write to this file instead of stdout")
@@ -560,6 +623,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--range LAST must not precede FIRST")
     ledger = load_jsonl(Path(args.ledger).expanduser())
     if args.range:
+        if not ledger:
+            parser.exit(1, f"gate_stats: no ledger records at {args.ledger}; "
+                           "refusing to publish zeros\n")
         report_t = timing(ledger, days[0], days[1], args.host)
         text = json.dumps(report_t, indent=1, sort_keys=True) + "\n" \
             if args.json else render_timing(report_t)
@@ -568,9 +634,13 @@ def main(argv: list[str] | None = None) -> int:
         # A zero page beside a ledger with rows that day is a delivery
         # failure, not a quiet day (#3246): a host move once published
         # zeros for weeks because nothing compared the two sources.
-        if report["overall"]["tickets"] == 0 and report["sources"]["ledger_records_day"]:
+        admitted = sum(1 for r in ledger
+                       if r.get("kind") in ("gate", "exclusive-rerun")
+                       and (ts := ledger_queued_ts(r)) is not None
+                       and day_window(args.day)[0] <= ts < day_window(args.day)[1])
+        if report["overall"]["tickets"] == 0 and admitted:
             parser.exit(1, "gate_stats: no admission tickets but the ledger has "
-                           f"{report['sources']['ledger_records_day']} records that day; "
+                           f"{admitted} admitted records that day; "
                            "the history path or host is wrong\n")
         text = json.dumps(report, indent=1, sort_keys=True) + "\n" if args.json else render_markdown(report)
     if args.output:
