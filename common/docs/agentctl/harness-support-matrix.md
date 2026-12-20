@@ -1976,8 +1976,7 @@ refuses a profile declaring that key at start and on revive.
   limits and no file-system confinement at all, which is why Sapling can take
   its store lock and why a lane can read the rest of the host. Userns keeps
   the view and may take an existing empty host directory as the alias, while
-  the backing store stays masked, so Sapling commands that read the store
-  work for a configured in-image backing and stay masked for a host one (#1567). Root refuses in agentctl; in Rust that
+  a configured in-image backing binds writable, so Sapling reads its store there, while a host backing stays masked (#1567). Root refuses in agentctl; in Rust that
   refusal comes after the one coercion that can save a launch, and Muse
   isn't the harness that coercion belongs to, since it has a root relay
   and keeps root. The coerced case the Rust tests run for real is agy,

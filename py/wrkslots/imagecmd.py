@@ -2576,7 +2576,7 @@ def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | 
 
 
 def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None]:
-    """One answer from the lexical mount, whatever spelling arrived."""
+    """One answer from the lexical mount, refusing a bad configured store."""
     from wrkslots import cli, worktreesimage
     settings = config.worktrees_image
     if backing is None or settings is None or not settings.eden_backing_repos:
@@ -2584,17 +2584,17 @@ def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Pa
     mount = settings.mount_point(config.control, config.worktrees)
     root = worktreesimage.eden_backing_root(mount)
     cache = worktreesimage.hgcache_path(mount)
-    if root.is_symlink() or not root.is_dir():
+    entry = next((e for e in settings.eden_backing_repos
+                  if backing == root / e.path or backing.resolve() == (root / e.path).resolve()), None)
+    if entry is None:
         return False, cache
-    if not any(backing == root / e.path or backing.resolve() == (root / e.path).resolve()
-               for e in settings.eden_backing_repos):
-        return False, None
-    try:
-        cli._ensure_no_symlink_components(mount, root / backing.resolve().relative_to(root.resolve()), "Eden backing")
-    except (cli.Refusal, cli.StateError, OSError, ValueError):
-        return False, cache
-    if not backing.is_dir() or root.resolve() not in backing.resolve().parents:
-        return False, cache
+    lexical = root / entry.path
+    for path, what in ((mount, "image mount"), (root, "Eden backing root"),
+                       (lexical, "Eden backing"), (cache, "Eden cache")):
+        if path.is_symlink() or not path.is_dir() or path.resolve() != path:
+            raise _refuse(f"{what} {path} is missing or linked; seed or repair the in-image backing first")
+    cli._ensure_no_symlink_components(mount, lexical, "Eden backing")
+    cli._ensure_no_symlink_components(mount, cache, "Eden cache")
     return True, cache
 
 def slot_view(
