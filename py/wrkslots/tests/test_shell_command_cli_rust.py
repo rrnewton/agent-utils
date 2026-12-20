@@ -87,6 +87,8 @@ def test_shell_command_json_and_text_match_python(tmp_path: Path) -> None:
     python_document = cast(dict[str, object], json.loads(python_result.stdout))
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
     assert rust_document == python_document
+    assert python_document["slot_type"] == "agent"
+    assert " run slot-a --slot-type agent --cwd " in str(python_document["command"])
     assert str(python_document["command"]).endswith(" -i")
     python_text, rust_text = _both(root, "slot-a")
     assert rust_text.returncode == 0, rust_text.stderr
@@ -122,8 +124,8 @@ def test_shell_command_box_matches_python(tmp_path: Path) -> None:
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
     assert rust_document == python_document
     assert python_document["box"] == "lead"
-    # The box shape carries no cwd, as both editions' help now says.
-    assert "cwd" not in python_document
+    # The box shape carries no cwd or slot type, as both editions' help now says.
+    assert "cwd" not in python_document and "slot_type" not in python_document
     assert python_document["slot_path"] == str(root)
     assert f" box --name lead --cwd {root} --writable worktrees -- /bin/echo x" in str(python_document["command"])
 
@@ -181,6 +183,179 @@ def _eden_beside(root: Path, tmp_path: Path) -> tuple[Path, Path]:
     return mount, backing
 
 
+def _validate_slots(root: Path, tmp_path: Path) -> Path:
+    """Add a validate Git slot and a validate Eden slot (#3132).
+
+    The Eden mount and backing are ordinary directories, as in
+    `_eden_beside`: nothing in `shell-command` calls Eden. Returns
+    the Eden mount.
+    """
+    mount_root = tmp_path / "eden-mounts"
+    mount = mount_root / "validate" / "v-eden"
+    mount.mkdir(parents=True)
+    backing = tmp_path / "host-backing" / "eden-backing"
+    backing.mkdir(parents=True, exist_ok=True)
+    (root / "worktrees" / "validate" / "v-eden" / ".eden-state").mkdir(parents=True)
+    (root / "worktrees" / "validate" / "v-git").mkdir(parents=True)
+    config = root / ".wrkslots.yml"
+    if "eden_mount_root:" not in config.read_text():
+        config.write_text(config.read_text() + f"eden_mount_root: {mount_root}\n")
+    active_path = root / "worktrees" / "ACTIVE.node-a.json"
+    active = cast(dict[str, object], json.loads(active_path.read_text()))
+    slots = cast(list[dict[str, object]], active["slots"])
+    git_record = copy.deepcopy(slots[0])
+    git_record["slot"] = "v-git"
+    git_record["agent"] = "agent-validate"
+    git_record["slot_type"] = "validate"
+    git_checkout = cast(list[dict[str, object]], git_record["checkouts"])[0]
+    git_checkout["path"] = "worktrees/validate/v-git/repo"
+    eden_record = copy.deepcopy(slots[0])
+    eden_record["slot"] = "v-eden"
+    eden_record["agent"] = "agent-validate"
+    eden_record["slot_type"] = "validate"
+    eden_record["checkouts"] = [
+        {
+            "name": "main",
+            "path": str(mount),
+            "repository": str(backing),
+            "branch": "eden",
+            "start_point": "a" * 40,
+            "remote": "eden",
+            "remote_url_sha256": "b" * 64,
+            "landed_ref": "refs/remotes/eden/main",
+            "head": "a" * 40,
+            "containing_remote_refs": [],
+            "vcs": "eden",
+        }
+    ]
+    slots.extend([git_record, eden_record])
+    active_path.write_text(json.dumps(active))
+    return mount
+
+
+def test_shell_command_infers_and_carries_the_records_slot_type(tmp_path: Path) -> None:
+    # #3132 slot-type-launch: slot names are unique across types, so
+    # an omitted --slot-type takes the record's own in both editions.
+    # Defaulting to agent refused every validate slot a launcher
+    # asked about, Git and Eden alike, and agentctl never named the
+    # option at all. The reply and the printed run line carry the
+    # held type; whether a launcher may bind it is the launcher's
+    # judgement, made from this evidence.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _eden_beside(root, tmp_path)
+    mount = _validate_slots(root, tmp_path)
+    expected = {
+        "slot-a": ("agent", str(root / "worktrees" / "slot-a")),
+        "eden-a": ("agent", str(tmp_path / "eden-mounts" / "agent" / "eden-a")),
+        "v-git": ("validate", str(root / "worktrees" / "validate" / "v-git")),
+        "v-eden": ("validate", str(mount)),
+    }
+    for slot, (slot_type, cwd) in expected.items():
+        python_result, rust_result = _both(root, slot, "--isolation", "cgroup", "--format", "json")
+        if python_result.returncode != 0:
+            assert "D-Bus" in python_result.stderr, (slot, python_result.stderr)
+            pytest.skip("this host has no user D-Bus, so no shell line can print")
+        assert rust_result.returncode == 0, (slot, rust_result.stderr)
+        document = cast(dict[str, object], json.loads(python_result.stdout))
+        assert json.loads(rust_result.stdout) == document, slot
+        assert document["slot_type"] == slot_type, slot
+        assert document["cwd"] == cwd, slot
+        assert (
+            f" run {slot} --slot-type {slot_type} --cwd {cwd} --isolation cgroup -- "
+            in str(document["command"])
+        ), (slot, document["command"])
+        # The explicit spelling of the held type answers the same way.
+        python_explicit, rust_explicit = _both(
+            root, slot, "--slot-type", slot_type, "--isolation", "cgroup", "--format", "json"
+        )
+        assert python_explicit.returncode == 0, (slot, python_explicit.stderr)
+        assert json.loads(python_explicit.stdout) == document, slot
+        assert json.loads(rust_explicit.stdout) == document, slot
+    # A validate Eden alias validates against the validate view and
+    # lands at the alias, with the type still carried.
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+    args = ("v-eden", "--format", "json", "--checkout-alias", str(alias), "--", "/bin/echo", "x")
+    python_result, rust_result = _both(root, *args)
+    assert python_result.returncode == 0, python_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    assert document["slot_type"] == "validate" and document["cwd"] == str(alias)
+    assert document["checkout"] == {"kind": "eden", "path": str(mount)}
+    assert f" run v-eden --slot-type validate --cwd {alias} " in str(document["command"])
+
+
+def test_shell_command_slot_type_refusals_match_python(tmp_path: Path) -> None:
+    # #3132: an explicit type the record doesn't hold still refuses,
+    # in both directions and for both checkout kinds, and a
+    # coordinator box takes no type at all. These run before the
+    # D-Bus probe, so they execute on every host.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _eden_beside(root, tmp_path)
+    _validate_slots(root, tmp_path)
+    for args in (
+        ("slot-a", "--slot-type", "validate", "--format", "json"),
+        ("eden-a", "--slot-type", "validate", "--format", "json"),
+        ("v-git", "--slot-type", "agent", "--format", "json"),
+        ("v-eden", "--slot-type", "agent", "--format", "json"),
+        ("--box", "--slot-type", "validate", "--format", "json"),
+        ("--box", "--slot-type", "agent", "--format", "json"),
+    ):
+        python_result = _python(root, *args)
+        rust_result = _rust(root, *args)
+        assert python_result.returncode != 0, (args, python_result.stdout)
+        assert rust_result.returncode != 0, (args, rust_result.stdout)
+        core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
+        assert core in rust_result.stderr, (args, core, rust_result.stderr)
+    assert "slot 'v-eden' is a validate slot, not agent" in _python(
+        root, "v-eden", "--slot-type", "agent", "--format", "json"
+    ).stderr
+
+
+def test_run_view_infers_validate_slots_and_refuses_a_named_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #3132: `run` is the supported route into a validate checkout,
+    # so it can't keep the agent default shell-command dropped. Run
+    # itself stays Python in both editions -- the printed line names
+    # the Python entry, and the Rust CLI refuses `run` by name -- so
+    # the view the command builds is what's proved here, beside the
+    # command's own mismatch refusal.
+    from wrkslots import cli as wrkslots_cli
+    from wrkslots import imagecmd
+
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    mount = _validate_slots(root, tmp_path)
+    config = wrkslots_cli._load_config(str(root), None)
+    git_view = imagecmd.slot_view(config, "v-git", None)
+    assert git_view.slot_type == "validate"
+    assert git_view.slot_path == root / "worktrees" / "validate" / "v-git"
+    assert git_view.state_directory.name == "v-git"
+    assert git_view.state_directory.parent.name == "validate"
+    eden_view = imagecmd.slot_view(config, "v-eden", None)
+    assert eden_view.slot_type == "validate"
+    assert eden_view.eden_checkout == mount
+    assert imagecmd.slot_view(config, "slot-a", None).slot_type == "agent"
+    with pytest.raises(wrkslots_cli.Refusal, match="is a validate slot, not agent"):
+        imagecmd.slot_view(config, "v-eden", "agent")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(AU_ROOT / "py")
+    refused = subprocess.run(
+        ["python3", "-m", "wrkslots", "--project-root", str(root),
+         "run", "v-git", "--slot-type", "agent", "--print", "--", "/bin/true"],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=300, env=env,
+    )
+    assert refused.returncode != 0
+    assert "slot 'v-git' is a validate slot, not agent" in refused.stderr
+
+
 def test_shell_command_eden_backing_does_not_poison_a_git_slot(tmp_path: Path) -> None:
     # #3195 agentctl-eden-slot-launch: Python's loader never judges an
     # Eden backing by the Git sibling rule. Rust's loader and its
@@ -221,6 +396,7 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
     assert json.loads(rust_result.stdout) == document
     assert {key: document[key] for key in document if key != "command"} == {
         "slot_path": str(root / "worktrees" / "eden-a"),
+        "slot_type": "agent",
         "isolation": "userns",
         "cwd": str(alias),
         "checkout": {"kind": "eden", "path": str(mount)},

@@ -4996,6 +4996,27 @@ run through this route, a build tool or watcher through the alias isn't
 proven (#1685), the Eden daemon still runs outside the slot's caps (#1423),
 and mount-sandboxed monorepo work isn't supported in any mode yet.
 
+Only an **agent slot** can hold a lane, whatever its checkout holds (#3132
+slot-type-launch). Agentctl names no type when it asks wrkslots, because the
+record is the one place that knows it, and the reply carries the record's own
+type. Those checks keep their order: the #3195 landing check runs first, so a
+manager with no landing directory still meets that refusal, while a
+#3195-era manager that names a landing directory but no type keeps launching
+agent slots, since its own mismatch check already proved the type.
+
+A validate slot then refuses by name in both editions, in the same words and
+before a record, tab or pane stands. Boxing its checkout is the easy half;
+the lifecycle is what won't stand. It can't carry the handoff a plain stop
+requires, wrkslots doesn't salvage its work, and recycle refuses it, so a
+lane bound to one couldn't finish. The refusal names both routes that do
+stand — a fresh agent slot for the lane, with cgroup isolation for Eden
+Sapling work, or `wrkslots run SLOT --slot-type validate --cwd <checkout> --
+COMMAND` for a command in that checkout. The same judgement covers the root
+relay line, revive, restart and the owner bind, because every one of them
+asks wrkslots again or reads the status row that carries the type. Type has
+no record field of its own: a slot's type can't change while it stands, and a
+record naming a slot already names an agent slot.
+
 `--slot-isolation userns|cgroup|root` overrides the project's
 `configuration.sandbox.isolation` for this agent: `userns` builds the view in an
 unprivileged user namespace, `root` builds the same view through a short-lived

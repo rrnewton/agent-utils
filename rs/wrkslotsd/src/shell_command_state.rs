@@ -2,9 +2,10 @@
 //! a slot's box (or a coordinator box).
 //!
 //! Mirrors `_cmd_shell_command`: validate the box name or find the
-//! active record, require the systemd user D-Bus (the boxed shell must
+//! active record, take the slot type from that record when the caller
+//! didn't name one, require the systemd user D-Bus (the boxed shell must
 //! keep the pane's process ID), then print one quoted line, or the
-//! `{command, slot_path, isolation}` JSON envelope with `--format
+//! `{command, slot_path, slot_type, isolation, cwd}` JSON envelope with `--format
 //! json`. The printed line still names the Python `run`/`box` entry
 //! (`python3 -I py/wrkslots/__main__.py`), exactly as the Python
 //! edition prints it: `run` and `box` are not ported yet, so the
@@ -349,7 +350,7 @@ pub(crate) fn shell_command_cli(
     root: Option<&Path>,
     machine_override: Option<&str>,
     slot: Option<&str>,
-    slot_type: &str,
+    slot_type: Option<&str>,
     box_mode: bool,
     name: &str,
     writable: Option<&str>,
@@ -378,9 +379,13 @@ pub(crate) fn shell_command_cli(
     if box_mode && checkout_alias.is_some() {
         return Err("shell-command --checkout-alias applies to a slot's box, not --box".to_owned());
     }
+    if box_mode && slot_type.is_some() {
+        return Err("shell-command --slot-type applies to a slot's box, not --box".to_owned());
+    }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
     let mut active_record: Option<Value> = None;
+    let mut held_slot_type: Option<String> = None;
     let box_cwd: Option<PathBuf> = if box_mode {
         if let Some(slot) = slot {
             // With --box there is no SLOT: the parser hands the first
@@ -435,14 +440,24 @@ pub(crate) fn shell_command_cli(
         if active_record.is_none() {
             return Err(format!("slot '{slot}' is not active on machine {selected}"));
         }
+        // The record supplies the type a launcher didn't name
+        // (#3132): active slot names are unique across types, so
+        // there's nothing to guess, while defaulting to `agent`
+        // refused every validate slot asked about without the
+        // option. An explicit type still has to match. The reply
+        // and the printed run line carry the held type, so what a
+        // launcher may bind is its judgement to make from evidence.
         let held = active_record
             .as_ref()
             .and_then(|record| record.get("slot_type"))
             .and_then(Value::as_str)
             .unwrap_or("agent");
-        if held != slot_type {
-            return Err(format!("slot '{slot}' is a {held} slot, not {slot_type}"));
+        if let Some(requested) = slot_type {
+            if held != requested {
+                return Err(format!("slot '{slot}' is a {held} slot, not {requested}"));
+            }
         }
+        held_slot_type = Some(held.to_owned());
         None
     };
     let config = crate::config_validate::load_config(root, machine_override)?;
@@ -520,7 +535,7 @@ pub(crate) fn shell_command_cli(
         argv.push("run".to_owned());
         argv.push(slot.unwrap_or_default().to_owned());
         argv.push("--slot-type".to_owned());
-        argv.push(slot_type.to_owned());
+        argv.push(held_slot_type.clone().expect("a slot record"));
         if let Some((_, _, cwd)) = &launch {
             argv.push("--cwd".to_owned());
             argv.push(cwd.to_string_lossy().into_owned());
@@ -562,6 +577,7 @@ pub(crate) fn shell_command_cli(
         let mut payload = json!({
             "command": line,
             "slot_path": slot_path.to_string_lossy(),
+            "slot_type": held_slot_type.expect("a slot record"),
             "isolation": isolation_out,
             "cwd": cwd.to_string_lossy(),
         });
