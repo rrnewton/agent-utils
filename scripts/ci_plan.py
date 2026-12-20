@@ -47,11 +47,17 @@ def _object(value: object) -> dict[str, object]:
 def decide(plan: dict[str, object]) -> dict[str, str]:
     needs = _object(plan.get("needs"))
     phases = _object(plan.get("phases"))
-    if (not needs or not isinstance(needs.get("rs_workspace"), bool)
+    groups = plan.get("groups")
+    if (not isinstance(needs.get("rs_workspace"), bool)
+            or not isinstance(needs.get("browser"), bool)
             or not isinstance(plan.get("all_contract"), bool)
-            or not isinstance(phases.get("main"), list)
-            or not isinstance(plan.get("groups"), list)
-            or not isinstance(plan.get("graph"), dict)):
+            or not isinstance(groups, list)
+            or not all(isinstance(g, dict) and isinstance(g.get("name"), str)
+                       and isinstance(g.get("state"), str) for g in groups)
+            or not isinstance(plan.get("graph"), dict)
+            or any(not isinstance(phases.get(key), list)
+                   or not all(isinstance(x, str) for x in phases[key])  # type: ignore[attr-defined]
+                   for key in ("main", "gate_exclusive"))):
         raise SystemExit("ci_plan: this isn't a validate --json plan; refusing to guess")
     steps = {x for key in ("main", "gate_exclusive") for x in _strings(phases.get(key))}
     graph = _object(plan.get("graph"))
@@ -79,7 +85,7 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
         # Crates or unnamed cargo work turn the lane on by themselves,
         # since rs_workspace is a tag allowlist a new repository step
         # could sit outside while still testing the workspace.
-        "rust": str(bool(needs.get("rs_workspace")) or bool(crates) or unnamed).lower(),
+        "rust": str(bool(needs.get("rs_workspace")) or bool(crates) or full).lower(),
         # Run groups, not components: shared pytest infrastructure selects
         # groups with no component, and a Rust-only change to a tool with
         # Python steps shouldn't buy six shards.
