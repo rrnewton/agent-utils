@@ -31,7 +31,7 @@ from dagrun.cli import (
 )
 from dagrun.io import dag_from_json
 from dagrun.model import DagConfig, Step
-from dagrun.protocols import CgroupManager, MetricsSink
+from dagrun.protocols import CgroupManager, MetricsSink, RunResult, StepOutcome
 from dagrun.profile_capture import (
     CaptureConfig,
     CaptureKind,
@@ -52,6 +52,43 @@ def test_cgroup_setup_failure_is_environmental_and_pre_node() -> None:
     assert CGROUP_SETUP_ENVIRONMENT_ERROR.startswith("ENVIRONMENT:")
     assert "no DAG node started" in CGROUP_SETUP_ENVIRONMENT_ERROR
     assert "no product build started" in CGROUP_SETUP_ENVIRONMENT_ERROR
+
+
+def test_the_failed_file_names_reds_and_what_never_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3244: the same shape the Rust edition pins, sorted aborted included."""
+    def outcome(tag: str, **kw: object) -> StepOutcome:
+        fields: dict[str, object] = {
+            "tag": tag, "ok": False, "duration_s": 1.5, "summary": "",
+            "returncode": 7, "oomed": False, "oom_kills": 0,
+            "timed_out": False, "cpu_timed_out": False, "reason": "exit 7",
+        }
+        fields.update(kw)
+        return StepOutcome(**fields)  # type: ignore[arg-type]
+
+    result = RunResult(
+        ok=False, wall_s=2.0,
+        outcomes=(outcome("g.z", aborted=True), outcome("g.red"),
+                  outcome("g.a", aborted=True),
+                  outcome("g.unmeasured", no_result=True),
+                  outcome("g.green", ok=True, returncode=0, reason="")),
+        skipped=("g.dependent",), not_launched=("g.dependent", "g.late"),
+        runtime_skips=(("setup.node22", "host node too old"),),
+    )
+    expected = {
+        "failed": [{"tag": "g.red", "reason": "exit 7", "returncode": 7,
+                    "timed_out": False, "cpu_timed_out": False,
+                    "oomed": False, "duration_s": 1.5}],
+        "not_launched": ["g.dependent", "g.late"],
+        "aborted": ["g.a", "g.z"],
+        "runtime_skips": [{"tag": "setup.node22", "reason": "host node too old"}],
+    }
+    assert json.loads(cli._failed_file_body(result)) == expected
+    path = tmp_path / "failed.json"
+    monkeypatch.setenv(cli.FAILED_FILE_ENV, str(path))
+    cli._write_failed_file(result)
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
 
 
 def _capture(args: list[str]) -> tuple[int, str, str]:

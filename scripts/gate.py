@@ -6,6 +6,11 @@ Drop-in replacement for the one-gate-at-a-time flock line:
     scripts/gate --base origin/main --keep-going
     scripts/gate --exclusive -- python3 vibe-talk/tests/read_aloud_blocks_browser.py
 
+This checkout's `validate.py --json` runs straight through, with no queue,
+preflight, ledger row or gate chatter on stdout: it's a plan, not a gate,
+and its JSON is the whole point (#3242). A gated `commit` or `range` run
+records the base that change actually names, never the default.
+
 Shared gates run up to --slots (default 2) concurrently; each gate is already
 boxed by the validation scheduler's own resource caps, so concurrency here is
 admission, not scheduling. A per-host slots file (default
@@ -4604,12 +4609,14 @@ def _identity_at_start(
 
 def _is_full_gate(command: list[str]) -> bool:
     """Whether `command` is a full validation gate (#1262): a validate.py
-    run that is not a step-selected, list-only, or self-test invocation."""
+    run that is not a step-selected, list-only, JSON-plan, or self-test
+    invocation. `--json` implies `--list` in validate.py (#3242)."""
     joined = " ".join(command)
     return (
         any(word.endswith("validate.py") for word in command)
         and "--selected" not in joined
         and "--list" not in command
+        and "--json" not in command
         and "--self-test" not in command
     )
 
@@ -4641,6 +4648,107 @@ def _rerun_problem(command: list[str]) -> str | None:
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def _validate_script_index(command: list[str]) -> int | None:
+    """Where this checkout's validate.py sits in `command`, or None.
+
+    Recognition is by resolved script identity, in the position a launch
+    puts it: a fake script of the same name gets neither an evidence
+    directory nor the plan-only pass-through."""
+    script = (_repo_root() / "scripts" / "validate.py").resolve()
+    index = 1 if command and Path(command[0]).name.startswith("python") else 0
+    if index >= len(command):
+        return None
+    try:
+        named = (Path.cwd() / command[index]).resolve()
+    except OSError:
+        return None
+    return index if named == script else None
+
+
+def _is_json_plan(command: list[str]) -> bool:
+    """Whether `command` is this checkout's `validate.py --json` (#3242)."""
+    index = _validate_script_index(command)
+    return index is not None and "--json" in command[index + 1:]
+
+
+def _validate_change(command: list[str]) -> tuple[str, str] | None:
+    """The `commit REV` or `range A..B` this checkout's validate.py was
+    asked for, in the one position its own parser accepts a verb."""
+    index = _validate_script_index(command)
+    if index is None:
+        return None
+    args = command[index + 1:]
+    if len(args) >= 2 and args[0] in ("commit", "range") and not args[1].startswith("-"):
+        return args[0], args[1]
+    return None
+
+
+def _git_line(root: Path, *argv: str) -> str | None:
+    try:
+        done = subprocess.run(["git", *argv], cwd=root, capture_output=True,
+                              text=True, timeout=10)
+    except Exception:
+        return None
+    line = done.stdout.strip()
+    return line if done.returncode == 0 and line else None
+
+
+def _change_base(command: list[str], root: Path) -> tuple[str, str | None] | None:
+    """(effective base, its SHA) for a commit or range, or None (#3242).
+
+    This mirrors validate.py's own `change_range`: a commit is judged
+    against its first parent, a root commit names itself (that's the base
+    its plan carries), `A..B` starts at A and `A...B` at the merge base.
+    A change git can't resolve keeps its own name with no SHA, because
+    falling back to the default base would record a run nobody asked for.
+    """
+    change = _validate_change(command)
+    if change is None:
+        return None
+    verb, value = change
+    label = f"{verb} {value}"
+    if verb == "commit":
+        target = _git_rev_parse(value, root, commit=True)
+        if target is None:
+            return label, None
+        listed = _git_line(root, "rev-list", "--parents", "-n", "1", target)
+        if listed is None:
+            return label, None
+        parents = listed.split()[1:]
+        sha = parents[0] if parents else target
+        return sha, sha
+    for spelling, from_merge_base in (("...", True), ("..", False)):
+        if spelling in value:
+            left, _, right = value.partition(spelling)
+            break
+    else:
+        return label, None
+    if not left or not right or ".." in right:
+        return label, None
+    before = _git_rev_parse(left, root, commit=True)
+    target = _git_rev_parse(right, root, commit=True)
+    if before is None or target is None:
+        return label, None
+    if from_merge_base:
+        merged = _git_line(root, "merge-base", before, target)
+        if merged is None:
+            return label, None
+        before = merged
+    return before, before
+
+
+def _effective_base(
+        command: list[str], base_ref: str | None, root: Path,
+) -> tuple[str, str | None]:
+    """The base validate.py will select against, beside its SHA."""
+    if base_ref:
+        return base_ref, _git_rev_parse(base_ref, root, commit=True)
+    change = _change_base(command, root)
+    if change is not None:
+        return change
+    return "origin/main", _git_rev_parse("origin/main", root, commit=True)
 
 
 def preflight_changed_paths(root: Path, base: str) -> list[str] | None:
@@ -4784,6 +4892,11 @@ def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
 
 
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
+    if _is_json_plan(command):
+        # A plan measures no tree and runs no step, so admission, the
+        # preflight and the local-pass requirement would only delay it,
+        # and gate's own chatter would pollute the JSON on stdout (#3242).
+        return subprocess.run(command, check=False).returncode
     try:
         base_ref = _command_base(command)
     except ValueError as exc:
@@ -5025,14 +5138,18 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         preflight_identity, preflight_base, preflight_merge_base = _identity_at_start(
             preflight_root, base_ref)
         spool_facts = _measure_effective_base(
-            spool_facts, preflight_root, base_ref, preflight_identity[0])
+            spool_facts, preflight_root, base_ref, preflight_identity[0], command)
+        # A commit or range preflights against its own base, the one
+        # validate.py hands its children, not the default branch (#3242).
+        change = _change_base(command, preflight_root)
+        selected_base = base_ref or (change[1] if change else None)
         # $GATE_PREFLIGHT_COMMAND replaces the checks, so it needs no selection.
         steps, note = ((list(PREFLIGHT_STEPS), None) if os.environ.get("GATE_PREFLIGHT_COMMAND")
-                       else preflight_selection(base_ref))
+                       else preflight_selection(selected_base))
         if note:
             print(note, flush=True)
         spool_facts = {**spool_facts, "preflight_steps": list(steps)}
-        passed, seconds, failed, shown = run_preflight(args.slice, steps, base_ref)
+        passed, seconds, failed, shown = run_preflight(args.slice, steps, selected_base)
         if not passed:
             print(f"gate: preflight FAILED in {seconds:.0f}s, so this run was not queued; "
                   "fix these and run the gate again (--skip-preflight overrides, recorded):",
@@ -5229,7 +5346,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
         Path.cwd(), base_ref)
     spool_facts = _measure_effective_base(
-        spool_facts, Path.cwd(), base_ref, identity_at_start[0])
+        spool_facts, Path.cwd(), base_ref, identity_at_start[0], command)
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5602,18 +5719,10 @@ def _validate_facts(command: list[str], base_ref: str | None) -> dict[str, objec
 
     Recognition is by resolved script identity, and it runs before the
     preflight so a refusal carries the same facts an admitted run does."""
-    script = (_repo_root() / "scripts" / "validate.py").resolve()
-    candidates = command[1:2] if command and Path(command[0]).name.startswith("python") else command[:1]
-    if not candidates or "--list" in command or "--self-test" in command:
+    if (_validate_script_index(command) is None or "--list" in command
+            or "--json" in command or "--self-test" in command):
         return {}
-    try:
-        named = (Path.cwd() / candidates[0]).resolve()
-    except OSError:
-        return {}
-    if named != script:
-        return {}
-    base_ref = base_ref or "origin/main"
-    base_sha = _git_rev_parse(base_ref, Path.cwd(), commit=True)
+    base_ref, base_sha = _effective_base(command, base_ref, Path.cwd())
     merge_base = None
     if base_sha:
         try:
@@ -5635,7 +5744,7 @@ def _validate_facts(command: list[str], base_ref: str | None) -> dict[str, objec
 
 def _measure_effective_base(
         facts: dict[str, object], root: Path, base_ref: str | None,
-        head: str | None) -> dict[str, object]:
+        head: str | None, command: list[str] | None = None) -> dict[str, object]:
     """The effective base beside the tree it belongs to (#3182).
 
     Recognition runs early, but a queue wait can move the ref and the
@@ -5645,8 +5754,9 @@ def _measure_effective_base(
     """
     if facts.get("recognised_validate") is not True:
         return facts
-    effective = base_ref or "origin/main"
-    base_sha = _git_rev_parse(effective, root, commit=True)
+    # The command rides along, or a commit or range would lose the base it
+    # named at exactly the refresh that's meant to pin it (#3242).
+    effective, base_sha = _effective_base(command or [], base_ref, root)
     merge_base = None
     if head and base_sha:
         try:
@@ -5706,9 +5816,10 @@ def _spool_run(
         f"{time.time_ns()}-{uuid.uuid4().hex[:8]}")
     # One identity for the entry, its receipt, and any request translated
     # from it (#3182 validate-default-base-identity). Validate defaults
-    # --base to origin/main and the facts above resolved that exact ref
-    # beside the tree, so filling a missing base from them pins the
-    # base validate would resolve rather than guessing. The ledger row
+    # --base to origin/main, a commit or range names its own base, and
+    # the facts above resolved that exact base beside the tree, so
+    # filling a missing base from them pins the base validate would
+    # resolve rather than guessing. The ledger row
     # keeps its own meaning; only the spool copy is bound. A rerun
     # inherits the rescued run's base only when that entry is still in
     # the spool and names the same head and tree.

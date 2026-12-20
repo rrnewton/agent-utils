@@ -1797,6 +1797,8 @@ def _validate_with_one_cross_node(
         keep_going: bool = False,
         gate_exclusive_phases: object = None,
         pytest_root: Path | None = None,
+        failed_out: object = None,
+        no_result_out: object = None,
     ) -> int:
         assert all_contract
         assert host == {}
