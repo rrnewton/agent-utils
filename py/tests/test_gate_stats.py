@@ -123,7 +123,7 @@ def test_timing_range_carries_denominators_and_missing_data() -> None:
     report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "host-a")
     assert report["host"] == "host-a" and report["gates"] > 0
     assert sum(b["runs"] for b in report["by_size"]) == report["gates"]
-    assert report["local_preflight_waivers"]["of"] == report["gates"]
+    assert report["local_preflight_waivers"]["of"] == 0  # historical rows
     assert any("farm" in item for item in report["missing"])
     text = gate_stats.render_timing(report)
     assert "host-a" in text and "What this can't see" in text
@@ -153,9 +153,9 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
     ledger = [row("gate"), row("gate", steps=409, verdict="aborted",
                                  local_preflight="skipped: --no-local-preflight x"),
               row("exclusive-rerun", rerun=False), row("exclusive-rerun", rerun=True),
-              row("preflight-refused", queued_utc=None, failed_steps=["pkg"])]
+              row("preflight-refused", queued_utc=None, failed_steps=["pkg"], preflight="failed")]
     report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
-    assert report["populations"]["exclusive"]["runs"] == 2
+    assert report["populations"]["exclusive_rerun_kind"]["runs"] == 2
     assert report["reruns"] == 1 and report["exclusive_not_reruns"] == 1
     assert report["local_preflight_waivers"] == {"gates": 1, "of": 1, "rate": 1.0}
     assert report["failed_steps_executions"][0] == {"step": "a", "failed": 2, "of": 2}
@@ -169,3 +169,6 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
     only.write_text(json.dumps(ledger[-1]) + "\n")
     assert gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
                             "--ledger", str(only), "--output", str(tmp_path / "o.md")]) == 0
+
+    assert report["populations"]["preflight_refused"]["payload"]["n"] == 0
+    assert report["populations"]["preflight_refused"]["failed_preflight"]["n"] == 1
