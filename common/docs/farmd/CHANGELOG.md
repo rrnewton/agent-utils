@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.3] - 2026-12-20
+
+### Fixed
+
+- The cold-image explanation test borrows its one job instead of cloning it into a slice, which clippy rightly called unnecessary. The farm's suite passed on the tip before this one; clippy stopped at these two lints.
+
 ## [0.39.2] - 2026-12-20
 
 ### Fixed

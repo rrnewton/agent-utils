@@ -2571,7 +2571,7 @@ mod tests {
             let mut a = ad.clone();
             mutate(&mut a);
             assert_eq!(
-                explain(&cfg, &cold, &[cold.clone()], &workers(a), now),
+                explain(&cfg, &cold, std::slice::from_ref(&cold), &workers(a), now),
                 "image not ready for profile boxed on all fitting workers: [\"w1\"]"
             );
         }
@@ -2607,7 +2607,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            explain(&cfg, &cold, &[cold.clone()], &both, now),
+            explain(&cfg, &cold, std::slice::from_ref(&cold), &both, now),
             "all fitting workers full or vetoed"
         );
     }
