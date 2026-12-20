@@ -535,19 +535,29 @@ struct TrampolineArgs {
 enum TrampolineCommand {
     /// Run the host-side validator and spawner
     Serve {
-        #[arg(long)] socket: std::path::PathBuf,
-        #[arg(long)] profile: Vec<String>,
-        #[arg(long, default_value_t = 8)] cap: usize,
-        #[arg(long)] dry_run: bool,
-        #[arg(long)] once: bool,
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        #[arg(long)]
+        profile: Vec<String>,
+        #[arg(long, default_value_t = 8)]
+        cap: usize,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        once: bool,
     },
     /// Ask infrastructure for a properly provisioned sibling
     Spawn {
-        #[arg(long)] socket: std::path::PathBuf,
-        #[arg(long)] parent: String,
-        #[arg(long)] child: String,
-        #[arg(long)] profile: String,
-        #[arg(long)] slot: String,
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        #[arg(long)]
+        parent: String,
+        #[arg(long)]
+        child: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        slot: String,
     },
 }
 #[derive(Args)]
@@ -7550,16 +7560,55 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Trampoline(value) => {
             use std::io::{BufRead, Write};
             match value.command {
-                TrampolineCommand::Serve { socket, profile, cap, dry_run, once } => {
-                    crate::trampoline::serve(&args.registry, &socket, &profile, cap, dry_run, once)?;
+                TrampolineCommand::Serve {
+                    socket,
+                    profile,
+                    cap,
+                    dry_run,
+                    once,
+                } => {
+                    let mut global_args = vec![
+                        "--herdr-bin".to_owned(),
+                        args.herdr_bin.display().to_string(),
+                        "--tmux-bin".to_owned(),
+                        args.tmux_bin.display().to_string(),
+                    ];
+                    if let Some(backend) = &args.term_backend {
+                        global_args.extend(["--term-backend".to_owned(), backend.clone()]);
+                    }
+                    if let Some(socket_name) = &args.tmux_socket {
+                        global_args.extend(["--tmux-socket".to_owned(), socket_name.clone()]);
+                    }
+                    crate::trampoline::serve(
+                        &args.registry,
+                        &global_args,
+                        &socket,
+                        &profile,
+                        cap,
+                        dry_run,
+                        once,
+                    )?;
                 }
-                TrampolineCommand::Spawn { socket, parent, child, profile, slot } => {
+                TrampolineCommand::Spawn {
+                    socket,
+                    parent,
+                    child,
+                    profile,
+                    slot,
+                } => {
                     let mut stream = std::os::unix::net::UnixStream::connect(&socket)
                         .map_err(|e| Failure::Agent(AgentError::Delivery(e.to_string())))?;
-                    writeln!(stream, "{}", serde_json::json!({"parent": parent, "child": child,
-                        "profile": profile, "slot": slot})).map_err(Failure::Output)?;
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::json!({"parent": parent, "child": child,
+                        "profile": profile, "slot": slot})
+                    )
+                    .map_err(Failure::Output)?;
                     let mut line = String::new();
-                    std::io::BufReader::new(stream).read_line(&mut line).map_err(Failure::Output)?;
+                    std::io::BufReader::new(stream)
+                        .read_line(&mut line)
+                        .map_err(Failure::Output)?;
                     print!("{line}");
                     if !line.contains("\"ok\":true") && !line.contains("\"ok\": true") {
                         return Ok(1);

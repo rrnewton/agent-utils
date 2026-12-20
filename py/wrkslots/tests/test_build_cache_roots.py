@@ -462,3 +462,27 @@ def test_status_reports_root(tmp_path: Path) -> None:
     result = command(project, "status", "--slot", "slot01", "--format", "json")
     assert result.returncode == 0, result.stdout + result.stderr
     assert str(root) in result.stdout
+
+
+def test_nested_slot_allows_only_its_exact_build_out_link(tmp_path: Path) -> None:
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    record = next(item for item in cli._load_active(config).slots if item.slot == "slot01")
+    slot = cli._assert_slot_contents(config, record)
+    cache = cli._slot_build_cache_root(config, "slot01")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    link = slot / "build-out"
+    link.symlink_to(cache)
+    assert cli._assert_slot_contents(config, record) == slot
+    # A sibling target is stray contents, not provisioning.
+    link.unlink()
+    sibling = cache.parent / "slot02"
+    sibling.mkdir()
+    link.symlink_to(sibling)
+    with pytest.raises(cli.Refusal, match="unexpected entries build-out"):
+        cli._assert_slot_contents(config, record)
+    link.unlink()
+    link.mkdir()
+    with pytest.raises(cli.Refusal, match="unexpected entries build-out"):
+        cli._assert_slot_contents(config, record)

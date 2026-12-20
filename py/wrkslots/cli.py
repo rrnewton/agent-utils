@@ -52046,6 +52046,15 @@ def _assert_slot_contents_values(
         allowed_names.add(".eden-state")
     if slot_type == "agent":
         allowed_names.add("HANDOFF.md")
+        # Strict disk provisioning links build-out to this slot's exact
+        # cache directory. Only that symlink is allowed: a directory, a
+        # sibling target, or an unconfigured cache still reads as stray
+        # slot contents.
+        cache = _slot_build_cache_root(config, slot)
+        link = slot_path / "build-out"
+        if (cache is not None and link.is_symlink()
+                and os.path.realpath(link) == os.path.realpath(cache)):
+            allowed_names.add("build-out")
     if slot_type == "validate":
         # Consumer-owned build home inside the slot root (#2698); never
         # a storage finding, never a barrier to removal.

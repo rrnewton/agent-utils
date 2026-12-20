@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-20
+
+### Added
+
+- The spawn trampoline spawns for real (#3334). Infrastructure proves the socket peer descends from the running parent's pinned process in its recorded slot, whatever the slot layout, then starts the sibling through the ordinary strict path with parentage recorded.
+
 ## [0.43.0] - 2026-12-20
 
 ### Added

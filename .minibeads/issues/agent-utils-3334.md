@@ -34,3 +34,21 @@ provisioned sibling in dry run, while unknown profile and direct-report cap
 refused and every request landed in the audit log. Service installation and
 real suspension remain separate. Agentctl pause only holds automation input,
 and no harness has a proved cgroup-freeze pause in this slice.
+
+Real spawn proof, 2026-12-20: a userns-boxed parent in a disposable strict
+project requested a sibling through the host socket. Infrastructure proved
+the peer by ancestry from the parent's live pinned process and its recorded
+slot path, provisioned the child slot cache and build-out link, and started
+the child running under userns with managed_by recording the parent. The
+child ran its trivial turn, and only the two disposable agents were stopped.
+The socket directory must be blessed in the box config, because host /tmp
+isn't visible inside a fresh tmpfs and slot paths can exceed Unix socket
+limits; service installation owns that wiring.
+
+Pause: systemd scope freeze is the harness-agnostic route for slotted
+agents. The child's wrkslots scope froze and thawed cleanly, with
+FreezerState and cgroup.events proving it. That doesn't yet pause the main
+violator shape, an unslotted pane sharing Herdr's session scope, because
+freezing that scope would pause the server and every pane. A real pause
+therefore needs per-agent scopes at launch first, or a proved process-tree
+suspension; hand signals stay out.
