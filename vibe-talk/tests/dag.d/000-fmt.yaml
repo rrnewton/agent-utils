@@ -4,7 +4,7 @@ steps:
     job: fmt
     desc: rustfmt, in check mode
     labels: [validation-vibe-talk]
-    cmd: cd vibe-talk && cargo fmt --locked --all -- --check
+    cmd: cd vibe-talk && cargo fmt --all -- --check
     jobs_flag: ""
     timeout: 480
     cpu_timeout: 60
