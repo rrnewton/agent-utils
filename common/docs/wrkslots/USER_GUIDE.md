@@ -2399,9 +2399,15 @@ group scans in `group_fenced_scans` and `group_fenced_scan_seconds`, the largest
 `group_fallback_reasons`, and seals that failed in `group_seal_failures`. The 60-second budget
 below counts only each slot's own work: the wait for the rest of its group is not charged.
 
-Each slot's work before its first deletion is limited to 60 seconds, counted from when the slot
-takes the registry lock, so that other clients waiting for the lock are not kept waiting past their
-own limits. The limit scales with the salvage work the slot carries: each initialized submodule
+Each slot's work before its first deletion is limited to 60 seconds of CPU, with a wall-clock hang
+backstop beside it. The clock starts before the locks, around the pre-lock Eden pass, and the same
+budget resumes through the lock-free validation, the locked phase and the work up to the first
+deletion, so other clients waiting for the lock are not kept waiting past their own limits by work
+a slot could have done without it. Eden stretches don't spend either clock: enumeration, salvage,
+proof and accounting, peer unmounts and the removal sequence run under the Eden pools the Eden
+section below describes, in-process FUSE hashing included, because a lazy checkout's Sapling
+children would otherwise spend this budget many times over and refuse at whichever bounded step
+came next. Nothing else gets that exclusion, so a mixed row's Git work still counts in full. The limit scales with the salvage work the slot carries: each initialized submodule
 (and each recorded checkout beyond the first) adds 15 seconds, up to a 600-second cap, because
 salvage must visit each of them with its own Git commands. A budget refusal names the phase in
 progress when the budget ran out (for example `budget phase when it ran out: salvage`), as well
@@ -2417,8 +2423,8 @@ partway would leave a removal that only `wrkslots recover` can finish: the local
 repair that follows the path-fence rename, a rollback of the path fence, and the deletion of the
 slot. Once the first file is deleted, the slot's removal runs to completion, and its duration grows
 with the number of files in the slot. The JSON report gives the limit in `item_budget_seconds` and,
-for each removed slot, `seconds_before_deletion`: how long it held the lock before it began
-deleting.
+for each removed slot, `seconds_before_deletion`: the real wall time it took to reach its first
+deletion, Eden stretches included, since excluding them from the budget doesn't rewrite history.
 
 An ordinary `remove` holds the project registry lock only for its state transitions: it validates
 the slot, writes the finish journal and renames the slot directory behind its fence, then releases
@@ -4226,6 +4232,24 @@ exactly the evidence a follow-up would need to move a
 number. The numbers come from the per-call caps below
 and the shape of the sequence, not from timing a real
 removal.
+
+These pools are the only bound Eden work answers to. The
+60-second item budget an agent removal carries doesn't
+charge an Eden stretch on either of its clocks, whether the
+stretch is the pre-lock enumeration, a locked inline proof,
+the handoff tail's draft accounting or the removal sequence
+itself, and whether the time went to Sapling children or to
+this process hashing through the FUSE mount. That matters
+because the item clock starts before the pre-lock pass and
+counts reaped children in full: a clean checkout that fits
+its pools used to spend the budget many times over, and
+removal then refused at the registered liveness command
+without ever spawning it. The phase names the Eden pass while
+it runs and gives the earlier phase back afterwards, so a
+later refusal doesn't blame the stretch that can't have
+spent anything. Admission and liveness, censuses and scans,
+registry work and every Git command keep the item budget
+exactly as they had it, mixed Git-and-Eden rows included.
 
 Each call also gets the smallest of its own cap and what
 its pools have left, so a hung call refuses by name. A plain
