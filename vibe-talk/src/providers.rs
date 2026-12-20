@@ -22,7 +22,7 @@
 //! reports each outcome to the router's one [`AccessWatch`] ([`ChatRouter::access`]), which the
 //! message cache listens to while one is open: see [`crate::cache::access`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -64,6 +64,7 @@ pub struct ChatRouter {
     // browser walk can seed non-owner messages through the seed route.
     fake: Option<Arc<crate::discord::fake::FakeDiscord>>,
     entries: Vec<ProviderEntry>,
+    discord_gateways: BTreeSet<String>,
     default: Option<usize>,
     routes: RwLock<BTreeMap<ChannelId, usize>>,
     display_name: String,
@@ -139,6 +140,7 @@ impl ChatRouter {
         Self {
             fake: None,
             entries,
+            discord_gateways: BTreeSet::new(),
             default,
             routes: RwLock::new(BTreeMap::new()),
             display_name,
@@ -274,10 +276,15 @@ impl ChatRouter {
                 live_poll_seconds: provider.live_poll_seconds,
             });
         }
-        let router = Self::with_profile(entries, config.default_provider_key(), profile);
+        let mut router = Self::with_profile(entries, config.default_provider_key(), profile);
         // Each provider's failures are read as its configured kind says it speaks, never as their
         // bodies look: `#208 persistent-cache`, see [`crate::cache::access::Dialect`].
         for provider in &config.providers {
+            if matches!(&provider.kind, ProviderKind::Discord(discord)
+                if crate::config::is_official_discord_api_base(&discord.api_base))
+            {
+                router.discord_gateways.insert(provider.key.clone());
+            }
             router.access.set_dialect(
                 &provider.key,
                 crate::cache::access::Dialect::of(&provider.kind),
@@ -296,6 +303,12 @@ impl ChatRouter {
             }
         }
         Ok(router)
+    }
+
+    /// Whether this router uses a real Discord Gateway for the named provider.
+    #[must_use]
+    pub fn uses_discord_gateway(&self, key: &str) -> bool {
+        self.discord_gateways.contains(key)
     }
 
     /// How long each provider's operations and calls have taken, in numbers only.

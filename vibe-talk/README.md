@@ -993,7 +993,7 @@ Two things are worth knowing before you begin, because they shape everything els
 | Config file + environment overrides, with validation | **works** |
 | Bearer-token auth, read scope vs write scope | **works** |
 | **Per-request access log** | **works.** One INFO line per HTTP request, per MCP JSON-RPC message, and per tool call. No credential ever, no channel text above DEBUG. |
-| Discord read + post behind a trait | **written, unit-tested; never run against live Discord** |
+| Discord reads, posts, and live messages | **REST reads and posts in use.** Gateway delivery is covered by local WebSocket tests. |
 | In-memory Discord for tests and `--fake-discord` | **works** |
 | Digest (`/digest`) | **works**, extractive and deterministic (no model call). This is the whole-channel digest, not the per-message summary below. |
 | **Per-message summaries and thread names, from one direct HTTP call** (`[summaries.llm]`) | **written, tested against local mocks.** One plain HTTP request per summary or thread name, with no agent harness and no tools: a Messages API call in the Anthropic API's dialect or Google Vertex's, or — with `backend = "meta_gateway"` — a chat-completions call to an AI gateway authenticated by client certificate. See [Summaries](#summaries). |
@@ -6217,17 +6217,18 @@ is the exception, and it exists for two things — the app's channel view should
 messages arrive rather than when something happens to poll, and a reply that lands mid-conversation
 should be able to reach the voice agent on its own instead of waiting to be asked about.
 
-There are two mutually exclusive ways to PRODUCE messages in the same channel-keyed `LiveHub`:
+Native Discord connects to Gateway v10 and pushes new messages in configured guild channels and
+their visible threads. Enable **Message Content Intent** for the bot in the Discord Developer
+Portal. Public threads are visible through the parent channel's permissions. A private thread
+requires an invitation for the bot or **Manage Threads** permission. Configured REST polling
+(`live_poll_seconds`) and cache refresh continue during a Gateway outage. The server logs
+connection failures, reconnects where Discord allows it, and resumes the session where possible.
 
-* a provider's `live_poll_seconds` keeps the built-in authoritative polling source;
-* `ingest.token` enables an external provider adapter to push normalized events to
-  `POST /api/v1/live/events`.
-
-A polled provider may additionally receive content-free change hints at `POST /api/v1/live/hints`.
-That is not a third producer: the hint wakes the poller's own provider client and its one cursor.
-A Slack provider may receive its own stream's records, text included, at `POST
-/api/v1/live/tail` ([Stream records](#stream-records)): published at once, and once between them
-and the poller.
+External adapters use `ingest.token` to push normalized events to `POST /api/v1/live/events`.
+A polled provider can receive content-free change hints at `POST /api/v1/live/hints` to wake its
+poller. A Slack provider can additionally deliver its own stream records at `POST /api/v1/live/tail`
+([Stream records](#stream-records)). The same message going through a native stream and the poller
+produces a single create event.
 
 The browser learns `live_delivery: "off" | "poll" | "push"` from `/api/v1/client-config`, so a
 push-only deployment with a zero poll interval still attaches its SSE stream. In push mode the
@@ -6454,33 +6455,12 @@ ends the stream; guessing a partial replay would hide a gap. The same rule appli
 numeric ids: numeric comparison cannot prove that the bounded tail did not evict an intervening
 message.
 
-### Built-in Discord ingestion is bounded polling, not a Gateway connection
+### Discord REST polling
 
-Discord's real-time mechanism is the Gateway. **This server does not use it.** With
-`discord.live_poll_seconds` set, a background task reads each allowlisted channel on that interval
-and publishes whatever is newer than a per-channel snowflake cursor.
-
-That is deliberately the less capable option:
-
-* **A Gateway is three new things at once.** A WebSocket client for Discord (there is one for
-  ElevenLabs and none for Discord), a heartbeat / resume / session-invalidate state machine, and
-  the privileged `MESSAGE_CONTENT` intent — which the application has to be granted, and without
-  which every message arrives with an empty body.
-* **Polling reuses what is already tested.** `DiscordClient::fetch_page`, `sort_oldest_first`
-  and `MessageId::numeric` are the whole mechanism, and all three already have tests — including
-  the string-versus-numeric snowflake ordering trap, which is exactly the bug a hand-rolled cursor
-  reintroduces, and the `before`/`after` asymmetry, which is the other one.
-* **The fake can genuinely fail.** `FakeDiscord::fail_next` and its unknown-channel refusal mean
-  the poll loop's failure path is exercised by the suite rather than reasoned about.
-
-And one reason that is about sequencing rather than design: **the Discord layer here has still
-never run against live Discord.** Making first contact and introducing a stateful always-connected
-client in the same change is two untested things at once, and when it misbehaves there is no way
-to tell which one is wrong.
-
-**A Gateway remains an upgrade path behind this same seam.** Everything above `src/live.rs` sees a
-`LiveHub` — a channel-keyed publish/subscribe with a bounded replay tail. External adapters already
-publish into it; a native Gateway implementation would do the same.
+With `discord.live_poll_seconds` set, a background task reads each allowlisted channel on that
+interval and publishes whatever is newer than a per-channel snowflake cursor. The poller and the
+Gateway share the same live feed, so a poll that sees a message the Gateway already delivered
+does not publish a second create.
 
 Three rules in the loop are correctness, not tuning:
 
@@ -6497,11 +6477,9 @@ Three rules in the loop are correctness, not tuning:
 
 **Thread replies a provider reads apart are published too.** Slack's `conversations.history`
 lists no thread reply, so for a whole Slack conversation the first page of each tick also carries
-the thread replies posted since the previous tick (see [Live thread
-replies](#live-thread-replies)). They are published in time order among that page's messages, and
-they never move the cursor: a reply read a tick late may be older than a message already published,
-and a cursor moved past a message the page did not hold would skip it. Discord and a compatible
-bridge, whose forward reads already carry replies, are polled exactly as before.
+the thread replies posted since the previous tick (see [Live thread replies](#live-thread-replies)).
+Those replies never move the poller's cursor for the parent channel. Native Discord uses
+Gateway events for thread replies and REST timeline refresh to recover replies the stream missed.
 
 **And a bound on catching up, because "read until caught up, whatever it costs" is a request storm
 against a shared rate limit — and obeying `Retry-After` buys time, not quota.** One tick walks at
@@ -11843,11 +11821,9 @@ Beyond the security list above:
   as HTTP 502**, not as a 429 with a `Retry-After` of its own, because the error-to-status mapping
   in `src/http/api.rs` was left alone; and **there is no queue** — a request that runs out of
   budget is over, not deferred to be sent later.
-* **Live push has never run against live Discord either, and neither has the poller, and neither
-  has the rate-limit handling.** The seeding rule, the cursor, the failure path, the SSE framing
-  and every wait described under "Discord rate limits" are tested against the in-memory fake on a
-  paused clock; the first real deployment with an interval set will be the first time any of it
-  meets Discord's rate limiter.
+* **Discord Gateway latency needs a live rollout measurement.** Local WebSocket tests cover the
+  bot handshake, delivery to the live feed and cache, and session resume. Upon rollout,
+  `vibe_talk::cache::arrivals` logs `lag_ms` and `scope` for first arrivals with `source=push`.
 * **Whether the vendor honours a replayed transcript is UNVERIFIED.** `#46 conversation-replay`
   is complete on this side — the budget, the fencing, the four honesty states and the transport
   switch are all tested — but no billed run has yet confirmed that ElevenLabs puts the payload in
@@ -11869,11 +11845,6 @@ Beyond the security list above:
 * **The MCP endpoint has never been driven by a real ElevenLabs agent.** It is tested against the
   protocol as written and against `curl`; the registration steps above are from the vendor's
   documentation, not from a completed round trip.
-* **The Discord layer has still never run against live Discord.** Adding MCP did not change that:
-  both front doors go through the same untested-against-production client, and
-  `scripts/verify-deployment.sh` has therefore only ever been exercised against the in-memory
-  fake — in CI and by hand. Its checks are protocol-level and transport-level, so they apply
-  unchanged to a real deployment, but the first real run will also be the script's first real run.
 * **Signed URLs have never been minted from live ElevenLabs.** The endpoint, the header, and the
   response shape come from the vendor's current documentation; everything below that is tested
   against an in-memory ElevenLabs that can refuse, and against a loopback HTTP server that proves

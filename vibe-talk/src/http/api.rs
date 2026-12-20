@@ -1317,7 +1317,7 @@ pub async fn client_config(
             replies_in_thread: entry.client.replies_in_thread(),
             broadcast_supported: entry.client.supports_broadcast(),
             idempotent_posts_supported: entry.client.supports_idempotent_posts(),
-            live_delivery: live_delivery(&state, entry.live_poll_seconds),
+            live_delivery: live_delivery(&state, Some(&entry.key), entry.live_poll_seconds),
             live_poll_seconds: entry.live_poll_seconds,
             self_author_id: entry.client.self_author_id(),
             owner_author_id: entry.client.owner_author_id(),
@@ -1373,10 +1373,13 @@ pub async fn client_config(
         build_date: crate::build_info::date(),
         uptime_seconds: Some(crate::build_info::uptime_seconds()),
         live_poll_seconds,
-        live_delivery: live_delivery(&state, live_poll_seconds),
+        live_delivery: live_delivery(
+            &state,
+            state.config.default_provider_key(),
+            live_poll_seconds,
+        ),
         // Only where push is expected: an ingest token says an adapter may
-        // publish here. A fake or Discord-only server never promised push,
-        // and a red banner there is noise that breaks its own layout.
+        // publish here. These diagnostics describe the external adapter.
         push_delivery: {
             let doctor = state
                 .live
@@ -1908,9 +1911,11 @@ pub async fn not_noise(
 
 /// How changes reach the live stream for a provider polled every `poll_seconds`.
 ///
-/// A polled provider is polled whether or not an adapter may push; push applies to the rest.
-fn live_delivery(state: &AppState, poll_seconds: u64) -> LiveDelivery {
-    if poll_seconds > 0 {
+/// Native Discord uses the Gateway first. Other providers with a poller report polling.
+fn live_delivery(state: &AppState, key: Option<&str>, poll_seconds: u64) -> LiveDelivery {
+    if key.is_some_and(|key| state.providers.uses_discord_gateway(key)) {
+        LiveDelivery::Push
+    } else if poll_seconds > 0 {
         LiveDelivery::Poll
     } else if state.config.ingest.enabled() {
         LiveDelivery::Push

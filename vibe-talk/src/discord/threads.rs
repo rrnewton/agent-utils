@@ -155,32 +155,7 @@ impl NativeThread {
     }
 
     fn membership(&self, root: bool) -> MessageThread {
-        MessageThread {
-            class: None,
-            hue: None,
-            display_name: None,
-            summary: None,
-            id: self.id.clone(),
-            root_message_id: Some(MessageId(self.id.clone())),
-            is_root: root,
-            broadcast: false,
-            reply_count: self.replies,
-            // Threads created before July 2022 have counters capped at 50. The wire count does
-            // not promise exactness for every thread, so do not promote it to an exact count.
-            reply_count_exact: false,
-            unread_count: None,
-            unread_exact: false,
-            last_reply_at: None,
-            last_reply_author: None,
-            last_reply_author_id: None,
-            last_reply_excerpt: None,
-            participants: Vec::new(),
-            participants_more: 0,
-            pinned: None,
-            root_done: None,
-            replies_done: None,
-            binding: None,
-        }
+        super::native_membership(&self.id, root, self.replies)
     }
 
     fn summary(&self) -> Result<ThreadSummary, ChatError> {
@@ -621,7 +596,11 @@ impl HttpDiscordClient {
                 .iter()
                 .find(|item| item.serial == serial && item.channel == channel.as_str())
                 .cloned()
-                .ok_or_else(|| refused("this timeline cursor has expired; refresh the channel"));
+                .ok_or_else(|| {
+                    ChatError::CursorExpired(
+                        "this timeline cursor has expired; refresh the channel".to_owned(),
+                    )
+                });
         }
         if cursor.is_some() {
             return Err(refused("timeline cursor has no discovery snapshot"));
@@ -887,30 +866,7 @@ impl HttpDiscordClient {
             } else if message.thread.is_none() {
                 // A native thread channel is created only on its first reply. Until then its
                 // root still offers Thread and Reply's start option through the common record.
-                message.thread = Some(MessageThread {
-                    class: None,
-                    hue: None,
-                    display_name: None,
-                    summary: None,
-                    id: message.id.0.clone(),
-                    root_message_id: Some(message.id.clone()),
-                    is_root: true,
-                    broadcast: false,
-                    reply_count: Some(0),
-                    reply_count_exact: false,
-                    unread_count: None,
-                    unread_exact: false,
-                    last_reply_at: None,
-                    last_reply_author: None,
-                    last_reply_author_id: None,
-                    last_reply_excerpt: None,
-                    participants: Vec::new(),
-                    participants_more: 0,
-                    pinned: None,
-                    root_done: None,
-                    replies_done: None,
-                    binding: None,
-                });
+                message.thread = Some(super::native_membership(message.id.as_str(), true, Some(0)));
             }
             messages.push(message);
         }
@@ -1126,7 +1082,19 @@ impl HttpDiscordClient {
             page.thread = Some(summary);
             return Ok(page);
         }
-        let inventory = self.inventory(channel, cursor.as_ref()).await?;
+        let inventory = match self.inventory(channel, cursor.as_ref()).await {
+            // The full-history walk can spend longer on a page's thread jobs than an inventory
+            // lives. Main is ordered by message ID, so it can keep its boundary after a fresh
+            // discovery. Interactive pages still require the inventory they started with.
+            Err(ChatError::CursorExpired(_))
+                if request.view == TimelineView::Main
+                    && crate::read_reason::ReadReason::current()
+                        == crate::read_reason::ReadReason::Backfill =>
+            {
+                self.inventory(channel, None).await?
+            }
+            result => result?,
+        };
         let has_threads = !inventory.threads.is_empty();
         if request.view == TimelineView::Threads {
             let end = cursor
@@ -2260,6 +2228,46 @@ mod tests {
             message("100", "301", "second root"),
         );
         routes
+    }
+
+    #[tokio::test]
+    async fn native_backfill_keeps_the_main_boundary_after_its_inventory_expires() {
+        use crate::read_reason::ReadReason;
+
+        let mut routes = inventory_routes();
+        ok(
+            &mut routes,
+            "/channels/100/messages?limit=2&before=301",
+            json!([message("100", "201", "older root")]),
+        );
+        let mock = mock(routes, ThreadApi::Native).await;
+        let channel = ChannelId("100".into());
+        let cursor = NativeCursor {
+            channel: channel.0.clone(),
+            view: TimelineView::Main,
+            thread_id: None,
+            snapshot: Some(42),
+            boundary: "301".to_owned(),
+        };
+        let request = TimelineRequest {
+            view: TimelineView::Main,
+            before: Some(cursor.encode().unwrap()),
+            limit: 1,
+            ..TimelineRequest::default()
+        };
+        let error = mock
+            .client
+            .fetch_timeline(&channel, &request)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.cause(), ChatError::CursorExpired(_)));
+        let page = ReadReason::Backfill
+            .scope(mock.client.fetch_timeline(&channel, &request))
+            .await
+            .unwrap();
+        assert_eq!(page.messages[0].id.as_str(), "201");
+        assert!(page.messages[0].thread.as_ref().unwrap().is_root);
+        assert!(!page.has_more);
     }
 
     #[tokio::test]

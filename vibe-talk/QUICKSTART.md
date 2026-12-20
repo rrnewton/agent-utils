@@ -88,20 +88,10 @@ server that may end up reachable from the public internet.
 3. **Bot** tab → **Privileged Gateway Intents** → turn on **MESSAGE CONTENT INTENT** → **Save
    Changes**.
 
-> ### ⚠️ Do not skip the Message Content Intent
->
-> This is one toggle, it is off by default, and it is the single most confusing thing that can go
-> wrong in this whole setup. Without it a bot is delivered messages whose `content` field is
-> **empty** — so the connection works, the channel is found, the message count is right, and every
-> digest line is blank. Nothing reports an error. It looks like the summarizer is broken, or the
-> channel is empty, or this server is broken. It is none of those.
->
-> Honest scope note: this server reads over the Discord **REST** API
-> (`GET /api/v10/channels/{id}/messages`), and the well-documented blank-content behaviour is on
-> the **gateway** event path. We have not run against live Discord and therefore cannot tell you
-> from our own experience whether REST is affected on your account. Enabling it costs one click
-> and closes off the question; leaving it off means that if content does come back blank you will
-> spend an hour before you suspect the right thing. Turn it on.
+   Vibe Talk uses Discord's Gateway for new messages. Discord closes the Gateway connection
+   when the bot requests Message Content without permission. The server logs that failure and
+   continues using its configured REST readers. The bot receives public threads it can view.
+   For private threads, invite the bot to each thread it should see or grant it Manage Threads.
 
 4. **OAuth2** → **URL Generator**:
    * Scopes: **`bot`**

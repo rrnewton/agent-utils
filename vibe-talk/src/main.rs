@@ -831,7 +831,7 @@ async fn main() -> anyhow::Result<()> {
                  interval and what is new is pushed to GET /api/v1/channels/{{id}}/stream. Polling \
                  spends one request to the chat provider per channel per tick."
             );
-        } else if !config.ingest.enabled() {
+        } else if !config.ingest.enabled() && !providers.uses_discord_gateway(&entry.key) {
             tracing::info!(
                 provider,
                 key = entry.key,
@@ -1179,6 +1179,7 @@ async fn main() -> anyhow::Result<()> {
     // `#502 cache-serve-coverage`. The background readers begin once every provider's account
     // has been checked against the message cache's file, or after FIRST_CHECKS_WAIT: a read begun
     // before then writes nothing to the cache and leaves its channel in doubt.
+    vibe_talk::discord::gateway::start(&state, FIRST_CHECKS_WAIT);
     for entry in providers.entries() {
         if entry.live_poll_seconds > 0 {
             let state = state.clone();

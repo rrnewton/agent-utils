@@ -2760,6 +2760,11 @@ impl Sink {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn arrival(&self, chan: &ChanKey, id: &str) -> Option<super::arrivals::Arrived> {
+        self.state.arrivals.of(chan, id)
+    }
+
     /// Begin a shadow evaluation of `ask` of `channel`, before the request's own read goes
     /// upstream: what the cache would have answered, read on the blocking pool while upstream
     /// answers ([`super::shadow`]). Hand the returned [`Shadowed`] upstream's answer; nothing waits

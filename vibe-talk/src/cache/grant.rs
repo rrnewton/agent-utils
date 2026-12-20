@@ -50,6 +50,8 @@ pub enum ServerFill {
     /// but never as a feed that vouches for what it did not report: the stream carries no edits,
     /// deletions or other bots' posts.
     Stream,
+    /// Creations received from the Discord Gateway. Like Stream, this grants no feed coverage.
+    Gateway,
     /// The messages this server posted itself.
     OwnPost,
     /// A scheduled read that keeps spans already held current.
@@ -62,10 +64,11 @@ pub enum ServerFill {
 
 impl ServerFill {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Poller,
         Self::Ingest,
         Self::Stream,
+        Self::Gateway,
         Self::OwnPost,
         Self::Refresher,
         Self::Backfill,
@@ -79,6 +82,7 @@ impl ServerFill {
             Self::Poller => "poller",
             Self::Ingest => "ingest",
             Self::Stream => "stream",
+            Self::Gateway => "push",
             Self::OwnPost => "own-post",
             Self::Refresher => "refresher",
             Self::Backfill => "backfill",
@@ -136,6 +140,7 @@ mod tests {
                 "poller",
                 "ingest",
                 "stream",
+                "push",
                 "own-post",
                 "refresher",
                 "backfill",

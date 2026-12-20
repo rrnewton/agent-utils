@@ -1,54 +1,11 @@
 //! Inbound chat ingestion, and the fan-out that lets a page be TOLD rather than have to ask.
 //!
-//! Everything else in this crate is pulled: a question arrives, a channel is read, an answer goes
-//! back. This module is the one place that runs without being asked, so the two decisions behind
-//! it are written down here rather than left to be inferred from the code.
-//!
-//! There are two mutually exclusive MESSAGE producers. The built-in provider path is bounded
-//! polling; an external provider adapter can instead push normalized create, update, and delete
-//! events through the authenticated `/api/v1/live/events` endpoint. Both publish into the same
-//! [`LiveHub`], and the browser always consumes the same SSE stream. A polled provider may also
-//! receive content-free `/api/v1/live/hints`: a hint merely wakes its existing cursor, while the
-//! periodic interval remains the recovery path, so it is not a second producer.
-//!
-//! A Slack provider's own event-stream records, text included, are the one producer allowed
-//! beside the poller (`/api/v1/live/tail`, `#452 slack-live-ingest`; see [`crate::live_tail`]):
-//! the hub remembers the messages it created ([`CREATED_MEMORY`]), so whichever of the record and
-//! the poller's read comes second publishes nothing new, and a read that says more than the
-//! record goes out as an update.
-//!
-//! # The built-in Discord source is bounded POLLING, not a Gateway connection
-//!
-//! Discord's real-time mechanism is the Gateway, and this server does not use it. It keeps a
-//! per-channel snowflake cursor, seeds it with
-//! [`crate::chat::ChatClient::fetch_recent`], and thereafter walks forward from it with
-//! [`crate::chat::ChatClient::fetch_page`]'s `after` on an interval.
-//!
-//! That is a deliberate choice against the more capable option, for three reasons:
-//!
-//! 1. **A Gateway is three new things at once.** It needs a WebSocket client for Discord (this
-//!    crate has one for ElevenLabs and none for Discord), a heartbeat / resume /
-//!    session-invalidate state machine, and the PRIVILEGED `MESSAGE_CONTENT` intent — which a
-//!    Discord application has to be granted, and without which every message arrives with an
-//!    empty body. Polling needs none of those.
-//! 2. **Polling reuses what is already tested.** `fetch_page`, [`crate::model::sort_oldest_first`]
-//!    and [`crate::model::MessageId::numeric`] are the whole mechanism, and all three already have
-//!    tests — including the string-versus-numeric ordering trap, which is exactly the bug a
-//!    hand-rolled cursor would reintroduce, and the `before`/`after` asymmetry, which is the other
-//!    one.
-//! 3. **The fake can genuinely fail.** [`crate::discord::fake::FakeDiscord`] has `fail_next` and an
-//!    unknown-channel refusal, so the failure path of the poll loop is exercised in the suite
-//!    rather than reasoned about. A Gateway fake would be a second protocol implementation whose
-//!    fidelity nobody could check.
-//!
-//! And one reason that is about sequencing rather than design: **the Discord layer here has never
-//! run against live Discord.** The README says so in Known gaps. Making first contact and
-//! introducing a stateful always-connected client in the same change is two untested things at
-//! once, and when it misbehaves there is no way to tell which one is wrong.
-//!
-//! **A Gateway remains an upgrade path behind this same seam.** Everything above this module sees
-//! [`LiveHub`]: a channel-keyed publish/subscribe with a replay tail. The external adapter endpoint
-//! already publishes into it; a native Gateway implementation would do the same.
+//! Native Discord uses its Gateway for new messages in configured channels and their visible
+//! threads. Slack can receive its own stream records through `/api/v1/live/tail`. Both use the
+//! same [`LiveHub`] as the REST poller and the authenticated `/api/v1/live/events` adapter. A
+//! create from a Gateway or stream record and a later poll of it publish once, with an update
+//! only when the polled copy adds something. Content-free `/api/v1/live/hints` wake the poller's
+//! cursor, which remains available for recovery.
 //!
 //! ## What polling costs, stated plainly
 //!
@@ -363,7 +320,7 @@ enum CreatedCheck {
     /// a correction, an update). A create is still remembered.
     Unchecked,
     /// A provider's event stream pushed it: a message already out is not published again.
-    Pushed,
+    Pushed(crate::cache::ServerFill),
     /// A read found it: a message already out is published again only as an update, and only
     /// when this copy differs.
     Read,
@@ -1168,6 +1125,39 @@ impl LiveHub {
         reply: bool,
         now_ms: i64,
     ) -> Published {
+        self.publish_stream_create(
+            channel,
+            message,
+            reply,
+            now_ms,
+            crate::cache::ServerFill::Stream,
+        )
+    }
+
+    pub(crate) fn publish_gateway_create(
+        &self,
+        channel: &ChannelId,
+        message: Message,
+        reply: bool,
+        now_ms: i64,
+    ) -> Published {
+        self.publish_stream_create(
+            channel,
+            message,
+            reply,
+            now_ms,
+            crate::cache::ServerFill::Gateway,
+        )
+    }
+
+    fn publish_stream_create(
+        &self,
+        channel: &ChannelId,
+        message: Message,
+        reply: bool,
+        now_ms: i64,
+        source: crate::cache::ServerFill,
+    ) -> Published {
         if self.is_history(channel, &message.id, reply, now_ms) {
             return Published::History;
         }
@@ -1186,9 +1176,9 @@ impl LiveHub {
             client_key,
         };
         if reply {
-            self.publish_checked(channel, live, true, None, CreatedCheck::Pushed)
+            self.publish_checked(channel, live, true, None, CreatedCheck::Pushed(source))
         } else {
-            self.publish_inner(channel, live, true, None, CreatedCheck::Pushed)
+            self.publish_inner(channel, live, true, None, CreatedCheck::Pushed(source))
         }
     }
 
@@ -1874,7 +1864,8 @@ impl LiveHub {
                     // Deleted since: a late copy brings nothing back.
                     return Published::Known;
                 };
-                if check == CreatedCheck::Pushed || same_to_a_reader(held, &live.message) {
+                if matches!(check, CreatedCheck::Pushed(_)) || same_to_a_reader(held, &live.message)
+                {
                     return Published::Known;
                 }
                 // A read's copy of a message a push already put out, saying more than the push
@@ -1932,8 +1923,8 @@ impl LiveHub {
             if let Some(sink) = self.cache.get() {
                 // `#452 slack-live-ingest`: a stream's push vouches for no feed, since the stream
                 // carries no edits or deletions.
-                let producer = if check == CreatedCheck::Pushed {
-                    crate::cache::ServerFill::Stream
+                let producer = if let CreatedCheck::Pushed(source) = check {
+                    source
                 } else if deduplicate {
                     crate::cache::ServerFill::Ingest
                 } else {

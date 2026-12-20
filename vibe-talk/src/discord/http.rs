@@ -906,32 +906,15 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
                         .get("id")
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| ChatError::Shape("thread object has no id".to_owned()))?;
-                    Ok(crate::threads::MessageThread {
-                        class: None,
-                        hue: None,
-                        display_name: None,
-                        summary: None,
-                        id: id.to_owned(),
-                        root_message_id: Some(MessageId(field("id")?)),
-                        is_root: true,
-                        broadcast: false,
-                        reply_count: thread
+                    let mut membership = native_membership(
+                        id,
+                        true,
+                        thread
                             .get("message_count")
                             .and_then(serde_json::Value::as_u64),
-                        reply_count_exact: false,
-                        unread_count: None,
-                        unread_exact: false,
-                        last_reply_at: None,
-                        last_reply_author: None,
-                        last_reply_author_id: None,
-                        last_reply_excerpt: None,
-                        participants: Vec::new(),
-                        participants_more: 0,
-                        pinned: None,
-                        root_done: None,
-                        replies_done: None,
-                        binding: None,
-                    })
+                    );
+                    membership.root_message_id = Some(MessageId(field("id")?));
+                    Ok(membership)
                 }
             })
             .transpose()?,
@@ -988,6 +971,40 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
         sent_refs: Vec::new(),
         sent_vestigial: false,
     })
+}
+
+/// Discord uses the starter's message id as the thread id.
+pub(super) fn native_membership(
+    id: &str,
+    root: bool,
+    replies: Option<u64>,
+) -> crate::threads::MessageThread {
+    crate::threads::MessageThread {
+        class: None,
+        hue: None,
+        display_name: None,
+        summary: None,
+        id: id.to_owned(),
+        root_message_id: Some(MessageId(id.to_owned())),
+        is_root: root,
+        broadcast: false,
+        reply_count: replies,
+        // Threads created before July 2022 have counters capped at 50. The wire count does
+        // not promise exactness for every thread, so do not promote it to an exact count.
+        reply_count_exact: false,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    }
 }
 
 /// The most distinct emoji one message keeps. `#219 emoji-reactions`. Channel content sets the

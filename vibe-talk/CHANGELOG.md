@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.12.0 — 2026-12-20
+
+Native Discord pushes new messages in configured guild channels and visible threads to the cache and app over the Discord Gateway. Configured REST polling and refresh remain available during outages.
+
+Discord history backfill refreshes expired thread inventories and continues from the last message boundary.
+
 ## 0.11.18 — 2026-12-18
 
 The rate-limit notice is genuinely page-level now: one surface paints it, a successful refresh clears it, five quiet minutes end the borrowing, and another provider or an offline failure never borrows it (#3331).
