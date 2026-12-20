@@ -300,7 +300,12 @@ mod tests {
     }
 }
 
-pub(crate) fn detect(registry: &Path, now: i64) -> Result<serde_json::Value> {
+pub(crate) fn detect(
+    registry: &Path,
+    now: i64,
+    grace_secs: i64,
+    pause_opt_in: bool,
+) -> Result<serde_json::Value> {
     let project = registry.parent().map(Path::to_path_buf);
     let Some(project) = project.filter(|p| p.join(".wrkslots.yml").is_file()) else {
         return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
@@ -309,6 +314,12 @@ pub(crate) fn detect(registry: &Path, now: i64) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
     }
     let top = designated_coordinator(registry);
+    let state_path = registry.join("strict-disk-state.json");
+    let mut first_seen: std::collections::BTreeMap<String, i64> =
+        std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
     let mut violations = Vec::new();
     let agents = registry.join("agents");
     for entry in std::fs::read_dir(&agents).map_err(|e| fail(e.to_string()))? {
@@ -336,16 +347,80 @@ pub(crate) fn detect(registry: &Path, now: i64) -> Result<serde_json::Value> {
             provision,
             now,
         ) {
+            let key = format!("{}:{}", v.agent, v.kind);
+            let mut v = v;
+            v.first_seen = *first_seen.entry(key).or_insert(now);
+            let rung = ladder(&v, now, grace_secs, pause_opt_in);
+            let mut paused = serde_json::Value::Null;
+            if rung == Ladder::PauseOwed {
+                paused = freeze_record(&record);
+            }
             violations.push(serde_json::json!({
                 "agent": v.agent, "kind": v.kind,
                 "confidence": format!("{:?}", v.confidence).to_lowercase(),
                 "evidence": v.evidence, "fix": v.fix,
-                "ladder": format!("{:?}", ladder(&v, now, 3600, false)).to_lowercase(),
+                "first_seen": v.first_seen,
+                "ladder": format!("{rung:?}").to_lowercase(),
+                "paused": paused,
+                "restart": format!("agentctl strict-resume {} && agentctl stop {}, then start it in a provisioned image slot", v.agent, v.agent),
             }));
         }
     }
+    let _ = std::fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&first_seen).unwrap_or_default(),
+    );
     Ok(
         serde_json::json!({"strict_disk": true, "violations": violations,
-        "pause": "default off; agentctl pause only holds automation input (#3334)"}),
+        "pause": if pause_opt_in { "opt-in scope freeze for provable aged violations" } else { "default off" }}),
     )
+}
+
+fn record_pid(record: &serde_json::Value) -> Option<u64> {
+    ["harness_identity", "custom_process_identity"]
+        .iter()
+        .find_map(|key| record[*key]["pid"].as_u64())
+}
+
+fn scope_of(record: &serde_json::Value) -> std::result::Result<String, String> {
+    let pid = record_pid(record).ok_or("record pins no harness process")?;
+    let cgroup = crate::agent_scope::cgroup(pid).ok_or("harness cgroup couldn't be read")?;
+    let unit = cgroup
+        .trim()
+        .rsplit('/')
+        .next()
+        .filter(|unit| unit.ends_with(".scope"))
+        .ok_or("harness isn't in a scope")?
+        .to_owned();
+    // Only a scope agentctl or wrkslots created for one agent may freeze.
+    // A session scope, or a launcher slice a harness moved itself into,
+    // would pause neighbours, so it refuses by name.
+    let recorded = record["agent_scope"].as_str();
+    if recorded != Some(unit.as_str()) && !unit.starts_with("wrkslots-") {
+        return Err(format!(
+            "harness sits in {unit}, not its recorded per-agent or slot scope; refusing to freeze neighbours"
+        ));
+    }
+    Ok(unit)
+}
+
+fn freeze_record(record: &serde_json::Value) -> serde_json::Value {
+    match scope_of(record).and_then(|unit| crate::agent_scope::freeze(&unit, false).map(|()| unit))
+    {
+        Ok(unit) => {
+            serde_json::json!({"unit": unit, "state": crate::agent_scope::freezer_state(&unit)})
+        }
+        Err(reason) => serde_json::json!({"refused": reason}),
+    }
+}
+
+pub(crate) fn resume(registry: &Path, name: &str) -> Result<serde_json::Value> {
+    let path = registry.join("agents").join(name).join("agent.json");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?)
+            .map_err(|e| fail(e.to_string()))?;
+    let unit = scope_of(&record).map_err(fail)?;
+    crate::agent_scope::freeze(&unit, true).map_err(fail)?;
+    Ok(serde_json::json!({"agent": name, "unit": unit,
+        "state": crate::agent_scope::freezer_state(&unit)}))
 }

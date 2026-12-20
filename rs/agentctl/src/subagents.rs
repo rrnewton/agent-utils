@@ -2063,6 +2063,11 @@ pub trait ManagedApi: AgentApi {
             "masked-path namespace entry is unavailable on this terminal backend",
         ))
     }
+    /// Move a fresh pane shell into its own scope. Test fakes and hosts
+    /// without the route return false; pause later refuses by name.
+    fn enter_agent_scope(&self, _pane: &str, _unit: &str) -> crate::error::Result<bool> {
+        Ok(false)
+    }
     /// Type one environment line into a fresh pane's interactive shell before the harness
     /// starts (the registry's `launch_env`), and wait for the shell to take it.
     fn prepare_launch_shell(
@@ -2669,6 +2674,9 @@ impl ManagedApi for HerdrClient {
         timeout: Duration,
     ) -> crate::error::Result<u64> {
         HerdrClient::enter_slot_sandbox(self, pane, command_line, timeout)
+    }
+    fn enter_agent_scope(&self, pane: &str, unit: &str) -> crate::error::Result<bool> {
+        HerdrClient::enter_agent_scope(self, pane, unit).map(|_| true)
     }
     fn prepare_launch_shell(
         &self,
@@ -17059,6 +17067,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         self.create_presentation(record, options, project_workspace)?;
         let pane_id = record.pane_id.clone().expect("new tab has pane");
+        if slot_command.is_none() && relay_command.is_none() && cfg!(target_os = "linux") {
+            // Every interactive agent gets its own scope at launch
+            // (#3334). Slotted agents already have wrkslots'; without
+            // this, an unslotted pane shares Herdr's session scope and
+            // can never be paused alone. Failure is recorded, not
+            // hidden, and pause refuses an agent with no proved scope.
+            let unit = crate::agent_scope::unit_name(&self.registry, &record.name, &record.token);
+            match self.client.enter_agent_scope(&pane_id, &unit) {
+                Ok(true) => {
+                    record.extra.insert("agent_scope".to_owned(), Value::String(unit));
+                    self.save(record)?;
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "agentctl: warning: {} has no per-agent scope: {error}; freeze pause won't apply",
+                    record.name
+                ),
+            }
+        }
         if let Some(line) = slot_command {
             // Entering the slot box waits on host-wide slot work under
             // load; give it a generous backstop instead of the harness

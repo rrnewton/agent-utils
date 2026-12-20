@@ -6891,4 +6891,34 @@ exception, because it owns the registry and bridges today; boxed agents
 will spawn children through the infrastructure trampoline (#3334) rather
 than receiving registry access. Headless lanes refuse by name until #3328
 lands. `agentctl strict-check` reports provable and inferred violations
-apart, and pausing stays default off.
+apart, and pausing stays default off. Every interactive pane gets its
+own systemd scope at launch, because an unslotted pane would otherwise
+share the terminal server's scope. With `--pause-opt-in`, a provable
+violation aged past `--grace-secs` freezes only that recorded or slot
+scope; inferred signals and harnesses that escaped their scope never
+freeze neighbours. `agentctl strict-resume NAME` thaws it with session
+and queue intact. Every interactive pane gets its
+own systemd scope at launch, because an unslotted pane would otherwise
+share the terminal server's scope. With `--pause-opt-in`, a provable
+violation aged past `--grace-secs` freezes only that recorded or slot
+scope; inferred signals and harnesses that escaped their scope never
+freeze neighbours. `agentctl strict-resume NAME` thaws it with session
+and queue intact. Every interactive pane gets its
+own systemd scope at launch, because an unslotted pane would otherwise
+share the terminal server's scope. With `--pause-opt-in`, a provable
+violation aged past `--grace-secs` freezes only that recorded or slot
+scope; inferred signals and harnesses that escaped their scope never
+freeze neighbours. `agentctl strict-resume NAME` thaws it with session
+and queue intact. Every interactive pane gets its
+own systemd scope at launch, because an unslotted pane would otherwise
+share the terminal server's scope. With `--pause-opt-in`, a provable
+violation aged past `--grace-secs` freezes only that recorded or slot
+scope; inferred signals and harnesses that escaped their scope never
+freeze neighbours. `agentctl strict-resume NAME` thaws it with session
+and queue intact. Every interactive pane gets its
+own systemd scope at launch, because an unslotted pane would otherwise
+share the terminal server's scope. With `--pause-opt-in`, a provable
+violation aged past `--grace-secs` freezes only that recorded or slot
+scope; inferred signals and harnesses that escaped their scope never
+freeze neighbours. `agentctl strict-resume NAME` thaws it with session
+and queue intact.

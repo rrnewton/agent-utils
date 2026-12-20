@@ -52,3 +52,12 @@ violator shape, an unslotted pane sharing Herdr's session scope, because
 freezing that scope would pause the server and every pane. A real pause
 therefore needs per-agent scopes at launch first, or a proved process-tree
 suspension; hand signals stay out.
+
+Per-agent scopes now cover unslotted interactive panes on Herdr and tmux.
+Agentctl moves the fresh shell through StartTransientUnit, so its pid and
+terminal identity don't change. A disposable unslotted agent then proved
+the whole ladder: first notice, louder while pause stayed off, frozen only
+after its provable violation aged past grace with opt-in, and thawed with
+its queued prompt delivered. A harness that escaped into a launcher or
+session scope refuses by name instead of freezing neighbours. Headless
+wrappers already run as their own units, while #3328 still owns their slots.
