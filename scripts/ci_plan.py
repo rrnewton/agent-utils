@@ -70,7 +70,6 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
         # groups with no component, and a Rust-only change to a tool with
         # Python steps shouldn't buy six shards.
         "python": str(bool(run_groups & PYTHON_GROUPS)).lower(),
-        "contract": str("vibe-talk.check.contract" in steps).lower(),
         "crates": "" if full else " ".join(f"-p {c}" for c in sorted(crates)),
         "full": str(full).lower(),
     }
