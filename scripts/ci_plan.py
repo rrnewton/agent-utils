@@ -48,6 +48,7 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
     needs = _object(plan.get("needs"))
     phases = _object(plan.get("phases"))
     if (not needs or not isinstance(needs.get("rs_workspace"), bool)
+            or not isinstance(plan.get("all_contract"), bool)
             or not isinstance(phases.get("main"), list)
             or not isinstance(plan.get("groups"), list)
             or not isinstance(plan.get("graph"), dict)):
@@ -58,7 +59,8 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
     run_groups = {str(g["name"]) for g in (raw_groups if isinstance(raw_groups, list) else [])
                   if isinstance(g, dict) and g.get("state") == "run"}
     crates = {p for tag in steps for p in _strings(_object(graph.get(tag)).get("packages"))}
-    full = bool(plan.get("all_contract"))  # no crates means no MSRV tests, not full
+    unnamed = any(_object(graph.get(tag)).get("unnamed_crates") is True for tag in steps)
+    full = bool(plan["all_contract"]) or unnamed
     known = {c for _, group in MSRV_SHARDS for c in group}
     if crates - known:
         raise SystemExit(f"ci_plan: ungrouped MSRV crates {sorted(crates - known)}")

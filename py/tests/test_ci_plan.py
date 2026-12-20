@@ -117,3 +117,13 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
 def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     for path in ("rustfmt.toml", "scripts/check_no_any.py", "cross/differential.py"):
         assert json.loads(_decide([path], monkeypatch)["msrv_shards"]) == [], path
+
+
+def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
+    for cmd in ("cargo test --workspace --manifest-path rs/Cargo.toml", "cargo test --manifest-path rs/farmd/Cargo.toml", "cargo test --locked --all-targets"):
+        assert validate._cargo_test_packages("rust.new.test", cmd) == ([], True)
+    for cmd in ("cargo test -p farmd", "cargo test -p=farmd", "cargo test --package farmd", "cargo test --package=farmd"):
+        assert validate._cargo_test_packages("rust.farmd.test", cmd) == (["farmd"], False)
+    plan: dict[str, object] = {"needs": {"rs_workspace": True}, "all_contract": False, "phases": {"main": ["x"]}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
+    assert len(json.loads(ci_plan.decide(plan)["msrv_shards"])) == 6
+    with pytest.raises(SystemExit): ci_plan.decide({**plan, "all_contract": "false"})
