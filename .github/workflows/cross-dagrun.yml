@@ -100,8 +100,9 @@ jobs:
         id: msrv-tests
         # The check above stays workspace-wide, since it's cheap beside
         # testing and catches cross-crate breakage. Tests run for the
-        # crates the plan names, the whole workspace only for the whole
-        # contract, and none at all when no chosen step tests a crate —
+        # crates the plan names, the whole workspace for the whole
+        # contract or a step that doesn't name its crates, and none at
+        # all when no chosen step tests a crate —
         # a rustfmt policy change shouldn't buy every Rust test twice.
         env:
           CRATES: ${{ needs.plan.outputs.crates }}
