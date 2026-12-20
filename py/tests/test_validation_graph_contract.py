@@ -3130,56 +3130,77 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
         "websockets", "exceptiongroup", "greenlet", "iniconfig",
         "mypy-extensions", "packaging", "pathspec", "pluggy", "pyee",
         "pygments", "tomli", "typing-extensions"}
+    def check_run(where: str, run: str, directory: object = None) -> int:
+        """Installs in one run block, refusing every other spelling."""
+        found = 0
+        for part in re.split(r"&&|;|\||\n", run.replace("\\\n", " ")):
+            try:
+                words = shlex.split(part, comments=True)
+            except ValueError:
+                words = part.split()
+            if not any(re.fullmatch(
+                    r"pip[0-9.]*(\.exe)?|pipx|uv|uvx|-mpip|pip\.__main__",
+                    w.rsplit("/", 1)[-1]) for w in words):
+                continue
+            if words in (["python", "-m", "pip", "--version"],
+                         ["python3", "-m", "pip", "--version"],
+                         ["uv", "--version"]):
+                continue
+            # One canonical shape, or pip3.12 and uv would hide a
+            # seventh install from the count below.
+            assert words[:4] in (["python", "-m", "pip", "install"],
+                                 ["python3", "-m", "pip", "install"]), (where, part)
+            assert directory in (None, ".", ""), (where, directory)
+            found += 1
+            args = words[4:]
+            requested, skip, constraints = [], False, 0
+            for word in args:
+                if skip:
+                    skip = False
+                    assert word == "validation/python-tools.txt", (where, part)
+                elif word in ("-c", "--constraint"):
+                    skip = True
+                    constraints += 1
+                elif word in ("--upgrade", "-U"):
+                    continue
+                elif word.startswith("-"):
+                    raise AssertionError(f"{where}: unknown pip option {word}")
+                else:
+                    requested.append(word)
+            assert constraints == 1 and not skip, (where, part)
+            for package in requested:
+                assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package), package
+                assert normalise(package) in pins, (where, package)
+        return found
+
     installs = 0
     import yaml
-    paths = sorted([*(REPO_ROOT / ".github/workflows").glob("*.yml"),
-                    *(REPO_ROOT / ".github/workflows").glob("*.yaml")])
-    for path in paths:
-        assert "PIP_" not in path.read_text(), path
-        workflow = yaml.safe_load(path.read_text())
-        jobs = workflow.get("jobs", {}) if isinstance(workflow, dict) else {}
-        runs = [str(step.get("run", "")) for job in jobs.values()
-                if isinstance(job, dict) for step in job.get("steps", [])
-                if isinstance(step, dict)]
-        for run in runs:
-            for part in re.split(r"&&|;|\||\n", run.replace("\\\n", " ")):
-                try:
-                    words = shlex.split(part, comments=True)
-                except ValueError:
-                    words = part.split()
-                if not any(re.fullmatch(r"pip[0-9.]*|pipx|uv", w.rsplit("/", 1)[-1])
-                           for w in words):
-                    continue
-                # One canonical shape, or pip3.12 and uv would hide a
-                # seventh install from the count below.
-                assert words[:4] in (["python", "-m", "pip", "install"],
-                                     ["python3", "-m", "pip", "install"]), (path, part)
-                installs += 1
-                args = words[4:]
-                # An allowlist, like the cargo guard: a requirement file,
-                # an editable URL or a second constraints file would each
-                # be a second answer, attached spelling included.
-                requested, skip, constraints = [], False, 0
-                for word in args:
-                    if skip:
-                        skip = False
-                        assert word == "validation/python-tools.txt", (path, part)
-                    elif word in ("-c", "--constraint"):
-                        skip = True
-                        constraints += 1
-                    elif word in ("--upgrade", "-U"):
-                        continue
-                    elif word.startswith("-"):
-                        raise AssertionError(f"{path}: unknown pip option {word}")
-                    else:
-                        requested.append(word)
-                assert constraints == 1, (path, part)
-                for package in requested:
-                    # Plain names only: a specifier, extra or URL inline
-                    # is a second pin, whatever the constraints say.
-                    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package), package
-                    assert normalise(package) in pins, (path, package)
+
+    def runs_in(node: object) -> list[tuple[str, object]]:
+        if isinstance(node, dict):
+            here = [(str(node["run"]), node.get("working-directory"))] \
+                if "run" in node else []
+            return here + [x for value in node.values() for x in runs_in(value)]
+        if isinstance(node, list):
+            return [x for value in node for x in runs_in(value)]
+        return []
+
+    for path in sorted((REPO_ROOT / ".github").rglob("*.yml")) + \
+            sorted((REPO_ROOT / ".github").rglob("*.yaml")):
+        text = path.read_text()
+        assert not re.search(r"(?m)^\s*PIP_[A-Z_]+\s*:", text), path
+        assert "PIP_CONSTRAINT=" not in text and "PIP_REQUIREMENT=" not in text
+        for run, directory in runs_in(yaml.safe_load(text)):
+            installs += check_run(str(path), run, directory)
     assert installs == 6, installs
+    for bad in ("python -mpip install ruff", "uvx mypy .",
+                "Scripts/pip.exe install ruff", "pip3.12 install ruff",
+                "python -m pip install -c validation/python-tools.txt ruff",
+                "python -m pip install -c validation/python-tools.txt -c other.txt pytest",
+                "PIP_CONSTRAINT=other.txt python -m pip install pytest"):
+        with pytest.raises(AssertionError):
+            check_run("probe", bad)
+    assert check_run("probe", "python -m pip --version") == 0
     assert "python3 -m pip install -c validation/python-tools.txt" in \
         (REPO_ROOT / "setup").read_text()
 
@@ -3188,11 +3209,12 @@ def test_a_crate_doesnt_run_wrkslots_debug_tests(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#1253: validation-rust put wrkslotsd's debug lib tests in every
-    crate's plan. Its component label already selects it for wrkslots."""
+    crate's plan. Its component and workspace-tests labels select it for wrkslots and for a workspace profile change."""
     validate = _validate_module()
     for path, want in (("rs/farmd/src/lib.rs", False),
                        ("rs/tick-hub/src/lib.rs", False),
-                       ("rs/wrkslotsd/src/lib.rs", True)):
+                       ("rs/wrkslotsd/src/lib.rs", True),
+                       ("rs/Cargo.toml", True), ("rs/Cargo.lock", True)):
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
         assert validate.main(["--base", "pinned", "--list"]) == 0
