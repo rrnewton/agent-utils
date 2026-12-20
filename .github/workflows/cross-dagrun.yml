@@ -44,13 +44,17 @@ jobs:
         id: select
         env:
           PULL_BASE: ${{ github.event.pull_request.base.sha }}
+          PULL_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BASE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          # A pull request tests its own commits (#3242): the range since
+          # the merge base, with no working tree in it and that tree's
+          # manifest, lock and graph. A push names its net range the same way.
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            args="--base $PULL_BASE"
+            args="range $PULL_BASE...$PULL_HEAD"
           elif [[ "$GITHUB_EVENT_NAME" == push && -n "$PUSH_BASE" && ! "$PUSH_BASE" =~ ^0+$ ]]; then
-            args="--base $PUSH_BASE"
+            args="range $PUSH_BASE..$GITHUB_SHA"
           else
             args="--all"
           fi
@@ -118,6 +122,10 @@ jobs:
           # Selection compares the checked-out commit with the event's real base. A depth-one
           # checkout cannot answer that question and must not silently become a full run.
           fetch-depth: 0
+          # The pull request's head, not GitHub's merge commit: running a
+          # range needs its target checked out cleanly (#3242). Empty on
+          # other events, where checkout keeps its default.
+          ref: ${{ github.event.pull_request.head.sha }}
           # Hygiene builds the pinned issue reader from ext/minibeads, and a hosted
           # runner has no sibling clone to recover it from (#3241). Without this,
           # both issue-parse steps failed on every hosted run.
@@ -171,7 +179,7 @@ jobs:
         # --keep-going: one failed step no longer aborts the independent ones, so a run names
         # every failure instead of the first and "N not launched". Steps that depend on a failed
         # step are still skipped.
-        run: python3 scripts/validate.py --keep-going $VALIDATE_ARGS
+        run: python3 scripts/validate.py $VALIDATE_ARGS --keep-going
       - name: keep selected browser benchmark measurements
         if: always() && needs.plan.outputs.browser == 'true'
         uses: actions/upload-artifact@v4
