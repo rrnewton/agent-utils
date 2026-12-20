@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.5] - 2026-12-20
+
+### Fixed
+
+- The collect test builds its failure message only on failure, which is what clippy suggested and what the test meant (#3105 farmd-tray-dashboard).
+
 ## [0.38.4] - 2026-12-20
 
 ### Fixed
