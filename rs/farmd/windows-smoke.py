@@ -80,10 +80,10 @@ def pe_imports(exe: pathlib.Path) -> list[str]:
     data = exe.read_bytes()
 
     def u16(at: int) -> int:
-        return struct.unpack_from("<H", data, at)[0]
+        return int(struct.unpack_from("<H", data, at)[0])
 
     def u32(at: int) -> int:
-        return struct.unpack_from("<I", data, at)[0]
+        return int(struct.unpack_from("<I", data, at)[0])
 
     if data[:2] != b"MZ":
         return []
@@ -138,9 +138,30 @@ def owner_only(path: pathlib.Path) -> bool:
                "/grant:r", f"*{sid}:(F)").returncode == 0
 
 
+def user32_dll() -> ctypes.CDLL:
+    """user32 through WinDLL, named dynamically on purpose.
+
+    WinDLL and get_last_error only exist on Windows, so a checker
+    running this file down on Linux hasn't got them in ctypes at all.
+    The smoke itself only ever runs on Windows, where both are there
+    and the stdcall convention WinDLL carries is the one user32 wants.
+    """
+    dll: ctypes.CDLL = getattr(ctypes, "WinDLL")("user32", use_last_error=True)
+    return dll
+
+
+def last_error() -> int:
+    return int(getattr(ctypes, "get_last_error")())
+
+
+def nested(doc: dict[str, object], key: str) -> dict[str, object]:
+    value = doc.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def tray_window(pid: int | None = None) -> int:
     """The hidden tray window's handle, or 0 where there isn't one."""
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32 = user32_dll()
     user32.FindWindowW.restype = ctypes.c_void_p
     hwnd = user32.FindWindowW(TRAY_CLASS, None) or 0
     if hwnd and pid is not None:
@@ -158,7 +179,7 @@ def close_tray(hwnd: int) -> None:
     rather than killing around it; taskkill is only for a window that
     won't go, because a leftover tray would answer the next check.
     """
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32 = user32_dll()
     user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
     deadline = time.time() + 10
     while time.time() < deadline and user32.IsWindow(ctypes.c_void_p(hwnd)):
@@ -265,11 +286,16 @@ def main() -> int:
         # refused, and only the problem code tells those apart.
         check("token DACL set to its owner", owner_only(token))
 
-        def health(server: str, which: pathlib.Path):
+        def health(server: str, which: pathlib.Path) -> tuple[
+                subprocess.CompletedProcess[str], dict[str, object], list[object]]:
             r = run(farmd, "health", "--server", server,
                     "--server-key", SERVER_KEY, "--token-file", str(which))
-            snap = json.loads(r.stdout) if r.stdout.strip() else {}
-            return r, snap, [p.get("code") for p in snap.get("problems", [])]
+            raw: object = json.loads(r.stdout) if r.stdout.strip() else {}
+            snap = raw if isinstance(raw, dict) else {}
+            problems = snap.get("problems")
+            codes = [p.get("code") if isinstance(p, dict) else None for p in problems] \
+                if isinstance(problems, list) else []
+            return r, snap, codes
 
         # Health against nothing: a red snapshot is the contract, and
         # a unix: address keeps that shape instead of becoming usage.
@@ -281,12 +307,12 @@ def main() -> int:
         r, snap, codes = health("127.0.0.1:9", token)
         check("health unreachable is a snapshot", r.returncode == 3
               and snap.get("schema") == "farmd/health/v1"
-              and snap.get("tray", {}).get("icon") == "down"
+              and nested(snap, "tray").get("icon") == "down"
               and codes in (["backend-unreachable"], ["backend-timeout"]),
               f"rc={r.returncode} codes={codes} {r.stderr.strip()[:160]}")
         r, snap, codes = health("unix:/run/farmd.sock", token)
         check("health unix: is red, not usage", r.returncode == 3
-              and snap.get("tray", {}).get("icon") == "down"
+              and nested(snap, "tray").get("icon") == "down"
               and codes == ["backend-unreachable"],
               f"rc={r.returncode} codes={codes}")
         # Everyone may read this one, so the client refuses it before
@@ -366,10 +392,12 @@ def main() -> int:
               and "--detach-console" in text and "smoke-token-canary" not in text,
               text.replace(chr(13), "")[:200])
         r = run(farmd, "install", "status", "--request", str(request))
-        status = json.loads(r.stdout)["status"] if r.returncode == 0 else {}
-        check("install status", status.get("tray_autostart", {}).get("state") == "enabled"
-              and status.get("token_file_mode") is None
-              and status.get("problems") == [], json.dumps(status)[:300])
+        install_status = json.loads(r.stdout)["status"] if r.returncode == 0 else {}
+        check("install status",
+              install_status.get("tray_autostart", {}).get("state") == "enabled"
+              and install_status.get("token_file_mode") is None
+              and install_status.get("problems") == [],
+              json.dumps(install_status)[:300])
         r = run(farmd, "install", "apply", "--request", str(request))
         again = json.loads(r.stdout) if r.returncode == 0 else {}
         check("install again changes nothing", again.get("changed") is False)
@@ -439,22 +467,22 @@ def main() -> int:
         # that proved it sat in this step until it was cancelled.
         cmd_log = d / "stub.log"
         with cmd_log.open("wb") as out:
-            r = subprocess.run([cmd, "/d", "/c", "call", str(awkward_stub)],
-                               stdin=subprocess.DEVNULL, stdout=out,
-                               stderr=subprocess.STDOUT, timeout=30)
+            stub_run = subprocess.run([cmd, "/d", "/c", "call", str(awkward_stub)],
+                                      stdin=subprocess.DEVNULL, stdout=out,
+                                      stderr=subprocess.STDOUT, timeout=30)
         said = cmd_log.read_text(encoding="utf-8", errors="replace")
-        check("cmd runs the Startup stub", r.returncode == 0,
-              f"rc={r.returncode} {said[:200]}")
+        check("cmd runs the Startup stub", stub_run.returncode == 0,
+              f"rc={stub_run.returncode} {said[:200]}")
         try:
             conn, _ = listener.accept()
             with conn:
                 conn.settimeout(10)
-                line = conn.makefile("rb").readline(65536)
-            hello = json.loads(line) if line.strip() else {}
+                wire_line = conn.makefile("rb").readline(65536)
+            hello = json.loads(wire_line) if wire_line.strip() else {}
             check("the stub's tray dialled the farm it was configured for",
                   hello.get("schema") == "farmd/wire/v4"
                   and len(hello.get("challenge", "")) == 64
-                  and b"smoke-token-canary" not in line, repr(line[:200]))
+                  and b"smoke-token-canary" not in wire_line, repr(wire_line[:200]))
         except (OSError, ValueError) as e:
             check("the stub's tray dialled the farm it was configured for",
                   False, repr(e))
@@ -499,7 +527,7 @@ def main() -> int:
             check("bare tray refuses by name where there's no shell",
                   tray.returncode == 1 and err.startswith("farmd: tray-"), err[:300])
     else:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32 = user32_dll()
         result = ctypes.c_size_t(0)
         answered = user32.SendMessageTimeoutW(
             ctypes.c_void_p(hwnd), 0, 0, 0, 0x0002, 5000,  # WM_NULL, abort if hung
@@ -514,7 +542,7 @@ def main() -> int:
                   "the icon or the pump is waiting for one, and no click "
                   "was proven")
             check("bare tray pump answers a sent message", bool(answered),
-                  f"SendMessageTimeoutW={answered} error={ctypes.get_last_error()}")
+                  f"SendMessageTimeoutW={answered} error={last_error()}")
             user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
             try:
                 rc = tray.wait(timeout=10)
