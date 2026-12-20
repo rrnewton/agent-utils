@@ -5220,3 +5220,11 @@ def test_a_typod_known_red_table_refuses(
         monkeypatch.setenv("GATE_KNOWN_RED", str(path))
         entries, problem = gate.known_red_entries()
         assert entries == [] and problem, body
+
+
+def test_toolchain_versions_are_best_effort() -> None:
+    gate = _gate_module()
+    found = gate._toolchain()
+    assert found["python"] and found["host"]
+    assert set(found) >= {"mypy", "pytest", "rustc", "cargo"}
+    assert gate._toolchain() is found
