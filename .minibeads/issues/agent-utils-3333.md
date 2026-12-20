@@ -37,3 +37,12 @@ automation input, so suspension waits for #3334 rather than hand signals.
 "That absolutely needs to be fixed." Strict mode refuses headless lanes by
 name meanwhile, and this series isn't done for a strict team until that lane
 lands.
+
+Gate cache gap, measured 2026-12-20: nested gate trees accumulated about
+70 GB of rs/target and vibe-talk/target inside a slot image on home while
+the build cache stayed nearly empty. Gate.py knows how to prune those two
+checkout targets, but neither it nor validation reads the configured
+build_cache_root or exports CARGO_TARGET_DIR and its vibe-talk equivalent
+under <base>/<slug>/<slot>. Strict mode isn't complete until gates inherit
+that routing by default and report when a step can't use it; relying on
+each operator to remember the environment recreates this leak.
