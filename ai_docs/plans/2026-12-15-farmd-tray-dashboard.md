@@ -416,7 +416,12 @@ the reader for that switch.
 **Evidence, and what's still owed.** The evidence for the Windows client is a cross-build and an import check on the farm, plus a `windows-latest` CI smoke, and no interactive shell click is proven yet.
 The pure parts run everywhere, which is real evidence about
 truncation, classification, layouts, and DACLs and no evidence at
-all about a notification area. A real Windows desktop still owes:
+all about a notification area. The runner's half asks for what a
+runner can actually answer — the artifact's imports and embedded
+guides, a token DACL accepted and refused, a stub cmd really runs,
+and a tray window that answers a sent message and quits on close
+rather than merely staying alive — because a hung pump stays alive
+too, and a pass that can't fail isn't evidence. A real Windows desktop still owes:
 
 - the icon, tooltip, left click, right-click menu, and quit in an
   actual shell, beside a dashboard the click opened;
@@ -429,9 +434,12 @@ all about a notification area. A real Windows desktop still owes:
 - logon through the Startup stub, including whether a console
   flashes before `--detach-console` takes it away, and what Task
   Manager's switch does to a setup status calls enabled;
-- a non-ASCII profile path end to end — batch bytes, token DACL,
-  dashboard child — since `chcp 65001` is a claim about cmd, not a
-  measurement of one.
+- a non-ASCII profile path end to end on a desktop — the CI smoke
+  now installs into a tree with spaces, an ampersand, and non-ASCII
+  in its name and runs the stub through cmd until the tray dials a
+  local listener, which measures `chcp 65001` and the quoting, but a
+  real profile, its DACL, and the dashboard child are still a
+  person's machine.
 
 Until then the guides, the changelog, and this plan shouldn't call
 any of it proven, and a green CI smoke shouldn't be dressed as a
