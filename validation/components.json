@@ -503,13 +503,15 @@
         "rs/bin/tick-hub",
         "rs/tick-hub/",
         "skills/agent-utils-setup/templates/tick-hub/",
-        "skills/tick-hub/",
-        "skills/strict-disk-usage/"
+        "skills/strict-disk-usage/",
+        "skills/tick-hub/"
       ],
       "reverse_dependencies": [],
       "test_files": [
+        "py/tests/test_strict_disk_checker.py",
         "py/tests/test_tickhub_cadence.py",
         "py/tests/test_tickhub_cadence_offset.py",
+        "py/tests/test_tickhub_catalog.py",
         "py/tests/test_tickhub_cli.py",
         "py/tests/test_tickhub_deliver.py",
         "py/tests/test_tickhub_emit.py",
@@ -518,9 +520,7 @@
         "py/tests/test_tickhub_io.py",
         "py/tests/test_tickhub_probes.py",
         "py/tests/test_tickhub_state.py",
-        "py/tests/test_tickhub_yaml.py",
-        "py/tests/test_tickhub_catalog.py",
-        "py/tests/test_strict_disk_checker.py"
+        "py/tests/test_tickhub_yaml.py"
       ]
     },
     "validation-adapters": {
