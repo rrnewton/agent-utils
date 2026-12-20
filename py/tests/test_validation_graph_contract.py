@@ -1924,6 +1924,96 @@ def test_a_shared_cross_input_plans_every_differential_through_it(
         assert f"cross forced by {flag}" in listed, flag
 
 
+def _git(repo: Path, *argv: str) -> str:
+    done = subprocess.run(
+        ("git", *argv), cwd=repo, capture_output=True, text=True, check=False,
+        env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"},
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def test_a_commit_and_a_range_name_exactly_their_own_change(tmp_path: Path) -> None:
+    """#3242: `--base HEAD~1` unions uncommitted work and re-derives a merge
+    base, so it can't say what one commit changed. These can."""
+    validate = _validate_module()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "a.txt").write_text("a\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "root")
+    root = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-qb", "feature")
+    (repo / "feature.txt").write_text("f\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "feature")
+    feature = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "main.txt").write_text("m\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "main moves")
+    main = _git(repo, "rev-parse", "HEAD")
+    # Uncommitted and untracked work must not leak into any of these.
+    (repo / "a.txt").write_text("dirty\n")
+    (repo / "untracked.txt").write_text("u\n")
+
+    commit = validate.change_range("commit", feature, repo_root=repo)
+    assert validate.range_paths(commit, repo_root=repo) == ["feature.txt"]
+    root_change = validate.change_range("commit", root, repo_root=repo)
+    assert root_change.before is None
+    assert validate.range_paths(root_change, repo_root=repo) == ["a.txt"]
+    # The pull-request question differs from the net diff once main moved.
+    pr = validate.change_range("range", f"{main}...{feature}", repo_root=repo)
+    assert pr.before == root
+    assert validate.range_paths(pr, repo_root=repo) == ["feature.txt"]
+    net = validate.change_range("range", f"{main}..{feature}", repo_root=repo)
+    assert validate.range_paths(net, repo_root=repo) == ["feature.txt", "main.txt"]
+    with pytest.raises(SystemExit):
+        validate.change_range("commit", "no-such-revision", repo_root=repo)
+    with pytest.raises(SystemExit):
+        validate.change_range("range", "main", repo_root=repo)
+
+
+def test_commit_json_is_clean_and_uses_that_trees_inputs(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3242: stdout is JSON and nothing else, and the plan doesn't consult
+    the working tree. `changed_paths` raising here is the point."""
+    validate = _validate_module()
+
+    def refuse(*_args: object, **_kwargs: object) -> list[str]:
+        raise AssertionError("a commit plan read the working tree")
+
+    monkeypatch.setattr(validate, "changed_paths", refuse)
+    assert validate.main(["commit", "HEAD", "--json"]) == 0
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    assert plan["change"]["target"]
+    assert plan["changed_paths"]
+    assert plan["phases"]["main"]
+    assert set(plan["needs"]) == {"rust", "python", "browser", "components"}
+    assert all("labels" in step for step in plan["graph"].values())
+    assert "with that tree's manifest" in captured.err
+
+
+def test_running_a_tree_that_is_not_checked_out_refuses(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    validate = _validate_module()
+    assert validate.main(["commit", "HEAD~1"]) == 2
+    assert "refusing to run a tree" in capsys.readouterr().err
+
+
+def test_the_old_spellings_still_parse_as_aliases() -> None:
+    validate = _validate_module()
+    assert validate._split_verb(["adv", "--groups", "rust"]) == (None, None, ["--groups", "rust"])
+    assert validate._split_verb(["all", "--list"]) == (None, None, ["--all", "--list"])
+    assert validate._split_verb(["--base", "x", "--list"]) == (None, None, ["--base", "x", "--list"])
+    assert validate._split_verb(["commit", "HEAD", "--json"]) == ("commit", "HEAD", ["--json"])
+
+
 def test_the_keep_going_flag_reaches_the_graph_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
