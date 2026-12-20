@@ -25,7 +25,7 @@ Python 3.10 lane runs the entire collection across six shards.
 
 # Design
 
-Decide from steps, not groups, and from JSON once #3337 validate-commit-cli
+Decide from steps, not groups, and from JSON once #3242 validate-commit-cli
 provides it; the browser and contract outputs already ask about steps and
 don't have this problem. MSRV keeps a workspace `cargo check`, which is cheap
 beside testing and catches cross-crate breakage, then tests the crates the

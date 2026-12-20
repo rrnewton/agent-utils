@@ -33,7 +33,7 @@ on:
       - common/docs/farmd/QUICKSTART.md
       - common/docs/farmd/USER_GUIDE.md
       - .github/workflows/farmd-windows.yml
-  # A pull request tests its own commits (#3336): Windows breakage
+  # A pull request tests its own commits (#3241): Windows breakage
   # shouldn't wait until after landing to be found.
   pull_request:
     paths:
