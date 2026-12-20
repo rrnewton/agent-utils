@@ -159,7 +159,7 @@ def _read_json(path: Path) -> dict[str, object]:
     """A truncated file is unmeasured evidence, not a crash (#3244)."""
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     return raw if isinstance(raw, dict) else {}
 
@@ -178,7 +178,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
     names: set[str] = set()
     for raw in evidence:
         name, sep, directory = raw.partition("=")
-        if not sep or not name or not directory:
+        if not sep or not name or not directory or "/" in name:
             raise SystemExit(f"nightly_report: {raw!r} isn't NAME=DIR")
         if name in names:
             raise SystemExit(f"nightly_report: lane {name!r} appears twice")
@@ -251,6 +251,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                 and all(isinstance(x.get("planned"), list)
                         and set(x["failed"]) <= set(t for t in x["planned"] if isinstance(t, str))
                         and x.get("complete") is True
+                        and bool(x["failed"]) == (x.get("verdict") == "failed")
+                        and x.get("verdict") in ("pass", "failed")
                         and x.get("failed_steps_recorded") is True for x in parsed))
         if not measured:
             reason = "tonight has an unmeasured lane"
