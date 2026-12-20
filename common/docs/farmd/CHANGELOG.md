@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.36.5] - 2026-12-19
+
+### Changed
+
+- The tray items sit before their tests, so the module reads in the order it runs.
+
 ## [0.36.4] - 2026-12-19
 
 ### Added
