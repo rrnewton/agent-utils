@@ -3136,6 +3136,7 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
     paths = sorted([*(REPO_ROOT / ".github/workflows").glob("*.yml"),
                     *(REPO_ROOT / ".github/workflows").glob("*.yaml")])
     for path in paths:
+        assert "PIP_" not in path.read_text(), path
         workflow = yaml.safe_load(path.read_text())
         jobs = workflow.get("jobs", {}) if isinstance(workflow, dict) else {}
         runs = [str(step.get("run", "")) for job in jobs.values()
@@ -3147,11 +3148,15 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
                     words = shlex.split(part, comments=True)
                 except ValueError:
                     words = part.split()
-                if "install" not in words or not any(
-                        w.rsplit("/", 1)[-1] in ("pip", "pip3") for w in words):
+                if not any(re.fullmatch(r"pip[0-9.]*|pipx|uv", w.rsplit("/", 1)[-1])
+                           for w in words):
                     continue
+                # One canonical shape, or pip3.12 and uv would hide a
+                # seventh install from the count below.
+                assert words[:4] in (["python", "-m", "pip", "install"],
+                                     ["python3", "-m", "pip", "install"]), (path, part)
                 installs += 1
-                args = words[words.index("install") + 1:]
+                args = words[4:]
                 # An allowlist, like the cargo guard: a requirement file,
                 # an editable URL or a second constraints file would each
                 # be a second answer, attached spelling included.
@@ -3178,3 +3183,21 @@ def test_python_tooling_is_pinned_in_one_place() -> None:
     assert installs == 6, installs
     assert "python3 -m pip install -c validation/python-tools.txt" in \
         (REPO_ROOT / "setup").read_text()
+
+
+def test_a_crate_doesnt_run_wrkslots_debug_tests(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1253: validation-rust put wrkslotsd's debug lib tests in every
+    crate's plan. Its component label already selects it for wrkslots."""
+    validate = _validate_module()
+    for path, want in (("rs/farmd/src/lib.rs", False),
+                       ("rs/tick-hub/src/lib.rs", False),
+                       ("rs/wrkslotsd/src/lib.rs", True)):
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        assert ("repository.check.wrkslots-debug-test" in chosen) is want, path
+        assert "repository.check.rust-clippy" in chosen, path
