@@ -1931,7 +1931,12 @@ def test_failed_steps_reach_the_records(tmp_path: Path) -> None:
     path.write_text(json.dumps(
         [{"tag": "rust.a", "reason": "exit 7"}, {"reason": "no tag"}, "junk"]))
     assert validate._read_failed_steps(path) == [{"tag": "rust.a", "reason": "exit 7"}]
-    assert validate._read_failed_steps(path) == []  # cleared, so phases don't double-count
+    # Cleared, so phases don't double-count, and None rather than []:
+    # a runner that never reported isn't a runner reporting no failures.
+    assert validate._read_failed_steps(path) is None
+    assert validate._read_failed_steps(tmp_path / "absent.json") is None
+    path.write_text("[]")
+    assert validate._read_failed_steps(path) == []
 
 
 def test_the_keep_going_flag_reaches_the_graph_run(

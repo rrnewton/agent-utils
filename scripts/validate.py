@@ -1319,21 +1319,21 @@ def _read_no_result_steps(path: Path) -> list[str]:
         pass
     return tags
 
-def _read_failed_steps(path: Path) -> list[dict[str, object]]:
+def _read_failed_steps(path: Path) -> list[dict[str, object]] | None:
     """Read (and clear) dagrun's failed-step report (#3244).
 
-    A missing or unreadable file means the runner never reported, which
-    isn't the same as reporting no failures; callers keep that distinct
-    through the verdict beside it.
+    `None` means the runner never reported, which isn't the same as
+    reporting no failures. Collapsing the two would leave a FAILED
+    verdict beside an empty list, and a nightly would read that as clean.
     """
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return []
+        return None
     with contextlib.suppress(OSError):
         path.write_text("", encoding="utf-8")
     if not isinstance(raw, list):
-        return []
+        return None
     return [x for x in raw if isinstance(x, dict) and isinstance(x.get("tag"), str)]
 
 #: The host settings validate.env may supply (see HOST SETTINGS in the module docstring).
@@ -1986,7 +1986,7 @@ def run(
     keep_going: bool = False,
     gate_exclusive_phases: tuple[list[str], list[str]] | None = None,
     pytest_root: Path | None = None,
-    failed_out: list[dict[str, object]] | None = None,
+    failed_out: list[list[dict[str, object]] | None] | None = None,
 ) -> int:
     """Execute one flattened dagrun graph for the selected contract.
 
@@ -2159,7 +2159,7 @@ def run(
         result = done.returncode
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
-            failed_out.extend(_read_failed_steps(failed_path))
+            failed_out.append(_read_failed_steps(failed_path))
     if exclusive_tags and (result == 0 or keep_going):
         # gate.py releases this run's own admission slot before queueing
         # (the parent is blocked here), then these steps run under the one
@@ -2193,7 +2193,7 @@ def run(
             result = done.returncode
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
-            failed_out.extend(_read_failed_steps(failed_path))
+            failed_out.append(_read_failed_steps(failed_path))
     if no_result_steps and result == 0:
         # A runner that reports NO_RESULT steps must never leave validate
         # reading OK over unmeasured steps, even if it exited 0 (#2207).
@@ -2742,6 +2742,7 @@ def _write_evidence_records(
     timing_problems: list[str],
     timing_missing: list[str],
     failed: list[dict[str, object]] | None = None,
+    failed_reported: bool = False,
 ) -> None:
     """Close the handover: what the records show, and exactly which files.
 
@@ -2753,8 +2754,8 @@ def _write_evidence_records(
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
-        "failed_steps": sorted(str(x["tag"]) for x in failed or []),
-        "failed": failed or [],
+        "failed_steps": sorted(str(x["tag"]) for x in failed or []) if failed_reported else None,
+        "failed": failed if failed_reported else None,
         "cross_coverage": {
             "expected_nodes": expected_cross,
             "missing_nodes": coverage.missing,
@@ -4125,7 +4126,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         # nesting, so socket paths stay as short as before); otherwise the #941 private root.
         pytest_root = stack.enter_context(
             pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
-        failed_steps: list[dict[str, object]] = []
+        failed_steps: list[list[dict[str, object]] | None] = []
         code = run(
             selected,
             components,
@@ -4158,7 +4159,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
                     timing_lines=timing_lines,
                     timing_problems=timing_problems,
                     timing_missing=timing_missing,
-                    failed=failed_steps,
+                    failed=[x for phase in failed_steps for x in phase or []],
+                    failed_reported=bool(failed_steps) and all(x is not None for x in failed_steps),
                 )
             except OSError as error:
                 print(f"validate: cannot close the evidence handover: {error}",
