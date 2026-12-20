@@ -1380,7 +1380,7 @@ fn podman_pin_hooks(hooks: Option<&Path>) -> Result<std::fs::File, String> {
         // `--cap-drop=ALL` is the one doing. Seccomp stays the settled
         // runtime default in this pin, said as such: no override value here is
         // proven to mean the builtin.
-        f.write_all(PIN_TEXT.as_bytes()).map_err(&bad)?;
+        f.write_all(PIN_TEXT.as_bytes()).map_err(bad)?;
         let seals =
             libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
         if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
@@ -1388,7 +1388,7 @@ fn podman_pin_hooks(hooks: Option<&Path>) -> Result<std::fs::File, String> {
         }
         Ok(f)
     }) {
-        Ok(f) => f.try_clone().map_err(&bad),
+        Ok(f) => f.try_clone().map_err(bad),
         Err(e) => Err(e.clone()),
     }
 }

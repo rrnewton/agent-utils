@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.20] - 2026-12-20
+
+### Fixed
+
+- The sealed containers.conf pin stops borrowing its error closure, which rustc 1.99 clippy rightly called a needless borrow in both places. The gate stopped at the library, so this clears the lints it saw and claims nothing about tests or binaries under 1.99.
+
 ## [0.37.19] - 2026-12-19
 
 ### Fixed
