@@ -10,7 +10,7 @@ writes rather than from log scraping. Nothing here runs a test.
 
     python3 scripts/nightly_report.py inventory
     python3 scripts/nightly_report.py cold-receipt --cache rs/target --cache ~/.cargo
-    python3 scripts/nightly_report.py report EVIDENCE_DIR... [--previous REPORT.json]
+    python3 scripts/nightly_report.py report NAME=DIR... [--previous REPORT.json]
 
 Every command prints JSON with `--json`, and a short human form otherwise.
 """
@@ -179,16 +179,24 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         if name in names:
             raise SystemExit(f"nightly_report: lane {name!r} appears twice")
         names.add(name)
+        if Path(directory).resolve() in {Path(str(x["evidence"])).resolve() for x in lanes}:
+            raise SystemExit(f"nightly_report: {directory!r} appears under two names")
         root = Path(directory)
         plan = _read_json(root / "plan.json") if (root / "plan.json").exists() else {}
         records = _read_json(root / "records.json") if (root / "records.json").exists() else {}
         phases = plan.get("phases") if isinstance(plan.get("phases"), dict) else {}
-        tags = sorted({x for key in ("main", "gate_exclusive")
-                       for x in (phases.get(key) or []) if isinstance(x, str)}
-                      if isinstance(phases, dict) else set())
+        raw_tags = [phases.get(key) for key in ("main", "gate_exclusive")] if isinstance(phases, dict) else []
+        well = (all(isinstance(x, list) and all(isinstance(t, str) for t in x)
+                    for x in raw_tags if x is not None)
+                and isinstance(records.get("verdict"), str))
+        tags = sorted({x for part in raw_tags if isinstance(part, list) for x in part
+                       if isinstance(x, str)}) if well else []
         planned.update(tags)
         failed = records.get("failed_steps")
-        failed_tags = sorted(x for x in failed if isinstance(x, str)) if isinstance(failed, list) else []
+        well = well and (not isinstance(failed, list)
+                         or (all(isinstance(x, str) for x in failed)
+                             and set(failed) <= set(tags)))
+        failed_tags = sorted(failed) if well and isinstance(failed, list) else []
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -201,23 +209,33 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             "failed": failed_tags,
             "failed_steps_recorded": isinstance(failed, list),
             # A plan and a verdict, not merely a non-empty records file.
-            "complete": bool(plan) and bool(records.get("verdict")),
+            "complete": bool(tags) and well and bool(records.get("verdict")),
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
         bool(lane["complete"]) and bool(lane["failed_steps_recorded"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
+    qualified_before: set[str] = set()
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
         old_lanes = old.get("lanes")
         well_formed = (
             isinstance(raw_red, list) and all(isinstance(x, str) for x in raw_red)
-            and isinstance(old_lanes, list)
-            and all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in old_lanes))
-        before = set(raw_red) if well_formed else set()  # type: ignore[call-overload]
-        old_names = {str(x["name"]) for x in old_lanes} if well_formed else set()  # type: ignore[attr-defined]
+            and isinstance(old_lanes, list) and bool(old_lanes)
+            and all(isinstance(x, dict) and isinstance(x.get("name"), str)
+                    and isinstance(x.get("failed"), list)
+                    and all(isinstance(t, str) for t in x["failed"]) for x in old_lanes)
+            and len({str(x["name"]) for x in old_lanes if isinstance(x, dict)}) == len(old_lanes))
+        parsed = ([x for x in old_lanes if isinstance(x, dict)]
+                  if well_formed and isinstance(old_lanes, list) else [])
+        old_names = {str(x["name"]) for x in parsed}
+        if well_formed and isinstance(raw_red, list):
+            qualified_before = {
+                f"{x['name']}/{t}" for x in parsed
+                for t in (x["failed"] if isinstance(x["failed"], list) else [])}
+            before = {x for x in raw_red if isinstance(x, str)}
         if not measured:
             reason = "tonight has an unmeasured lane"
         elif not well_formed or old.get("measured") is not True:
@@ -226,6 +244,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             reason = f"the lane set changed: {sorted(old_names)} then {sorted(names)}"
         else:
             comparable, reason = True, "both nights measured the same lanes"
+    qualified_red = {f"{lane['name']}/{t}" for lane in lanes for t in lane["failed"]}  # type: ignore[attr-defined]
+    qualified_planned = {f"{lane['name']}/{t}" for lane in lanes for t in lane["planned"]}  # type: ignore[attr-defined]
     by_namespace: dict[str, list[str]] = {}
     for tag in sorted(red):
         by_namespace.setdefault(tag.split(".")[0], []).append(tag)
@@ -242,10 +262,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
         # get fixed, it stopped being asked about.
-        "new_red": sorted(red - before) if comparable else None,
-        "still_red": sorted(red & before) if comparable else None,
-        "fixed": sorted((before & planned) - red) if comparable else None,
-        "not_planned_tonight": sorted(before - planned) if comparable else None,
+        "new_red": sorted(qualified_red - qualified_before) if comparable else None,
+        "still_red": sorted(qualified_red & qualified_before) if comparable else None,
+        "fixed": sorted((qualified_before & qualified_planned) - qualified_red) if comparable else None,
+        "not_planned_tonight": sorted(qualified_before - qualified_planned) if comparable else None,
         "unclassified": sorted(red),
     }
 
@@ -283,7 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if result["comparable"]:
             print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
-                  f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
+                  f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed, "  # type: ignore[arg-type]
+                  f"{len(result['not_planned_tonight'])} not planned tonight")  # type: ignore[arg-type]
         else:
             print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
                   f"not comparable: {result['comparison_reason']}")
