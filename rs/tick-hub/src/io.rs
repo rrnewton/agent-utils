@@ -995,6 +995,78 @@ print(f'HEALTH: {name} ok age_secs=0 threshold_secs=0 detail="installed == {safe
 raise SystemExit(0)
 "#;
 
+const CATALOG_GIT_REF_SYNC: &str = r#"
+import subprocess, sys, time
+name, repo, local_ref, remote_ref, do_fetch, remote, max_behind, max_ahead, max_lag_hours, skill = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4],
+    sys.argv[5] == "1", sys.argv[6], int(sys.argv[7]), int(sys.argv[8]),
+    int(sys.argv[9]), sys.argv[10],
+)
+def run_git(*args):
+    try:
+        return subprocess.run(
+            ["git", "-C", repo, *args],
+            capture_output=True, text=True, errors="replace",
+        )
+    except OSError as error:
+        print(f"summary=could-not-check: {error}")
+        raise SystemExit(75)
+if do_fetch:
+    fetched = run_git("fetch", remote, "--quiet")
+    if fetched.returncode != 0:
+        detail = ((fetched.stderr or fetched.stdout).strip().splitlines() or ["fetch failed"])[0][:200]
+        print(f"summary=could-not-check: git fetch {remote} failed: {detail}")
+        raise SystemExit(75)
+counts = run_git("rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}")
+if counts.returncode != 0:
+    detail = ((counts.stderr or counts.stdout).strip().splitlines() or ["rev-list failed"])[0][:200]
+    print(f"summary=could-not-check: rev-list {local_ref}...{remote_ref} failed: {detail}")
+    raise SystemExit(75)
+parts = counts.stdout.strip().split()
+if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    print(f"summary=could-not-check: unparseable rev-list output {counts.stdout.strip()!r}")
+    raise SystemExit(75)
+ahead, behind = int(parts[0]), int(parts[1])
+lag_secs = 0
+if behind > 0:
+    oldest = run_git("log", "--reverse", "--format=%ct", "-n", "1", f"{local_ref}..{remote_ref}")
+    if oldest.returncode == 0 and oldest.stdout.strip().isdigit():
+        lag_secs = max(0, int(time.time()) - int(oldest.stdout.strip()))
+lag_hours = lag_secs / 3600.0
+diverged = ahead > 0 and behind > 0
+behind_exceeded = behind > max_behind and (max_lag_hours <= 0 or lag_hours >= max_lag_hours)
+ahead_exceeded = max_ahead >= 0 and ahead > max_ahead
+triggered = behind_exceeded or ahead_exceeded
+status = "stale" if triggered else "ok"
+threshold_secs = max_lag_hours * 3600 if max_lag_hours > 0 else 0
+div_str = "true" if diverged else "false"
+safe_local = local_ref.replace("\\", "\\\\").replace('"', '\\"')
+safe_remote = remote_ref.replace("\\", "\\\\").replace('"', '\\"')
+detail = (
+    f"local={safe_local} remote={safe_remote} ahead={ahead} behind={behind} "
+    f"lag_hours={lag_hours:.1f} diverged={div_str}"
+)
+print(f'HEALTH: {name} {status} age_secs={lag_secs} threshold_secs={threshold_secs} detail="{detail}"')
+if triggered:
+    reasons = []
+    if behind_exceeded:
+        if max_lag_hours > 0:
+            reasons.append(f"{behind} behind {safe_remote} for {lag_hours:.1f}h (>= {max_lag_hours}h)")
+        else:
+            reasons.append(f"{behind} commit(s) behind {safe_remote}")
+    if ahead_exceeded:
+        reasons.append(f"{ahead} commit(s) ahead of {safe_remote}")
+    if diverged:
+        reasons.append("diverged")
+    summary = "; ".join(reasons)
+    print(
+        f"ACTION: {skill} local_ref={local_ref} remote_ref={remote_ref} "
+        f"ahead={ahead} behind={behind} lag_hours={lag_hours:.1f} diverged={div_str} "
+        f'title="{safe_local} vs {safe_remote}: {summary}"'
+    )
+raise SystemExit(0)
+"#;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1056,6 +1128,22 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             &["repo", "ref", "source_dir", "hooks", "hooks_dir"],
             1800,
             30,
+        ),
+        (
+            "git-ref-sync",
+            &[
+                "repo",
+                "local_ref",
+                "remote_ref",
+                "fetch",
+                "remote",
+                "max_behind",
+                "max_ahead",
+                "max_lag_hours",
+                "skill",
+            ],
+            3600,
+            60,
         ),
         (
             "bridge-health",
@@ -1195,6 +1283,68 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             let mut args = vec![name.clone(), repo, git_ref, source_dir, hooks_dir];
             args.extend(hooks);
             (catalog_cmd(CATALOG_GIT_HOOKS_DRIFT, &args), String::new())
+        }
+        "git-ref-sync" => {
+            let repo = catalog_str(object, "repo", where_, "")?;
+            let local_ref = catalog_str(object, "local_ref", where_, "")?;
+            let remote_ref = catalog_str(object, "remote_ref", where_, "")?;
+            if local_ref.chars().any(is_whitespace) || remote_ref.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: 'local_ref' and 'remote_ref' must not contain whitespace"
+                )));
+            }
+            let fetch = opt_bool(object, "fetch", false, where_)?;
+            let remote = catalog_str(object, "remote", where_, "origin")?;
+            if remote.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'remote' must not contain whitespace"
+                )));
+            }
+            let max_behind = opt_nonnegative_int(object, "max_behind", 0, where_)?;
+            let max_ahead = match object.get("max_ahead") {
+                Some(value) if !value.is_null() => {
+                    opt_nonnegative_int(object, "max_ahead", 0, where_)?
+                }
+                _ => -1,
+            };
+            let max_lag_hours = match object.get("max_lag_hours") {
+                Some(value) if !value.is_null() => {
+                    let hours = opt_int(object, "max_lag_hours", 0, where_)?;
+                    if hours <= 0 {
+                        return Err(TickConfigError(format!(
+                            "{where_}: field 'max_lag_hours' must be positive"
+                        )));
+                    }
+                    hours
+                }
+                _ => 0,
+            };
+            let skill = catalog_str(object, "skill", where_, "git-ref-sync")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_GIT_REF_SYNC,
+                    &[
+                        name.clone(),
+                        repo,
+                        local_ref,
+                        remote_ref,
+                        if fetch { "1" } else { "0" }.into(),
+                        remote,
+                        max_behind.to_string(),
+                        max_ahead.to_string(),
+                        max_lag_hours.to_string(),
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
         }
         "btrfs-metadata" => {
             let mount = catalog_str(object, "mount", where_, "")?;
@@ -2256,6 +2406,134 @@ mod tests {
             r#"{"checks":[{"use":"git-hooks-drift","repo":"/tmp"}]}"#,
             r#"{"checks":[{"use":"git-hooks-drift","repo":"/tmp","hooks":["../evil"]}]}"#,
             r#"{"checks":[{"use":"git-hooks-drift","hooks":["pre-push"]}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn git_ref_sync_checks_behind_ahead_and_promotion_lag() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo =
+            std::env::temp_dir().join(format!("tick-hub-ref-sync-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str], extra_env: &[(&str, &str)]| {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let status = cmd.status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"], &[]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        git(&["add", "."], &[]);
+        git(&["commit", "-q", "-m", "base"], &[]);
+        git(&["checkout", "-q", "-b", "integration"], &[]);
+
+        let repo_str = repo.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+
+        // 1. Equal refs -> ok, 0 actions
+        let equal = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: main, remote_ref: integration}}\n"
+        ));
+        assert_eq!(equal.actions_emitted, 0);
+        assert!(equal
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-ref-sync ok ")));
+
+        // 2. integration advances with a fresh commit -> behind=1 fires when max_lag_hours unset
+        std::fs::write(repo.join("b.txt"), "2\n").unwrap();
+        git(&["add", "."], &[]);
+        git(&["commit", "-q", "-m", "fresh"], &[]);
+        let behind = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: main, remote_ref: integration}}\n"
+        ));
+        assert_eq!(behind.actions_emitted, 1);
+        assert!(behind
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: git-ref-sync ") && l.contains("behind=1")));
+
+        // 3. With max_lag_hours=24, a fresh commit does NOT yet fire
+        let fresh_lag = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: main, remote_ref: integration, max_lag_hours: 24}}\n"
+        ));
+        assert_eq!(fresh_lag.actions_emitted, 0);
+        assert!(fresh_lag
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-ref-sync ok ")));
+
+        // 4. Backdated unpromoted commit -> lag exceeds max_lag_hours=24 -> fires!
+        git(&["checkout", "-q", "-b", "old_branch", "main"], &[]);
+        std::fs::write(repo.join("old.txt"), "old\n").unwrap();
+        git(&["add", "."], &[]);
+        git(
+            &["commit", "-q", "-m", "old"],
+            &[("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")],
+        );
+        let stale_lag = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: main, remote_ref: old_branch, max_lag_hours: 24}}\n"
+        ));
+        assert_eq!(stale_lag.actions_emitted, 1);
+        assert!(stale_lag
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-ref-sync stale ")));
+
+        // 5. Ahead check: old_branch vs main with max_ahead=0 fires with ahead=1
+        let ahead = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: old_branch, remote_ref: main, max_ahead: 0}}\n"
+        ));
+        assert_eq!(ahead.actions_emitted, 1);
+        assert!(ahead
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: git-ref-sync ") && l.contains("ahead=1")));
+
+        // 6. Missing ref -> NO_RESULT (exit 75)
+        let missing = run_case(&format!(
+            "checks:\n  - {{use: git-ref-sync, repo: \"{repo_str}\", local_ref: main, remote_ref: no_such_ref}}\n"
+        ));
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: git-ref-sync ")));
+
+        for bad in [
+            r#"{"checks":[{"use":"git-ref-sync","repo":"/tmp","local_ref":"main"}]}"#,
+            r#"{"checks":[{"use":"git-ref-sync","repo":"/tmp","local_ref":"main","remote_ref":"origin/main","max_lag_hours":0}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }

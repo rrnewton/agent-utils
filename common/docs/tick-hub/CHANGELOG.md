@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.0] - 2026-12-20
+
+### Added
+
+- Catalog check `git-ref-sync` compares `local_ref` and `remote_ref` (with optional `fetch`, `max_behind`, `max_ahead`, and `max_lag_hours` promotion-lag threshold), relaying `HEALTH:` and `ACTION: git-ref-sync` and exiting 75 (`NO_RESULT`) on fetch or ref errors.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

@@ -130,6 +130,7 @@ with the strict-disk-usage skill.
   disk-free          30m      path (required) action_gb=250 [pressure_gb] error_gb=100 [min_free_pct] [skill]
   eden-checkouts     hourly   max=5, counted from the mount table
   git-hooks-drift    30m      repo, hooks (required) ref=origin/main source_dir=scripts/git-hooks
+  git-ref-sync       hourly   repo, local_ref, remote_ref (required) [fetch] [max_behind] [max_ahead] [max_lag_hours]
   bridge-health      5m       registry, bridge_state, agentctl=agentctl
   agent-watch        15m      registry, agentctl=agentctl
   slot-orphans       6h       project_root, wrkslots=wrkslots
@@ -143,6 +144,7 @@ checks:
   - {use: disk-free, path: /data, action_gb: 250, pressure_gb: 200, error_gb: 100}
   - {use: eden-checkouts, max: 5}
   - {use: git-hooks-drift, repo: ~/work/team, ref: origin/main, hooks: [pre-push, pre-commit]}
+  - {use: git-ref-sync, repo: ~/work/team, local_ref: main, remote_ref: origin/main, fetch: true}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
   - {use: slot-orphans, project_root: ~/work/team}
@@ -1034,7 +1036,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.8.0\n"));
+        assert!(version.starts_with("tick-hub 0.9.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
