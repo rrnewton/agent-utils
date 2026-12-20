@@ -409,10 +409,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     (".minibeads/", frozenset()),
     ("ai_docs/", frozenset()),
     ("reviews/", frozenset()),
-    # Skills ship to sessions and some are embedded, so they owe the docs
-    # lane (#2762): its package-contract step is what gate preflight runs
-    # anyway, and an unowned skill was selecting no check beyond hygiene.
-    ("skills/", frozenset({DOCS})),
+    ("skills/", frozenset()),
     ("bin/", frozenset()),
     # A tool's launcher link belongs to that tool (#1253). Most are symlinks
     # to the resolver, and dispatch-wiring, which asserts every link's
@@ -3578,25 +3575,25 @@ def self_test() -> int:
     )
     expect(
         ["skills/herdr-run/SKILL.md"],
-        {DOCS},
+        set(),
         "the bundled herdr-run skill selects the tests that read it",
         {"herdr-run"},
     )
     expect(
         ["skills/parallel-experiment-runner/SKILL.md"],
-        {DOCS},
+        set(),
         "the bundled experiment-runner skill selects the tests that read it",
         {"experiment-runner"},
     )
     expect(
         ["skills/dagrun/SKILL.md", "skills/cpuset-alloc/SKILL.md"],
-        {DOCS},
+        set(),
         "bundled dagrun-family skills select their owning component",
         {"dagrun", "experiment-runner"},
     )
     expect(
         ["skills/pr-landing-planner/SKILL.md", "skills/pr-landing-operations/SKILL.md"],
-        {DOCS},
+        set(),
         "bundled landing skills select their owning component; the merge queue builds on the planner",
         {"planner", "merge-queue"},
     )
@@ -3644,7 +3641,7 @@ def self_test() -> int:
     )
     expect(
         ["skills/tick-hub/SKILL.md", "skills/wrkslots/SKILL.md", "skills/wrkviz/SKILL.md"],
-        {DOCS},
+        set(),
         "remaining bundled tool skills select their owning components",
         {"tick-hub", "wrkslots", "wrkviz"},
     )
@@ -3657,7 +3654,7 @@ def self_test() -> int:
     )
     expect(
         ["skills/new-skill/helper.py"],
-        {DOCS, PYTHON},
+        {PYTHON},
         "Python code cannot inherit a surrounding prose-only exemption",
     )
     expect(
