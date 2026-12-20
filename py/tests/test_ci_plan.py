@@ -103,6 +103,11 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
                  'args="range $PUSH_BASE..$GITHUB_SHA"', 'args="--all"',
                  "python3 scripts/validate.py $args --json > /tmp/validation-plan.json"):
         assert line in select["run"], line
+    for line in ('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then',
+                 'elif [[ "$GITHUB_EVENT_NAME" == push'):
+        assert line in select["run"], line
+    assert any(s.get("uses") == "dtolnay/rust-toolchain@1.85.0"
+               for s in jobs["rust-msrv"]["steps"])
     assert select["env"] == {
         "PULL_BASE": "${{ github.event.pull_request.base.sha }}",
         "PULL_HEAD": "${{ github.event.pull_request.head.sha }}",
@@ -274,3 +279,18 @@ def test_cheap_cargo_shapes_stay_honest() -> None:
     assert validate._cargo_test_packages(
         "rust.x.test", "cargo test -p farmd && scripts/run-more",
         "cargo-test") == (["farmd"], True)
+
+
+def test_only_a_cd_command_suppresses_rs_tests() -> None:
+    cases = {
+        "# cd vibe-talk\ncargo test --workspace": ([], True),
+        "cargo test -p farmd -- cd vibe-talk && cargo test --workspace":
+            (["farmd"], True),
+        "(cd vibe-talk && cargo test -p vibe-talk) && cargo test -p farmd":
+            (["farmd"], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages(
+            "repository.check.new", cmd, "cargo-test") == want, cmd
+    assert validate._cargo_test_packages(
+        "repository.check.new", "cd vibe-talk && cargo miri test") == ([], False)
