@@ -347,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         if result["comparable"]:
             print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
                   f"{len(result['still_red'])} lane still red, {len(result['no_longer_red'])} lane no longer red, "  # type: ignore[arg-type]
+                  f"{len(result['red_after_failed_lane'])} red after a failed lane, "  # type: ignore[arg-type]
                   f"{len(result['not_planned_tonight'])} not planned tonight")  # type: ignore[arg-type]
         else:
             print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
