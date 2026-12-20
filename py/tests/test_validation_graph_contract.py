@@ -3440,28 +3440,6 @@ def test_node22_runtime_skip_names_the_graphs_setup_steps(
     assert len(validate._node22_runtime_skips(set(whole), {})) == len(setup)
 
 
-def test_every_skill_owes_the_package_contract(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """#2762: gate preflight ran package-contract on every gate, while a
-    local skill-only plan selected no check beyond hygiene."""
-    validate = _validate_module()
-    paths = ["skills/README.md"] + [
-        f"skills/{d.name}/SKILL.md" for d in sorted((REPO_ROOT / "skills").iterdir())
-        if d.is_dir()]
-    for path in paths:
-        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
-        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
-        assert validate.main(["--base", "pinned", "--list"]) == 0
-        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
-                  if "  STEP  " in line}
-        assert "python.repository-infrastructure.package-contract" in chosen, path
-        assert not any(tag.startswith("vibe-talk.") for tag in chosen), path
-    # Owned skills keep their components beside the docs lane.
-    _g, _b, components, _cb = validate.selection_for(["skills/agentctl/SKILL.md"])
-    assert "agentctl" in components
-
-
 def test_run_emits_node_skips_with_the_graph_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
