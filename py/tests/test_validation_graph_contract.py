@@ -3348,3 +3348,34 @@ def test_steps_mode_covers_a_partition_once(
          "b": {"deps": ["c"]}, "c": {}}, {"a"}) == {"a", "b", "c"}
     with pytest.raises(SystemExit):
         validate.main(["--steps", "no.such.step", "--list"])
+
+
+def test_a_launcher_link_runs_its_tool_not_everything(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1253: common/bin/ made a symlink global, so repointing dirsize
+    planned 409 steps. The resolver, the runner validate itself uses, and
+    the source fingerprint stay global, and a new launcher joins them."""
+    validate = _validate_module()
+    shared = {"dagrun", "engine-resolver", "rs-source-fingerprint"}
+    for entry in sorted((REPO_ROOT / "common" / "bin").iterdir()):
+        path = f"common/bin/{entry.name}"
+        groups, _b, components, _cb = validate.selection_for([path])
+        if entry.name in shared:
+            assert groups == validate.ALL_GROUPS, path
+            continue
+        assert groups != validate.ALL_GROUPS, path
+        # Its own tool beside the dispatch infrastructure, never alone.
+        assert "repository-infrastructure" in components and len(components) > 1, path
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        assert "python.repository-infrastructure.dispatch-wiring" in chosen, path
+        assert "repository.hygiene.editions" in chosen, path
+        assert not any(tag.startswith("vibe-talk.") for tag in chosen), path
+    groups, _b, _c, _cb = validate.selection_for(["common/bin/brand-new-tool"])
+    assert groups == validate.ALL_GROUPS
+    # Python without a suffix keeps its language lane by name.
+    assert "python" in validate.selection_for(["common/bin/wrkslots-shadow"])[0]
