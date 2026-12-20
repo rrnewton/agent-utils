@@ -467,3 +467,138 @@ def test_communicate_within_stops_the_group_once_when_an_escaped_child_holds_the
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
+
+
+def test_an_eden_stretch_spends_neither_item_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: Eden pools bound Eden, while the item keeps the rest.
+
+    The readings are the reclaim that found this, in the shape it
+    read them: a clean Eden pass had spent 775.9 CPU-seconds and
+    836 wall-seconds before the registered liveness command was
+    even spawned.  A nested stretch can't credit that time back
+    twice, a refusal inside one still excludes it, and the
+    deadline a path fence already paused stays paused.
+    """
+
+    clocks = FakeClocks(cpu=100.0, wall=1000.0).install(monkeypatch)
+    context = cli._AgentRemoveBatchContext({}, item_seconds=60.0)
+    with cli._agent_batch_item_deadline(context):
+        deadline = cli._ITEM_DEADLINE.get()
+        assert deadline is not None
+        clocks.cpu, clocks.wall = 110.0, 1020.0
+        cli._set_item_phase("salvage")
+        with cli._eden_item_stretch("Eden enumeration"):
+            assert deadline.phase == "Eden enumeration"
+            assert deadline.state == "paused"
+            clocks.cpu += 775.9
+            clocks.wall += 836.0
+            with cli._eden_item_stretch("Eden call"):
+                assert deadline.phase == "Eden call"
+                clocks.cpu += 100.0
+                clocks.wall += 100.0
+            assert deadline.phase == "Eden enumeration"
+            assert deadline.cpu_elapsed() == pytest.approx(10.0)
+            assert deadline.wall_elapsed() == pytest.approx(20.0)
+            assert cli._item_seconds_left("a Sapling child") is None
+        assert deadline.phase == "salvage"
+        assert deadline.state == "active"
+        assert cli._item_seconds_left("the registered liveness command") == pytest.approx(
+            50.0
+        )
+        assert cli._item_wall_seconds_left(
+            "the registered liveness command"
+        ) == pytest.approx(580.0)
+        with pytest.raises(cli.Refusal, match="pool=locked"):
+            with cli._eden_item_stretch("Eden proof"):
+                clocks.cpu += 500.0
+                clocks.wall += 500.0
+                raise cli.Refusal("Eden removal budget spent; pool=locked")
+        assert deadline.cpu_elapsed() == pytest.approx(10.0)
+        cli._pause_item_deadline()
+        with cli._eden_item_stretch("Eden proof"):
+            clocks.cpu += 500.0
+            clocks.wall += 500.0
+        assert deadline.state == "paused"
+        cli._resume_item_deadline()
+        cli._end_item_deadline()
+        # Excluding Eden from the budget doesn't rewrite history:
+        # the report field keeps the wall time the item really took.
+        assert deadline.seconds_before_deletion == pytest.approx(
+            20.0 + 836.0 + 100.0 + 500.0 + 500.0
+        )
+
+
+def test_git_still_spends_the_item_budget_after_an_eden_stretch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: a mixed row's Git accounting isn't Eden work.
+
+    The Eden stretch leaves the earlier phase in place, so the
+    refusal the Git work earns names salvage rather than blaming
+    the one stretch that can't have spent the budget.  The
+    undeclared-scan deadline keeps its own time for the same
+    reason: it bounds a walk, not an item.
+    """
+
+    clocks = FakeClocks().install(monkeypatch)
+    context = cli._AgentRemoveBatchContext({}, item_seconds=60.0)
+    with cli._agent_batch_item_deadline(context):
+        cli._set_item_phase("salvage")
+        with cli._eden_item_stretch("Eden enumeration"):
+            clocks.cpu, clocks.wall = 775.9, 836.0
+        clocks.cpu += 61.0
+        with pytest.raises(cli.Refusal) as caught:
+            cli._GitVcs._bound("git status in /slot", None, None)
+    message = str(caught.value)
+    assert "60-second CPU work budget" in message and "CPU 61.0 seconds" in message
+    assert "(budget phase when it ran out: salvage)" in message
+
+    clocks.cpu, clocks.wall = 0.0, 0.0
+    scan = cli._new_item_deadline(
+        60.0, label="removal's undeclared nested linked worktree scan", remedy="retry"
+    )
+    token = cli._ITEM_DEADLINE.set(scan)
+    try:
+        with cli._eden_item_stretch("Eden proof"):
+            clocks.cpu, clocks.wall = 61.0, 601.0
+        assert scan.cpu_elapsed() == pytest.approx(61.0)
+        assert scan.wall_elapsed() == pytest.approx(601.0)
+    finally:
+        cli._ITEM_DEADLINE.reset(token)
+
+
+def test_a_live_git_child_after_eden_counts_only_the_git_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3187: the live-child total takes the same exclusion.
+
+    ``_communicate_within`` used to read ``cpu_started`` direct,
+    which was the one consumer an excluded-fields design could
+    have missed: a Git child after an Eden pass would have been
+    killed at its first live reading for Sapling's CPU.
+    """
+
+    clocks = FakeClocks().install(monkeypatch)
+    child = BlockedChild()
+    reading = InjectedChildReading(monkeypatch, child, 9.99, release_at=1)
+    context = cli._AgentRemoveBatchContext({}, item_seconds=60.0)
+    try:
+        with cli._agent_batch_item_deadline(context):
+            clocks.cpu = 50.0
+            with cli._eden_item_stretch("Eden enumeration"):
+                clocks.cpu += 775.9
+                clocks.wall += 836.0
+            outcome = cli._communicate_within(
+                child.process,
+                None,
+                seconds=1000.0,
+                what="git status in /slot",
+                timeout_refusal=None,
+            )
+    finally:
+        child.close()
+    assert outcome == (b"", b"")
+    assert reading.reads >= 1
+    assert child.process.returncode == 0

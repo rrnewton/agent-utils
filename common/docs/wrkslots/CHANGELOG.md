@@ -5,6 +5,29 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.11] - 2026-12-19
+
+### Fixed
+
+- Eden work no longer spends the removal item budget, so a
+  clean checkout that fits its pools can't refuse at the
+  registered liveness command before that command runs
+  (#3187 wrkslots-eden-remove-aggregate-timeout; Python
+  edition, since the Rust edition refuses Eden removal). The
+  item clock starts before the pre-lock Eden pass and counts
+  reaped Sapling children in full, which is how a real reclaim
+  reached 775.9 CPU-seconds and 836 wall-seconds against a
+  60-second budget while liveness itself answered in half a
+  second. Eden stretches now spend neither clock on any route
+  that carries an item deadline, in-process FUSE hashing
+  included, and the phase names the Eden pass while it runs.
+  Nothing else gets the exclusion: admission and liveness,
+  censuses, registry work and every Git command keep the item
+  budget, mixed rows included, while the locked proof pool and
+  the destructive reserve keep refusing exactly as they did.
+  The stack still hasn't regated, landed or touched a real
+  daemon, so the interim rule stands.
+
 ## [0.21.10] - 2026-12-19
 
 ### Fixed
