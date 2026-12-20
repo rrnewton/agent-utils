@@ -528,6 +528,24 @@ def _groups_of_steps(
             if isinstance(label, str) and label in by_label}
 
 
+def _cargo_test_packages(tag: str, text: str) -> tuple[list[str], bool]:
+    """(the crates a step tests, whether it tests crates it doesn't name).
+
+    The second half matters as much as the first (#3243). An empty list
+    used to mean both "this step tests no crate" and "nobody could tell
+    what it tests", and CI read either as the whole workspace until a
+    rustfmt plan made that absurd. A `--workspace` step, a crate-local
+    manifest or a spelling this reader doesn't know now says so out loud,
+    and CI fails closed on it. Vibe-talk is a separate workspace that
+    the MSRV lane never covered, so its steps aren't unnamed rs/ work.
+    """
+    if "cargo test" not in text:
+        return [], False
+    packages = sorted(set(re.findall(
+        r"(?:^|\s)(?:-p|--package)(?:=|\s+)([A-Za-z0-9][A-Za-z0-9_-]*)", text)))
+    return packages, not packages and not tag.startswith("vibe-talk.")
+
+
 def fragment_steps(
     steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
 ) -> set[str]:
@@ -4546,8 +4564,8 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                     # tests three and chat-subscription five.
                     cmd = graph_steps[str(tag)].get("cmd")
                     text = cmd if isinstance(cmd, str) else ""
-                    step["packages"] = sorted(set(re.findall(
-                        r"(?:^|\s)-p ([A-Za-z0-9][A-Za-z0-9_-]*)", text))) if "cargo test" in text else []
+                    step["packages"], step["unnamed_crates"] = _cargo_test_packages(
+                        str(tag), text)
         if args.json:
             json_plan["change"] = (None if change is None else {
                 "before": change.before, "target": change.target,
