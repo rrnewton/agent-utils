@@ -1,3 +1,3 @@
 .PHONY: fmt
 fmt:
-	cargo fmt --all -- --check
+	cargo fmt --locked --all -- --check
