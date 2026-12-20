@@ -853,20 +853,27 @@ mod tests {
                 "--pid",
                 "--fork",
                 "--mount-proc",
+                "--kill-child",
+                "--propagation",
+                "slave",
                 "--",
                 "/bin/true",
             ])
             .output();
         if !matches!(probe, Ok(ref o) if o.status.success()) {
-            eprintln!("SKIP bus_init_identity_refusal: pid namespaces unavailable here");
+            eprintln!("SKIP bus_init_identity_refusal: {probe:?}");
             return;
         }
         // Path sentinel: valid identity falls through to path, bad names identity.
         for (uid, gid, want) in [
-            (Some("1"), Some("4294967295"), "bus-masking-identity"),
-            (Some("0"), Some("0"), "bus-masking-identity"),
-            (None, Some("0"), "bus-masking-identity"),
-            (Some("4294967294"), Some("0"), "bus-masking-path:"),
+            (Some("1"), Some("4294967295"), "bus-masking-identity\n"),
+            (Some("0"), Some("0"), "bus-masking-identity\n"),
+            (None, Some("0"), "bus-masking-identity\n"),
+            (
+                Some("4294967294"),
+                Some("0"),
+                "bus-masking-path: /run//user\n",
+            ),
         ] {
             let channel = StepEnvChannel::new().unwrap();
             let mut cmd = Command::new("unshare");
@@ -893,7 +900,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
             channel.inherit(&mut cmd);
-            let child = cmd.spawn().unwrap();
+            let mut child = cmd.spawn().unwrap();
             let mut env = vec![(
                 OsString::from("DAGRUN_BUS_MASK_RUNTIME"),
                 OsString::from("/run//user"),
@@ -905,15 +912,27 @@ mod tests {
                 env.push((OsString::from("DAGRUN_BUS_JOB_GID"), OsString::from(gid)));
             }
             channel.deliver(encode_step_env(&env).unwrap());
+            let started = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "init child hung"
+                );
+                thread::sleep(POLL);
+            }
             let out = child.wait_with_output().unwrap();
-            assert_eq!(out.status.code(), Some(1), "{uid:?} {gid:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(want),
+            assert_eq!(
+                out.status.code(),
+                Some(1),
                 "{uid:?} {gid:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                want,
+                "{uid:?} {gid:?}"
+            );
         }
-        assert_eq!(wrapper().argv("x", 7, true)[2], "--map-root-user");
     }
 
     #[test]
@@ -945,6 +964,9 @@ mod tests {
                 "echo hi",
             ]
         );
+        let mut masked = wrapper().argv("echo hi", 7, false);
+        masked[2] = "--map-root-user".to_string();
+        assert_eq!(wrapper().argv("echo hi", 7, true), masked);
         let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7, false);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
