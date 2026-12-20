@@ -77,5 +77,5 @@ named before this lands.
 [galaxy-preview mu-debloat] What this doesn't do is make the nightly green.
 Its latest scheduled run failed seven of eight shards for reasons that are
 mostly real hosted-environment gaps — namespace, census and sudo-guard cases
-above all — beside the two defects fixed here. #3339 nightly-super-run owns
+above all — beside the two defects fixed here. #3244 nightly-super-run owns
 that design, and #1594 nightly-timeout-notifier still owns the red series.

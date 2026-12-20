@@ -7,7 +7,7 @@ name: farmd static musl
 on:
   push:
     paths: [rs/farmd/**, rs/Cargo.toml, rs/Cargo.lock, .github/workflows/farmd-static.yml]
-  # A pull request tests its own commits (#3336): musl breakage shouldn't
+  # A pull request tests its own commits (#3241): musl breakage shouldn't
   # wait until after landing to be found.
   pull_request:
     paths: [rs/farmd/**, rs/Cargo.toml, rs/Cargo.lock, .github/workflows/farmd-static.yml]
