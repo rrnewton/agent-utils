@@ -2576,14 +2576,19 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
     # consumer depends on brings the pinned tools itself.
     assert "provision-node-packages vibe-talk/contract" in \
         str(steps["vibe-talk.setup.contract-tools"]["cmd"])
-    assert "vibe-talk.setup.contract-tools" in steps["vibe-talk.check.contract"]["deps"]
+    for consumer in ("vibe-talk.check.contract", "vibe-talk.build.release",
+                     "vibe-talk.build.page", "vibe-talk.check.clippy"):
+        assert "vibe-talk.setup.contract-tools" in steps[consumer]["deps"], consumer
+    malformed = json.loads(json.dumps(real))
+    malformed["graph"]["rust.farmd.test"]["resources"]["browser"] = "1"
     for wrong in ({**real, "mode": "groups"},
                   {**real, "options": {**real["options"], "cross_all": False}},
                   {**real, "phases": {**real["phases"], "extra_phase": ["rust.x"]}},
                   {**real, "phases": {"main": "rust.x", "gate_exclusive": []}},
                   {**real, "phases": {"main": ["rust.x", "rust.x"], "gate_exclusive": []}},
                   {**real, "phases": {"main": [], "gate_exclusive": []}},
-                  {**real, "graph": {}}):
+                  {**real, "options": {**real["options"], "include_disabled": True}},
+                  {**real, "graph": {}}, malformed):
         with pytest.raises(SystemExit):
             module.partition(wrong)
     # Exact flags only, because gate.py sniffs this command.
