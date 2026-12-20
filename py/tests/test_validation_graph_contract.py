@@ -3109,19 +3109,58 @@ def test_every_cargo_step_runs_locked() -> None:
 
 def test_python_tooling_is_pinned_in_one_place() -> None:
     """#3248: workflows named versions inline, twice, while the rest
-    floated. One constraints file answers for CI and a local run."""
-    pins = {}
+    floated. One constraints file answers for CI and a local run, and
+    every package a lane requests has to be in it — a constraints flag
+    beside an unpinned ruff wouldn't prove anything."""
+    def normalise(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    pins: dict[str, str] = {}
     for line in (REPO_ROOT / "validation/python-tools.txt").read_text().splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             name, _, rest = line.partition("==")
-            assert rest and name not in pins, line
-            pins[name.lower()] = rest
-    assert set(pins) == {"mypy", "playwright", "pytest", "pyyaml", "setuptools",
-                         "types-pyyaml", "websockets"}
-    for path in sorted((REPO_ROOT / ".github/workflows").glob("*.yml")):
-        for line in path.read_text().splitlines():
-            if "pip install" in line:
-                assert "-c validation/python-tools.txt" in line, (path, line)
-                assert "==" not in line and ">=" not in line, (path, line)
-    assert "validation/python-tools.txt" in (REPO_ROOT / "setup").read_text()
+            assert rest and normalise(name) not in pins, line
+            pins[normalise(name)] = rest
+    assert {"mypy", "playwright", "pytest", "pyyaml", "setuptools",
+            "types-pyyaml", "websockets"} <= set(pins)
+    import yaml
+    paths = sorted([*(REPO_ROOT / ".github/workflows").glob("*.yml"),
+                    *(REPO_ROOT / ".github/workflows").glob("*.yaml")])
+    for path in paths:
+        workflow = yaml.safe_load(path.read_text())
+        jobs = workflow.get("jobs", {}) if isinstance(workflow, dict) else {}
+        runs = [str(step.get("run", "")) for job in jobs.values()
+                if isinstance(job, dict) for step in job.get("steps", [])
+                if isinstance(step, dict)]
+        for run in runs:
+            for part in re.split(r"&&|;|\||\n", run.replace("\\\n", " ")):
+                try:
+                    words = shlex.split(part, comments=True)
+                except ValueError:
+                    words = part.split()
+                if "install" not in words or not any(
+                        w.rsplit("/", 1)[-1] in ("pip", "pip3") for w in words):
+                    continue
+                args = words[words.index("install") + 1:]
+                assert args[:2] != [] and "-c" in args, (path, part)
+                assert args[args.index("-c") + 1] == "validation/python-tools.txt"
+                requested, skip = [], False
+                for word in args:
+                    if skip:
+                        skip = False
+                    elif word in ("-c", "-r", "--constraint", "--requirement",
+                                  "-i", "--index-url", "--extra-index-url"):
+                        skip = True
+                        assert word in ("-c", "--constraint"), (path, part)
+                    elif word.startswith("-"):
+                        continue
+                    else:
+                        requested.append(word)
+                for package in requested:
+                    # Plain names only: a specifier, extra or URL inline
+                    # is a second pin, whatever the constraints say.
+                    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package), package
+                    assert normalise(package) in pins, (path, package)
+    assert "python3 -m pip install -c validation/python-tools.txt" in \
+        (REPO_ROOT / "setup").read_text()
