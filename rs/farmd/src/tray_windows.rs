@@ -154,16 +154,46 @@ fn tooltip_units(tooltip: &str) -> [u16; 128] {
     units
 }
 
-/// The icon size to ask `icon_rgba` for, from `SM_CXSMICON`. The
-/// metric follows the display scaling, so using it keeps the
-/// circle sharp instead of letting the shell resample a fixed
-/// size; the clamp only guards against a metric nobody would
-/// draw, including the zero a failed call returns.
+/// The icon size to ask `icon_rgba` for, from `SM_CXSMICON`. This
+/// process isn't DPI-aware, so the metric Windows hands it is
+/// virtualized and the shell scales the icon anyway; using it is a
+/// sensible base size rather than a promise that the circle stays
+/// sharp, and the guide's "display scaling isn't proven" is the
+/// honest version. Declaring DPI awareness belongs with a run on a
+/// real desktop that can see the result. The clamp only guards
+/// against a metric nobody would draw, including the zero a failed
+/// call returns.
 fn icon_size(metric: i32) -> u32 {
     if metric <= 0 {
         16
     } else {
         metric.clamp(8, 64) as u32
+    }
+}
+
+/// Whether a failed draw ends the tray, updating whether the icon
+/// has ever landed.
+///
+/// The first refusal is fatal, because a tray that never drew
+/// anything should say so by name instead of leaving a process
+/// behind that polls for nobody. After the icon has landed once, a
+/// refusal isn't: `readd` after `TaskbarCreated` is deliberately
+/// non-fatal on the grounds that the next poll tries again, and that
+/// promise was empty while the next poll's refusal propagated out of
+/// the shared loop and ended the process. On Linux systemd restarts
+/// the unit on failure, but a Startup stub restarts nothing, so one
+/// bad moment around an Explorer restart cost the tray until the next
+/// logon. Keeping the pump running costs a poll's worth of icon and
+/// the next poll carries the whole state again, which is what the
+/// adapter draws every time anyway.
+fn note_draw(landed_once: &mut bool, outcome: Result<(), String>) -> Result<(), String> {
+    match outcome {
+        Ok(()) => {
+            *landed_once = true;
+            Ok(())
+        }
+        Err(_) if *landed_once => Ok(()),
+        Err(why) => Err(why),
     }
 }
 
@@ -528,6 +558,9 @@ pub(crate) struct WindowsTray {
     instance: *mut c_void,
     icon: Hicon,
     added: bool,
+    /// Whether the shell has ever taken the icon, which is what
+    /// separates a startup refusal from a transient one.
+    landed_once: bool,
     state: Option<TrayState>,
 }
 
@@ -636,6 +669,7 @@ impl WindowsTray {
             instance,
             icon: std::ptr::null_mut(),
             added: false,
+            landed_once: false,
             state: None,
         })
     }
@@ -727,7 +761,9 @@ impl WindowsTray {
     /// refusal isn't fatal here, because the taskbar that just
     /// announced itself may not be ready to take icons yet:
     /// `added` stays false, so the next poll's `apply` tries the
-    /// add again and refuses by name if the shell still won't.
+    /// add again, and the poll after that, for as long as the shell
+    /// needs. A successful re-add counts as landing, though in
+    /// practice the icon that was retained had landed already.
     fn readd(&mut self) {
         let Some(state) = self.state.clone() else {
             return;
@@ -737,7 +773,9 @@ impl WindowsTray {
         }
         self.added = false;
         let mut data = self.notify_data(&state, self.icon);
-        let _ = self.add_icon(&mut data);
+        if self.add_icon(&mut data).is_ok() {
+            self.landed_once = true;
+        }
     }
 
     /// Show the state's menu at the cursor and return the action
@@ -782,7 +820,14 @@ impl WindowsTray {
             unsafe { SetMenuDefaultItem(menu, command as u32, 0) };
         }
         let mut cursor = Point { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut cursor) };
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            // Without a cursor the menu would open at the origin,
+            // which reads as farmd putting a menu in the corner of
+            // the screen for no reason. No menu is the better answer,
+            // and the next click can try again.
+            unsafe { DestroyMenu(menu) };
+            return None;
+        }
         unsafe { SetForegroundWindow(self.hwnd) };
         // No thread-local borrow is held across this call, and
         // that's load-bearing: the menu runs its own modal loop,
@@ -874,8 +919,11 @@ enum Pending {
 }
 
 #[cfg(windows)]
-impl Adapter for WindowsTray {
-    fn apply(&mut self, state: &TrayState) -> Result<(), String> {
+impl WindowsTray {
+    /// One draw, with every refusal named. Whether a refusal ends
+    /// the tray is `note_draw`'s call rather than this one's, so the
+    /// icon creation and the shell calls can't disagree about it.
+    fn draw(&mut self, state: &TrayState) -> Result<(), String> {
         self.state = Some(state.clone());
         let icon = self.create_icon(state)?;
         let mut data = self.notify_data(state, icon);
@@ -886,7 +934,8 @@ impl Adapter for WindowsTray {
             // the one we think we have — an Explorer restart whose
             // broadcast we haven't pumped yet looks exactly like a
             // failed modify. One add heals both, and a shell that
-            // still refuses gets named instead of retried.
+            // still refuses gets named; `note_draw` decides whether
+            // that name ends the tray or waits for the next poll.
             self.added = false;
             self.add_icon(&mut data)
         };
@@ -899,6 +948,14 @@ impl Adapter for WindowsTray {
             unsafe { DestroyIcon(old) };
         }
         outcome
+    }
+}
+
+#[cfg(windows)]
+impl Adapter for WindowsTray {
+    fn apply(&mut self, state: &TrayState) -> Result<(), String> {
+        let outcome = self.draw(state);
+        note_draw(&mut self.landed_once, outcome)
     }
 
     /// Wait until the deadline or an action, answering the system
@@ -1228,5 +1285,31 @@ mod tests {
             assert_eq!(offset_of!(WndClassW, instance), 24);
             assert_eq!(offset_of!(WndClassW, class_name), 64);
         }
+    }
+    #[test]
+    fn only_the_first_shell_refusal_ends_the_tray() {
+        let mut landed = false;
+        // Nothing has drawn yet, so the refusal keeps its name and
+        // the process ends rather than polling for nobody. A second
+        // refusal is still the first kind, since a failure doesn't
+        // count as landing.
+        for _ in 0..2 {
+            let e = note_draw(&mut landed, Err("tray-no-shell: refused".into()))
+                .err()
+                .unwrap();
+            assert!(e.starts_with("tray-no-shell:"), "{e}");
+            assert!(!landed);
+        }
+        note_draw(&mut landed, Ok(())).unwrap();
+        assert!(landed);
+        // An Explorer restart the shell hasn't finished: the re-add
+        // refused, and so do the next few polls. The pump keeps
+        // running through all of them, because a Startup stub
+        // restarts nothing.
+        for _ in 0..3 {
+            note_draw(&mut landed, Err("tray-no-shell: refused".into())).unwrap();
+        }
+        note_draw(&mut landed, Ok(())).unwrap();
+        note_draw(&mut landed, Err("tray-windows: CreateIcon failed".into())).unwrap();
     }
 }

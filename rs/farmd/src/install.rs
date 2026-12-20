@@ -8,8 +8,11 @@
 //! new file beside its destination, moves what stands aside, and
 //! only then renames anything into place, so a failure partway
 //! restores the exact previous set rather than leaving half an
-//! install behind. Running it again with the same request changes
-//! nothing and says so.
+//! install behind. Dropping the journal is the commit point, and
+//! cleaning the backups up comes after it on a best-effort basis,
+//! because a cleanup failure the journal outlived would leave
+//! recovery holding some backups and not others. Running it again
+//! with the same request changes nothing and says so.
 //!
 //! Credentials stay out. The request names a token file the operator
 //! already has; this code never mints, reads, or copies one.
@@ -155,11 +158,130 @@ fn absolute(path: &Path, what: &str) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("bad-install-request: {what} must be absolute"));
     }
+    // std calls a root-relative Windows path absolute, but which
+    // drive it means depends on the process that happens to read it,
+    // so it names no directory a transaction could lock or compare.
+    #[cfg(windows)]
+    if !matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return Err(format!(
+            "bad-install-request: {what} must name a drive or a share, \
+             not only a root"
+        ));
+    }
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(format!("bad-install-request: {what} may not carry .."));
+    }
+    Ok(())
+}
+
+/// A path split into the components this filesystem compares. The
+/// request arrives as JSON, so every path is Unicode before it gets
+/// here. Windows folds case and strips a trailing dot or space from
+/// each name, which is why `Config.` and `config` are one directory
+/// there; Linux compares the names as written, and the same code
+/// serves both because the collision it guards against is the same
+/// shape on either, only easier to reach where case doesn't count.
+/// A short (8.3) name for a directory that doesn't exist yet can't
+/// be resolved without the filesystem's help, so that spelling of
+/// an overlap isn't caught here.
+fn compared_components(path: &Path, fold: bool) -> Vec<String> {
+    use std::path::Component;
+    path.components()
+        .filter_map(|c| match c {
+            Component::RootDir => Some("/".to_string()),
+            Component::CurDir => None,
+            Component::ParentDir => Some("..".to_string()),
+            Component::Prefix(prefix) => {
+                let text = prefix.as_os_str().to_string_lossy().into_owned();
+                Some(if fold {
+                    // A verbatim spelling and the ordinary one name
+                    // the same drive or share.
+                    let text = windows_case_key(&text);
+                    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                        format!(r"\\{rest}")
+                    } else {
+                        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+                    }
+                } else {
+                    text
+                })
+            }
+            Component::Normal(name) => {
+                let text = name.to_string_lossy().into_owned();
+                Some(if fold {
+                    windows_case_key(text.trim_end_matches(['.', ' ']))
+                } else {
+                    text
+                })
+            }
+        })
+        .collect()
+}
+
+/// Refuse a request whose directories overlap in a way the
+/// transaction can't honour, before anything is planned or touched.
+///
+/// On Windows the tray pair is what made this dangerous: the launcher
+/// is `config_dir\farmd-tray.cmd` and the Startup stub is
+/// `units_dir\farmd-tray.cmd`, so a request naming one directory for
+/// both puts two artifacts with different bytes on one path. The
+/// commit renamed both in, the stub won, and what stood was a batch
+/// file whose whole body calls itself, while status reported autostart
+/// enabled because the stub's bytes did match; a crash in the middle
+/// was worse, since the journal then held duplicate paths and recovery
+/// refuses those forever. Any two artifacts the filesystem treats as
+/// one path refuse here instead, an artifact that needs another to be
+/// a directory included, and case differences don't save a request
+/// where the filesystem folds them.
+///
+/// `prefix` naming the config directory deserves its own refusal for
+/// a plainer reason. The two locks are then the same `.install.lock`,
+/// so an apply used to report `install-busy` against itself — through
+/// `share_mode(0)` on Windows and `flock` on Linux — which sends a
+/// person looking for another install that doesn't exist. The Windows
+/// examples put prefix and config next to each other under
+/// `%LOCALAPPDATA%\farmd`, so people would have met it there first.
+fn install_path_refusal(
+    request: &Request,
+    items: &[(&str, PathBuf)],
+    fold: bool,
+) -> Result<(), String> {
+    if compared_components(&request.prefix, fold) == compared_components(&request.config_dir, fold)
+    {
+        return Err(format!(
+            "install-path-collision: prefix and config_dir are the same \
+             directory ({}), and the installer locks each of them, so it \
+             would only be locking itself out; give the config a directory \
+             of its own, under the prefix if you like",
+            request.config_dir.display()
+        ));
+    }
+    let keys: Vec<Vec<String>> = items
+        .iter()
+        .map(|(_, path)| compared_components(path, fold))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for (j, b) in keys.iter().enumerate().skip(i + 1) {
+            if path_keys_collide(a, b) {
+                return Err(format!(
+                    "install-path-collision: {} at {} and {} at {} are one \
+                     path on this filesystem{}, so one transaction can't \
+                     write both; point prefix, config_dir, and units_dir at \
+                     directories that don't overlap like that",
+                    items[i].0,
+                    items[i].1.display(),
+                    items[j].0,
+                    items[j].1.display(),
+                    if fold { ", which folds case" } else { "" }
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -234,6 +356,20 @@ fn validate(request: &Request) -> Result<(), String> {
     absolute(&request.prefix, "prefix")?;
     absolute(&request.config_dir, "config_dir")?;
     absolute(&request.units_dir, "units_dir")?;
+    // Overlapping directories refuse at validation time too, so a
+    // plan says so instead of promising an apply that would write
+    // two artifacts onto one path or lock itself out.
+    let (tray, enables) = tray_paths(request);
+    install_path_refusal(
+        request,
+        &[
+            ("binary", binary_path(request)),
+            ("client-config", request.config_dir.join("client.json")),
+            ("tray-unit", tray),
+            ("tray-enabled-link", enables),
+        ],
+        cfg!(windows),
+    )?;
     // std reports a Windows reparse point as a symlink, so this
     // refuses a junction or a directory symlink on that platform
     // too. A junction would otherwise let the transaction land
@@ -518,6 +654,45 @@ fn remove_managed(path: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Move a managed file aside and then try to remove it, rather than
+/// removing it where it stands. Windows won't delete a running
+/// image, but it will rename one, and that's the whole wedge this
+/// avoids: recovery used to delete the standing binary before
+/// restoring its backup, so a tray somebody started from the new
+/// `farmd.exe` after a crash made every later apply fail the same
+/// way, without the error saying that quitting the tray was the way
+/// out. Renaming aside works whether the file is running or not,
+/// which is what the rest of the sequence already relies on. The
+/// removal afterwards is best effort, since a running image can't be
+/// deleted under its new name either; what matters is that the
+/// managed name is free, and a leftover `.farmd-discarded-*` beside
+/// it is untidy rather than wrong. A directory is left standing and
+/// named, because the installer never wrote one there.
+fn discard_managed(path: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DISCARDS: AtomicU64 = AtomicU64::new(0);
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return Err(std::io::Error::other(
+            "is a directory, and the installer won't move it",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("a managed file has no parent directory"))?;
+    let aside = parent.join(format!(
+        ".farmd-discarded-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        DISCARDS.fetch_add(1, Ordering::Relaxed)
+    ));
+    rename_managed(path, &aside)?;
+    let _ = remove_managed(&aside);
+    Ok(())
+}
+
 /// One in-flight install, written before anything moves. A crash
 /// between the backups and the last rename would otherwise leave a
 /// mixture nobody could name; the next apply reads this first and
@@ -634,30 +809,27 @@ fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
         }
     }
     for entry in &journal.entries {
+        // Everything standing in the way moves aside rather than
+        // being deleted, because the standing binary may well be
+        // the tray somebody started after the crash. If a backup
+        // then won't rename in, the journal and the backup both
+        // stand, so the next apply tries the same recovery again
+        // instead of meeting a set that's half restored.
         if let Some(staged) = &entry.staged {
-            if staged.parent() != entry.path.parent()
-                || !staged
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with(".farmd-install-"))
-            {
-                return Err(
-                    "install-journal: a staged file doesn't sit beside its artifact".into(),
-                );
-            }
             if staged.symlink_metadata().is_ok() {
-                remove_managed(staged)
+                discard_managed(staged)
                     .map_err(|e| format!("install recovery {}: {e}", staged.display()))?;
             }
         }
         if entry.backup.symlink_metadata().is_ok() {
             if entry.path.symlink_metadata().is_ok() {
-                remove_managed(&entry.path)
+                discard_managed(&entry.path)
                     .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
             }
             rename_managed(&entry.backup, &entry.path)
                 .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
         } else if !entry.had_existing && entry.path.symlink_metadata().is_ok() {
-            remove_managed(&entry.path)
+            discard_managed(&entry.path)
                 .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
         }
     }
@@ -930,7 +1102,9 @@ fn commit(
         let mut rollback = Vec::new();
         for (i, a) in changed.iter().enumerate() {
             if (i < landed || backups[i].is_some()) && a.path.symlink_metadata().is_ok() {
-                if let Err(x) = remove_managed(&a.path) {
+                // Aside, not deleted, for recovery's reason: a file
+                // that landed a moment ago may already be running.
+                if let Err(x) = discard_managed(&a.path) {
                     rollback.push(format!("{}: {x}", a.path.display()));
                 }
             }
@@ -953,31 +1127,51 @@ fn commit(
             .map_err(|x| format!("{e}; rolled back, but the journal wouldn't clear: {x}"))?;
         return Err(format!("{e}; the previous install stands unchanged"));
     }
-    // The previous binary keeps the name install.sh taught people,
-    // spelled farmd.exe.prev on Windows.
-    for (i, a) in changed.iter().enumerate() {
-        if let Some(backup) = &backups[i] {
-            let done = if a.kind == "binary" {
-                rename_managed(backup, &a.path.with_file_name(PREVIOUS_BINARY_NAME))
-            } else {
-                remove_managed(backup)
-            };
-            done.map_err(|e| {
-                format!(
-                    "install cleanup {}: {e}; the journal stands",
-                    backup.display()
-                )
-            })?;
-        }
-        // Best effort, and on Windows it simply doesn't happen:
-        // std won't open a directory this way. Each staged file was
-        // synced before its rename, which is the part that matters.
+    // Every rename landed, so sync the directories before the
+    // journal goes. Best effort, and on Windows it simply doesn't
+    // happen: std won't open a directory this way. Each staged file
+    // was synced before its rename, which is the part that matters.
+    for a in &changed {
         if let Ok(dir) = std::fs::File::open(a.path.parent().unwrap()) {
             let _ = dir.sync_all();
         }
     }
-    if journal_path.exists() {
-        remove_managed(&journal_path).map_err(|e| format!("install journal: {e}"))?;
+    // Dropping the journal is the commit point, and it comes before
+    // any backup is touched. The journal used to go last, after the
+    // binary backup had already become farmd.exe.prev and the other
+    // backups were gone, so a cleanup failure in between — antivirus
+    // holding a fresh tree past the two-second retry is the ordinary
+    // way on Windows — left recovery keeping the new binary, whose
+    // backup no longer existed, and restoring the old config and
+    // launcher beside it. That's exactly the half-install this
+    // transaction promises not to leave. Now either the journal
+    // stands with every backup still beside its artifact, and the
+    // next apply restores the previous set whole, or the journal is
+    // gone and the new set is the install.
+    if !changed.is_empty() {
+        remove_managed(&journal_path).map_err(|e| {
+            format!(
+                "install journal: {e}; the new set landed, but the journal \
+                 stands with its backups, so the next apply restores the \
+                 previous set before it applies its own"
+            )
+        })?;
+    }
+    // Cleanup is best effort, because nothing here can un-land the
+    // install and failing the apply over a leftover would say the
+    // opposite of what happened. The previous binary keeps the name
+    // install.sh taught people, spelled farmd.exe.prev on Windows,
+    // where the rename can happen; a backup that won't move or won't
+    // delete stays as a `.farmd-backup-*` file beside its artifact,
+    // which a person may delete and a later apply ignores.
+    for (i, a) in changed.iter().enumerate() {
+        if let Some(backup) = &backups[i] {
+            let _ = if a.kind == "binary" {
+                rename_managed(backup, &a.path.with_file_name(PREVIOUS_BINARY_NAME))
+            } else {
+                remove_managed(backup)
+            };
+        }
     }
     Ok(())
 }
@@ -1693,5 +1887,330 @@ mod tests {
         let mut r = windows_request(&d, true);
         r.prefix = PathBuf::from("relative");
         assert!(run("plan", &r, b"x").is_err());
+    }
+    /// The pure half of the overlap refusal, judged both ways on any
+    /// platform: Windows folds case and strips a trailing dot, and
+    /// Linux doesn't, so the same request can be one path there and
+    /// two here.
+    #[test]
+    fn overlapping_directories_refuse_the_way_the_filesystem_compares_them() {
+        let request = |prefix: &str, config: &str| Request {
+            schema: REQUEST_SCHEMA.into(),
+            prefix: PathBuf::from(prefix),
+            config_dir: PathBuf::from(config),
+            units_dir: PathBuf::from("/farmd/Startup"),
+            tray_autostart: true,
+            client: Client {
+                server: Some("127.0.0.1:7411".into()),
+                server_key: Some("a".repeat(64)),
+                token_file: Some(PathBuf::from("/farmd/token")),
+                backend_config: None,
+                worker_config: None,
+            },
+        };
+        let r = request("/farmd/prefix", "/farmd/config");
+        let pair = |a: &str, b: &str| {
+            [
+                ("tray-unit", PathBuf::from(a)),
+                ("tray-enabled-link", PathBuf::from(b)),
+            ]
+        };
+        // The launcher and the stub on one path, which is the request
+        // that used to leave a batch file calling itself. Case and a
+        // trailing dot don't separate them on Windows.
+        for (a, b) in [
+            (
+                "/farmd/config/farmd-tray.cmd",
+                "/farmd/config/farmd-tray.cmd",
+            ),
+            (
+                "/farmd/Config/farmd-tray.cmd",
+                "/farmd/config/FARMD-TRAY.CMD",
+            ),
+            (
+                "/farmd/config./farmd-tray.cmd",
+                "/farmd/config /farmd-tray.cmd",
+            ),
+            (
+                "/farmd/prefix/bin/farmd.exe",
+                "/farmd/Prefix/BIN/farmd.exe/client.json",
+            ),
+            ("/farmd/ä/farmd-tray.cmd", "/farmd/Ä/farmd-tray.cmd"),
+        ] {
+            let e = install_path_refusal(&r, &pair(a, b), true).err().unwrap();
+            assert!(e.starts_with("install-path-collision:"), "{a} {b}: {e}");
+            assert!(
+                e.contains("tray-unit") && e.contains("tray-enabled-link"),
+                "{e}"
+            );
+        }
+        // Linux compares names as written, so case alone isn't an
+        // overlap there, while the same path and an ancestor are.
+        assert!(install_path_refusal(
+            &r,
+            &pair("/farmd/Config/x.service", "/farmd/config/x.service"),
+            false
+        )
+        .is_ok());
+        for (a, b) in [
+            ("/farmd/config/x", "/farmd/config/x"),
+            (
+                "/farmd/prefix/bin/farmd",
+                "/farmd/prefix/bin/farmd/client.json",
+            ),
+        ] {
+            assert!(install_path_refusal(&r, &pair(a, b), false)
+                .err()
+                .unwrap()
+                .starts_with("install-path-collision:"));
+        }
+        // Directories that merely nest are ordinary, and so is a
+        // config under the prefix: only the artifacts and the two
+        // locks have to stay apart.
+        assert!(install_path_refusal(
+            &request("/farmd", "/farmd/config"),
+            &[
+                ("binary", PathBuf::from("/farmd/bin/farmd.exe")),
+                ("client-config", PathBuf::from("/farmd/config/client.json")),
+                ("tray-unit", PathBuf::from("/farmd/config/farmd-tray.cmd")),
+                (
+                    "tray-enabled-link",
+                    PathBuf::from("/farmd/Startup/farmd-tray.cmd")
+                ),
+            ],
+            true
+        )
+        .is_ok());
+        // Prefix and config in one directory, named as what it is
+        // rather than as another install holding the lock.
+        for (prefix, config, fold) in [
+            ("/farmd", "/farmd", false),
+            ("/farmd", "/FARMD", true),
+            ("/farmd/.", "/farmd", false),
+        ] {
+            let e = install_path_refusal(&request(prefix, config), &[], fold)
+                .err()
+                .unwrap();
+            assert!(
+                e.starts_with("install-path-collision: prefix and config_dir"),
+                "{e}"
+            );
+            assert!(!e.contains("install-busy"), "{e}");
+        }
+        assert!(install_path_refusal(&request("/farmd", "/FARMD"), &[], false).is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_request_that_overlaps_itself_refuses_on_a_plan() {
+        let d = scratch("overlap");
+        let mut r = request(&d, true);
+        r.config_dir = r.prefix.clone();
+        for mode in ["plan", "apply", "status"] {
+            let e = run(mode, &r, b"x").err().unwrap();
+            assert!(e.starts_with("install-path-collision:"), "{mode}: {e}");
+        }
+        assert!(!r.prefix.join("bin").exists(), "a refused request wrote");
+        // A config directory that needs the binary to be a directory.
+        let mut r = request(&d, true);
+        r.config_dir = r.prefix.join("bin/farmd");
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(
+            e.starts_with("install-path-collision:") && e.contains("client-config"),
+            "{e}"
+        );
+    }
+
+    /// A backup cleanup that can't happen doesn't un-land the
+    /// install, and it doesn't leave a journal recovery would half
+    /// honour. The units directory goes read-only after the last
+    /// rename lands, which is the shape of antivirus holding a fresh
+    /// tree on Windows, where this failure actually happens.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_backup_cleanup_leaves_the_new_set_standing_whole() {
+        let d = scratch("cleanup");
+        let r = request(&d, true);
+        run("apply", &r, b"old-binary").unwrap();
+        let mut changed = request(&d, false);
+        changed.client.server = Some("127.0.0.1:9999".into());
+        let items = artifacts(&changed, b"new-binary").unwrap();
+        let units = r.units_dir.clone();
+        commit(&changed, &items, None, &|kind| {
+            if kind == "tray-enabled-link" {
+                std::fs::set_permissions(&units, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        })
+        .unwrap();
+        let leftover: Vec<_> = std::fs::read_dir(&r.units_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".farmd-backup-"))
+            .collect();
+        std::fs::set_permissions(&r.units_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            leftover.len(),
+            1,
+            "the cleanup this test blocks: {leftover:?}"
+        );
+        assert!(
+            !r.config_dir.join("install-journal.json").exists(),
+            "the journal went before the cleanup, so nothing is owed"
+        );
+        // The whole new set, not the new binary beside the old config.
+        assert_eq!(
+            std::fs::read(r.prefix.join("bin/farmd")).unwrap(),
+            b"new-binary"
+        );
+        assert_eq!(
+            std::fs::read(r.prefix.join("bin/farmd.prev")).unwrap(),
+            b"old-binary"
+        );
+        assert_eq!(
+            load_client(&r.config_dir.join("client.json"))
+                .unwrap()
+                .client
+                .server
+                .as_deref(),
+            Some("127.0.0.1:9999")
+        );
+        assert_eq!(
+            status(&changed, b"new-binary").tray_autostart.state,
+            "disabled"
+        );
+        // And the next apply agrees, rather than restoring half of
+        // the previous set from the backups that happen to remain.
+        let again = run("apply", &changed, b"new-binary").unwrap();
+        assert!(
+            !again.changed,
+            "{:?}",
+            again.actions.iter().map(|a| &a.action).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            std::fs::read(r.prefix.join("bin/farmd")).unwrap(),
+            b"new-binary"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_overlapping_directories_refuse_before_the_stub_can_call_itself() {
+        let d = scratch("win-overlap");
+        // One directory for the config and the Startup folder: the
+        // launcher and the stub would be one path with two contents.
+        let mut r = windows_request(&d, true);
+        r.units_dir = r.config_dir.clone();
+        for mode in ["plan", "apply", "status"] {
+            let e = run(mode, &r, b"x").err().unwrap();
+            assert!(e.starts_with("install-path-collision:"), "{mode}: {e}");
+            assert!(e.contains("farmd-tray.cmd"), "{e}");
+        }
+        assert!(!r.config_dir.join("farmd-tray.cmd").exists());
+        // Case doesn't separate them, and it doesn't separate the
+        // prefix from the config either.
+        let mut r = windows_request(&d, true);
+        r.units_dir = d.join("CONFIG");
+        assert!(run("plan", &r, b"x")
+            .err()
+            .unwrap()
+            .starts_with("install-path-collision:"));
+        let mut r = windows_request(&d, true);
+        r.config_dir = d.join("PREFIX");
+        let e = run("apply", &r, b"x").err().unwrap();
+        assert!(
+            e.starts_with("install-path-collision: prefix and config_dir"),
+            "{e}"
+        );
+        // With autostart off the pair is still two managed paths, so
+        // the refusal doesn't depend on the tray being wanted: a
+        // later request turning it on would meet the same overlap.
+        let mut r = windows_request(&d, false);
+        r.units_dir = r.config_dir.clone();
+        assert!(run("plan", &r, b"x").is_err());
+        // Spellings only this platform's path parser knows.
+        assert_eq!(
+            compared_components(Path::new(r"\\?\C:\Farmd\Config"), true),
+            compared_components(Path::new(r"c:\farmd\config"), true)
+        );
+        assert_eq!(
+            compared_components(Path::new(r"\\?\UNC\Server\Share\farmd"), true),
+            compared_components(Path::new(r"\\server\share\FARMD"), true)
+        );
+        let mut r = windows_request(&d, true);
+        r.prefix = PathBuf::from(r"\farmd");
+        let e = run("plan", &r, b"x").err().unwrap();
+        assert!(e.contains("must name a drive or a share"), "{e}");
+    }
+
+    /// Recovery while the standing binary is running, which is the
+    /// case Windows refuses to delete. A copied `ping.exe` stands in
+    /// for the tray somebody started after the crash, since the
+    /// property under test belongs to a running image rather than to
+    /// farmd, and no shell has to exist for it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_moves_a_running_binary_aside_instead_of_wedging() {
+        let d = scratch("win-running");
+        let r = windows_request(&d, true);
+        let binary = r.prefix.join("bin").join("farmd.exe");
+        // Both journal shapes: a backup to restore over the running
+        // image, and a fresh install's running image with nothing
+        // behind it.
+        for (had_existing, label) in [(true, "restore"), (false, "fresh")] {
+            run("apply", &r, b"old-binary").unwrap();
+            let backup = r
+                .prefix
+                .join("bin")
+                .join(format!(".farmd-backup-{label}-0"));
+            if had_existing {
+                std::fs::rename(&binary, &backup).unwrap();
+            } else {
+                std::fs::remove_file(&binary).unwrap();
+            }
+            let ping = PathBuf::from(std::env::var("SystemRoot").unwrap())
+                .join("System32")
+                .join("ping.exe");
+            std::fs::copy(&ping, &binary).unwrap();
+            let mut child = std::process::Command::new(&binary)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{label}: the image is running"
+            );
+            let journal = Journal {
+                schema: "farmd/install-journal/v1".into(),
+                entries: vec![JournalEntry {
+                    path: binary.clone(),
+                    backup: backup.clone(),
+                    had_existing,
+                    staged: None,
+                }],
+            };
+            atomic_write(
+                &r.config_dir.join("install-journal.json"),
+                &serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+            let report = run("apply", &r, b"old-binary");
+            // The tray that was running keeps running under its new
+            // name until somebody quits it; this test is that person.
+            let still_running = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+            let report = report.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(still_running, "{label}");
+            assert!(
+                !r.config_dir.join("install-journal.json").exists(),
+                "{label}"
+            );
+            assert_eq!(std::fs::read(&binary).unwrap(), b"old-binary", "{label}");
+            assert_eq!(report.status.tray_autostart.state, "enabled", "{label}");
+            assert!(!backup.exists(), "{label}");
+        }
     }
 }
