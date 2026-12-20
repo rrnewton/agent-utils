@@ -72,6 +72,7 @@ class PortalConfig:
     farmd_windows_download_path: Optional[Path] = None
     dashboards_dir: Optional[Path] = None
     api_url: str = ""
+    release_keys: tuple[str, ...] = ()
     owners_dir: Optional[Path] = None
     install_sh_path: Path = HERE / "install-worker.sh"
     install_ps1_path: Path = HERE / "install-worker.ps1"
@@ -86,6 +87,9 @@ class PortalConfig:
     def __post_init__(self) -> None:
         if not SERVER_KEY_RE.fullmatch(self.farmd_server_key):
             raise ValueError("farmd_server_key must be 64 lowercase hex characters.")
+        for rk in self.release_keys:
+            if not SERVER_KEY_RE.fullmatch(rk):
+                raise ValueError("release_keys entries must be 64 lowercase hex characters.")
 
 
 def _sha256_file(path: Path) -> str:
@@ -317,17 +321,18 @@ def encode_connection_code(
     server_key: str,
     pairing_token: str,
     expires_ms: int,
+    release_keys: Sequence[str] = (),
 ) -> str:
-    payload = json.dumps(
-        {
-            "v": 1,
-            "server": api_url.rstrip("/"),
-            "server_key": server_key,
-            "pairing_token": pairing_token,
-            "expires_ms": expires_ms,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    body: dict[str, object] = {
+        "v": 1,
+        "server": api_url.rstrip("/"),
+        "server_key": server_key,
+        "pairing_token": pairing_token,
+        "expires_ms": expires_ms,
+    }
+    if release_keys:
+        body["release_keys"] = list(release_keys)
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
     return f"farmd1_{b64}"
 
@@ -680,6 +685,7 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 cfg.farmd_server_key,
                 pair_tok,
                 pair_exp,
+                release_keys=cfg.release_keys,
             )
             connection_code_expires_ms = pair_exp
         except Exception:
@@ -779,6 +785,7 @@ class _PortalHandler(BaseHTTPRequestHandler):
             cfg.farmd_server_key,
             pair_tok,
             pair_exp,
+            release_keys=cfg.release_keys,
         )
         LOGGER.info(
             "minted connection code worker=%s role=%s owner=%s expires_ms=%d",
@@ -798,6 +805,7 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 "expires_in_secs": max(0, int((pair_exp - int(time.time() * 1000)) // 1000)),
                 "api_url": cfg.effective_api_url(),
                 "farmd_server_key": cfg.farmd_server_key,
+                "farmd_release_keys": list(cfg.release_keys),
             },
             no_store=True,
         )
@@ -818,6 +826,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--ssh-host-fingerprint", default="", help="Pinned SHA256 SSH host fingerprint")
     ap.add_argument("--ssh-known-hosts-line", default="", help="Pinned known_hosts line for ssh-host")
     ap.add_argument("--farmd-server-key", default=DEFAULT_SERVER_KEY, help="64-hex farmd server key")
+    ap.add_argument(
+        "--release-key",
+        action="append",
+        default=[],
+        help="Pinned 64-hex offline Ed25519 release-signing public key (repeatable)",
+    )
     ap.add_argument("--farmd-bin", required=True, help="Path to farmd binary used for token minting")
     ap.add_argument("--farmd-state-dir", required=True, help="Path to farmd server state directory")
     ap.add_argument("--authorized-keys", required=True, help="Path to farmd tunnel authorized_keys")
@@ -891,6 +905,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ),
             dashboards_dir=Path(args.dashboards_dir) if args.dashboards_dir else None,
             api_url=args.api_url,
+            release_keys=tuple(k.strip().lower() for k in args.release_key if k.strip()),
         )
     except (AuthConfigError, ValueError, OSError) as exc:
         print(f"farm-portal configuration error: {exc}", file=sys.stderr)

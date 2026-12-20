@@ -1,16 +1,20 @@
 //! Authenticated, signature-verified automatic self-upgrade for `farmd`
 //! workers (Linux) and clients/tray (Windows) (#3105 farmd-tray-dashboard).
 //!
-//! Every release binary is signed by the farm server's pinned Ed25519
-//! `server_key` over `farmd/release/v1\n<platform>\n<version>\n<sha256>\n<size>`.
-//! Clients verify both SHA-256 and Ed25519 signature against the pinned key
-//! before touching disk, swap atomically while keeping `.prev`, probe the
-//! new binary's health against the farm, and roll back to `.prev` if the
-//! probe fails. Workers never interrupt a running job: updates defer until
-//! every slot is idle.
+//! Every release binary is signed OFFLINE by a dedicated Ed25519 release-signing
+//! keypair (separate from the live server's transport `identity.key`) over
+//! `farmd/release/v1\n<platform>\n<version>\n<sha256>\n<size>`.
+//! The live farm server never holds the release-signing private key and never
+//! signs binaries on the fly; it only serves pre-signed entries from
+//! `releases.json`. Clients pin one or more offline release public keys in
+//! `release_keys` (fail-closed: auto-update refuses if none are pinned), verify
+//! both SHA-256 and strict Ed25519 signature before touching disk, swap
+//! atomically while keeping `.prev`, probe the new binary's health against the
+//! farm, and roll back to `.prev` if the probe fails. Workers never interrupt a
+//! running job: updates defer until every slot is idle.
 
 use crate::*;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -125,13 +129,19 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Verify release size, SHA-256 hash, and Ed25519 signature against the
-/// client's pinned `server_key_hex`.
+/// Verify release size, SHA-256 hash, and strict Ed25519 signature against
+/// the client's pinned offline `release_keys` (never the server transport key).
 pub fn verify_release(
     entry: &ReleaseEntry,
     bytes: &[u8],
-    server_key_hex: &str,
+    release_keys: &[String],
 ) -> Result<(), String> {
+    if release_keys.is_empty() {
+        return Err(
+            "no-release-key: auto-update refused because no offline release-signing key is pinned"
+                .into(),
+        );
+    }
     if entry.size == 0 || entry.size > RELEASE_MAX_BYTES {
         return Err(format!(
             "bad-release-size: {} bytes (limit {} bytes)",
@@ -155,17 +165,186 @@ pub fn verify_release(
             "bad-release-hash: expected {expected_hash}, got {actual_hash}"
         ));
     }
-    let key_bytes: [u8; 32] = unhex::<32>(server_key_hex.trim())
-        .ok_or_else(|| "bad-release-signature: invalid pinned server key".to_string())?;
-    let vk = VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|_| "bad-release-signature: pinned server key is not a valid Ed25519 key")?;
     let sig_bytes: [u8; 64] = unhex::<64>(entry.signature.trim())
         .ok_or_else(|| "bad-release-signature: manifest signature is malformed".to_string())?;
     let sig = Signature::from_bytes(&sig_bytes);
     let msg = signing_message(&entry.platform, &entry.version, &expected_hash, entry.size);
-    vk.verify(&msg, &sig).map_err(|_| {
-        "bad-release-signature: Ed25519 verification failed against pinned server key".into()
-    })
+    let mut any_valid_key = false;
+    for key_hex in release_keys {
+        let Some(key_bytes) = unhex::<32>(key_hex.trim()) else {
+            continue;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&key_bytes) else {
+            continue;
+        };
+        any_valid_key = true;
+        if vk.verify_strict(&msg, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    if !any_valid_key {
+        return Err("bad-release-signature: no valid Ed25519 key in release_keys".into());
+    }
+    Err(
+        "bad-release-signature: Ed25519 verification failed against pinned release-signing key(s)"
+            .into(),
+    )
+}
+
+/// Generate a new offline Ed25519 release-signing keypair on disk (mode 0600,
+/// never overwriting an existing key) and return its 64-hex public key.
+#[cfg(not(windows))]
+pub fn generate_release_key(out_path: &Path) -> Result<String, String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("release-key dir {}: {e}", parent.display()))?;
+        }
+    }
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|e| format!("urandom: {e}"))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out_path)
+        .map_err(|e| format!("release-key create {}: {e}", out_path.display()))?;
+    f.write_all(format!("{}\n", hex(&seed)).as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("release-key write {}: {e}", out_path.display()))?;
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    Ok(hex(sk.verifying_key().as_bytes()))
+}
+
+/// Load an offline Ed25519 release-signing key from `key_path`, refusing
+/// group/other-readable files on Unix.
+#[cfg(not(windows))]
+pub fn load_release_signing_key(key_path: &Path) -> Result<ed25519_dalek::SigningKey, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(key_path)
+        .map_err(|e| format!("release-key {}: {e}", key_path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "release-key-permissions: {} is {mode:03o}, must be 600",
+            key_path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(key_path)
+        .map_err(|e| format!("release-key {}: {e}", key_path.display()))?;
+    let seed = unhex::<32>(text.trim()).ok_or_else(|| {
+        format!(
+            "bad-release-key: {} is not 64 hex chars",
+            key_path.display()
+        )
+    })?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+/// Sign release binaries in `dir` offline using `key_path` and atomically write
+/// `dir/releases.json` with `file`, `version`, `sha256`, and `signature`.
+#[cfg(not(windows))]
+pub fn sign_releases_dir(
+    key_path: &Path,
+    dir: &Path,
+    version: &str,
+    platform_files: &[(String, String)],
+) -> Result<serde_json::Value, String> {
+    use ed25519_dalek::Signer as _;
+    use sha2::Digest as _;
+    use std::io::{Read as _, Write as _};
+    if parse_semver(version).is_none() {
+        return Err(format!("bad-version: {version:?} must be semver (x.y.z)"));
+    }
+    let sk = load_release_signing_key(key_path)?;
+    let pub_hex = hex(sk.verifying_key().as_bytes());
+    let targets: Vec<(String, String)> = if platform_files.is_empty() {
+        [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")]
+            .into_iter()
+            .filter(|(_, f)| dir.join(f).is_file())
+            .map(|(p, f)| (p.to_string(), f.to_string()))
+            .collect()
+    } else {
+        platform_files.to_vec()
+    };
+    if targets.is_empty() {
+        return Err(format!(
+            "no-release-files: no release binaries found in {}",
+            dir.display()
+        ));
+    }
+    let mut manifest_map = serde_json::Map::new();
+    for (platform, file_name) in targets {
+        if platform.is_empty() || platform.len() > 64 || platform.contains('/') {
+            return Err(format!("bad-platform: {platform:?}"));
+        }
+        let base = Path::new(&file_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s == file_name && !s.is_empty())
+            .ok_or_else(|| format!("bad-release-file: {file_name:?} must be a bare filename"))?;
+        let full = dir.join(base);
+        let mut f = std::fs::File::open(&full)
+            .map_err(|e| format!("release-file {}: {e}", full.display()))?;
+        let mut h = sha2::Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut size = 0u64;
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("release-file {}: {e}", full.display()))?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            size = size.saturating_add(n as u64);
+        }
+        if size == 0 || size > RELEASE_MAX_BYTES {
+            return Err(format!(
+                "bad-release-size: {} is {size} bytes (limit {RELEASE_MAX_BYTES})",
+                full.display()
+            ));
+        }
+        let sha256 = hex(&h.finalize());
+        let msg = signing_message(&platform, version, &sha256, size);
+        let sig = hex(&sk.sign(&msg).to_bytes());
+        manifest_map.insert(
+            platform,
+            json!({
+                "file": base,
+                "version": version,
+                "sha256": sha256,
+                "signature": sig,
+            }),
+        );
+    }
+    let out_path = dir.join("releases.json");
+    let tmp_path = dir.join(format!(".releases.json.tmp.{}", std::process::id()));
+    let body = serde_json::to_vec_pretty(&serde_json::Value::Object(manifest_map.clone())).unwrap();
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    out.write_all(&body)
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.sync_all())
+        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &out_path)
+        .map_err(|e| format!("rename {}: {e}", out_path.display()))?;
+    Ok(json!({
+        "manifest": out_path.display().to_string(),
+        "public_key": pub_hex,
+        "version": version,
+        "releases": manifest_map,
+    }))
 }
 
 /// Companion `.prev` path beside an executable (`farmd.exe.prev` on Windows,
@@ -428,13 +607,15 @@ pub fn load_recent_update_record(dir: &Path, now: u64) -> Option<UpdateRecord> {
 }
 
 /// Check the farm server for a newer release for the current platform,
-/// download and verify it against the pinned `server_key`, swap atomically,
-/// probe health, and save the update record. Returns `Ok(None)` when already
-/// current (or no release is published for this platform).
+/// download and verify it against the pinned offline `release_keys` (never the
+/// transport `server_key`), swap atomically, probe health, and save the update
+/// record. Returns `Ok(None)` when already current (or no release is published
+/// for this platform). Refuses fail-closed if `release_keys` is empty.
 #[allow(clippy::too_many_arguments)]
 pub fn check_and_apply(
     addr: &str,
     server_key: &str,
+    release_keys: &[String],
     token: &str,
     token_file: &Path,
     target_exe: &Path,
@@ -442,6 +623,12 @@ pub fn check_and_apply(
     current_version: &str,
     timeout: Duration,
 ) -> Result<Option<UpdateRecord>, String> {
+    if release_keys.is_empty() {
+        return Err(
+            "no-release-key: auto-update refused because no offline release-signing key is pinned"
+                .into(),
+        );
+    }
     let manifest = fetch_manifest(addr, server_key, token, timeout)?;
     let platform = current_platform();
     let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
@@ -452,7 +639,7 @@ pub fn check_and_apply(
     }
     let dl_timeout = timeout.max(Duration::from_secs(60));
     let bytes = fetch_release_binary(addr, server_key, token, entry, dl_timeout)?;
-    verify_release(entry, &bytes, server_key)?;
+    verify_release(entry, &bytes, release_keys)?;
     let rec = apply_verified_binary(
         target_exe,
         &bytes,
@@ -504,24 +691,32 @@ mod tests {
             size,
             signature: hex(&sig.to_bytes()),
         };
-        verify_release(&entry, body, &pk_hex).unwrap();
+        let keys = vec![pk_hex.clone()];
+        verify_release(&entry, body, &keys).unwrap();
+
+        // Empty release_keys -> fail-closed no-release-key
+        let err_empty = verify_release(&entry, body, &[]).unwrap_err();
+        assert!(err_empty.starts_with("no-release-key:"), "{err_empty}");
+
+        // Rotation: second key in list also verifies
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let other_hex = hex(other.verifying_key().as_bytes());
+        verify_release(&entry, body, &[other_hex.clone(), pk_hex.clone()]).unwrap();
 
         // Tampered binary bytes -> bad-release-hash
         let mut tampered = body.to_vec();
         tampered[0] ^= 0xff;
-        let err = verify_release(&entry, &tampered, &pk_hex).unwrap_err();
+        let err = verify_release(&entry, &tampered, &keys).unwrap_err();
         assert!(err.starts_with("bad-release-hash:"), "{err}");
 
-        // Wrong server key -> bad-release-signature
-        let other = SigningKey::from_bytes(&[9u8; 32]);
-        let other_hex = hex(other.verifying_key().as_bytes());
-        let err2 = verify_release(&entry, body, &other_hex).unwrap_err();
+        // Wrong release key -> bad-release-signature
+        let err2 = verify_release(&entry, body, &[other_hex]).unwrap_err();
         assert!(err2.starts_with("bad-release-signature:"), "{err2}");
 
         // Tampered version in manifest (valid hash, mismatched signature)
         let mut bad_ver = entry.clone();
         bad_ver.version = "9.9.9".into();
-        let err3 = verify_release(&bad_ver, body, &pk_hex).unwrap_err();
+        let err3 = verify_release(&bad_ver, body, &keys).unwrap_err();
         assert!(err3.starts_with("bad-release-signature:"), "{err3}");
     }
 

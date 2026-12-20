@@ -835,3 +835,48 @@ def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> 
         json_body={"worker_name": "bob-desktop", "ssh_public_key": _make_ed25519_pubkey(13, "bob@ok")},
     )
     assert st_bob2 == 200
+
+
+def test_high2_connection_code_embeds_pinned_release_keys(portal_env: PortalEnv) -> None:
+    rel_key = "b" * 64
+    cfg = portal_server.PortalConfig(
+        portal_url="https://farm.example.com",
+        ssh_host="farm.example.com",
+        ssh_user="farmd",
+        ssh_host_fingerprint=SSH_FP,
+        ssh_known_hosts_line=f"farm.example.com {_make_ed25519_pubkey(42, '')}",
+        farmd_server_key=SERVER_KEY,
+        farmd_bin=portal_env.fake_farmd,
+        farmd_state_dir=portal_env.state_dir,
+        authorized_keys_path=portal_env.authz_path,
+        farmd_download_path=portal_env.fake_download,
+        release_keys=(rel_key,),
+    )
+    auth = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(portal_env.allowlist_path),
+        dev_user="bob@example.com",
+    )
+    httpd = portal_server.FarmPortalServer(("127.0.0.1", 0), cfg, auth)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host_raw, port_raw = httpd.server_address[:2]
+    base = f"http://{host_raw.decode('ascii') if isinstance(host_raw, bytes) else host_raw}:{int(port_raw)}"
+    try:
+        st, _, body = _http_request(
+            base,
+            "/api/connection-code",
+            method="POST",
+            json_body={"worker_name": "rel-test", "role": "client"},
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert st == 200
+    doc = json.loads(body.decode("utf-8"))
+    assert doc["farmd_release_keys"] == [rel_key]
+    code = doc["connection_code"]
+    assert code.startswith("farmd1_")
+    b64 = code[len("farmd1_"):]
+    padded = b64 + "=" * (-len(b64) % 4)
+    decoded = json.loads(base64.urlsafe_b64decode(padded))
+    assert decoded["release_keys"] == [rel_key]

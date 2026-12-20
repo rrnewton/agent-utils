@@ -127,9 +127,14 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub data_tier: Option<String>,
     /// Automatically self-upgrade when the farm server publishes a newer
-    /// signed Linux binary and this worker is idle (default `true`).
+    /// signed Linux binary and this worker is idle (default `true`; requires
+    /// non-empty `release_keys`).
     #[serde(default = "auto_update_default")]
     pub auto_update: bool,
+    /// Pinned offline Ed25519 release-signing public keys (64 lowercase hex
+    /// each), separate from the transport `--server-key` (HIGH-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_keys: Vec<String>,
     /// Optional ordered list of `presence.json` files published by a desktop
     /// tray (`farmd/presence/v1`); the worker picks the freshest readable one
     /// and scales its advertised CPU/memory/GPU budget dynamically (100% idle,

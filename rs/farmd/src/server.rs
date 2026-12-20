@@ -181,13 +181,6 @@ fn signing_key(state: &Path) -> Result<ed25519_dalek::SigningKey, String> {
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
-fn read_signing_key_unlocked(state: &Path) -> Result<ed25519_dalek::SigningKey, String> {
-    let text = std::fs::read_to_string(state.join("identity.key"))
-        .map_err(|e| format!("identity read: {e}"))?;
-    let seed = unhex::<32>(text.trim()).ok_or("corrupt-record: identity.key")?;
-    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
-}
-
 fn effective_releases_dir(cfg: &ServerConfig) -> Option<PathBuf> {
     if let Some(ref d) = cfg.releases_dir {
         if d.is_dir() {
@@ -241,7 +234,6 @@ fn sha256_file(path: &Path) -> Result<(String, u64), String> {
 #[derive(Clone, PartialEq, Eq)]
 struct ReleaseDirStamp {
     dir: PathBuf,
-    key_hex: String,
     files: Vec<(String, u64, u128)>,
 }
 
@@ -254,7 +246,7 @@ struct CachedReleases {
 static RELEASE_CACHE: std::sync::OnceLock<Mutex<Option<CachedReleases>>> =
     std::sync::OnceLock::new();
 
-fn dir_stamp(dir: &Path, key_hex: &str) -> ReleaseDirStamp {
+fn dir_stamp(dir: &Path) -> ReleaseDirStamp {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
@@ -277,19 +269,19 @@ fn dir_stamp(dir: &Path, key_hex: &str) -> ReleaseDirStamp {
     files.sort();
     ReleaseDirStamp {
         dir: dir.to_path_buf(),
-        key_hex: key_hex.to_string(),
         files,
     }
 }
 
-/// Scan `releases_dir` (cached by directory stat fingerprint and streaming
-/// SHA-256 in 64 KiB chunks so request handlers never re-read 64 MiB binaries
-/// into RAM or hold `txn_lock` — HIGH-3).
-fn scan_releases(
-    cfg: &ServerConfig,
-    key: &ed25519_dalek::SigningKey,
-) -> (self_update::ReleaseManifest, BTreeMap<String, PathBuf>) {
-    use ed25519_dalek::Signer as _;
+/// Scan pre-signed releases declared in `<releases_dir>/releases.json`
+/// (cached by directory stat fingerprint and streaming SHA-256 in 64 KiB
+/// chunks so request handlers never re-read 64 MiB binaries into RAM or hold
+/// `txn_lock` — HIGH-3).
+///
+/// The live farm server NEVER holds the release-signing private key and NEVER
+/// auto-signs binaries with its transport `identity.key` (HIGH-2): any entry
+/// without an explicit 128-hex offline signature in `releases.json` is refused.
+fn scan_releases(cfg: &ServerConfig) -> (self_update::ReleaseManifest, BTreeMap<String, PathBuf>) {
     let Some(dir) = effective_releases_dir(cfg) else {
         return (
             self_update::ReleaseManifest {
@@ -300,8 +292,7 @@ fn scan_releases(
             BTreeMap::new(),
         );
     };
-    let key_hex = hex(key.verifying_key().as_bytes());
-    let stamp = dir_stamp(&dir, &key_hex);
+    let stamp = dir_stamp(&dir);
     let cache = RELEASE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(g) = cache.lock() {
         if let Some(ref cached) = *g {
@@ -324,36 +315,24 @@ fn scan_releases(
                 if fname.as_os_str().is_empty() {
                     continue;
                 }
+                // Refuse any entry that is not pre-signed offline (HIGH-2).
+                let Some(sig) = ov.signature.filter(|s| unhex::<64>(s.trim()).is_some()) else {
+                    continue;
+                };
                 candidates.push(ReleaseCandidate {
                     platform,
                     path: dir.join(fname),
                     version: ov.version,
-                    sig_override: ov.signature,
+                    sig_override: Some(sig),
                     hash_override: ov.sha256,
-                });
-            }
-        }
-    } else {
-        for (platform, fname) in [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")] {
-            let p = dir.join(fname);
-            if p.is_file() {
-                let ver_sidecar = dir.join(format!("{fname}.version"));
-                let ver = std::fs::read_to_string(&ver_sidecar)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-                candidates.push(ReleaseCandidate {
-                    platform: platform.into(),
-                    path: p,
-                    version: ver,
-                    sig_override: None,
-                    hash_override: None,
                 });
             }
         }
     }
     for c in candidates {
+        let Some(signature) = c.sig_override else {
+            continue;
+        };
         let Ok(meta) = std::fs::metadata(&c.path) else {
             continue;
         };
@@ -364,10 +343,6 @@ fn scan_releases(
             continue;
         };
         let sha256 = c.hash_override.unwrap_or(computed_sha);
-        let signature = c.sig_override.unwrap_or_else(|| {
-            let msg = self_update::signing_message(&c.platform, &c.version, &sha256, size);
-            hex(&key.sign(&msg).to_bytes())
-        });
         entries.push(self_update::ReleaseEntry {
             platform: c.platform.clone(),
             version: c.version,
@@ -1576,8 +1551,7 @@ fn handle(
             req.verb.as_str(),
             &["client", "submitter", "worker", "admin"],
         )?;
-        let key = read_signing_key_unlocked(&cfg.state)?;
-        let (manifest, paths) = scan_releases(cfg, &key);
+        let (manifest, paths) = scan_releases(cfg);
         if req.verb == "releases" {
             return Ok((serde_json::to_value(&manifest).unwrap(), no_blob()));
         }
@@ -1662,8 +1636,7 @@ fn handle(
                 "releases",
                 &["client", "submitter", "worker", "admin"],
             )?;
-            let key = read_signing_key_unlocked(state)?;
-            let (manifest, _) = scan_releases(cfg, &key);
+            let (manifest, _) = scan_releases(cfg);
             Ok((serde_json::to_value(&manifest).unwrap(), no_blob()))
         }
         "get-release" => {
@@ -1676,8 +1649,7 @@ fn handle(
                 .as_str()
                 .filter(|p| !p.is_empty() && p.len() <= 64)
                 .ok_or("bad-platform")?;
-            let key = read_signing_key_unlocked(state)?;
-            let (manifest, paths) = scan_releases(cfg, &key);
+            let (manifest, paths) = scan_releases(cfg);
             let entry = manifest
                 .releases
                 .iter()
@@ -1686,8 +1658,7 @@ fn handle(
             let path = paths
                 .get(platform)
                 .ok_or_else(|| format!("no-release-for-platform: {platform}"))?;
-            let actual_hash =
-                sha256_hex(&std::fs::read(path).map_err(|e| format!("release read: {e}"))?);
+            let (actual_hash, _) = sha256_file(path)?;
             let f = std::fs::File::open(path).map_err(|e| format!("release open: {e}"))?;
             Ok((
                 serde_json::to_value(entry).unwrap(),
@@ -3321,7 +3292,7 @@ fn handle_http_conn<S: Read + Write>(
                 );
                 return;
             }
-            let (manifest, _) = scan_releases(cfg, key);
+            let (manifest, _) = scan_releases(cfg);
             write_http_json(&mut stream, 200, &serde_json::to_value(&manifest).unwrap());
         }
         ("GET", p) if p.starts_with("/releases/") => {
@@ -3351,7 +3322,7 @@ fn handle_http_conn<S: Read + Write>(
                 return;
             };
             let platform = p.trim_start_matches("/releases/");
-            let (manifest, paths) = scan_releases(cfg, key);
+            let (manifest, paths) = scan_releases(cfg);
             let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
                 write_http_json(
                     &mut stream,

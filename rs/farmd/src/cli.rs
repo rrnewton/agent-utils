@@ -25,6 +25,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   userguide    detailed rules, defaults, limits, and non-claims
   token        mint|mint-pairing|list|revoke tokens (hash stored, shown once)
   identity     print the server public key clients pin (--server-key)
+  release      keygen|sign offline Ed25519 release-signing keys and manifests
   serve        queue server on numeric loopback or unix:/abs/path (+ --http-listen)
   worker       pull worker from a strict JSON config
   doctor       runtime discovery: version, rootless, storage, pinned image, gaps
@@ -128,12 +129,13 @@ fn on_path(name: &str) -> bool {
 /// `test` as well, which is what lets the Linux suite pin the
 /// refusal's wording.
 #[cfg(any(windows, test))]
-const CLIENT_ONLY: [&str; 12] = [
+const CLIENT_ONLY: [&str; 13] = [
     "serve",
     "worker",
     "doctor",
     "token",
     "identity",
+    "release",
     "governor",
     "storage",
     "accept-cache",
@@ -179,6 +181,7 @@ fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
+        "release" => "farmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
   build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
@@ -540,6 +543,38 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        #[cfg(not(windows))]
+        "release" => {
+            match rest.first().map(|s| s.as_str()) {
+                Some("keygen") => {
+                    let o = parse_opts(&rest[1..], &["out"], &[])?;
+                    let out = PathBuf::from(o.req("out")?);
+                    let pub_hex = self_update::generate_release_key(&out)?;
+                    print(&json!({
+                        "key_file": out.display().to_string(),
+                        "public_key": pub_hex,
+                    }));
+                    Ok(())
+                }
+                Some("sign") => {
+                    let o = parse_opts(&rest[1..], &["key", "dir", "version", "platform-file"], &[])?;
+                    let key = PathBuf::from(o.req("key")?);
+                    let dir = PathBuf::from(o.req("dir")?);
+                    let version = o.req("version")?;
+                    let mut pairs = Vec::new();
+                    for raw in o.all("platform-file") {
+                        let (plat, file) = raw
+                            .split_once('=')
+                            .ok_or_else(|| format!("--platform-file {raw:?}, want platform=filename"))?;
+                        pairs.push((plat.to_string(), file.to_string()));
+                    }
+                    let summary = self_update::sign_releases_dir(&key, &dir, version, &pairs)?;
+                    print(&summary);
+                    Ok(())
+                }
+                _ => Err("usage: farmd release keygen --out FILE | sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...".into()),
+            }
         }
         "--version" | "version" => {
             println!("farmd {}", env!("CARGO_PKG_VERSION"));
@@ -1717,12 +1752,17 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         });
         // Periodic background auto-update for the tray client (Windows/Linux).
         if let (Some(cc_path), Some(cfg)) = (o.get("client-config"), loaded_client_cfg.as_ref()) {
-            if cfg.client.auto_update {
+            if cfg.client.auto_update && cfg.client.release_keys.is_empty() {
+                eprintln!(
+                    "farmd tray: auto-update skipped (no offline release_keys pinned in client.json)"
+                );
+            } else if cfg.client.auto_update {
                 if let (Some(server), Some(server_key), Some(token_file)) = (
                     cfg.client.server.clone(),
                     cfg.client.server_key.clone(),
                     cfg.client.token_file.clone(),
                 ) {
+                    let release_keys = cfg.client.release_keys.clone();
                     let cc_buf = PathBuf::from(cc_path);
                     let rec_dir = cc_buf
                         .parent()
@@ -1742,6 +1782,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                                 match crate::self_update::check_and_apply(
                                     &server,
                                     &server_key,
+                                    &release_keys,
                                     &tok,
                                     &token_file,
                                     &exe,
@@ -1957,6 +1998,7 @@ fn default_request_for_code(code: &https_wire::ConnectionCode) -> install::Reque
             worker_config: None,
             ssh_tunnel: None,
             auto_update: true,
+            release_keys: code.release_keys.clone(),
         },
     }
 }
@@ -2048,6 +2090,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             worker_config: None,
             ssh_tunnel: None,
             auto_update: true,
+            release_keys: Vec::new(),
         });
         Some(install::Request {
             schema: "farmd/install-request/v1".into(),
@@ -2064,6 +2107,9 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         req.client.server = Some(code.server.clone());
         req.client.server_key = Some(code.server_key.clone());
         req.client.ssh_tunnel = None;
+        if !code.release_keys.is_empty() {
+            req.client.release_keys = code.release_keys.clone();
+        }
     }
     let exe = std::env::current_exe().map_err(|e| format!("install: own binary: {e}"))?;
     let self_bytes =
@@ -2147,6 +2193,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                                 "cpus": 2,
                                 "memory_bytes": 4_294_967_296u64,
                                 "disk_bytes": 10_737_418_240u64,
+                                "release_keys": request.client.release_keys,
                                 "profiles": {}
                             });
                             let _ = std::fs::write(
@@ -2157,6 +2204,22 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                         }
                     }
                 };
+                if !request.client.release_keys.is_empty() {
+                    if let Ok(raw) = std::fs::read_to_string(&worker_cfg) {
+                        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert(
+                                    "release_keys".into(),
+                                    json!(request.client.release_keys),
+                                );
+                                let _ = std::fs::write(
+                                    &worker_cfg,
+                                    serde_json::to_vec_pretty(&v).unwrap(),
+                                );
+                            }
+                        }
+                    }
+                }
                 let unit_path = request.units_dir.join("farmd-worker.service");
                 let bin = request.prefix.join("bin").join("farmd");
                 let server = request.client.server.as_deref().unwrap_or("");
@@ -3460,6 +3523,9 @@ fn install_gui(
                                     parsed.client.server = Some(code.server.clone());
                                     parsed.client.server_key = Some(code.server_key.clone());
                                     parsed.client.ssh_tunnel = None;
+                                    if !code.release_keys.is_empty() {
+                                        parsed.client.release_keys = code.release_keys.clone();
+                                    }
                                 }
                                 if let Some(ref kh_line) = pasted_kh {
                                     let _ = kh_line;
@@ -3535,6 +3601,9 @@ fn install_gui(
                                         req_val.client.server = Some(code.server);
                                         req_val.client.server_key = Some(code.server_key);
                                         req_val.client.ssh_tunnel = None;
+                                        if !code.release_keys.is_empty() {
+                                            req_val.client.release_keys = code.release_keys;
+                                        }
                                         if let Some(tf) = &req_val.client.token_file {
                                             if let Err(e) =
                                                 write_private_token_file(Path::new(tf), &tok)
@@ -4514,6 +4583,7 @@ mod tests {
                 worker_config: None,
                 ssh_tunnel: None,
                 auto_update: true,
+                release_keys: Vec::new(),
             },
         };
         let (code, hint) = diagnose_install_health(&req, &Err("nope".into()));

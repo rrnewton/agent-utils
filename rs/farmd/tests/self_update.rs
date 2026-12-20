@@ -130,6 +130,38 @@ fn http_get_raw(addr: &str, path: &str, token: Option<&str>) -> (u16, String, Ve
     (status, head, raw[split + 4..].to_vec())
 }
 
+fn gen_release_key(dir: &Path) -> (PathBuf, String) {
+    let key_path = dir.join("offline-release.key");
+    let o = Command::new(bin())
+        .args(["release", "keygen", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    (key_path, v["public_key"].as_str().unwrap().to_string())
+}
+
+fn sign_release(key_path: &Path, releases_dir: &Path, version: &str, plat_file: &str) {
+    let o = Command::new(bin())
+        .args(["release", "sign", "--key"])
+        .arg(key_path)
+        .args(["--dir"])
+        .arg(releases_dir)
+        .args(["--version", version, "--platform-file", plat_file])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() {
     let tmp = TempDir::new("happy");
@@ -138,6 +170,7 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&releases).unwrap();
 
+    let (rel_key_path, rel_pub_key) = gen_release_key(&tmp.0);
     let worker_tok_path = tmp.0.join("w1.token");
     let (_srv, wire_addr, http_addr, server_key) = start_server(&state, &releases);
     let worker_tok = mint_token(&state, "w1", "worker", &worker_tok_path);
@@ -145,14 +178,7 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
     let marker = tmp.0.join("reexec.marker");
     let fake_bin = releases.join("farmd-new");
     write_fake_release_script(&fake_bin, &bin(), &marker, "9.9.9");
-    std::fs::write(
-        releases.join("releases.json"),
-        serde_json::to_string_pretty(&json!({
-            "linux-x86_64": {"file": "farmd-new", "version": "9.9.9"}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    sign_release(&rel_key_path, &releases, "9.9.9", "linux-x86_64=farmd-new");
 
     // 1. HTTP /farm-api/v1/releases rejects unauthenticated requests (401)
     let (st_unauth, _, _) = http_get_raw(&http_addr, "/farm-api/v1/releases", None);
@@ -174,7 +200,8 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
     );
     assert_eq!(st_bin, 200);
     assert!(head_bin.contains(&format!("X-Content-Sha256: {}", entry.sha256)));
-    farmd::self_update::verify_release(entry, &bin_bytes, &server_key).unwrap();
+    farmd::self_update::verify_release(entry, &bin_bytes, std::slice::from_ref(&rel_pub_key))
+        .unwrap();
 
     // 3. Copy real farmd binary into an isolated prefix and run worker against the server.
     let worker_bin = tmp.0.join("installed-farmd");
@@ -193,6 +220,7 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
             "memory_bytes": 1u64 << 30,
             "disk_bytes": 1u64 << 30,
             "poll_ms": 100,
+            "release_keys": [rel_pub_key],
             "profiles": {
                 "noop": {"argv": ["/bin/true"], "classes": ["ci"]}
             }
@@ -244,6 +272,8 @@ fn bad_signature_and_bad_hash_are_refused_and_keep_old_binary() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&releases).unwrap();
 
+    let (rel_key_path, rel_pub_key) = gen_release_key(&tmp.0);
+    let rel_keys = vec![rel_pub_key];
     let worker_tok_path = tmp.0.join("w1.token");
     let (_srv, wire_addr, _http_addr, server_key) = start_server(&state, &releases);
     let worker_tok = mint_token(&state, "w1", "worker", &worker_tok_path);
@@ -270,6 +300,7 @@ fn bad_signature_and_bad_hash_are_refused_and_keep_old_binary() {
     let err = farmd::self_update::check_and_apply(
         &wire_addr,
         &server_key,
+        &rel_keys,
         &worker_tok,
         &worker_tok_path,
         &target,
@@ -281,22 +312,18 @@ fn bad_signature_and_bad_hash_are_refused_and_keep_old_binary() {
     assert!(err.starts_with("bad-release-signature:"), "{err}");
     assert_eq!(std::fs::read(&target).unwrap(), b"original-binary");
 
-    // Bad hash
-    std::fs::write(
-        releases.join("releases.json"),
-        serde_json::to_string_pretty(&json!({
-            "linux-x86_64": {
-                "file": "farmd-tampered",
-                "version": "9.9.9",
-                "sha256": "ff".repeat(32)
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    // Bad hash (signed cleanly, then binary tampered on disk!)
+    sign_release(
+        &rel_key_path,
+        &releases,
+        "9.9.9",
+        "linux-x86_64=farmd-tampered",
+    );
+    std::fs::write(&fake_bin, b"#!/bin/sh\necho TAMPERED!\n").unwrap();
     let err2 = farmd::self_update::check_and_apply(
         &wire_addr,
         &server_key,
+        &rel_keys,
         &worker_tok,
         &worker_tok_path,
         &target,
@@ -317,6 +344,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&releases).unwrap();
 
+    let (rel_key_path, rel_pub_key) = gen_release_key(&tmp.0);
     let worker_tok_path = tmp.0.join("w1.token");
     let sub_tok_path = tmp.0.join("s1.token");
     let (_srv, wire_addr, _http_addr, server_key) = start_server(&state, &releases);
@@ -385,6 +413,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
             "memory_bytes": 1u64 << 30,
             "disk_bytes": 1u64 << 30,
             "poll_ms": 100,
+            "release_keys": [rel_pub_key],
             "profiles": {
                 "slow": {"argv": ["/bin/sh", job_script], "classes": ["ci"]}
             }
@@ -423,14 +452,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
     let marker = tmp.0.join("reexec-after-job.marker");
     let fake_bin = releases.join("farmd-new");
     write_fake_release_script(&fake_bin, &bin(), &marker, "9.9.9");
-    std::fs::write(
-        releases.join("releases.json"),
-        serde_json::to_string_pretty(&json!({
-            "linux-x86_64": {"file": "farmd-new", "version": "9.9.9"}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    sign_release(&rel_key_path, &releases, "9.9.9", "linux-x86_64=farmd-new");
 
     // Wait > 2 update-check intervals while job is still running: update MUST NOT trigger!
     std::thread::sleep(Duration::from_millis(2200));
@@ -490,6 +512,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
             "disk_bytes": 1u64 << 30,
             "poll_ms": 100,
             "auto_update": false,
+            "release_keys": [rel_pub_key],
             "profiles": {
                 "noop": {"argv": ["/bin/true"], "classes": ["ci"]}
             }

@@ -32,6 +32,10 @@ pub(crate) struct ConnectionCode {
     pub(crate) server_key: String,
     pub(crate) pairing_token: String,
     pub(crate) expires_ms: u64,
+    /// Optional offline Ed25519 release-signing public keys (64 lowercase hex)
+    /// pinned by clients/workers for self-update verification (HIGH-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) release_keys: Vec<String>,
 }
 
 /// Whether `addr` is an HTTP(S) farm endpoint rather than a raw TCP/Unix
@@ -166,6 +170,11 @@ pub(crate) fn parse_connection_code(raw: &str) -> Result<ConnectionCode, String>
     validate_http_server(&code.server)?;
     if !sha256_id(&code.server_key) {
         return Err("bad-connection-code: server_key must be 64 lowercase hex characters".into());
+    }
+    if code.release_keys.len() > 16 || code.release_keys.iter().any(|k| !sha256_id(k)) {
+        return Err(
+            "bad-connection-code: release_keys entries must be 64 lowercase hex characters".into(),
+        );
     }
     if code.pairing_token.trim().is_empty() {
         return Err("bad-connection-code: missing pairing_token".into());

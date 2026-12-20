@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.3] - 2026-12-20
+
+### Security
+
+- Separated offline Ed25519 release-signing keys from the live server's transport `identity.key` (HIGH-2):
+  - Added `farmd release keygen --out FILE` and `farmd release sign --key FILE --dir DIR --version X.Y.Z` to generate mode-0600 offline release keys and pre-sign `releases.json`.
+  - Removed dynamic on-the-fly release signing from `farmd serve`: `scan_releases` now refuses unsigned entries and never touches `identity.key` for release signing.
+  - Added `release_keys` pinning across `client.json`, `worker.json`, `farmd1_` connection codes, and `portal/server.py --release-key`; self-update verifies releases with strict Ed25519 verification against pinned `release_keys` and fails closed when empty.
+
 ## [0.49.2] - 2026-12-20
 
 ### Security

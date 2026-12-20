@@ -232,3 +232,161 @@ fn high4_token_revoke_purges_pending_pairings() {
         "revoking token must invalidate pending pairings for that id; got {st} {body}"
     );
 }
+
+fn http_get_auth(addr: &str, path: &str, token: &str) -> (u16, String) {
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&raw[split + 4..]).to_string(),
+    )
+}
+
+#[test]
+fn high2_server_never_autosigns_releases_with_identity_key() {
+    let tmp = TempDir::new("high2");
+    let state = tmp.0.join("server");
+    let releases = tmp.0.join("releases");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+
+    let (_srv, _wire, http_addr, _server_key) = start_server(&state, &releases);
+    let out = Command::new(bin())
+        .args(["token", "mint", "--state"])
+        .arg(&state)
+        .args(["--id", "c1", "--role", "client"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let tok = String::from_utf8(out.stdout).unwrap().trim().to_string();
+
+    // Drop an unsigned binary + unsigned releases.json entry.
+    // The server MUST NOT auto-sign it with identity.key.
+    std::fs::write(releases.join("farmd"), b"unsigned-binary").unwrap();
+    std::fs::write(
+        releases.join("releases.json"),
+        serde_json::to_string_pretty(&json!({
+            "linux-x86_64": {"file": "farmd", "version": "9.9.9"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (st, body) = http_get_auth(&http_addr, "/farm-api/v1/releases", &tok);
+    assert_eq!(st, 200);
+    let manifest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        manifest["releases"].as_array().unwrap().len(),
+        0,
+        "server must refuse unsigned releases instead of auto-signing with identity.key: {body}"
+    );
+
+    // Now test the full HIGH-2 offline release-key contract:
+    // 1. Even if an attacker compromises identity.key and signs a release with it,
+    //    a client pinning a separate offline release_key MUST refuse it.
+    let keygen_out = Command::new(bin())
+        .args(["release", "keygen", "--out"])
+        .arg(tmp.0.join("offline-release.key"))
+        .output()
+        .unwrap();
+    assert!(keygen_out.status.success());
+    let rel_pub = serde_json::from_slice::<Value>(&keygen_out.stdout).unwrap()["public_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Sign releases/farmd using the server's transport identity.key (simulating server compromise).
+    let evil_sign = Command::new(bin())
+        .args(["release", "sign", "--key"])
+        .arg(state.join("identity.key"))
+        .args(["--dir"])
+        .arg(&releases)
+        .args([
+            "--version",
+            "9.9.9",
+            "--platform-file",
+            "linux-x86_64=farmd",
+        ])
+        .output()
+        .unwrap();
+    assert!(evil_sign.status.success());
+
+    let tok_file = tmp.0.join("c1.token");
+    std::fs::write(&tok_file, format!("{tok}\n")).unwrap();
+    let target = tmp.0.join("installed-farmd");
+    std::fs::write(&target, b"original-client").unwrap();
+
+    // Empty release_keys -> fail closed (no-release-key)
+    let err_empty = farmd::self_update::check_and_apply(
+        &format!("http://{http_addr}/farm-api/v1"),
+        &_server_key,
+        &[],
+        &tok,
+        &tok_file,
+        &target,
+        &tmp.0,
+        env!("CARGO_PKG_VERSION"),
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert!(
+        err_empty.starts_with("no-release-key:"),
+        "empty release_keys must fail closed: {err_empty}"
+    );
+
+    // Pinned offline release_key rejects server identity.key signature!
+    let err_wrong = farmd::self_update::check_and_apply(
+        &format!("http://{http_addr}/farm-api/v1"),
+        &_server_key,
+        std::slice::from_ref(&rel_pub),
+        &tok,
+        &tok_file,
+        &target,
+        &tmp.0,
+        env!("CARGO_PKG_VERSION"),
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert!(
+        err_wrong.starts_with("bad-release-signature:"),
+        "identity.key-signed release must fail verification against offline release key: {err_wrong}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"original-client");
+
+    // Pre-signing with the real offline release key serves & verifies cleanly.
+    let good_sign = Command::new(bin())
+        .args(["release", "sign", "--key"])
+        .arg(tmp.0.join("offline-release.key"))
+        .args(["--dir"])
+        .arg(&releases)
+        .args([
+            "--version",
+            "9.9.9",
+            "--platform-file",
+            "linux-x86_64=farmd",
+        ])
+        .output()
+        .unwrap();
+    assert!(good_sign.status.success());
+    let (st2, body2) = http_get_auth(&http_addr, "/farm-api/v1/releases", &tok);
+    assert_eq!(st2, 200);
+    let m2: farmd::self_update::ReleaseManifest = serde_json::from_str(&body2).unwrap();
+    assert_eq!(m2.releases.len(), 1);
+    farmd::self_update::verify_release(&m2.releases[0], b"unsigned-binary", &[rel_pub]).unwrap();
+}

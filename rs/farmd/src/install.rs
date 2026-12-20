@@ -64,9 +64,14 @@ pub(crate) struct Client {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ssh_tunnel: Option<SshTunnel>,
     /// Automatically self-upgrade when the farm server publishes a newer
-    /// signed build (default `true`).
+    /// signed build (default `true`; requires non-empty `release_keys`).
     #[serde(default = "auto_update_default", skip_serializing_if = "is_true")]
     pub(crate) auto_update: bool,
+    /// Pinned offline Ed25519 release-signing public keys (64 lowercase hex
+    /// each), separate from the transport `server_key`. Auto-update refuses
+    /// fail-closed when empty (HIGH-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) release_keys: Vec<String>,
 }
 
 fn auto_update_default() -> bool {
@@ -358,6 +363,11 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
     }
     if let Some(w) = &client.worker_config {
         absolute(w, "worker_config")?;
+    }
+    if client.release_keys.len() > 16 || client.release_keys.iter().any(|k| !sha256_id(k)) {
+        return Err(
+            "bad-install-request: release_keys entries must be 64 lowercase hex characters".into(),
+        );
     }
     Ok(())
 }
@@ -1398,6 +1408,7 @@ mod tests {
                 worker_config: None,
                 ssh_tunnel: None,
                 auto_update: true,
+                release_keys: Vec::new(),
             },
         }
     }
@@ -1640,6 +1651,7 @@ mod tests {
                 worker_config: None,
                 ssh_tunnel: None,
                 auto_update: true,
+                release_keys: Vec::new(),
             },
         }
     }
@@ -1955,6 +1967,7 @@ mod tests {
                 worker_config: None,
                 ssh_tunnel: None,
                 auto_update: true,
+                release_keys: Vec::new(),
             },
         };
         let r = request("/farmd/prefix", "/farmd/config");
