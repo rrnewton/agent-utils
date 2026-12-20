@@ -30,9 +30,12 @@ untouched files where 1.18.2 is clean, so a hosted pass and a local pass
 aren't the same check. Farmd's Windows and musl lanes also trigger on push
 only, so a pull request doesn't test its own commits on those targets.
 
-This is one change because every file in it defines validation, and each of
-those files costs the full contract on its own. Splitting it would pay that
-gate several times for no extra safety.
+This is one change because the planner fix already owes the full contract —
+`scripts/validate.py`, the Makefile, the cross fragment and the two
+validation workflows each select everything — so the rest rides at close to
+zero marginal local cost. The hosted half isn't exercised by that gate,
+though, since the contract tests only parse YAML, so a hosted run has to be
+named before this lands.
 
 # Design
 

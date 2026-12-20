@@ -1010,8 +1010,8 @@ def _cross_shared_trigger(
 ) -> bool:
     """Whether the cross group was triggered by an input shared by every tool.
 
-    A trigger from another tool's files under `cross/` selects only that
-    tool's gate-exclusive steps. A trigger from outside `cross/` — workspace
+    A trigger from another tool's files under `cross/` isn't shared, so
+    that tool's component steps are all it buys. A trigger from outside `cross/` — workspace
     manifests, shared launchers, examples — can change every paired
     implementation at once, as can the shared differential runner itself. A
     diff the selector proved narrow (#3054) isn't shared by definition: the
@@ -1597,18 +1597,16 @@ TIMING_COMMAND_MARKERS = (
 )
 
 
-#: The five gate-exclusive cross differentials are DISABLED by default.
-#: Owner decision (2026-11-10, reply 346, 3:23 PM ET), (one consuming-project name redacted): "Insane.
-#: I hate tests that are real time sensitive. We fought this battle with
-#: [redacted]. Disable those tests and have an agent work to bring them back
-#: when they're robust. Each product lane must make its tests fast, high
-#: signal, and robust to running on a hot machine (>75% cpu on 316 HW
-#: threads). AND there should be good test selection so we are not running
-#: tests for agent-util A when only B is modified. Anything else should be
-#: disabled until we can improve it." #1249 cross-differentials-robust
-#: tracks bringing them back without wall-clock budgets. Until then no
-#: default, `--all`, or `--cross-all` run selects them (the exclusive
-#: phase is empty); `--cross-differentials` runs them on demand.
+#: A step labelled `gate-exclusive` is disabled unless the caller opts in
+#: with `--cross-differentials`. The owner disabled the real-time-sensitive
+#: differentials on 2026-11-10 (reply 346: nothing real-time-sensitive
+#: gates, checks stay robust on a hot host, and a change to one tool
+#: shouldn't run another's tests), and #1249 cross-differentials-robust
+#: brought each of the five back de-timed, so no step carries the label
+#: today and this note shouldn't print. If one regains it, note the trap:
+#: `--all --cross-all` still won't run that step, because the partition
+#: drops labelled steps without the opt-in. The note below is what keeps
+#: that visible rather than silent.
 CROSS_DIFFERENTIALS_DISABLED_NOTE = (
     "cross differentials disabled by default (owner reply 346, 2026-11-10; "
     "#1249 cross-differentials-robust); --cross-differentials runs them on demand"
@@ -1640,8 +1638,8 @@ GATE_EXCLUSIVE_LABEL = "gate-exclusive"
 CROSS_MAIN_PHASE_ENV = "AGENT_UTILS_CROSS_IN_MAIN_PHASE"
 
 #: Marker set on the gate.py exclusive-phase invocation when this run
-#: deliberately selected its gate-exclusive steps (the disabled five only
-#: reach the phase via `--cross-differentials`): gate.py records it on
+#: deliberately selected its gate-exclusive steps (a labelled step only
+#: reaches the phase via `--cross-differentials`): gate.py records it on
 #: the ticket, so a deliberate phase is never reaped as a stale phase
 #: from a tree that predates the disable (#1249).
 CROSS_DIFFERENTIALS_ENV = "AGENT_UTILS_CROSS_DIFFERENTIALS"
@@ -1688,9 +1686,9 @@ def partition_gate_exclusive(
 
     Unless `differentials_enabled` (the `--cross-differentials` opt-in),
     every labelled step is dropped regardless of `keep_all`, `components`,
-    or `exclusive_phase`: the five differentials are disabled by default
-    (#1249 cross-differentials-robust; see the note above
-    ``GATE_EXCLUSIVE_LABEL``), so the exclusive phase is empty.
+    or `exclusive_phase`. No step carries the label today (#1249 brought
+    the five back de-timed), so this partitions nothing until a step
+    needs isolation again.
     """
     if exclusive_phase is None:
         exclusive_phase = not cross_in_main_phase()
@@ -3737,7 +3735,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     parser.add_argument(
         "--cross-differentials",
         action="store_true",
-        help="plan every cross differential, plus any step labelled gate-exclusive. No step "
+        help="plan the whole cross fragment, plus any step labelled gate-exclusive. No step "
         "carries that label today (#1249 cross-differentials-robust brought the five back to "
         "the main phase, de-timed); a future labelled step would run in the exclusive phase, "
         "or in the main phase when AGENT_UTILS_CROSS_IN_MAIN_PHASE=1. Example: "
@@ -3843,8 +3841,6 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         selected, because, components, component_because = selection_for(
             paths, diffs=diffs, lock_text=_working_tree_lock_text()
         )
-        report(selected, because, components, component_because, paths)
-
     all_contract = args.all or selected == ALL_GROUPS
     graph_steps, graph_chosen = selected_graph(
         selected, components, all_contract=all_contract
@@ -3863,6 +3859,11 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     # component steps. The addition happens before the disabled drop
     # below, so it can't resurrect a step that's off until it's robust.
     cross_shared_trigger = _cross_shared_trigger(paths, selected, diffs=diffs)
+    # What the plan displays, which can differ from what selection chose:
+    # forcing cross mustn't make `selected` equal every group and turn a
+    # selected plan into the all-contract one, but the plan also mustn't
+    # call cross skipped beside its steps (#3336 review).
+    plan_selected, plan_because = selected, because
     if (
         (cross_shared_trigger or args.cross_all or args.cross_differentials)
         and not all_contract
@@ -3870,6 +3871,18 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         graph_chosen = explicit_group_steps(
             graph_steps, frozenset({CROSS}), graph_chosen
         )
+        if CROSS not in selected:
+            flag = "--cross-all" if args.cross_all else "--cross-differentials"
+            print(
+                f"validate: cross forced by {flag} — the whole cross fragment "
+                "runs although no changed path selected it",
+                flush=True,
+            )
+            plan_selected = selected | {CROSS}
+            plan_because = {**because, CROSS: f"forced by {flag}"}
+    if mode == "path":
+        # After the forcing above, so the header and the steps agree.
+        report(plan_selected, plan_because, components, component_because, paths)
     # Steps labelled `disabled-optin` are disabled by default in every
     # mode (owner reply 346; see DISABLED_OPTIN_LABEL): drop them (and
     # their dependents) before the gate-exclusive partition, and name
@@ -4015,8 +4028,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
                     "include_disabled": include_disabled,
                     "cross_in_main_phase": cross_in_main_phase(),
                 },
-                selected=selected,
-                because=because,
+                selected=plan_selected,
+                because=plan_because,
                 components=components,
                 component_because=component_because,
                 all_contract=all_contract,

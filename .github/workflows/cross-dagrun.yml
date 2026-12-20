@@ -132,9 +132,9 @@ jobs:
       - name: install validation dependencies
         # PyYAML is a workspace runtime dep; Playwright and websockets are optional vibe-talk
         # runtime deps. All three must be installed for the repository-wide strict mypy gate.
-        # Mypy is pinned to the version the gate runs (#3336): a floating install took a
-        # release that reports errors in untouched files, so hosted and local passes
-        # weren't the same check. Bump it deliberately, with its new diagnostics fixed.
+        # Mypy is pinned to the version gates run today (#3336): a floating install took a
+        # release that reports errors in untouched files. Nothing pins the local side
+        # yet, so the two can still drift; one pin file for both is the follow-up. Bump it deliberately, with its new diagnostics fixed.
         run: python -m pip install --upgrade 'setuptools>=77' 'mypy==1.18.2' 'playwright==1.61.0' pytest pyyaml types-PyYAML 'websockets>=12'
       # vibe-talk's generated wire contract is checked for staleness and voice.js is type-checked
       # against it, both with the generator's pinned, lockfile-installed tools (Ajv, TypeScript).
