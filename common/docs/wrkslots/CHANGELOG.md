@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.12] - 2026-12-20
+
+### Fixed
+
+- The guide says what the Eden pools and the removal report
+  actually cover (#3187 wrkslots-eden-remove-aggregate-timeout;
+  Python edition, since the Rust edition refuses Eden removal,
+  and the guide is the tool's own userguide output). The pools
+  are the only bound Eden *calls* answer to, while the
+  in-process hashing, the archive re-hash and the teardown's
+  recursive deletes beside them answer to no time bound at
+  all, so a hung daemon can still hang a plain FUSE read on the
+  inline routes; 60 seconds is also the item budget before the
+  salvage work a slot carries scales it, up to 600. A pure-Eden
+  item reports `seconds_before_deletion: null`, because its
+  finish never ends the item deadline, and the field holds the
+  real wall time only where a finish -- the Git finish, a mixed
+  row's included -- ends one at its first deletion. No removal
+  behaviour changed. The whole clean and salvaged regressions
+  now spend past both item clocks in the archive copy, the
+  removal sequence's cleanup and the teardown as well as the
+  enumeration, so none of those stretches can drop out silently,
+  and the stack still hasn't regated, landed or touched a real
+  daemon.
+
 ## [0.21.11] - 2026-12-19
 
 ### Fixed
