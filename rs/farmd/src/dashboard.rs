@@ -1284,9 +1284,9 @@ pub(crate) fn render(d: &Dashboard) -> String {
     out
 }
 
-struct Request {
-    method: String,
-    path: String,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
     headers: Vec<(String, String)>,
 }
 
@@ -1342,7 +1342,7 @@ fn parse_head(head: &str) -> Result<Request, u16> {
 /// server reads get that check — Host, Origin, Transfer-Encoding,
 /// Content-Length, and Authorization on the data endpoints — since
 /// a header nobody reads can't smuggle anything here.
-fn header<'a>(req: &'a Request, name: &str) -> Result<Option<&'a str>, u16> {
+pub(crate) fn header<'a>(req: &'a Request, name: &str) -> Result<Option<&'a str>, u16> {
     let mut found = req.headers.iter().filter(|(n, _)| n == name);
     let first = found.next().map(|(_, v)| v.as_str());
     if found.next().is_some() {
@@ -1353,7 +1353,7 @@ fn header<'a>(req: &'a Request, name: &str) -> Result<Option<&'a str>, u16> {
 
 /// Constant-time in the token's bytes, with the length difference
 /// folded in rather than returned early.
-fn token_matches(given: &str, want: &str) -> bool {
+pub(crate) fn token_matches(given: &str, want: &str) -> bool {
     let (g, w) = (given.as_bytes(), want.as_bytes());
     let mut diff = (g.len() ^ w.len()) as u32;
     for (i, byte) in w.iter().enumerate() {
@@ -1362,18 +1362,45 @@ fn token_matches(given: &str, want: &str) -> bool {
     diff == 0
 }
 
-struct Response {
-    status: u16,
-    content_type: &'static str,
-    body: Vec<u8>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) content_type: &'static str,
+    pub(crate) body: Vec<u8>,
 }
 
-fn error(status: u16, code: &str) -> Response {
+pub(crate) fn error(status: u16, code: &str) -> Response {
     Response {
         status,
         content_type: "application/json",
         body: format!("{{\"error\":{code:?}}}\n").into_bytes(),
     }
+}
+
+pub(crate) fn guard(req: &Request, host: &str, methods: &[&str]) -> Result<(), Response> {
+    if !methods.contains(&req.method.as_str()) {
+        return Err(error(405, "method-not-allowed"));
+    }
+    // Exact bound address: a rebound name resolving to loopback
+    // arrives with its own Host, and that's the tell.
+    if header(req, "host").map_err(|s| error(s, "bad-request"))? != Some(host) {
+        return Err(error(421, "misdirected-request"));
+    }
+    if header(req, "origin")
+        .map_err(|s| error(s, "bad-request"))?
+        .is_some_and(|origin| origin != format!("http://{host}"))
+    {
+        return Err(error(403, "foreign-origin"));
+    }
+    if header(req, "transfer-encoding")
+        .map_err(|s| error(s, "bad-request"))?
+        .is_some()
+        || header(req, "content-length")
+            .map_err(|s| error(s, "bad-request"))?
+            .is_some_and(|v| v != "0")
+    {
+        return Err(error(400, "unexpected-body"));
+    }
+    Ok(())
 }
 
 /// The whole routing and guard decision, apart from the socket, so
@@ -1383,32 +1410,7 @@ fn error(status: u16, code: &str) -> Response {
 /// backend — on the reference server that poll takes a transaction
 /// lock.
 fn respond(cache: &Cache, token: &str, host: &str, req: &Request) -> Response {
-    let guarded = || -> Result<(), Response> {
-        if req.method != "GET" {
-            return Err(error(405, "method-not-allowed"));
-        }
-        // Exact bound address: a rebound name resolving to loopback
-        // arrives with its own Host, and that's the tell.
-        if header(req, "host").map_err(|s| error(s, "bad-request"))? != Some(host) {
-            return Err(error(421, "misdirected-request"));
-        }
-        if header(req, "origin")
-            .map_err(|s| error(s, "bad-request"))?
-            .is_some_and(|origin| origin != format!("http://{host}"))
-        {
-            return Err(error(403, "foreign-origin"));
-        }
-        if header(req, "transfer-encoding")
-            .map_err(|s| error(s, "bad-request"))?
-            .is_some()
-            || header(req, "content-length")
-                .map_err(|s| error(s, "bad-request"))?
-                .is_some_and(|v| v != "0")
-        {
-            return Err(error(400, "unexpected-body"));
-        }
-        Ok(())
-    };
+    let guarded = || guard(req, host, &["GET"]);
     if let Err(r) = guarded() {
         return r;
     }
@@ -1476,6 +1478,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
+        409 => "Conflict",
         404 => "Not Found",
         405 => "Method Not Allowed",
         421 => "Misdirected Request",
@@ -1511,11 +1514,9 @@ fn write_response(stream: &mut impl Write, r: &Response) {
 /// request, and a close. No keep-alive, because a dashboard tab
 /// makes a handful of requests and then one every five seconds,
 /// and a held connection is a slot another local user can sit on.
-fn handle(stream: TcpStream, cache: &Cache, token: &str, host: &str) {
-    handle_within(stream, cache, token, host, HEAD_DEADLINE);
-}
+pub(crate) type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
-fn handle_within(stream: TcpStream, cache: &Cache, token: &str, host: &str, head_within: Duration) {
+fn handle_within(stream: TcpStream, handler: &Handler, head_within: Duration) {
     // DeadlineStream gives each read only the time remaining, so a
     // byte trickled inside every per-read window still spends the
     // same one deadline for the whole head.
@@ -1553,7 +1554,7 @@ fn handle_within(stream: TcpStream, cache: &Cache, token: &str, host: &str, head
         Some(end) => match std::str::from_utf8(&head[..end]) {
             Err(_) => error(400, "bad-request"),
             Ok(head) => match parse_head(head) {
-                Ok(req) => respond(cache, token, host, &req),
+                Ok(req) => handler(&req),
                 Err(status) => error(status, "bad-request"),
             },
         },
@@ -1590,7 +1591,7 @@ fn close_gracefully(stream: &mut DeadlineStream) {
 /// new one: an old tab on a fixed port gets a 401 and says so, while
 /// on the default port 0 the new process listens elsewhere and the
 /// old tab's disconnected banner is what tells the truth.
-fn mint_token() -> Result<String, String> {
+pub(crate) fn mint_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -1628,7 +1629,7 @@ fn accept_backoff(errors: u32) -> Duration {
 /// the URL with its token in the fragment, so it's a credential:
 /// an interactive terminal is the place for it, and a unit that
 /// logs stdout isn't. The tray keeps the token in process instead.
-pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
+pub(crate) fn loopback(listen: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = listen.parse().map_err(|_| {
         format!(
             "bad-listen: {listen:?} (numeric loopback only, such as 127.0.0.1:0; \
@@ -1637,25 +1638,46 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
     })?;
     if !addr.ip().is_loopback() {
         return Err(format!(
-            "non-loopback-listen: {listen} refused; the dashboard is loopback \
-             only and has no TLS"
+            "non-loopback-listen: {listen} refused; farmd pages are loopback \
+             only and have no TLS"
         ));
     }
+    Ok(addr)
+}
+
+pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
+    let addr = loopback(listen)?;
     let source = provider.source();
+    let token = mint_token()?;
+    serve_loopback(addr, "dashboard", move |bound| {
+        println!(
+            "{}",
+            serde_json::json!({
+                "dashboard": format!("http://{bound}/#token={token}"),
+                "source": source,
+            })
+        );
+        let _ = std::io::stdout().flush();
+        let cache = Arc::new(Cache::new(provider));
+        let host = bound.to_string();
+        Arc::new(move |req: &Request| respond(&cache, &token, &host, req))
+    })
+}
+
+/// The loopback server both pages share: bound heads, one request
+/// per connection, a connection cap, and the guard in [`guard`].
+/// `make` receives the bound address, since the Host check needs it
+/// exact, and returns the routing.
+pub(crate) fn serve_loopback(
+    addr: SocketAddr,
+    what: &str,
+    make: impl FnOnce(SocketAddr) -> Handler,
+) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let bound = listener
         .local_addr()
-        .map_err(|e| format!("dashboard local address: {e}"))?;
-    let token = mint_token()?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "dashboard": format!("http://{bound}/#token={token}"),
-            "source": source,
-        })
-    );
-    let _ = std::io::stdout().flush();
-    let cache = Arc::new(Cache::new(provider));
+        .map_err(|e| format!("{what} local address: {e}"))?;
+    let handler = make(bound);
     let live = Arc::new(AtomicUsize::new(0));
     // One shed at a time. Writing the 503 and draining for up to
     // half a second used to happen inside the accept loop, so each
@@ -1664,7 +1686,6 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
     // without bound. One permit keeps the refusal readable for the
     // first caller past the cap and drops the rest at once.
     let shedding = Arc::new(AtomicBool::new(false));
-    let (token, host) = (Arc::new(token), Arc::new(bound.to_string()));
     let mut accept_errors = 0u32;
     loop {
         let stream = match listener.accept() {
@@ -1709,7 +1730,7 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
             // accepting or grow threads.
             continue;
         }
-        let (cache, live, token, host) = (cache.clone(), live.clone(), token.clone(), host.clone());
+        let (handler, live) = (handler.clone(), live.clone());
         let slot = ConnectionSlot(live.clone());
         // The slot frees on the way out however the handler ends,
         // and a spawn that fails drops the closure with it.
@@ -1718,7 +1739,7 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
         // server at 503.
         let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
-            handle(stream, &cache, &token, &host);
+            handle_within(stream, &handler, HEAD_DEADLINE);
         });
     }
 }
@@ -2152,13 +2173,8 @@ mod tests {
         let cache = Arc::new(cache);
         let (tx, rx) = std::sync::mpsc::channel();
         let handler = std::thread::spawn(move || {
-            handle_within(
-                server,
-                &cache,
-                "secret",
-                "127.0.0.1:9999",
-                Duration::from_millis(300),
-            );
+            let h: Handler = Arc::new(move |req| respond(&cache, "secret", "127.0.0.1:9999", req));
+            handle_within(server, &h, Duration::from_millis(300));
             let _ = tx.send(());
         });
         // A byte every 25 ms, never finishing the head: each one
