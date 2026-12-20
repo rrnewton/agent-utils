@@ -585,14 +585,6 @@ fn read_step_env(env_fd: i32, prefix_name: &str) -> Option<Vec<(OsString, OsStri
     Some(env)
 }
 
-/// Execute the private PID 1 mode: reap adoptees around one primary command.
-///
-/// Handlers are installed before the primary spawns. `Command` spawn is used
-/// rather than a manual fork: exec resets caught handlers in the primary, so
-/// it starts with default dispositions while this process keeps recording
-/// cancellation. The primary's exit is preserved, a signal becomes
-/// `128 + signal`, and cancellation can never turn into success.
-#[doc(hidden)]
 fn valid_job_id(value: &str, uid: bool) -> bool {
     (1..=10).contains(&value.len())
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -602,6 +594,14 @@ fn valid_job_id(value: &str, uid: bool) -> bool {
             .unwrap_or(false)
 }
 
+/// Execute the private PID 1 mode: reap adoptees around one primary command.
+///
+/// Handlers are installed before the primary spawns. `Command` spawn is used
+/// rather than a manual fork: exec resets caught handlers in the primary, so
+/// it starts with default dispositions while this process keeps recording
+/// cancellation. The primary's exit is preserved, a signal becomes
+/// `128 + signal`, and cancellation can never turn into success.
+#[doc(hidden)]
 pub fn run_pid_namespace_init(args: &[String]) -> i32 {
     // SAFETY: getpid takes no arguments and cannot fail.
     if unsafe { libc::getpid() } != 1 {
