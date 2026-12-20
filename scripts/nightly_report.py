@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""The nightly super run's inventory, cold receipt and report (#3244).
+
+Report-only on purpose. The scheduled workflow isn't everything and isn't
+green, and a super run built straight on top of it would inherit the red.
+This tool is the part that can land first: it says what "everything" means
+tonight, proves whether a run was cold from checks made before the first
+step, and routes failures from the structured records validate already
+writes rather than from log scraping. Nothing here runs a test.
+
+    python3 scripts/nightly_report.py inventory
+    python3 scripts/nightly_report.py cold-receipt --cache rs/target --cache ~/.cargo
+    python3 scripts/nightly_report.py report EVIDENCE_DIR... [--previous REPORT.json]
+
+Every command prints JSON with `--json`, and a short human form otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCHEMA = "agent-utils-nightly/v1"
+
+#: What a super run covers, and where each lane can honestly run. A lane
+#: outside the scheduled workflow names its reason, because "everything"
+#: that quietly means less is how the current nightly got its name.
+LANES: tuple[dict[str, object], ...] = (
+    {"name": "portable-contract", "venue": "hosted", "scheduled": True,
+     "note": "eight group shards today; they overlap, so a partition comes first"},
+    {"name": "rust-msrv", "venue": "hosted", "scheduled": False,
+     "note": "runs on push and pull requests only, so a toolchain floor can rot"},
+    {"name": "python-minimum", "venue": "hosted", "scheduled": False,
+     "note": "same as MSRV"},
+    {"name": "farmd-windows", "venue": "hosted", "scheduled": False,
+     "note": "path-filtered, so an untouched target isn't proved nightly"},
+    {"name": "farmd-static", "venue": "hosted", "scheduled": False,
+     "note": "same as Windows"},
+    {"name": "vibe-talk-container", "venue": "hosted", "scheduled": False,
+     "note": "its own workflow, never scheduled"},
+    {"name": "boxed-and-namespace", "venue": "real-host", "scheduled": False,
+     "note": "hosted runners declare boxing, eight-CPU and pid-namespace skipped"},
+    {"name": "disabled-optin", "venue": "real-host", "scheduled": False,
+     "note": "report-only: how many pass today is data, not a gate"},
+    {"name": "soak", "venue": "real-host", "scheduled": False,
+     "note": "long-running suites no ordinary gate can carry"},
+)
+
+
+def _graph() -> list[dict[str, object]]:
+    done = subprocess.run(
+        (str(REPO_ROOT / "common" / "bin" / "dagrun"), "json",
+         "--dag", str(REPO_ROOT / "validation.dag.yaml")),
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    if done.returncode != 0:
+        raise SystemExit(f"nightly_report: cannot load the graph:\n{done.stderr.strip()}")
+    raw: object = json.loads(done.stdout)
+    steps = raw.get("steps") if isinstance(raw, dict) else None
+    if not isinstance(steps, list):
+        raise SystemExit("nightly_report: the graph has no steps list")
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def _tag(step: dict[str, object]) -> str:
+    return f"{step.get('group')}.{step.get('job')}"
+
+
+def _labels(step: dict[str, object]) -> set[str]:
+    raw = step.get("labels")
+    return {x for x in raw if isinstance(x, str)} if isinstance(raw, list) else set()
+
+
+def inventory() -> dict[str, object]:
+    steps = _graph()
+    disabled = sorted(_tag(s) for s in steps if "disabled-optin" in _labels(s))
+    namespaces: dict[str, int] = {}
+    for step in steps:
+        namespace = _tag(step).split(".")[0]
+        namespaces[namespace] = namespaces.get(namespace, 0) + 1
+    known_red = (REPO_ROOT / "validation" / "known-red.toml").read_text(encoding="utf-8")
+    return {
+        "schema": SCHEMA,
+        "kind": "inventory",
+        "steps": len(steps),
+        "enabled_steps": len(steps) - len(disabled),
+        "disabled_optin": disabled,
+        "namespaces": dict(sorted(namespaces.items())),
+        "lanes": [dict(lane) for lane in LANES],
+        "unscheduled_lanes": [lane["name"] for lane in LANES if not lane["scheduled"]],
+        # Text rather than a parse: this tool shouldn't grow a second
+        # known-red reader that can disagree with the gate's.
+        "known_red_declares_entries": "[[" in known_red or "step =" in known_red,
+    }
+
+
+def _version(command: str) -> str | None:
+    path = shutil.which(command)
+    if path is None:
+        return None
+    done = subprocess.run((path, "--version"), capture_output=True, text=True, check=False)
+    line = (done.stdout or done.stderr).strip().splitlines()
+    return line[0] if line else None
+
+
+def cold_receipt(caches: list[str]) -> dict[str, object]:
+    """What the tools print, and whether the named caches really were empty.
+
+    Coldness is a claim about a moment, so this belongs before the first
+    step. A directory that doesn't exist is empty; one with anything in it
+    isn't, however small, because a learned profile is a few kilobytes and
+    it's exactly what hides an OOM-shaped bug.
+    """
+
+    checked: list[dict[str, object]] = []
+    for raw in caches:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        entries = sorted(p.name for p in path.iterdir()) if path.is_dir() else []
+        checked.append({
+            "path": raw, "exists": path.exists(),
+            "empty": not entries, "entries": entries[:20],
+        })
+    head = subprocess.run(
+        ("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    pins = REPO_ROOT / ".github" / "workflows" / "nightly-all.yml"
+    return {
+        "schema": SCHEMA,
+        "kind": "cold-receipt",
+        "commit": head or None,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "tools": {name: _version(name) for name in ("rustc", "cargo", "node", "mypy", "git")},
+        "caches": checked,
+        "cold": all(bool(c["empty"]) for c in checked) if checked else False,
+        "pin_set_sha256": hashlib.sha256(pins.read_bytes()).hexdigest() if pins.exists() else None,
+        "note": "cold means every named cache was empty when this ran; name them all",
+    }
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    return raw if isinstance(raw, dict) else {}
+
+
+def report(evidence: list[str], previous: str | None) -> dict[str, object]:
+    """Route one night's evidence by component, beside last night's reds."""
+
+    lanes: list[dict[str, object]] = []
+    red: set[str] = set()
+    for raw in evidence:
+        root = Path(raw)
+        plan = _read_json(root / "plan.json") if (root / "plan.json").exists() else {}
+        records = _read_json(root / "records.json") if (root / "records.json").exists() else {}
+        phases = plan.get("phases") if isinstance(plan.get("phases"), dict) else {}
+        main = phases.get("main") if isinstance(phases, dict) else []
+        failed = records.get("failed_steps") or records.get("failed") or []
+        failed_tags = sorted(x for x in failed if isinstance(x, str)) if isinstance(failed, list) else []
+        red.update(failed_tags)
+        lanes.append({
+            "evidence": raw,
+            "mode": plan.get("mode"),
+            "steps": len(main) if isinstance(main, list) else 0,
+            "verdict": records.get("verdict"),
+            "exit_code": records.get("exit_code"),
+            "failed": failed_tags,
+            # records.json carries no failed steps today, so a red lane
+            # without them is unmeasured here rather than clean. Naming
+            # that gap is the report's job until validate records them.
+            "failed_steps_recorded": "failed_steps" in records or "failed" in records,
+            "complete": bool(records),
+        })
+    before: set[str] = set()
+    if previous:
+        old = _read_json(Path(previous))
+        raw_red = old.get("red_steps")
+        before = {x for x in raw_red if isinstance(x, str)} if isinstance(raw_red, list) else set()
+    by_namespace: dict[str, list[str]] = {}
+    for tag in sorted(red):
+        by_namespace.setdefault(tag.split(".")[0], []).append(tag)
+    return {
+        "schema": SCHEMA,
+        "kind": "report",
+        "lanes": lanes,
+        "red_steps": sorted(red),
+        "red_by_namespace": by_namespace,
+        "new_red": sorted(red - before),
+        "still_red": sorted(red & before),
+        "fixed": sorted(before - red),
+        # Classification needs a person or a lane: a namespace red on a
+        # hosted runner is usually the runner, and saying so automatically
+        # would hide the night it isn't.
+        "unclassified": sorted(red),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("inventory", "cold-receipt", "report"):
+        child = sub.add_parser(name)
+        child.add_argument("--json", action="store_true", help="print JSON and nothing else")
+        if name == "cold-receipt":
+            child.add_argument("--cache", action="append", default=[],
+                               help="a cache or target directory that must be empty; repeatable")
+        if name == "report":
+            child.add_argument("evidence", nargs="+", help="validate evidence directories")
+            child.add_argument("--previous", help="last night's report JSON")
+    args = parser.parse_args(argv)
+    if args.command == "inventory":
+        result = inventory()
+    elif args.command == "cold-receipt":
+        result = cold_receipt(args.cache)
+    else:
+        result = report(args.evidence, args.previous)
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    elif result["kind"] == "inventory":
+        print(f"{result['enabled_steps']} enabled steps of {result['steps']}, "
+              f"{len(result['disabled_optin'])} disabled")  # type: ignore[arg-type]
+        for lane in result["lanes"]:  # type: ignore[attr-defined]
+            state = "scheduled" if lane["scheduled"] else "NOT scheduled"
+            print(f"  {lane['name']:<22} {lane['venue']:<10} {state}: {lane['note']}")
+    elif result["kind"] == "cold-receipt":
+        print(f"cold: {result['cold']} at {result['commit']}")
+        for cache in result["caches"]:  # type: ignore[attr-defined]
+            print(f"  {cache['path']}: {'empty' if cache['empty'] else cache['entries']}")
+    else:
+        print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
+              f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
+        for tag in result["red_steps"]:  # type: ignore[attr-defined]
+            print(f"  {tag}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
