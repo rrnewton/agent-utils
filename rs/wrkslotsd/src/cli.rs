@@ -1422,6 +1422,9 @@ pub(crate) enum Lifecycle {
         /// Start ref as NAME=REF
         #[arg(long, value_name = "NAME=REF")]
         start: Vec<String>,
+        /// Allow attaching an existing pushed local branch not checked out elsewhere
+        #[arg(long)]
+        attach_branch: bool,
         /// Allow create below the provisioning floor, never below emergency
         #[arg(long)]
         override_disk_floor: bool,
@@ -1490,6 +1493,9 @@ pub(crate) enum Lifecycle {
         /// Start ref as NAME=REF
         #[arg(long, value_name = "NAME=REF")]
         start: Vec<String>,
+        /// Allow attaching an existing pushed local branch not checked out elsewhere
+        #[arg(long)]
+        attach_branch: bool,
         /// Allow create below the provisioning floor, never below emergency
         #[arg(long)]
         override_disk_floor: bool,
@@ -4475,6 +4481,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 remote_url,
                 branch,
                 start,
+                attach_branch,
                 override_disk_floor,
                 task_scope_unit,
                 task_scope_invocation_id,
@@ -4501,6 +4508,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                     &remote_url,
                     &branch,
                     &start,
+                    attach_branch,
                     override_disk_floor,
                     &representation,
                     task_scope_unit.as_deref(),
@@ -4536,6 +4544,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 remote_url,
                 branch,
                 start,
+                attach_branch,
                 override_disk_floor,
                 task_scope_unit,
                 task_scope_invocation_id,
@@ -4562,6 +4571,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 &remote_url,
                 &branch,
                 &start,
+                attach_branch,
                 override_disk_floor,
                 &representation,
                 task_scope_unit.as_deref(),

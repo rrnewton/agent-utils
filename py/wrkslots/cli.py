@@ -2284,6 +2284,7 @@ class PlannedCheckout:
     remote: str
     remote_url_sha256: str
     landed_ref: str
+    attach_existing: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -28743,26 +28744,25 @@ class _GitVcs:
         raise Refusal(f"cannot check Git branch name {branch!r}" + _git_failure_detail(result))
 
     def branch_exists(self, repository: Path, branch: str) -> bool:
-        result = self._run(
-            repository, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False
-        )
-        if result.returncode not in (0, 1):
-            raise Refusal(
-                f"cannot determine whether branch {branch!r} exists in {repository}"
-                + _git_failure_detail(result)
-            )
-        return result.returncode == 0
+        return self.ref_exists(repository, f"refs/heads/{branch}")
 
     def add_worktree(
-        self, repository: Path, destination: Path, branch: str, start_point: str
+        self,
+        repository: Path,
+        destination: Path,
+        branch: str,
+        start_point: str,
+        *,
+        attach_existing: bool = False,
     ) -> str:
         self.check_branch_name(repository, branch)
-        if self.branch_exists(repository, branch):
+        if not attach_existing and self.branch_exists(repository, branch):
             raise Refusal(f"local branch already exists: {branch}")
         self.verify_ref(repository, start_point, "start point")
+        flag = "-B" if attach_existing else "-b"
         self._run(
             repository,
-            ["worktree", "add", "-b", branch, str(destination), start_point],
+            ["worktree", "add", flag, branch, str(destination), start_point],
         )
         return self.head(destination)
 
@@ -57487,7 +57487,9 @@ def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tupl
         common_directories.add(common)
         branch = branches[name]
         vcs.check_branch_name(repository, branch)
-        if vcs.branch_exists(repository, branch):
+        attach_branch = bool(getattr(args, "attach_branch", False))
+        branch_already_exists = vcs.branch_exists(repository, branch)
+        if branch_already_exists and not attach_branch:
             raise Refusal(f"local branch already exists: {branch}")
         remote = _validate_remote(remotes.get(name, config.default_remote))
         landed_ref = _landed_ref_for_remote(config, remote)
@@ -57515,9 +57517,32 @@ def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tupl
                 honour_caller_rewrite=True,
             )
         vcs.assert_remote_authority(repository, remote, remote_authority)
-        start = vcs.verify_ref(
-            repository, starts.get(name, landed_ref), "start point"
-        )
+        attach_existing = False
+        if branch_already_exists:
+            for wt_record in vcs.worktree_records(repository):
+                if wt_record.get("branch") == f"refs/heads/{branch}":
+                    raise Refusal(
+                        f"cannot attach local branch {branch}: already checked out in another worktree"
+                    )
+            local_sha = vcs.verify_ref(repository, f"refs/heads/{branch}", "local branch")
+            containing = vcs.remote_refs_containing(repository, remote, local_sha)
+            if not containing:
+                raise Refusal(
+                    f"cannot attach local branch {branch}: tip {local_sha[:12]} is not "
+                    f"contained in any ref on remote {remote!r}; push or inspect it first"
+                )
+            remote_branch_ref = f"refs/remotes/{remote}/{branch}"
+            if name in starts:
+                start = vcs.verify_ref(repository, starts[name], "start point")
+            elif vcs.ref_exists(repository, remote_branch_ref):
+                start = vcs.verify_ref(repository, remote_branch_ref, "remote branch")
+            else:
+                start = local_sha
+            attach_existing = True
+        else:
+            start = vcs.verify_ref(
+                repository, starts.get(name, landed_ref), "start point"
+            )
         destination_relative, destination = _checkout_path(
             config, args.slot, name, args.slot_type
         )
@@ -57533,6 +57558,7 @@ def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tupl
                 remote=remote,
                 remote_url_sha256=remote_url_sha256,
                 landed_ref=landed_ref,
+                attach_existing=attach_existing,
             )
         )
     return tuple(sorted(planned, key=lambda item: item.name))
@@ -62990,6 +63016,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 "create --offline-reason cannot combine with --eden; Eden "
                 "provisioning contacts its backing host by design"
             )
+    if getattr(args, "attach_branch", False) and getattr(args, "eden", None):
+        raise Refusal(
+            "create --attach-branch cannot combine with --eden; Eden checkouts do "
+            "not use local Git branches"
+        )
     _refuse_eden_image_combination(config, args)
     if args.slot_type == "validate" and _requested_representation(config, args) == "image":
         # Before the journal and any mutation (#2698), whether the
@@ -63484,7 +63515,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
         for item in plan:
             _relative, repository = _stored_repository_path(config, item.repository)
             destination = _stored_path(config, item.destination, "checkout destination")
-            head = vcs.add_worktree(repository, destination, item.branch, item.start_point)
+            head = vcs.add_worktree(
+                repository,
+                destination,
+                item.branch,
+                item.start_point,
+                attach_existing=item.attach_existing,
+            )
             checkout = Checkout(
                 name=item.name,
                 path=item.destination,
@@ -104292,7 +104329,13 @@ def _recover_create(
                     f"create recovery found branch {item.branch} without its registered path; "
                     "preserve it for inspection"
                 )
-            head = vcs.add_worktree(repository, destination, item.branch, item.start_point)
+            head = vcs.add_worktree(
+                repository,
+                destination,
+                item.branch,
+                item.start_point,
+                attach_existing=item.attach_existing,
+            )
         checkout = Checkout(
             name=item.name,
             path=item.destination,
@@ -131294,6 +131337,17 @@ usage or audit gate unknown, 3 fail-closed refusal.
         action="append",
         metavar="NAME=REF",
         help="start ref for one checkout (default: landed ref derived for its configured remote)",
+    )
+    create.add_argument(
+        "--attach-branch",
+        action="store_true",
+        help=(
+            "allow create to attach an existing local branch when it is not checked "
+            "out in another worktree and its tip is already contained in a ref on "
+            "the configured remote (using explicit --start, else refs/remotes/<remote>/<branch>, "
+            "else the local branch tip); refuses if the local branch has unpushed commits. "
+            "When the local branch does not exist yet, creates it normally. Cannot combine with --eden"
+        ),
     )
     create.add_argument(
         "--override-disk-floor",

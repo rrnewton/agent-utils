@@ -585,6 +585,7 @@ struct PlanItem {
     remote: String,
     remote_url_sha256: String,
     landed_ref: String,
+    attach_existing: bool,
 }
 
 fn plan_obj(item: &PlanItem) -> Value {
@@ -879,6 +880,7 @@ pub(crate) fn create_slot(
     remote_urls: &[String],
     branches_in: &[String],
     starts_in: &[String],
+    attach_branch: bool,
     override_disk_floor: bool,
     representation: &str,
     task_scope_unit: Option<&str>,
@@ -903,6 +905,7 @@ pub(crate) fn create_slot(
         remote_urls,
         branches_in,
         starts_in,
+        attach_branch,
         override_disk_floor,
         representation,
         task_scope_unit,
@@ -934,6 +937,7 @@ pub(crate) fn create_slot_text(
     remote_urls: &[String],
     branches_in: &[String],
     starts_in: &[String],
+    attach_branch: bool,
     override_disk_floor: bool,
     representation: &str,
     task_scope_unit: Option<&str>,
@@ -958,6 +962,7 @@ pub(crate) fn create_slot_text(
         remote_urls,
         branches_in,
         starts_in,
+        attach_branch,
         override_disk_floor,
         representation,
         task_scope_unit,
@@ -986,6 +991,7 @@ fn create_slot_inner(
     remote_urls: &[String],
     branches_in: &[String],
     starts_in: &[String],
+    attach_branch: bool,
     override_disk_floor: bool,
     representation: &str,
     task_scope_unit: Option<&str>,
@@ -1311,10 +1317,11 @@ fn create_slot_inner(
         if !git_ok(&repository, &["check-ref-format", "--branch", &branch]) {
             return Err(format!("invalid branch name: {branch}"));
         }
-        if git_ok(
+        let branch_already_exists = git_ok(
             &repository,
             &["show-ref", "--verify", &format!("refs/heads/{branch}")],
-        ) {
+        );
+        if branch_already_exists && !attach_branch {
             return Err(format!("local branch already exists: {branch}"));
         }
         let remote = remotes
@@ -1373,14 +1380,63 @@ fn create_slot_inner(
                 )?;
             }
         }
-        let start_ref = starts
-            .get(name)
-            .map(|value| value.as_str())
-            .unwrap_or(&landed_ref);
-        let start_point = git(
-            &repository,
-            &["rev-parse", "--verify", &format!("{start_ref}^{{commit}}")],
-        )?;
+        let (start_point, attach_existing) = if branch_already_exists {
+            let listed = git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+            for record in crate::git_storage_state::parse_worktree_list_z(listed.as_bytes()) {
+                if crate::git_storage_state::worktree_record_text(&record, "branch")
+                    == format!("refs/heads/{branch}")
+                {
+                    return Err(format!(
+                        "cannot attach local branch {branch}: already checked out in another worktree"
+                    ));
+                }
+            }
+            let local_sha = git(
+                &repository,
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")],
+            )?;
+            let containing = git(
+                &repository,
+                &[
+                    "for-each-ref",
+                    "--contains",
+                    &local_sha,
+                    "--format=%(refname)",
+                    &format!("refs/remotes/{remote}"),
+                ],
+            )?;
+            if containing.lines().all(|line| line.trim().is_empty()) {
+                let short_sha: String = local_sha.chars().take(12).collect();
+                return Err(format!(
+                    "cannot attach local branch {branch}: tip {short_sha} is not contained in any ref on remote '{remote}'; push or inspect it first"
+                ));
+            }
+            let remote_branch_ref = format!("refs/remotes/{remote}/{branch}");
+            let resolved = if let Some(explicit) = starts.get(name) {
+                git(
+                    &repository,
+                    &["rev-parse", "--verify", &format!("{explicit}^{{commit}}")],
+                )?
+            } else if git_ok(&repository, &["show-ref", "--verify", &remote_branch_ref]) {
+                git(
+                    &repository,
+                    &["rev-parse", "--verify", &format!("{remote_branch_ref}^{{commit}}")],
+                )?
+            } else {
+                local_sha
+            };
+            (resolved, true)
+        } else {
+            let start_ref = starts
+                .get(name)
+                .map(|value| value.as_str())
+                .unwrap_or(&landed_ref);
+            let resolved = git(
+                &repository,
+                &["rev-parse", "--verify", &format!("{start_ref}^{{commit}}")],
+            )?;
+            (resolved, false)
+        };
         let slot_dir = slot_directory(&cfg, slot, slot_type)?;
         let destination_abs = if cfg.layout == "flat" {
             slot_dir.clone()
@@ -1415,6 +1471,7 @@ fn create_slot_inner(
             remote: remote.to_string(),
             remote_url_sha256: url_sha,
             landed_ref,
+            attach_existing,
         });
     }
     plan.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1557,12 +1614,13 @@ fn create_slot_inner(
                 )
             })?;
         }
+        let branch_flag = if item.attach_existing { "-B" } else { "-b" };
         git(
             &repository,
             &[
                 "worktree",
                 "add",
-                "-b",
+                branch_flag,
                 &item.branch,
                 &destination.to_string_lossy(),
                 &item.start_point,

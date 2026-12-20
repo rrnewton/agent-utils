@@ -783,6 +783,21 @@ the shared repository configuration, a global value the checkout falls through t
 created before the key existed. It is advisory: doctor never rewrites Git configuration, and it
 reports nothing when no `identity` is configured. Submodules are not checked.
 
+## Attaching an existing local branch
+
+By default `create` refuses when a requested `--branch` already exists locally (`refs/heads/<branch>`).
+Pass `--attach-branch` when a scheduled job or follow-up lane intentionally reuses an existing
+local branch:
+
+- If the branch does not exist locally yet, `create --attach-branch` creates it at `--start` (or
+  the landed ref) just like a normal `create`.
+- If the branch already exists locally, `create --attach-branch` refuses unless it is not checked
+  out in any other worktree and its current local tip is already contained in at least one ref on
+  the configured remote (so no unpushed local commits can be lost).
+- Once verified, the branch is attached at explicit `--start` if given, otherwise at
+  `refs/remotes/<remote>/<branch>` if present (preventing a stale local branch from hiding newer
+  remote commits), otherwise at the pushed local tip. `--attach-branch` cannot combine with `--eden`.
+
 ## Post-provision hooks
 
 `post_provision_hooks` lists shell commands that `create` runs, in order, in every new checkout,

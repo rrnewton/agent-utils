@@ -221,6 +221,8 @@ def _rust_create(
     authorized: bool = True,
     representation: str = "config",
     slot_type: str = "agent",
+    attach_branch: bool = False,
+    start: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if fixture:
@@ -235,6 +237,10 @@ def _rust_create(
         "--representation", representation,
         "--machine", "node-a", "--root", str(root),
     ]
+    if start is not None:
+        args.extend(["--start", f"repo={start}"])
+    if attach_branch:
+        args.append("--attach-branch")
     if authorized:
         args.insert(args.index("--agent"), "--coordinator-authorized")
     return subprocess.run(
@@ -249,6 +255,8 @@ def _python_create(
     branch: str = "suite/new",
     agent: str = "agent-new",
     slot_type: str = "agent",
+    attach_branch: bool = False,
+    start: str | None = None,
 ) -> int:
     args = argparse.Namespace(
         project_root=str(root), machine="node-a", slot=slot, slot_type=slot_type,
@@ -256,7 +264,8 @@ def _python_create(
         purpose="testing", owner_pid=os.getpid(), coordinator_pid=os.getpid(),
         task_scope_unit=None, task_scope_invocation_id=None,
         repo=["repo=../upstream-repo"], remote=[], remote_url=[],
-        branch=[f"repo={branch}"], start=[], override_disk_floor=False,
+        branch=[f"repo={branch}"], start=[] if start is None else [f"repo={start}"],
+        attach_branch=attach_branch, override_disk_floor=False,
         representation="config", format="human", wait_lock=0.0,
     )
     return wrkslots_cli._cmd_create(args)
@@ -870,3 +879,106 @@ def test_create_validate_root_stamps_record_in_both_editions(tmp_path: Path) -> 
         assert set(created) == {"slot-b", "slot-c"}, edition
         assert "validate_root" not in created["slot-b"], edition
         assert created["slot-c"]["validate_root"] == str(scratch), edition
+
+
+def _setup_pushed_local_branch(base: Path, branch: str, *, stale: bool = False) -> tuple[Path, str]:
+    root = _empty_fixture(base)
+    upstream = base / "upstream-repo"
+    # Create branch at main, push a commit to a bare remote so origin/<branch> exists.
+    remote = base / "origin.git"
+    _git(base, "init", "--bare", "-q", str(remote))
+    _git(upstream, "remote", "set-url", "origin", str(remote))
+    _git(upstream, "push", "-q", "origin", "main")
+    _git(upstream, "checkout", "-q", "-b", branch)
+    (upstream / "branch.txt").write_text("v1\n")
+    _git(upstream, "add", "branch.txt")
+    _git(upstream, "commit", "-q", "-m", "v1")
+    v1_sha = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "push", "-q", "origin", branch)
+    expected_sha = v1_sha
+    if stale:
+        # Advance remote branch via a second commit, then reset local branch back to v1.
+        (upstream / "branch.txt").write_text("v2\n")
+        _git(upstream, "add", "branch.txt")
+        _git(upstream, "commit", "-q", "-m", "v2")
+        expected_sha = _git(upstream, "rev-parse", "HEAD")
+        _git(upstream, "push", "-q", "origin", branch)
+        _git(upstream, "reset", "--hard", "-q", v1_sha)
+    _git(upstream, "checkout", "-q", "main")
+    _git(upstream, "fetch", "-q", "origin")
+    return root, expected_sha
+
+
+def test_create_attach_branch_attaches_pushed_branch_and_matches_python(
+    tmp_path: Path,
+) -> None:
+    rust_root, rust_tip = _setup_pushed_local_branch(
+        tmp_path / "rust", "suite/existing", stale=True
+    )
+    oracle_root, oracle_tip = _setup_pushed_local_branch(
+        tmp_path / "oracle", "suite/existing", stale=True
+    )
+
+    # Without --attach-branch, both editions refuse the existing local branch.
+    with pytest.raises(wrkslots_cli.Refusal, match="local branch already exists: suite/existing"):
+        _python_create(oracle_root, branch="suite/existing")
+    refused = _rust_create(rust_root, branch="suite/existing")
+    assert refused.returncode != 0
+    assert "local branch already exists: suite/existing" in refused.stderr
+
+    # With --attach-branch, both attach at the authoritative remote tip (v2, not stale v1).
+    assert _python_create(oracle_root, branch="suite/existing", attach_branch=True) == 0
+    attached = _rust_create(rust_root, branch="suite/existing", attach_branch=True)
+    assert attached.returncode == 0, attached.stderr
+    assert _active_doc(rust_root) == _active_doc(oracle_root)
+    assert _kinds(rust_root) == _kinds(oracle_root)
+    assert _git(oracle_root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == oracle_tip
+    assert _git(rust_root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == rust_tip
+
+
+def test_create_attach_branch_refuses_unpushed_and_checked_out_branches(
+    tmp_path: Path,
+) -> None:
+    # Unpushed local branch refuses in both editions even with --attach-branch.
+    for edition in ("oracle", "rust"):
+        base = tmp_path / f"unpushed-{edition}"
+        root = _empty_fixture(base)
+        upstream = base / "upstream-repo"
+        remote = base / "origin.git"
+        _git(base, "init", "--bare", "-q", str(remote))
+        _git(upstream, "remote", "set-url", "origin", str(remote))
+        _git(upstream, "push", "-q", "origin", "main")
+        _git(upstream, "checkout", "-q", "-b", "suite/unpushed")
+        (upstream / "local.txt").write_text("unpushed\n")
+        _git(upstream, "add", "local.txt")
+        _git(upstream, "commit", "-q", "-m", "unpushed")
+        _git(upstream, "checkout", "-q", "main")
+        if edition == "oracle":
+            with pytest.raises(wrkslots_cli.Refusal, match="not contained in any ref on remote"):
+                _python_create(root, branch="suite/unpushed", attach_branch=True)
+        else:
+            result = _rust_create(root, branch="suite/unpushed", attach_branch=True)
+            assert result.returncode != 0
+            assert "not contained in any ref on remote" in result.stderr
+
+    # A pushed branch already checked out in the primary worktree refuses in both editions.
+    for edition in ("oracle", "rust"):
+        base = tmp_path / f"checked-out-{edition}"
+        root, _tip = _setup_pushed_local_branch(base, "suite/live")
+        _git(base / "upstream-repo", "checkout", "-q", "suite/live")
+        if edition == "oracle":
+            with pytest.raises(wrkslots_cli.Refusal, match="already checked out in another worktree"):
+                _python_create(root, branch="suite/live", attach_branch=True)
+        else:
+            result = _rust_create(root, branch="suite/live", attach_branch=True)
+            assert result.returncode != 0
+            assert "already checked out in another worktree" in result.stderr
+
+
+def test_create_attach_branch_creates_new_branch_normally(tmp_path: Path) -> None:
+    rust_root = _empty_fixture(tmp_path / "rust")
+    oracle_root = _empty_fixture(tmp_path / "oracle")
+    assert _python_create(oracle_root, branch="suite/brand-new", attach_branch=True) == 0
+    result = _rust_create(rust_root, branch="suite/brand-new", attach_branch=True)
+    assert result.returncode == 0, result.stderr
+    assert _active_doc(rust_root) == _active_doc(oracle_root)
