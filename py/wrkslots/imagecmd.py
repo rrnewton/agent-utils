@@ -2585,14 +2585,14 @@ def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Pa
     if backing is None or settings is None or not settings.eden_backing_repos:
         return False, None, None
     mount = settings.mount_point(config.control, config.worktrees)
-    if getattr(config, "worktrees_image_state", worktreesimage.MOUNTED) != worktreesimage.MOUNTED:
-        return False, worktreesimage.hgcache_path(mount), "worktrees image is not mounted; mount it before launching an Eden lane"
     root = worktreesimage.eden_backing_root(mount)
     cache = worktreesimage.hgcache_path(mount)
     entry = next((e for e in settings.eden_backing_repos
                   if backing == root / e.path or backing.resolve() == (root / e.path).resolve()), None)
     if entry is None:
         return False, cache, None
+    if config.worktrees_image_state != worktreesimage.MOUNTED:
+        return False, cache, f"worktrees image is {config.worktrees_image_state}; mount or repair it before launching an Eden lane"
     lexical = root / entry.path
     for path, what in ((mount, "image mount"), (root, "Eden backing root"),
                        (lexical, "Eden backing")):
@@ -3152,6 +3152,10 @@ def _shell_launch(config: object, record: object, isolation: str, alias: str | N
     if eden:
         checkout = cli._stored_path(config, eden[0].path, "checkout path")  # type: ignore[arg-type]
     bound = None
+    if eden and isolation != "cgroup":
+        _w, _c, problem = _writable_eden(config, cli._eden_backing_repository(eden[0].repository))  # type: ignore[arg-type]
+        if problem is not None:
+            raise _refuse(problem)
     if alias is not None:
         # The alias is judged against the masks the printed run will
         # apply, so the view here carries exactly what spec_masks reads,

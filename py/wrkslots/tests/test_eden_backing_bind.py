@@ -52,7 +52,7 @@ def test_writable_eden_direct(tmp_path: Path) -> None:
         relative_path="image.img", size_bytes=1, mount_at="worktrees_dir",
         eden_backing_repos=(worktreesimage.EdenBacking("repo", "repo"),))
     config = cast(cli.Config, SimpleNamespace(worktrees_image=settings,
-        control=tmp_path/"control", worktrees=mount))
+        control=tmp_path/"control", worktrees=mount, worktrees_image_state="mounted"))
     backing = mount/".eden-backing/repo"
     # Missing cache is created, normal store writable.
     assert imagecmd._writable_eden(config, backing) == (True, mount/".hgcache", None)
