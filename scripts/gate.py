@@ -469,6 +469,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import resource
 import shlex
@@ -6009,6 +6010,41 @@ def _prune_spool(root: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+_TOOLCHAIN: dict[str, str | None] | None = None
+
+
+def _toolchain() -> dict[str, str | None]:
+    """Tool versions for the ledger, measured once (#3246).
+
+    A mypy red can't be attributed without knowing which mypy ran, and
+    cold or warm can't be answered from target bytes alone. Best effort
+    throughout: a missing tool records null rather than delaying a gate.
+    The Python here is gate.py's own interpreter, which is also the one
+    it hands validate.py in the drop-in spelling.
+    """
+    global _TOOLCHAIN
+    if _TOOLCHAIN is not None:
+        return _TOOLCHAIN
+    from importlib import metadata
+    found: dict[str, str | None] = {
+        "python": platform.python_version(), "host": platform.node()}
+    for name in ("mypy", "pytest", "PyYAML", "setuptools", "playwright"):
+        try:
+            found[name.lower()] = metadata.version(name)
+        except Exception:
+            found[name.lower()] = None
+    for name in ("rustc", "cargo"):
+        try:
+            done = subprocess.run([name, "--version"], capture_output=True,
+                                  text=True, timeout=5)
+            found[name] = done.stdout.strip().splitlines()[0] if done.returncode == 0 \
+                and done.stdout.strip() else None
+        except Exception:
+            found[name] = None
+    _TOOLCHAIN = found
+    return found
+
+
 def _record_ledger(
     args: argparse.Namespace,
     command: list[str],
@@ -6162,6 +6198,8 @@ def _record_ledger(
             # #2747: host load over the run, from the journal (nulls
             # when the runner recorded no usable sample).
             **_load_summary(Path(log_path) if log_path else None),
+            "toolchain": _toolchain(),
+            "checkout": str(Path.cwd()),
         }
         path = ledger_path(getattr(args, "ledger", None))
         path.parent.mkdir(parents=True, exist_ok=True)
