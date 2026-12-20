@@ -855,7 +855,9 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
     if !o.flag("once") {
         let mut adapter = tray::platform()?;
         let source = tray_source(&o)?;
-        return tray::run_loop(
+        let args: Vec<String> = rest.iter().filter(|a| *a != "--once").cloned().collect();
+        let mut open = move || open_dashboard(&args);
+        return tray::run_loop_opening(
             adapter.as_mut(),
             move || match &source {
                 TraySource::Fixture(h) => Ok(tray::state(h)),
@@ -865,6 +867,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 }
             },
             None,
+            &mut open,
         );
     }
     // A poll that couldn't be had at all is still a red tray, with
@@ -1118,4 +1121,44 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
         }
         _ => Err("usage: farmd htcondor wrapper|attrs|pool-templates|capacity-ad|launcher|launch|pool-check (see farmd htcondor --help)".into()),
     }
+}
+
+/// Open the dashboard for real: spawn this binary's loopback page
+/// with the tray's own options, read its one JSON line, and hand
+/// the URL to the system opener. The token rides that line and the
+/// browser, never a menu.
+fn open_dashboard(args: &[String]) {
+    use std::io::{BufRead, BufReader};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(mut child) = std::process::Command::new(exe)
+        .arg("dashboard")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(out) = child.stdout.take() else {
+        return;
+    };
+    let mut line = String::new();
+    if BufReader::new(out).read_line(&mut line).is_err() {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return;
+    };
+    if let Some(url) = v["dashboard"].as_str() {
+        let _ = std::process::Command::new(if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        })
+        .arg(url)
+        .spawn();
+    }
+    // The dashboard serves until stopped; detaching is the point.
+    std::mem::forget(child);
 }
