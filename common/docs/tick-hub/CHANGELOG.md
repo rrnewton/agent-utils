@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.0] - 2026-12-20
+
+### Added
+
+- Catalog check `git-submodule-pin` verifies that a submodule checkout's `HEAD` matches its superproject gitlink at `ref` (default `HEAD`), relaying `HEALTH:` and `ACTION: git-submodule-pin` on drift or missing checkout and exiting 75 (`NO_RESULT`) on non-gitlink paths.
+
 ## [0.13.0] - 2026-12-20
 
 ### Added

@@ -1347,6 +1347,60 @@ print(f'HEALTH: {name} {status} age_secs=0 threshold_secs={threshold_secs} detai
 raise SystemExit(0)
 "##;
 
+const CATALOG_GIT_SUBMODULE_PIN: &str = r##"
+import os, subprocess, sys
+name, repo, submodule, git_ref, skill = sys.argv[1:6]
+try:
+    ls = subprocess.run(
+        ["git", "-C", repo, "ls-tree", git_ref, "--", submodule],
+        capture_output=True, text=True, errors="replace",
+    )
+except OSError as error:
+    print(f"summary=could-not-check: {error}")
+    raise SystemExit(75)
+if ls.returncode != 0:
+    err = ((ls.stderr or ls.stdout).strip().splitlines() or ["ls-tree failed"])[0][:200]
+    print(f"summary=could-not-check: git ls-tree failed: {err}")
+    raise SystemExit(75)
+parts = ls.stdout.strip().split()
+if len(parts) < 3 or parts[0] != "160000":
+    print(f"summary=could-not-check: {submodule} is not a gitlink at {git_ref} in {repo}")
+    raise SystemExit(75)
+pinned = parts[2]
+sub_dir = os.path.join(repo, submodule)
+have = ""
+if os.path.isdir(sub_dir):
+    try:
+        rev = subprocess.run(
+            ["git", "-C", sub_dir, "rev-parse", "HEAD"],
+            capture_output=True, text=True, errors="replace",
+        )
+        if rev.returncode == 0:
+            have = rev.stdout.strip()
+    except OSError:
+        have = ""
+safe_sub = submodule.replace("\\", "\\\\").replace('"', '\\"')
+safe_ref = git_ref.replace("\\", "\\\\").replace('"', '\\"')
+if not have:
+    detail = f"submodule {safe_sub} is not checked out (pinned {pinned[:12]} at {safe_ref})"
+    print(f'HEALTH: {name} missing age_secs=0 threshold_secs=0 detail="{detail}"')
+    print(
+        f"ACTION: {skill} submodule={submodule} pinned={pinned} checkout=missing "
+        f'title="{detail}"'
+    )
+elif have != pinned:
+    detail = f"submodule {safe_sub} checkout {have[:12]} differs from {safe_ref} pin {pinned[:12]}"
+    print(f'HEALTH: {name} stale age_secs=0 threshold_secs=0 detail="{detail}"')
+    print(
+        f"ACTION: {skill} submodule={submodule} pinned={pinned} checkout={have} "
+        f'title="{detail}"'
+    )
+else:
+    detail = f"submodule {safe_sub} checkout {have[:12]} matches {safe_ref} pin"
+    print(f'HEALTH: {name} ok age_secs=0 threshold_secs=0 detail="{detail}"')
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1463,6 +1517,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             ],
             900,
             60,
+        ),
+        (
+            "git-submodule-pin",
+            &["repo", "submodule", "ref", "skill"],
+            1800,
+            30,
         ),
         (
             "bridge-health",
@@ -1855,6 +1915,39 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         exempt_cmd,
                         skill,
                     ],
+                ),
+                String::new(),
+            )
+        }
+        "git-submodule-pin" => {
+            let repo = catalog_str(object, "repo", where_, "")?;
+            let submodule = catalog_str(object, "submodule", where_, "")?;
+            if submodule.starts_with('/')
+                || submodule.split('/').any(|seg| seg == "..")
+                || submodule.chars().any(is_whitespace)
+            {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'submodule' must be a relative path without '..' or whitespace"
+                )));
+            }
+            let git_ref = catalog_str(object, "ref", where_, "HEAD")?;
+            if git_ref.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'ref' must not contain whitespace"
+                )));
+            }
+            let skill = catalog_str(object, "skill", where_, "git-submodule-pin")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_GIT_SUBMODULE_PIN,
+                    &[name.clone(), repo, submodule, git_ref, skill],
                 ),
                 String::new(),
             )
@@ -3467,6 +3560,120 @@ mod tests {
         for bad in [
             r#"{"checks":[{"use":"status-file-stall"}]}"#,
             r#"{"checks":[{"use":"status-file-stall","glob":"/tmp/*.s","threshold_secs":0}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_submodule_pin_detects_matching_drifted_and_non_gitlink_paths() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-submod-pin-{}-{nonce}",
+            std::process::id()
+        ));
+        let sub_origin = root.join("sub-origin");
+        let super_repo = root.join("super");
+        std::fs::create_dir_all(&sub_origin).unwrap();
+        std::fs::create_dir_all(&super_repo).unwrap();
+
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} in {} failed", dir.display());
+        };
+
+        git_in(&sub_origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub_origin.join("a.txt"), "v1\n").unwrap();
+        git_in(&sub_origin, &["add", "."]);
+        git_in(&sub_origin, &["commit", "-q", "-m", "v1"]);
+
+        git_in(&super_repo, &["init", "-q", "-b", "main"]);
+        git_in(
+            &super_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_origin.to_string_lossy(),
+                "libs/sub",
+            ],
+        );
+        git_in(&super_repo, &["commit", "-q", "-m", "pin sub"]);
+
+        let repo_str = super_repo.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - {{use: git-submodule-pin, repo: \"{repo_str}\", submodule: \"libs/sub\"}}\n"
+        );
+
+        // 1. Matches pin -> ok, 0 actions
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0, "{:?}", ok.lines);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-submodule-pin ok ")));
+
+        // 2. Advance submodule checkout without updating superproject pin -> stale + ACTION
+        let sub_dir = super_repo.join("libs/sub");
+        std::fs::write(sub_dir.join("b.txt"), "v2\n").unwrap();
+        git_in(&sub_dir, &["add", "."]);
+        git_in(&sub_dir, &["commit", "-q", "-m", "v2"]);
+        let drifted = run_case(&cfg);
+        assert_eq!(drifted.actions_emitted, 1, "{:?}", drifted.lines);
+        assert!(drifted
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-submodule-pin stale ")));
+        assert!(drifted
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: git-submodule-pin submodule=libs/sub ")));
+
+        // 3. Non-gitlink path -> NO_RESULT (exit 75)
+        let bad_sub = run_case(&format!(
+            "checks:\n  - {{use: git-submodule-pin, repo: \"{repo_str}\", submodule: \".gitmodules\"}}\n"
+        ));
+        assert!(bad_sub
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: git-submodule-pin ")));
+
+        for bad in [
+            r#"{"checks":[{"use":"git-submodule-pin","repo":"/tmp"}]}"#,
+            r#"{"checks":[{"use":"git-submodule-pin","repo":"/tmp","submodule":"../escape"}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }

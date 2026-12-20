@@ -135,6 +135,7 @@ with the strict-disk-usage skill.
   rust-toolchain-age 7d       toolchain_file (required) max_lag_days=90 [dist_url] [skill]
   systemd-timer-health 30m    unit_glob (required) unit_dir=~/.config/systemd/user max_age_secs=3600 [require_present] [check_exec_exists]
   status-file-stall  15m      manifest and/or glob (required) threshold_secs=7200 [terminal_regex] [exempt_cmd] [skill]
+  git-submodule-pin  30m      repo, submodule (required) ref=HEAD [skill]
   bridge-health      5m       registry, bridge_state, agentctl=agentctl
   agent-watch        15m      registry, agentctl=agentctl
   slot-orphans       6h       project_root, wrkslots=wrkslots
@@ -153,6 +154,7 @@ checks:
   - {use: rust-toolchain-age, toolchain_file: ~/work/team/rust-toolchain.toml, max_lag_days: 90}
   - {use: systemd-timer-health, unit_glob: "agentctl-tab-hygiene-*.timer", max_age_secs: 3600}
   - {use: status-file-stall, manifest: ~/work/team/ops/lanes.json, threshold_secs: 7200}
+  - {use: git-submodule-pin, repo: ~/work/team, submodule: tools}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
   - {use: slot-orphans, project_root: ~/work/team}
@@ -1044,7 +1046,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.13.0\n"));
+        assert!(version.starts_with("tick-hub 0.14.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
