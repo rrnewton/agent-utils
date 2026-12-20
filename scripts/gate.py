@@ -4897,6 +4897,15 @@ def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
 
 
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
+    index = _validate_script_index(command)
+    if index is not None and any(
+            word == "--steps" or word.startswith("--steps=")
+            or word == "--groups" or word.startswith("--groups=")
+            for word in command[index + 1:]):
+        # Sharding modes aren't landing evidence, and land-main reads
+        # the newest passing gate row without checking selection.
+        print("gate: --steps and --groups shard CI; they don't gate", file=sys.stderr)
+        return 2
     if _is_json_plan(command):
         # A plan measures no tree and runs no step, so admission, the
         # preflight and the local-pass requirement would only delay it,
@@ -6026,7 +6035,7 @@ def _toolchain() -> dict[str, str | None]:
 
     A mypy red can't be attributed without knowing which mypy ran, and
     cold or warm can't be answered from target bytes alone. Best effort
-    throughout: a missing tool records null measured at enqueue, so a hanging rustc delays only this caller and an upgrade during the wait isn't credited.
+    throughout: a missing tool records null measured before queueing where there is a queue; refusals measure at ledger write.
     The Python here is gate.py's own interpreter, which is also the one
     it hands validate.py in the drop-in spelling.
     """
