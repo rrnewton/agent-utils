@@ -132,7 +132,7 @@ steps:
   # is selected (validation/components.json names the paths that can change
   # each tool, harness files included), when a shared input triggers the
   # cross group — the runner itself, a workspace manifest, examples,
-  # which scripts/validate.py plans as the whole fragment (#3336) — or
+  # which scripts/validate.py plans as the whole fragment (#3241) — or
   # under --all / the
   # unclassified-path fail-safe — never merely because another tool's
   # cross files changed.
