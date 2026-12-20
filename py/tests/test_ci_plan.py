@@ -93,7 +93,7 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
     broad = json.loads(_decide(["rs/Cargo.toml"], monkeypatch)["msrv_shards"])
     assert len(broad) == 6
     assert sum(x["crates"].count("-p ") for x in broad) == 27
-    plan = {"needs": {"rs_workspace": True}, "phases": {"main": ["x"]},
+    plan = {"needs": {"rs_workspace": True, "browser": False}, "phases": {"main": ["x"], "gate_exclusive": []},
             "groups": [], "graph": {"x": {"packages": ["new-crate"]}}}
     with pytest.raises(SystemExit): ci_plan.decide(plan)
     import yaml
@@ -124,7 +124,7 @@ def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
         assert validate._cargo_test_packages("rust.new.test", cmd) == ([], True)
     for cmd in ("cargo test -p farmd", "cargo test -p=farmd", "cargo test --package farmd", "cargo test --package=farmd"):
         assert validate._cargo_test_packages("rust.farmd.test", cmd) == (["farmd"], False)
-    plan: dict[str, object] = {"needs": {"rs_workspace": True}, "all_contract": False, "phases": {"main": ["x"]}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
+    plan: dict[str, object] = {"needs": {"rs_workspace": True, "browser": False}, "all_contract": False, "phases": {"main": ["x"], "gate_exclusive": []}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
     assert len(json.loads(ci_plan.decide(plan)["msrv_shards"])) == 6
     with pytest.raises(SystemExit): ci_plan.decide({**plan, "all_contract": "false"})
 
@@ -133,7 +133,53 @@ def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
     cases = {"cargo test -p farmd && cargo test --workspace": (["farmd"], True), "cargo test -p farmd --workspace": (["farmd"], True), "mkdir -p farmd && cargo test --workspace": ([], True), "cargo  test -p farmd": (["farmd"], False), "cargo +stable test -p farmd": (["farmd"], False), "cargo --color=always test --workspace": ([], True), "cargo -q test -p farmd | tee log": (["farmd"], False)}
     for cmd, want in cases.items(): assert validate._cargo_test_packages("rust.new.test", cmd) == want, cmd
     assert validate._cargo_test_packages("repository.check.new", "scripts/run-rust-tests.sh", "cargo-test") == ([], True)
-    plan: dict[str, object] = {"needs": {"rs_workspace": False}, "all_contract": False, "phases": {"main": ["x"]}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
+    plan: dict[str, object] = {"needs": {"rs_workspace": False, "browser": False}, "all_contract": False, "phases": {"main": ["x"], "gate_exclusive": []}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
     d = ci_plan.decide(plan); assert d["rust"] == "true" and len(json.loads(d["msrv_shards"])) == 6
     for graph in ({}, {"x": {"packages": []}}, {"x": {"packages": [], "unnamed_crates": "true"}}):
         with pytest.raises(SystemExit): ci_plan.decide({**plan, "graph": graph})
+
+
+def test_the_cargo_class_fails_closed_by_construction() -> None:
+    """#3243: a tokenizer, not another spelling. Only a plain name on
+    every invocation narrows anything."""
+    cases = {
+        "cargo test -p farmd --all-targets --all-features": (["farmd"], False),
+        "cargo test -p $P -p farmd": (["farmd"], True),
+        "cargo test -p 'chat*' -p farmd": (["farmd"], True),
+        'cargo test -p "wrkslotsd" -p farmd': (["farmd", "wrkslotsd"], False),
+        "cargo test -pwrkslotsd -p farmd": (["farmd", "wrkslotsd"], False),
+        "cargo test -p farmd & cargo test --workspace": (["farmd"], True),
+        "cargo test -p farmd \\\n -p wrkslotsd": (["farmd", "wrkslotsd"], False),
+        "cargo test -p farmd -- --workspace": (["farmd"], False),
+        "cargo t -p farmd": (["farmd"], False),
+        "cargo --color always test -p farmd": (["farmd"], False),
+        "cargo --config x=1 test -p farmd": (["farmd"], False),
+        "cargo nextest run -p farmd": (["farmd"], False),
+        "cargo bench -p farmd": (["farmd"], False),
+        "cargo miri test": ([], True),
+        "cargo fmt --all -- --check": ([], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages("rust.new.test", cmd) == want, cmd
+    assert validate._cargo_test_packages(
+        "rust.new.test", "cargo test -p farmd && scripts/run-more.sh",
+        "cargo-test") == (["farmd"], True)
+    assert validate._cargo_test_packages(
+        "rust.new.test", "scripts/run.sh", "cargo-nextest") == ([], True)
+    assert validate._cargo_test_packages(
+        "vibe-talk.test.unit", "cd vibe-talk && cargo test -p vibe-talk") == ([], False)
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": False, "browser": False}, "all_contract": True,
+        "phases": {"main": [], "gate_exclusive": []}, "groups": [], "graph": {}}
+    assert ci_plan.decide(plan)["rust"] == "true"
+    broken: list[dict[str, object]] = [
+        {**plan, "phases": {"main": []}},
+        {**plan, "phases": {"main": [], "gate_exclusive": "x"}},
+        {**plan, "phases": {"main": [1], "gate_exclusive": []}},
+        {**plan, "needs": {"rs_workspace": False}},
+        {**plan, "groups": [{"state": "run"}]},
+        {**plan, "groups": ["python"]},
+    ]
+    for bad in broken:
+        with pytest.raises(SystemExit):
+            ci_plan.decide(bad)

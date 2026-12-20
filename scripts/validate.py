@@ -536,31 +536,99 @@ def _cargo_test_packages(
     The second half matters as much as the first (#3243). An empty list
     used to mean both "this step tests no crate" and "nobody could tell
     what it tests", and CI read either as the whole workspace until a
-    rustfmt plan made that absurd. Each cargo invocation answers for
-    itself, so a named package beside a `--workspace` run, or a
-    `mkdir -p` that merely looks like one, can't cover for the other.
-    `cmdtype: cargo-test` is the better signal when the graph carries it:
-    a wrapper script or a spelling of cargo this reader doesn't know
-    still says it's testing something unnamed. Vibe-talk is a separate
-    workspace that the MSRV lane never covered, so its steps aren't
-    unnamed rs/ work.
-    """
-    invocations = [
-        match for segment in re.split(r"&&|;|\||\n", text)
-        for match in [re.search(
-            r"\bcargo\s+(?:[+-]\S+\s+)*test\b(.*)", segment)]
-        if match]
-    packages: set[str] = set()
-    unnamed = cmdtype == "cargo-test" and not invocations
-    for match in invocations:
-        rest = match.group(1)
-        named = set(re.findall(
-            r"(?:^|\s)(?:-p|--package)(?:=|\s+)([A-Za-z0-9][A-Za-z0-9_-]*)", rest))
-        packages |= named
-        if not named or re.search(r"(?:^|\s)--(?:workspace|all)\b", rest):
-            unnamed = True
-    return sorted(packages), unnamed and not tag.startswith("vibe-talk.")
+    rustfmt plan made that absurd.
 
+    This tokenizes rather than matching spellings, because each regex
+    round found another one. Every cargo invocation answers for itself:
+    a named package beside `--workspace`, a variable or glob package, an
+    unknown subcommand, or a `cmdtype: cargo-test` step whose work hides
+    in a script all read as unnamed, which is the fail-closed answer.
+    Only a plain package name on every invocation narrows anything.
+    Vibe-talk is a separate workspace the MSRV lane never covered, so
+    its packages don't leak into the rs/ lane at all.
+    """
+    if tag.startswith("vibe-talk."):
+        return [], False
+    spaced = re.sub(r"(&&|\|\||[;|&\n()])", r" \1 ", text.replace("\\\n", " "))
+    try:
+        tokens = shlex.split(spaced)
+    except ValueError:
+        tokens = spaced.split()
+    separators = {"&&", "||", ";", "|", "&", "(", ")"}
+    packages: set[str] = set()
+    unnamed = False
+    invocations = 0
+    i = 0
+    while i < len(tokens):
+        if tokens[i].rsplit("/", 1)[-1] not in ("cargo", "cargo-nextest"):
+            i += 1
+            continue
+        j = i + 1
+        if tokens[i].rsplit("/", 1)[-1] == "cargo-nextest":
+            subcommand = "nextest"
+        else:
+            while j < len(tokens) and tokens[j] not in separators:
+                word = tokens[j]
+                if word.startswith("+") or word in (
+                        "-q", "-v", "-vv", "--quiet", "--verbose", "--frozen",
+                        "--locked", "--offline") or word.startswith(
+                        ("--color=", "--config=", "-Z")):
+                    j += 1
+                elif word in ("--color", "--config", "-Z"):
+                    j += 2
+                else:
+                    break
+            subcommand = tokens[j] if j < len(tokens) else ""
+            j += 1
+        if subcommand in ("fmt", "clippy", "build", "b", "check", "c", "clean",
+                          "run", "r", "doc", "metadata", "tree", "fetch",
+                          "update", "init", "new", "add", "remove"):
+            i = j
+            continue
+        if subcommand not in ("test", "t", "nextest", "bench"):
+            unnamed = True
+            i = j
+            continue
+        if subcommand == "nextest" and j < len(tokens) and tokens[j] == "run":
+            j += 1
+        invocations += 1
+        named: set[str] = set()
+        bad = False
+        while j < len(tokens) and tokens[j] not in separators:
+            word = tokens[j]
+            j += 1
+            if word == "--":
+                break
+            if word in ("--workspace", "--all", "--exclude") or word.startswith(
+                    ("--workspace=", "--exclude=")):
+                bad = True
+                continue
+            value: str | None = None
+            if word in ("-p", "--package"):
+                value = tokens[j] if j < len(tokens) else ""
+                j += 1
+            elif word.startswith(("-p=", "--package=")):
+                value = word.split("=", 1)[1]
+            elif re.fullmatch(r"-p.+", word):
+                value = word[2:]
+            elif word.startswith("--package"):
+                bad = True
+            if value is not None:
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value):
+                    named.add(value)
+                else:
+                    bad = True
+        packages |= named
+        unnamed = unnamed or bad or not named
+        i = j
+    if cmdtype in ("cargo-test", "cargo-nextest"):
+        # The graph says this step tests Rust. Work the tokenizer can't
+        # see — a script beside a named run included — stays unnamed.
+        scripts = [x for x in tokens if x.endswith(".sh")
+                   or ("/" in x and x.endswith(".py")
+                       and "case_timings.py" not in x)]
+        unnamed = unnamed or not invocations or bool(scripts)
+    return sorted(packages), unnamed
 
 def fragment_steps(
     steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
