@@ -1,43 +1,57 @@
-"""CI lane decisions from the JSON plan (#3243)."""
+"""CI lane decisions from the JSON plan (#3243), against real selection."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import ci_plan  # noqa: E402
+import validate  # noqa: E402
 
 
-def _plan(steps: list[str], **over: object) -> dict[str, object]:
-    plan: dict[str, object] = {
-        "all_contract": False,
-        "phases": {"main": steps, "gate_exclusive": []},
-        "needs": {"rs_workspace": True, "browser": False, "components": ["farmd"]},
-        "graph": {s: {"labels": ["component-farmd"]} for s in steps},
-    }
-    plan.update(over)
-    return plan
+def _decide(paths: list[str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.setattr(validate, "changed_paths", lambda _base: paths)
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert validate.main(["--base", "pinned", "--json"]) == 0
+    return ci_plan.decide(json.loads(out.getvalue()))
 
 
-def test_one_crate_names_only_itself() -> None:
-    result = ci_plan.decide(_plan(["rust.farmd.test", "rust-packages.rust.farmd"]))
-    assert result["crates"] == "-p farmd" and result["full"] == "false"
+def test_a_step_group_is_not_a_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    slack = _decide(["rs/chat-subscription-slack/src/lib.rs"], monkeypatch)
+    assert "chat-subscription-slack" in slack["crates"]
+    dagrun = _decide(["rs/dagrun-model/src/lib.rs"], monkeypatch)
+    for package in ("dagrun", "dagrun-model", "testrun-core"):
+        assert f"-p {package}" in dagrun["crates"], dagrun
 
 
-def test_a_global_plan_keeps_the_full_lane() -> None:
-    result = ci_plan.decide(_plan(["rust.farmd.test"], all_contract=True))
-    assert result["crates"] == "" and result["full"] == "true"
-    assert result["python"] == "true"
+def test_shared_pytest_infrastructure_keeps_python_310(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _decide(["py/tests/conftest.py"], monkeypatch)["python"] == "true"
 
 
-def test_rust_without_a_named_crate_fails_closed() -> None:
-    result = ci_plan.decide(_plan(["repository.check.rust-clippy"]))
-    assert result["full"] == "true"
+def test_rust_only_and_docs_only_do_not_buy_python_shards(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    for paths in (["rs/agentctl/src/main.rs"], ["rs/wrkslotsd/src/lib.rs"],
+                  ["common/docs/dagrun/USER_GUIDE.template.md"]):
+        assert _decide(paths, monkeypatch)["python"] == "false", paths
 
 
-def test_the_graph_contract_alone_does_not_buy_python_shards() -> None:
-    plan = _plan(["python.repository-infrastructure.validation-graph"],
-                 needs={"rs_workspace": False, "browser": True, "components": []})
-    assert ci_plan.decide(plan)["python"] == "false"
+def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _decide(["rs/farmd/src/lib.rs"], monkeypatch)["crates"] == "-p farmd -p wrkslotsd"  # the RUST group carries the wrkslots debug test
+    broad = _decide(["rs/Cargo.toml"], monkeypatch)
+    # Every package the graph tests, not 21 of 27.
+    assert len(broad["crates"].split("-p ")) - 1 >= 27, broad
+
+
+def test_a_plan_it_does_not_recognise_refuses() -> None:
+    with pytest.raises(SystemExit):
+        ci_plan.decide({})
