@@ -259,3 +259,18 @@ def test_a_real_regression_still_reads_as_new(tmp_path: Path) -> None:
         [f"good={night('g2', ['g.b'])}", f"bad={night('b2', ['g.b'])}"], str(saved))
     assert second["new_red"] == ["good/g.b"]
     assert second["red_after_failed_lane"] == ["bad/g.b"]
+
+
+def test_a_mixed_lane_does_not_read_as_measured(tmp_path: Path) -> None:
+    """One failure beside a no-result step used to hide the second."""
+    root = tmp_path / "lane"
+    root.mkdir()
+    (root / "plan.json").write_text(json.dumps(
+        {"phases": {"main": ["rust.a", "rust.b"], "gate_exclusive": ["cross.x"]}}))
+    (root / "records.json").write_text(json.dumps(
+        {"verdict": "failed", "exit_code": 1, "failed_steps": ["rust.a"],
+         "failed": [{"tag": "rust.a", "reason": "exit 1"}],
+         "no_result_steps": ["rust.b"]}))
+    result = nightly_report.report([f"gate={root}"], None)
+    assert result["measured"] is False
+    assert result["lanes"][0]["no_result"] == ["rust.b"]  # type: ignore[index]
