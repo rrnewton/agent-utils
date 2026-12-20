@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.0] - 2026-12-20
+
+### Added
+
+- `$DAGRUN_FAILED_FILE` receives the failed steps as JSON, with reasons, in both editions (#3244). Aborted and no-result steps stay out, so a consumer can route reds from records rather than scraping a transcript.
+
 ## [0.23.0] - 2026-12-18
 
 ### Added
