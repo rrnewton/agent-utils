@@ -35,6 +35,7 @@ def generate(target: Path) -> None:
         [
             "cargo",
             "run",
+            "--locked",
             "--quiet",
             "--manifest-path",
             str(REPO_ROOT / "rs" / "Cargo.toml"),
