@@ -20,6 +20,10 @@ naming it and keeps its cadence for the next tick; see `tick-hub --userguide` fo
 
 The CLI is the source of truth for usage — do not rely on this file for details. Run:
 
+- `tick-hub catalog` — the common health checks you can activate by name
+  under `checks:`, with copy-paste config. The wrappers ship inside
+  tick-hub; only the strict disk checker needs its skill path, and it
+  reports rather than alarms (#3330).
 - `tick-hub quickstart` — self-contained getting-started tour (no repo needed).
 - `tick-hub --help` — commands and flags.
 - `tick-hub --userguide` — the full user guide (complete reference).

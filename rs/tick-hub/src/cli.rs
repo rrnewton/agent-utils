@@ -73,6 +73,7 @@ positional arguments:\n\
     list        list the reminders + health checks\n\
     json        re-emit the config as canonical JSON\n\
     yaml        re-emit the config as YAML\n\
+    catalog     list the common health checks you can activate by name\n\
     quickstart  print a self-contained getting-started guide\n\n\
 options:\n\
   -h, --help    show this help message and exit\n\
@@ -106,6 +107,40 @@ options:\n\
         c.dim("default (override with --fired-state or $TICK_HUB_STATE); it is written only on --flush.")
     )
 }
+
+const CATALOG: &str = r#"Common health checks. Activate one line by name under `checks:`; the
+loader expands it into an ordinary reminder, so cadence, deadlines, and
+fired-state stay in tick-hub. A check that couldn't check exits 75 and
+reads as NO_RESULT, never healthy. The wrappers ship inside tick-hub
+itself. Only disk-nested-images needs a path, because its checker lives
+with the strict-disk-usage skill.
+
+  btrfs-metadata     hourly   mount=/data warn_pct=75
+  eden-checkouts     hourly   max=5, counted from the mount table
+  bridge-health      5m       registry, bridge_state, agentctl=agentctl
+  agent-watch        15m      registry, agentctl=agentctl
+  slot-orphans       6h       project_root, wrkslots=wrkslots
+  vibe-talk-ready    5m       url (readyz, never healthz)
+  disk-nested-images 6h       checker, teams; reporter only (#3330)
+
+Copy, then fill the paths:
+
+checks:
+  - {use: btrfs-metadata, mount: /data}
+  - {use: eden-checkouts, max: 5}
+  - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
+  - {use: agent-watch, registry: ~/work/team/.agentctl}
+  - {use: slot-orphans, project_root: ~/work/team}
+  - {use: vibe-talk-ready, url: "https://host.example:8422/readyz"}
+  - use: disk-nested-images
+    checker: ~/work/tools/skills/strict-disk-usage/scripts/check.py
+    teams: {team: ~/work/team}
+
+Any entry may override name or cadence_secs. Unknown names, unknown
+parameters, and bad thresholds refuse by name. The disk check reports
+gaps as a note because deleted cgroup scopes vanish between samples and
+direct writes include loop writeback.
+"#;
 
 fn quickstart(c: Palette) -> String {
     format!(
@@ -207,6 +242,9 @@ options:\n  -h, --help            show this help message and exit\n\
             "usage: {PROG} {command} --config FILE\n\n\
 options:\n  -h, --help     show this help message and exit\n\
   --config FILE  config file; .yaml/.yml load as YAML, else JSON"
+        ),
+        "catalog" => format!(
+            "usage: {PROG} catalog [-h]\n\noptions:\n  -h, --help  show this help message and exit"
         ),
         "quickstart" => format!(
             "usage: {PROG} quickstart [-h]\n\noptions:\n  -h, --help  show this help message and exit"
@@ -630,13 +668,21 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
         && matches!(
             command,
-            "tick" | "plan" | "state" | "list" | "json" | "yaml" | "quickstart"
+            "tick" | "plan" | "state" | "list" | "json" | "yaml" | "quickstart" | "catalog"
         )
     {
         let _ = writeln!(stdout, "{}", command_help(command));
         return 0;
     }
     match command {
+        "catalog" => {
+            if !rest.is_empty() {
+                return report_parse_error(stderr, command,
+                    &format!("unrecognized arguments: {}", rest.join(" ")));
+            }
+            let _ = write!(stdout, "{CATALOG}");
+            0
+        }
         "quickstart" => {
             if !rest.is_empty() {
                 return report_parse_error(
@@ -782,7 +828,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.3.0\n"));
+        assert!(version.starts_with("tick-hub 0.3.1\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

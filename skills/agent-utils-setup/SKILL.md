@@ -598,7 +598,7 @@ link to `.agents/skills/` if it has one, and commit the harness. For each tool, 
 - **tick-hub**: tick-hub only evaluates reminders and prints `ACTION:`/`HEALTH:` lines; delivery
   to the coordinator is a small script. Start from `agent-utils/skills/agent-utils-setup/templates/
   tick-hub/`: copy `tick-deliver` to `$H/bin/`, `ops.yaml` to `$H/` (edit the reminders with the
-  owner; `tick-hub quickstart` shows the format, and `tick-hub tick --config ops.yaml` previews a
+  owner; `tick-hub catalog` lists the pre-built host checks to activate by name and `tick-hub quickstart` shows the format, and `tick-hub tick --config ops.yaml` previews a
   tick without changing state), and the `.service` and `.timer` files to
   `~/.config/systemd/user/<repo>-tick-hub.{service,timer}` with the placeholders filled (keep a
   tracked copy under `$H/systemd/`). Then `systemctl --user daemon-reload` and
