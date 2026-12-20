@@ -41,6 +41,11 @@ from types import FrameType
 from typing import Protocol, cast
 
 
+def _valid_job_id(value: bytes, *, uid: bool) -> bool:
+    return (0 < len(value) <= 10 and value.isdigit()
+            and int(value) < 4294967295 and not (uid and int(value) == 0))
+
+
 class _BusMasking(Protocol):
     def apply_mask(self, runtime: str) -> None: ...
 
@@ -180,7 +185,7 @@ def run_init(argv: list[str]) -> int:
 
         uid = step_env.get(b"DAGRUN_BUS_JOB_UID", b"")
         gid = step_env.get(b"DAGRUN_BUS_JOB_GID", b"")
-        if len(uid) > 10 or len(gid) > 10 or not uid.isdigit() or not gid.isdigit() or int(uid) in (0, 4294967295) or int(uid) > 4294967295 or int(gid) >= 4294967295:
+        if not _valid_job_id(uid, uid=True) or not _valid_job_id(gid, uid=False):
             print("bus-masking-identity", file=sys.stderr)
             return 1
         job_ids = (uid.decode(), gid.decode())

@@ -374,6 +374,13 @@ mod tests {
             parse_mounts(b"1 0 0:1 / /x rw - tmpfs t rw\n").unwrap_err(),
             "bus-masking-mountinfo"
         );
+        for raw in [
+            &b"garbage\n"[..],
+            b"1 0 / / rw - \n",
+            b"1 0 0:1 / rw - tmpfs t rw\n",
+        ] {
+            assert_eq!(parse_mounts(raw).unwrap_err(), "bus-masking-mountinfo");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

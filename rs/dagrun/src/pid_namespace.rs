@@ -593,6 +593,15 @@ fn read_step_env(env_fd: i32, prefix_name: &str) -> Option<Vec<(OsString, OsStri
 /// cancellation. The primary's exit is preserved, a signal becomes
 /// `128 + signal`, and cancellation can never turn into success.
 #[doc(hidden)]
+fn valid_job_id(value: &str, uid: bool) -> bool {
+    (1..=10).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value
+            .parse::<u32>()
+            .map(|n| n != u32::MAX && !(uid && n == 0))
+            .unwrap_or(false)
+}
+
 pub fn run_pid_namespace_init(args: &[String]) -> i32 {
     // SAFETY: getpid takes no arguments and cannot fail.
     if unsafe { libc::getpid() } != 1 {
@@ -660,19 +669,14 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
         .iter()
         .find(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME")
     {
-        let identity = ["DAGRUN_BUS_JOB_UID", "DAGRUN_BUS_JOB_GID"]
+        let identity = [("DAGRUN_BUS_JOB_UID", true), ("DAGRUN_BUS_JOB_GID", false)]
             .iter()
-            .all(|name| {
+            .all(|(name, uid)| {
                 step_env
                     .iter()
                     .find(|(k, _)| k == name)
                     .and_then(|(_, v)| v.to_str())
-                    .and_then(|v| v.parse::<u32>().ok().map(|n| (v, n)))
-                    .map(|(v, n)| {
-                        v.bytes().all(|b| b.is_ascii_digit())
-                            && n != u32::MAX
-                            && (*name != "DAGRUN_BUS_JOB_UID" || n != 0)
-                    })
+                    .map(|v| valid_job_id(v, *uid))
                     .unwrap_or(false)
             });
         if !identity {
@@ -801,6 +805,24 @@ mod tests {
             bash: PathBuf::from("/bin/bash"),
             executable: PathBuf::from("/opt/dag run/dagrun"),
         }
+    }
+
+    #[test]
+    fn bus_job_identity() {
+        for bad in [
+            "",
+            "0",
+            "4294967295",
+            "4294967296",
+            "+1",
+            "1x",
+            "00000000001",
+        ] {
+            assert!(!valid_job_id(bad, true), "{bad}");
+        }
+        assert!(valid_job_id("1", true));
+        assert!(valid_job_id("0", false));
+        assert!(!valid_job_id("4294967295", false));
     }
 
     #[test]

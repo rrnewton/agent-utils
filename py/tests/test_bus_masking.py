@@ -293,6 +293,14 @@ def test_path_and_mountinfo_refusals() -> None:
     for bad in ("/run//user", "/run/../run", "/run/./user"):
         with pytest.raises(OSError, match="bus-masking-path:"):
             apply_mask(bad)
-    for raw in (b"", b"1 0 0:1 / /x rw - tmpfs t rw\n", b"garbage\n"):
+    for raw in (b"", b"1 0 0:1 / /x rw - tmpfs t rw\n", b"garbage\n", b"1 0 / / rw - \n", b"1 0 0:1 / rw - tmpfs t rw\n"):
         with pytest.raises(OSError, match="bus-masking-mountinfo"):
             _parse_mounts(raw)
+
+def test_job_identity_matrix() -> None:
+    from dagrun.pid_namespace_init import _valid_job_id
+    for bad in (b"",b"0",b"4294967295",b"4294967296",b"+1",b"1x",b"00000000001",b"9"*5000):
+        assert not _valid_job_id(bad, uid=True), bad
+    assert _valid_job_id(b"1", uid=True)
+    assert _valid_job_id(b"0", uid=False)
+    assert not _valid_job_id(b"4294967295", uid=False)
