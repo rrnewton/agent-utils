@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.5] - 2026-12-20
+
+### Security
+
+- Hardened HTCondor pool templates and documented the HTCondor WAN security gate (HIGH-8):
+  - Pinned `SEC_DEFAULT_CRYPTO_METHODS = AES` in `pool.rs` generated templates.
+  - Added explicit `DENY_ADMINISTRATOR = *`, `DENY_CONFIG = *`, `DENY_OWNER = *`, and per-execute-node `DENY_DAEMON`, `DENY_WRITE`, `DENY_NEGOTIATOR` alongside `DENY_READ`.
+  - Tightened `COLLECTOR_REQUIREMENTS` so `TARGET.AuthenticatedIdentity is undefined` is scoped strictly to the central manager's own self-ad name rather than matching arbitrary execute-node ads.
+  - Updated `ai_docs/plans/2026-12-20-htcondor-primary-migration.md` to drop `READ` from execute-node IDTOKEN scope and add the complete Section 5 Security Architecture & Internet Go-Live Gate.
+
 ## [0.49.4] - 2026-12-20
 
 ### Security

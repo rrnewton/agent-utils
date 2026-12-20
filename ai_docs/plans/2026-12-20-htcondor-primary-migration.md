@@ -24,7 +24,7 @@ What operators, workers, trays, dashboards, and submitters actually use from
 | **Queue inspection** (`queue`) | `server.rs` `queue` (jobs + workers) | **Implemented** (`condor_q` + `condor_status` filtered by `inventory`) | `condor_q -json` + `condor_status -json` behind coordinator; add `waiting`/`blocked` states for `#424` DAG nodes. |
 | **Job cancel** (`cancel`) | Tombstone read by worker on lease renewal | **Implemented** (`condor_rm`) | `condor_rm` on cluster/proc ID (or DAG cluster ID to abort a graph). |
 | **Artifact & log collection** (`collect`) | `server.rs` CAS blobs + job log, verified by SHA-256 | **Implemented** (quarantined per-attempt upload bundle -> coordinator CAS + hash check) | Keep coordinator CAS + quarantined upload + SHA-256 verification on `collect`; HTCondor transfers only the small job envelope and output bundle. |
-| **Worker registration & presence** | Worker `claim` heartbeat -> `workers/<id>.json` | **Implemented** (`condor_status` startd ads + `pool-check` + `STARTD_CRON` capacity ad) | Startd ClassAds (`FarmNode`, `FarmDataTier`, `FarmProfiles`, `FarmReadyProfiles`, `FarmVetoed`, `LastHeardFrom`) authenticated via per-node `IDTOKENS` (advertise+read scope). |
+| **Worker registration & presence** | Worker `claim` heartbeat -> `workers/<id>.json` | **Implemented** (`condor_status` startd ads + `pool-check` + `STARTD_CRON` capacity ad) | Startd ClassAds (`FarmNode`, `FarmDataTier`, `FarmProfiles`, `FarmReadyProfiles`, `FarmVetoed`, `LastHeardFrom`) authenticated via per-node `IDTOKENS` (`ADVERTISE_STARTD, ADVERTISE_MASTER` only; explicit `DENY_READ`). |
 | **Desktop presence, GPU, & Full/Light/Pause budget** | Tray writes `presence.json` (`farmd/presence/v1`); worker scales advertised CPU/RAM/GPU (100% idle, 50% active/Light, 0% Paused) and sets `vetoed` | **Gap (partial)**: `capacity-ad` emits `FarmVetoed` + governor band, not yet tray `presence.json` budget/GPU | Extend `farmd htcondor capacity-ad` (`STARTD_CRON`, 15 s cadence) to read `presence.json` + GPU VRAM and publish `FarmMode`, `FarmPresence`, `FarmBudgetPercent`, `FarmBudgetReason`, `FarmTotalGPUMemoryBytes`, `FarmFreeGPUMemoryBytes`, `FarmVetoed`. Startd `START` / `SUSPEND` / `PREEMPT` expressions honor them directly (see Section 2). |
 | **Health, tray, & dashboard** (`health`, `worker-jobs`, `job-log`) | `server.rs` HTTP `/farm-api/v1/wire` -> `health` + `worker-jobs` + `get-log` | **Partial**: `HtCondorScheduler::health_snapshot` works locally via `--backend-config`; WAN HTTPS `/farm-api/v1/*` currently wraps only reference `server.rs` | Run a thin **coordinator API gateway** (same `/farm-api/v1/{challenge,redeem,wire,releases}` HTTPS contract + pinned Ed25519 key + client tokens) backed by `dyn Scheduler` (`HtCondorScheduler`), so Windows/Linux trays, dashboards, and `farmd1_` pairing codes work unchanged over WAN HTTPS! |
 | **Queue-starvation health (`#423`)** | Not yet implemented | Not yet implemented | Add `Scheduler::queue_health()` (`farmd status --queue-health`, JSON) reporting runnable queued slot-hours (excluding DAG-blocked/waiting nodes), running jobs, idle claimable slots, and online capacity. Implement on `HtCondorScheduler` first. |
@@ -71,8 +71,9 @@ Under HTCondor there are two distinct artifacts on each execute host:
    `farmd htcondor launcher` + `capacity-ad` cron):
    - **Self-updates automatically** via the exact same signed
      `GET /farm-api/v1/releases` + `/farm-api/v1/releases/<platform>` endpoint
-     served by the coordinator HTTPS gateway (verified against the pinned
-     Ed25519 `server_key` + SHA-256).
+     served by the coordinator HTTPS gateway, verified against the client's
+     pinned **offline Ed25519 release-signing key(s)** (`release_keys`,
+     separate from the server's transport `server_key`) + SHA-256.
    - **Idle gate**: `farmd htcondor launcher` checks its active-attempt table
      (`in_flight == 0`) before swapping `~/.local/bin/farmd` + `.prev` + health
      probe (`--version` + `ping`) + `execv` restart, so a running job container
@@ -118,3 +119,73 @@ Under HTCondor there are two distinct artifacts on each execute host:
    - Acceptance test: 3-stage test graph (2 producers -> 1 consumer -> 1
      evaluator) runs in order; a failed producer blocks its consumer and
      evaluator in the dashboard (`blocked (parent failed)`).
+
+---
+
+## 5. Security Architecture & Internet Go-Live Gate (HIGH-8)
+
+**HTCondor remains strictly off the public internet (local test pool only)
+until every item in this gate is implemented and verified by negative-control
+tests.**
+
+### 5.1 Mandatory Authentication, Encryption, Integrity, and Cipher Pinning
+- Every daemon (central manager, schedd, and all execute nodes) enforces:
+  - `SEC_DEFAULT_AUTHENTICATION = REQUIRED`
+  - `SEC_DEFAULT_ENCRYPTION = REQUIRED`
+  - `SEC_DEFAULT_INTEGRITY = REQUIRED`
+  - `SEC_DEFAULT_CRYPTO_METHODS = AES` (no weaker fallback cipher negotiation)
+  - `SEC_DEFAULT_AUTHENTICATION_METHODS = IDTOKENS` (plus TLS/SSL server
+    certificate verification for WAN connections over `9618/tcp` when exposed,
+    so execute nodes verify the central manager's identity before presenting an
+    IDTOKEN)
+  - `SEC_ENABLE_REMOTE_ADMINISTRATION = False`
+  - `SEC_ENABLE_TOKEN_REQUEST = False`
+  - `SEC_ENABLE_TOKEN_FETCH = False`
+  - `SEC_ACCEPT_CAPABILITY_TOKENS = False`
+- **Explicitly forbidden**: `ANONYMOUS`, `CLAIMTOBE`, `FS`, `FS_REMOTE`, and
+  any IP- or CIDR-based `ALLOW_*` wildcard (`*`, `10.*`, etc.).
+
+### 5.2 Least-Privilege Scopes, Explicit Denies, and Scoped Collector Requirements
+- Per-node IDTOKENs are minted with **only** `ADVERTISE_STARTD` and
+  `ADVERTISE_MASTER` (never `READ`, `WRITE`, `DAEMON`, `ADMINISTRATOR`,
+  `CONFIG`, `NEGOTIATOR`, or `OWNER`).
+- Explicit deny overrides are generated into every pool config (`rs/farmd/src/pool.rs`):
+  - `DENY_ADMINISTRATOR = *`
+  - `DENY_CONFIG = *`
+  - `DENY_OWNER = *`
+  - `DENY_READ = <execute-node-identities>`
+  - `DENY_WRITE = <execute-node-identities>`
+  - `DENY_DAEMON = <execute-node-identities>`
+  - `DENY_NEGOTIATOR = <execute-node-identities>`
+- `COLLECTOR_REQUIREMENTS` never permits an unscoped
+  `TARGET.AuthenticatedIdentity is undefined`; the collector's own internal
+  self-ad clause is tightly scoped to the server's own FQDN/pool name, and
+  every execute-node identity is pinned to its own exact `<node>.<domain>`
+  slot/startd `TARGET.Name` regex.
+- `STARTER_DISABLE_USER_SUPPLIED_TRANSFER_PLUGINS = True` and
+  `IGNORE_INVALIDATE = True` remain mandatory.
+
+### 5.3 Unified Enrollment and Dual Revocation
+- **Enrollment**: A single portal-authorized flow binds each machine ID to its
+  owning account (CRIT-1), mints a one-time pairing token, and upon redemption
+  at `/farm-api/v1/redeem` atomically issues:
+  1. The node's `farmd` API token (for health/presence/releases), and
+  2. The node's scoped HTCondor `IDTOKEN` (`ADVERTISE_STARTD, ADVERTISE_MASTER`)
+     with a bounded expiry/rotation window.
+- **Dual Revocation**: Revoking a worker ID must atomically:
+  1. Delete its `farmd` token and all pending `pairings/` records (HIGH-4), AND
+  2. Append `<node>@<domain>` (and `<node>-bg@<domain>`) to a durable
+     HTCondor revocation drop-in (`DENY_ADVERTISE_STARTD`,
+     `DENY_ADVERTISE_MASTER`, `DENY_CLIENT`, `DENY_READ`) and invoke
+     `condor_reconfig` so active HTCondor sessions are terminated immediately.
+
+### 5.4 Host Firewall Policy (Before WAN Exposure)
+- `22/tcp`: SSH key-only (`PasswordAuthentication no`, restricted source IPs
+  where feasible).
+- `443/tcp` and `80/tcp`: restricted at the host firewall to the CDN/proxy
+  origin ranges (no direct origin bypass around edge protections).
+- `9618/tcp` (`condor_shared_port`): closed at the host firewall until this
+  entire Section 5 security gate passes (including automated negative controls
+  proving unauthenticated/wrong-scope/revoked tokens are refused on `9618/tcp`).
+  All other HTCondor ports remain bound to loopback/private container networks
+  behind `USE_SHARED_PORT = True`.

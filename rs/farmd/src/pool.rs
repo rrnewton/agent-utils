@@ -1159,8 +1159,14 @@ fn collector_requirements(cfg: &PoolConfig) -> String {
     // form match nothing live while classad_eval called it true.
     let domain = &cfg.domain;
     let dotted = domain.replace('.', "[.]");
+    let server_name = cfg.server.name.replace('.', "[.]");
     let mut clauses = vec![
-        "(TARGET.AuthenticatedIdentity is undefined)".to_string(),
+        // Scope the collector's internal undefined-identity self-ad strictly to
+        // the server's own hostname/pool name so unauthenticated startd ads can
+        // never bypass identity checks (HIGH-8).
+        format!(
+            "(TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@)?{server_name}[.]{dotted}(@.*)?$\", TARGET.Name))"
+        ),
         "(TARGET.AuthenticatedIdentity == \"condor@family\")".to_string(),
         format!("(TARGET.AuthenticatedIdentity == \"condor@{domain}\")"),
     ];
@@ -1275,6 +1281,7 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
          SEC_DEFAULT_AUTHENTICATION = REQUIRED\n\
          SEC_DEFAULT_ENCRYPTION = REQUIRED\n\
          SEC_DEFAULT_INTEGRITY = REQUIRED\n\
+         SEC_DEFAULT_CRYPTO_METHODS = AES\n\
          SEC_DEFAULT_AUTHENTICATION_METHODS = IDTOKENS\n\
          SEC_DEFAULT_SESSION_DURATION = 3600\n\
          SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION = True\n\
@@ -1283,6 +1290,12 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
          SEC_ENABLE_TOKEN_FETCH = False\n\
          SEC_ACCEPT_CAPABILITY_TOKENS = False\n\
          COLLECTOR_DEBUG = D_ALWAYS D_ERROR D_STATUS D_MACHINE\n\
+         DENY_ADMINISTRATOR = *\n\
+         DENY_CONFIG = *\n\
+         DENY_OWNER = *\n\
+         DENY_DAEMON = {eps}\n\
+         DENY_WRITE = {eps}\n\
+         DENY_NEGOTIATOR = {eps}\n\
          ALLOW_READ = {user}@{domain} condor@{domain}\n\
          DENY_READ = {eps}\n\
          ALLOW_CLIENT = {user}@{domain} condor@{domain} {eps} condor@password\n\
@@ -3104,8 +3117,8 @@ mod tests {
         let t = pool_templates(&p).unwrap();
         for want in [
             // Identity plus name, no MyType, and the family and
-            // undefined clauses the collector needs for its own ads.
-            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
+            // server-scoped undefined clause the collector needs for its own ads.
+            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@)?server1[.]pool[.]invalid(@.*)?$\", TARGET.Name)) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
             "regexp(\"^(slot[0-9]+(_[0-9]+)?@)?ep1[.]pool[.]invalid(@.*)?$\", TARGET.Name)",
             "IGNORE_INVALIDATE = True",
             "ALLOW_ADVERTISE_STARTD = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
@@ -3183,6 +3196,31 @@ mod tests {
         assert!(t.contains("CCB_ADDRESS = [2001:db8::99]:19618"), "{t}");
         assert!(t.contains("CONDOR_HOST = 2001:db8::99"));
         assert!(t.contains("NETWORK_INTERFACE = 2001:db8::2"));
+    }
+
+    #[test]
+    fn high8_pool_templates_pin_aes_explicit_denies_and_scoped_collector_requirements() {
+        let d = dir("high8");
+        let (p, _) = pool(&d);
+        let t = pool_templates(&p).unwrap();
+        assert!(
+            t.contains("SEC_DEFAULT_CRYPTO_METHODS = AES\n"),
+            "must pin AES crypto:\n{t}"
+        );
+        for deny in [
+            "DENY_ADMINISTRATOR = *\n",
+            "DENY_CONFIG = *\n",
+            "DENY_OWNER = *\n",
+            "DENY_DAEMON = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
+            "DENY_WRITE = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
+            "DENY_NEGOTIATOR = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
+        ] {
+            assert!(t.contains(deny), "missing explicit deny {deny:?}:\n{t}");
+        }
+        assert!(
+            !t.contains("COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined) ||"),
+            "unscoped AuthenticatedIdentity is undefined must not be allowed:\n{t}"
+        );
     }
 
     #[test]
@@ -5693,8 +5731,14 @@ mod tests {
                 "server1.pool.invalid",
             ),
             (
-                "collector-undefined-identity",
+                "collector-undefined-identity-self",
                 "true",
+                None,
+                "farmd-pool@server1.pool.invalid",
+            ),
+            (
+                "collector-undefined-identity-spoof",
+                "false",
                 None,
                 "slot1@ep1.pool.invalid",
             ),
