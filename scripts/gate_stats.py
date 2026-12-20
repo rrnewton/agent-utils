@@ -46,6 +46,7 @@ import os
 import platform
 import statistics
 import sys
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -444,22 +445,38 @@ def render_markdown(report: Report) -> str:
     return "\n".join(lines)
 
 
-def journal_steps(directory: Path, run_ids: set[str]) -> dict[str, object]:
+def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
     """Per-step wall time from the journals that exist (#3246).
 
-    Only some runs keep one, so every step carries the runs it was read
-    from and the report says how many gates had a journal at all. A
-    step that ran twice in one run keeps both executions.
+    Recent runs keep theirs under gate-logs and only pruned ones reach
+    the archive, so the reader tries the row's log_path first. Nested
+    dagrun runs append fixture events to the same file, which is why
+    each journal is filtered to the steps its ledger row names; a
+    historical row without passed_steps can't be filtered honestly and
+    doesn't count. Failed and timed-out executions stay in, labelled.
     """
     durations: dict[str, list[float]] = defaultdict(list)
+    latest: Counter[str] = Counter()
+    tails: dict[str, list[float]] = defaultdict(list)
     runs = 0
-    for run_id in sorted(run_ids):
-        path = directory / f"{run_id}.jsonl.gz"
-        if not path.exists():
+    damaged = 0
+    for row in gates:
+        if not isinstance(row.get("passed_steps"), list):
             continue
-        runs += 1
+        named = {x for key in ("passed_steps", "failed_steps", "incomplete_steps")
+                 for x in (row.get(key) or []) if isinstance(x, str)}  # type: ignore[attr-defined]
+        candidates = []
+        if isinstance(row.get("log_path"), str):
+            candidates.append(Path(str(row["log_path"])) / "journal.jsonl")
+        if row.get("run_id"):
+            candidates.append(directory / f"{row['run_id']}.jsonl.gz")
+        path = next((c for c in candidates if c.exists()), None)
+        if path is None:
+            continue
+        buffered: list[tuple[str, float, float | None]] = []
         try:
-            with gzip.open(path, "rt", errors="replace") as handle:
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", errors="replace") as handle:
                 for line in handle:
                     try:
                         event = json.loads(line)
@@ -468,26 +485,46 @@ def journal_steps(directory: Path, run_ids: set[str]) -> dict[str, object]:
                     if not isinstance(event, dict) or event.get("event") != "step_end":
                         continue
                     step, wall = event.get("step"), _as_float(event.get("wall_elapsed_s"))
-                    if isinstance(step, str) and wall is not None \
+                    if isinstance(step, str) and step in named and wall is not None \
                             and math.isfinite(wall) and wall >= 0:
-                        durations[step].append(wall)
-        except OSError:
-            runs -= 1
+                        ts = _as_float(event.get("ts"))
+                        buffered.append((step, wall, ts if ts is not None
+                                         and math.isfinite(ts) else None))
+        except (OSError, EOFError, zlib.error):
+            damaged += 1
+            continue
+        if not buffered:
+            continue
+        runs += 1
+        ends = []
+        for step, wall, ts in buffered:
+            durations[step].append(wall)
+            if ts is not None:
+                ends.append((ts, step))
+        if ends:
+            ends.sort()
+            latest[ends[-1][1]] += 1
+            tails[ends[-1][1]].append(
+                ends[-1][0] - ends[-2][0] if len(ends) > 1 else 0.0)
     slowest = sorted(
-        ({"step": step, "executions": len(values),
-          "wall": dist(values)} for step, values in durations.items()),
+        ({"step": step, "executions": len(values), "wall": dist(values)}
+         for step, values in durations.items()),
         key=lambda x: -(x["wall"]["p50_s"] or 0.0))[:15]  # type: ignore[index]
     total = sorted(
         ({"step": step, "executions": len(values), "wall": dist(values)}
          for step, values in durations.items()),
         key=lambda x: -x["wall"]["sum_s"])[:15]  # type: ignore[index]
-    return {"runs_with_journals": runs, "slowest_median": slowest,
-            "most_total_time": total}
+    return {"runs_with_journals": runs, "of_gates": len(gates),
+            "damaged_journals": damaged, "slowest_median": slowest,
+            "most_total_time": total,
+            "latest_ending": [{"step": step, "runs": count, "of": runs,
+                               "tail_alone": dist(tails[step])}
+                              for step, count in latest.most_common(15)]}
 
 
 def timing(ledger: list[Row], first: str, last: str, host: str,
            journals: Path | None = None) -> dict[str, object]:
-    """Timing over a range, from the ledger alone (#3246).
+    """Timing over a range, from the ledger and its journals (#3246).
 
     Populations stay separate, because exclusive rows carry almost as
     much queue wait as gates do. Duration is payload time and wait is
@@ -595,14 +632,15 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "failed_steps_refusals": step_counts(refused, "refusals"),
         "load1_median": {"n": len(loads), "p50": percentile(loads, 0.5),
                          "p90": percentile(loads, 0.9)},
-        "journals": journal_steps(
-            journals, {str(r["run_id"]) for r in gates if r.get("run_id")})
+        "journals": journal_steps(journals, gates)
         if journals is not None else {"runs_with_journals": 0,
-                                      "slowest_median": [], "most_total_time": []},
+                                      "slowest_median": [], "most_total_time": [],
+                                      "latest_ending": []},
         "toolchains": [
             {"versions": dict(v), "gates": n} for v, n in Counter(
                 tuple(sorted((k, str(x)) for k, x in chain.items()))
-                for r in gates if isinstance((chain := r.get("toolchain")), dict)).most_common()],
+                for r in gates for chain in [r.get("toolchain")]
+                if isinstance(chain, dict)).most_common()],
         "gates_without_toolchain": sum(
             not isinstance(r.get("toolchain"), dict) for r in gates),
         "missing": [
@@ -685,14 +723,24 @@ def render_timing(report: dict[str, object]) -> str:
             or ["| — | 0 |"]
         lines.append("")
     journals = report.get("journals")
-    if isinstance(journals, dict) and journals.get("slowest_median"):
-        lines += [f"## Slowest steps ({journals['runs_with_journals']} gates kept a journal)",
+    if isinstance(journals, dict):
+        lines += [f"## Slowest steps ({journals['runs_with_journals']} of "
+                  f"{journals.get('of_gates')} gates kept a journal; exclusive "
+                  "reruns excluded, failed executions included)",
                   "", "| Step | Executions | Wall p50 | p90 | Total |",
                   "|---|---:|---:|---:|---:|"]
         for x in journals["slowest_median"]:
             w = x["wall"]
             lines.append(f"| `{x['step']}` | {x['executions']} | {_fmt(w['p50_s'], 's')} | "
                          f"{_fmt(w['p90_s'], 's')} | {_fmt(w['sum_s'], 's')} |")
+        lines.append("")
+    if isinstance(journals, dict) and journals.get("latest_ending"):
+        lines += ["## Steps that end the run", "",
+                  "| Step | Runs | Tail alone p50 |", "|---|---:|---:|"]
+        latest_rows = journals["latest_ending"]
+        assert isinstance(latest_rows, list)
+        lines += [f"| `{x['step']}` | {x['runs']}/{x['of']} | "
+                  f"{_fmt(x['tail_alone']['p50_s'], 's')} |" for x in latest_rows]
         lines.append("")
     lines += ["## What this can't see", ""]
     missing = report["missing"]
@@ -717,7 +765,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", default=os.environ.get("GATE_LEDGER", DEFAULT_LEDGER),
                         help=f"gate ledger JSONL path (default {DEFAULT_LEDGER}, or $GATE_LEDGER)")
     parser.add_argument("--output", default=None, help="write to this file instead of stdout")
-    parser.add_argument("--journals", default="~/.local/state/agent-utils/gate-journals",
+    parser.add_argument("--journals", default=os.environ.get("GATE_JOURNAL_ROOT") or str(
+        Path(os.environ.get("GATE_LOG_ROOT") or "~/.local/state/agent-utils/gate-logs")
+        .expanduser().parent / "gate-journals"),
                         help="gate journal directory for per-step timing")
     args = parser.parse_args(argv)
     days = args.range or [args.day]
