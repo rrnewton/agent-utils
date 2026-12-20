@@ -50,6 +50,9 @@ type Mount = (Vec<u8>, Vec<u8>, Vec<u8>);
 fn mounts() -> Result<Vec<Mount>, String> {
     let raw =
         std::fs::read("/proc/self/mountinfo").map_err(|_| "bus-masking-mountinfo".to_string())?;
+    parse_mounts(&raw)
+}
+fn parse_mounts(raw: &[u8]) -> Result<Vec<Mount>, String> {
     let mut out = Vec::new();
     for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let sep = line
