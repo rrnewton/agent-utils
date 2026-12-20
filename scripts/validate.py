@@ -1296,6 +1296,9 @@ CROSS_COVERAGE_ENV = "AGENT_UTILS_CROSS_COVERAGE_DIR"
 #: lets validate name the unmeasured steps in its own PARTIAL line instead of
 #: ever printing "validate: OK" over them.
 DAGRUN_NO_RESULT_FILE_ENV = "DAGRUN_NO_RESULT_FILE"
+#: Dagrun reports its failed steps with reasons here (#3244), so a later
+#: reader routes reds from records rather than scraping a transcript.
+DAGRUN_FAILED_FILE_ENV = "DAGRUN_FAILED_FILE"
 
 
 def _read_no_result_steps(path: Path) -> list[str]:
@@ -1315,6 +1318,23 @@ def _read_no_result_steps(path: Path) -> list[str]:
     except OSError:
         pass
     return tags
+
+def _read_failed_steps(path: Path) -> list[dict[str, object]]:
+    """Read (and clear) dagrun's failed-step report (#3244).
+
+    A missing or unreadable file means the runner never reported, which
+    isn't the same as reporting no failures; callers keep that distinct
+    through the verdict beside it.
+    """
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    with contextlib.suppress(OSError):
+        path.write_text("", encoding="utf-8")
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if isinstance(x, dict) and isinstance(x.get("tag"), str)]
 
 #: The host settings validate.env may supply (see HOST SETTINGS in the module docstring).
 HOST_ENV_KEYS = ("AGENT_UTILS_NPM", "AGENT_UTILS_NODE_DIST_URL", "npm_config_registry")
@@ -1966,6 +1986,7 @@ def run(
     keep_going: bool = False,
     gate_exclusive_phases: tuple[list[str], list[str]] | None = None,
     pytest_root: Path | None = None,
+    failed_out: list[dict[str, object]] | None = None,
 ) -> int:
     """Execute one flattened dagrun graph for the selected contract.
 
@@ -2092,6 +2113,8 @@ def run(
     scratch.append(no_result_dir)
     no_result_path = no_result_dir / "no-result-steps.txt"
     env[DAGRUN_NO_RESULT_FILE_ENV] = str(no_result_path)
+    failed_path = no_result_dir / "failed-steps.json"
+    env[DAGRUN_FAILED_FILE_ENV] = str(failed_path)
     no_result_steps: list[str] = []
 
     # `main` computes the phase split from the canonical graph and passes it
@@ -2135,6 +2158,8 @@ def run(
         done = subprocess.run(command, cwd=REPO_ROOT, check=False, env=env)
         result = done.returncode
         no_result_steps.extend(_read_no_result_steps(no_result_path))
+        if failed_out is not None:
+            failed_out.extend(_read_failed_steps(failed_path))
     if exclusive_tags and (result == 0 or keep_going):
         # gate.py releases this run's own admission slot before queueing
         # (the parent is blocked here), then these steps run under the one
@@ -2167,6 +2192,8 @@ def run(
         if done.returncode != 0 and result == 0:
             result = done.returncode
         no_result_steps.extend(_read_no_result_steps(no_result_path))
+        if failed_out is not None:
+            failed_out.extend(_read_failed_steps(failed_path))
     if no_result_steps and result == 0:
         # A runner that reports NO_RESULT steps must never leave validate
         # reading OK over unmeasured steps, even if it exited 0 (#2207).
@@ -2714,6 +2741,7 @@ def _write_evidence_records(
     timing_lines: list[str],
     timing_problems: list[str],
     timing_missing: list[str],
+    failed: list[dict[str, object]] | None = None,
 ) -> None:
     """Close the handover: what the records show, and exactly which files.
 
@@ -2725,6 +2753,8 @@ def _write_evidence_records(
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
+        "failed_steps": sorted(str(x["tag"]) for x in failed or []),
+        "failed": failed or [],
         "cross_coverage": {
             "expected_nodes": expected_cross,
             "missing_nodes": coverage.missing,
@@ -4095,6 +4125,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         # nesting, so socket paths stay as short as before); otherwise the #941 private root.
         pytest_root = stack.enter_context(
             pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
+        failed_steps: list[dict[str, object]] = []
         code = run(
             selected,
             components,
@@ -4105,6 +4136,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             keep_going=args.keep_going,
             gate_exclusive_phases=phases,
             pytest_root=pytest_root,
+            failed_out=failed_steps,
         )
         coverage_state = cross_coverage_report(coverage_dir, expected)
         timing_lines, timing_problems, timing_missing = case_timing_report(
@@ -4126,6 +4158,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
                     timing_lines=timing_lines,
                     timing_problems=timing_problems,
                     timing_missing=timing_missing,
+                    failed=failed_steps,
                 )
             except OSError as error:
                 print(f"validate: cannot close the evidence handover: {error}",

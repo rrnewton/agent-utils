@@ -1924,6 +1924,16 @@ def test_a_shared_cross_input_plans_every_differential_through_it(
         assert f"cross forced by {flag}" in listed, flag
 
 
+def test_failed_steps_reach_the_records(tmp_path: Path) -> None:
+    """#3244: records.json carried no reds, so a nightly couldn't route them."""
+    validate = _validate_module()
+    path = tmp_path / "failed.json"
+    path.write_text(json.dumps(
+        [{"tag": "rust.a", "reason": "exit 7"}, {"reason": "no tag"}, "junk"]))
+    assert validate._read_failed_steps(path) == [{"tag": "rust.a", "reason": "exit 7"}]
+    assert validate._read_failed_steps(path) == []  # cleared, so phases don't double-count
+
+
 def test_the_keep_going_flag_reaches_the_graph_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
