@@ -36,7 +36,7 @@ controlled implementations while keeping cadence and output evaluation pure.
 
 ## Configuration
 
-Configuration is strict JSON or YAML with two top-level collections:
+Configuration is strict JSON or YAML with reminders, common checks, and freshness checks:
 
 ```yaml
 description: routine maintenance heartbeat
@@ -65,6 +65,45 @@ health_checks:
     threshold_secs: 86400
     detail: newest data snapshot
 ```
+
+## Common health checks
+
+`checks:` activates proven host checkers by name, one line each, and the
+loader expands every entry into the reminder the engine already runs.
+Cadence, deadlines, ordering, no-result handling, and fired-state stay in
+tick-hub, so a catalog entry can't get weaker semantics than a hand-written
+gate. Every wrapper exits 0 to fire, 1 when healthy, and 75 when it couldn't
+check, which the engine renders as `NO_RESULT`. A checker that couldn't check
+must not read healthy.
+
+```yaml
+checks:
+  - {use: btrfs-metadata, mount: /data}
+  - {use: eden-checkouts, max: 5}
+  - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
+  - {use: agent-watch, registry: ~/work/team/.agentctl}
+  - {use: slot-orphans, project_root: ~/work/team}
+  - {use: vibe-talk-ready, url: "https://host.example:8422/readyz"}
+  - use: disk-nested-images
+    checker: ~/work/tools/skills/strict-disk-usage/scripts/check.py
+    teams: {team: ~/work/team}
+```
+
+`btrfs-metadata` warns at 75% by default, hourly, because a filesystem can
+die of metadata exhaustion with data space to spare. `eden-checkouts` counts
+live `fuse.edenfs` mounts without touching the daemon, since asking Eden can
+start one. `bridge-health` treats only the documented down and degraded exits
+as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
+could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
+because healthz is process liveness and passes while views answer 503.
+
+`disk-nested-images` is a reporter rather than an alarm. The checker always
+exits 0, so the wrapper judges its JSON; deleted cgroup scopes vanish between
+samples and direct writes include loop writeback, which the emitted note says
+out loud (#3330). Unknown names, unknown parameters, and bad thresholds refuse
+by name, and `name` or `cadence_secs` may override the defaults on any entry.
+Agent queues, services-current, and file freshness wait: the watcher already
+owns queues and turnover rows, and freshness has `health_checks:` already.
 
 `cadence_secs: 0` means every tick. A positive cadence means the reminder is
 due when at least that many seconds have elapsed since its last evaluation.

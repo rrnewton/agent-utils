@@ -102,7 +102,7 @@ def _banner(c: Palette) -> str:
         f"{c.bold(PROG)} {c.dim('v' + __version__)}\n"
         "A single scheduled tick that funnels many recurring responsibilities, each on its own\n"
         "cadence, and emits machine-readable HEALTH/ACTION/NOTE/ERROR lines for a coordinator or\n"
-        "automation to dispatch. Reminders, gates, and health checks are all caller config."
+        "automation to dispatch. Common host checks activate by name; reminders and gates stay caller config."
     )
 
 

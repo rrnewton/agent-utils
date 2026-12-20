@@ -90,3 +90,12 @@ same-night slice. Everything after it is one catalog entry at a time.
 Acceptance: an agent activates a named check in one line, `tick-hub list`
 shows what it expanded to, an unknown name or bad parameter refuses by
 name, and a standing violation alerts once rather than every tick.
+
+First slice built 2026-12-20 on the storage branch, unlanded. Seven checks
+expand in both loaders with byte-identical canonical JSON: btrfs-metadata,
+eden-checkouts, bridge-health, agent-watch, slot-orphans, vibe-talk-ready,
+and disk-nested-images as a reporter. Agent queues and services-current
+wait because the watcher already owns those rows, and file freshness waits
+because `health_checks:` already says it. A live tick on devbig030 fired
+metadata at 53.8% against a 50% test threshold, stayed quiet on four Eden
+checkouts, and reported two disk gaps as a note.
