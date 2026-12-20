@@ -49,10 +49,10 @@ $(error TEST_SUITE must be exactly one of: all, python, rust)
 endif
 
 # Run only the checks the current change can actually affect, and REPORT the rest as skipped.
-# `--all --cross-all` is the whole unfiltered portable contract and is what the nightly uses;
-# plain `--all` still path-filters the gate-exclusive cross steps (#1190); selection is for the edit-run loop.
-# The five cross differentials are disabled by default in both (#1249 cross-differentials-robust);
-# `python3 scripts/validate.py --cross-differentials --all` runs them on demand only.
+# `--all --cross-all` is the whole unfiltered portable contract; plain `--all` still
+# path-filters any gate-exclusive step (#1190), and selection is for the edit-run loop.
+# The five cross differentials run in the main phase in both (#1249 cross-differentials-robust);
+# the scheduled nightly shards the same contract by group (see .github/workflows/nightly-all.yml).
 # See scripts/validate.py for the path -> check mapping and why each rule is what it is.
 validate:
 	python3 scripts/validate.py
