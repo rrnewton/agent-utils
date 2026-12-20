@@ -3978,7 +3978,7 @@ from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
 --eden NAME=<name>` selects one by its configured name (or resolved
 in-image path); anything else refuses and lists the configured
-entries. Seed each with `wrkslots worktrees-image seed-eden-backing
+entries. Boxed lanes bind a configured in-image backing and its lazy cache writable, so Sapling works there; a host backing stays masked. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
 upstream and fetches into an in-image cache. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
