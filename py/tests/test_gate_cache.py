@@ -14,7 +14,7 @@ class Cache(Protocol):
     node: Path
     private_tmp: Path
     def environment(self, consumer: str) -> dict[str, str]: ...
-    def apply(self, parent: dict[str, str], consumer: str) -> dict[str, str]: ...
+    def apply(self, parent: dict[str, str], consumers: set[str]) -> dict[str, str]: ...
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("gate_cache", ROOT / "scripts/gate_cache.py")
@@ -69,14 +69,15 @@ def test_environment_names_each_contract(tmp_path: Path) -> None:
         "TMPDIR": "/data/home/tmp",
         "KEEP": "yes",
     }
-    applied = value.apply(hostile, "vibe-talk")
+    applied = value.apply(hostile, {"vibe-talk", "node"})
     assert "CARGO_TARGET_DIR" not in applied
     assert applied["AGENT_UTILS_VIBE_TARGET_DIR"].endswith("/cargo-vibe-talk")
     assert applied["TMPDIR"] == applied["TMP"] == applied["TEMP"]
+    assert applied["AGENT_UTILS_NODE_MODULES"].endswith("node-" + "f" * 16)
     assert applied["KEEP"] == "yes"
     import pytest
     with pytest.raises(ValueError, match="unrouted gate cache consumer"):
-        value.apply(hostile, "surprise")
+        value.apply(hostile, {"surprise"})
 
 
 
@@ -109,3 +110,15 @@ def test_unmounted_configured_cache_refuses(tmp_path: Path) -> None:
             )
     finally:
         (tmp_path / "build-out").chmod(0o700)
+
+
+def test_root_expected_mount_refuses(tmp_path: Path) -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="can't be /"):
+        gate_cache.resolve(
+            build_cache_root=tmp_path / "build-out",
+            expected_mount_root=Path("/"),
+            project_slug="p", slot="s", checkout=tmp_path,
+            minibeads_commit="abc", node_manifest_sha256="f" * 64,
+        )

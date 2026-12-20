@@ -60,3 +60,12 @@ build image, sibling text prefixes don't count, and the nearest existing
 cache ancestor must be writable. Routing is named per consumer: only rs
 receives `CARGO_TARGET_DIR`, hostile parent cache variables are stripped,
 and an unrouted consumer refuses instead of quietly sharing cargo-rs.
+
+A deeper bind mount inside the expected image also refuses today, because
+longest match must equal the expected root. That's safe, but wrkslots must
+say during adoption whether it can supply such a layout; if it can, the
+expected root has to name the bind, not the image above it. Routing takes a
+consumer set for each step, since applying node after vibe-talk would strip
+vibe-talk again. Unknown-consumer refusal still won't catch a step that
+bypasses `apply`, so adoption needs an inventory proof that every target
+consumer routes through it.

@@ -51,7 +51,7 @@ class GateCache:
             result.update(TMP=str(path), TEMP=str(path))
         return result
 
-    def apply(self, parent: dict[str, str], consumer: str) -> dict[str, str]:
+    def apply(self, parent: dict[str, str], consumers: set[str]) -> dict[str, str]:
         # A hostile or stale parent can't smuggle another target in.
         routed = {
             ENV, "CARGO_TARGET_DIR", "AGENT_UTILS_VIBE_TARGET_DIR",
@@ -61,7 +61,7 @@ class GateCache:
         return {
             **{k: v for k, v in parent.items() if k not in routed},
             **{k: str(self.private_tmp) for k in ("TMPDIR", "TMP", "TEMP")},
-            **self.environment(consumer),
+            **{k: v for consumer in consumers for k, v in self.environment(consumer).items()},
         }
 
 
@@ -83,6 +83,8 @@ def resolve(
     # Slot identity comes from wrkslots, never cwd. The tree key separates
     # nested gate trees whose manifests can disagree, without letting any
     # of them fall back into the slot image.
+    if expected_mount_root.resolve() == Path("/"):
+        raise ValueError("expected gate cache mount can't be /; wrkslots must name the image")
     tree = hashlib.sha256(str(checkout.resolve()).encode()).hexdigest()[:12]
     root = build_cache_root / _key(project_slug) / _key(slot) / "gates" / tree
     return GateCache(
