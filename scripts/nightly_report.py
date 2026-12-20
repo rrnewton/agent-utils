@@ -161,49 +161,71 @@ def _read_json(path: Path) -> dict[str, object]:
 
 
 def report(evidence: list[str], previous: str | None) -> dict[str, object]:
-    """Route one night's evidence by component, beside last night's reds."""
+    """Route one night's evidence, beside last night's reds.
+
+    A lane is `NAME=DIR`, because validate refuses a non-empty evidence
+    directory, so tonight's path can't repeat last night's. Comparing
+    paths would make every night incomparable.
+    """
 
     lanes: list[dict[str, object]] = []
     red: set[str] = set()
+    planned: set[str] = set()
+    names: set[str] = set()
     for raw in evidence:
-        root = Path(raw)
+        name, sep, directory = raw.partition("=")
+        if not sep or not name or not directory:
+            raise SystemExit(f"nightly_report: {raw!r} isn't NAME=DIR")
+        if name in names:
+            raise SystemExit(f"nightly_report: lane {name!r} appears twice")
+        names.add(name)
+        root = Path(directory)
         plan = _read_json(root / "plan.json") if (root / "plan.json").exists() else {}
         records = _read_json(root / "records.json") if (root / "records.json").exists() else {}
         phases = plan.get("phases") if isinstance(plan.get("phases"), dict) else {}
-        main = [x for key in ("main", "gate_exclusive")
-                for x in (phases.get(key) or [])] if isinstance(phases, dict) else []
+        tags = sorted({x for key in ("main", "gate_exclusive")
+                       for x in (phases.get(key) or []) if isinstance(x, str)}
+                      if isinstance(phases, dict) else set())
+        planned.update(tags)
         failed = records.get("failed_steps")
         failed_tags = sorted(x for x in failed if isinstance(x, str)) if isinstance(failed, list) else []
         red.update(failed_tags)
         lanes.append({
-            "evidence": raw,
+            "name": name,
+            "evidence": directory,
             "mode": plan.get("mode"),
-            "steps": len(main) if isinstance(main, list) else 0,
+            "steps": len(tags),
+            "planned": tags,
             "verdict": records.get("verdict"),
             "exit_code": records.get("exit_code"),
             "failed": failed_tags,
-            # records.json carries no failed steps today, so a red lane
-            # without them is unmeasured here rather than clean. Naming
-            # that gap is the report's job until validate records them.
-            "failed_steps_recorded": isinstance(records.get("failed_steps"), list),
-            "complete": bool(records),
+            "failed_steps_recorded": isinstance(failed, list),
+            # A plan and a verdict, not merely a non-empty records file.
+            "complete": bool(plan) and bool(records.get("verdict")),
         })
     before: set[str] = set()
-    # Tonight only. Folding last night in here would poison every later
-    # report in the chain after one bad night.
-    measured = all(bool(lane["complete"]) and bool(lane["failed_steps_recorded"])
-                   for lane in lanes)
+    measured = bool(lanes) and all(
+        bool(lane["complete"]) and bool(lane["failed_steps_recorded"]) for lane in lanes)
     comparable = False
+    reason = "no previous report"
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
-        before = {x for x in raw_red if isinstance(x, str)} if isinstance(raw_red, list) else set()
         old_lanes = old.get("lanes")
-        old_names = ({str(x.get("evidence")) for x in old_lanes if isinstance(x, dict)}
-                     if isinstance(old_lanes, list) else set())
-        comparable = (
-            measured and old.get("measured") is True and isinstance(raw_red, list)
-            and old_names == {str(lane["evidence"]) for lane in lanes})
+        well_formed = (
+            isinstance(raw_red, list) and all(isinstance(x, str) for x in raw_red)
+            and isinstance(old_lanes, list)
+            and all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in old_lanes))
+        before = set(raw_red) if well_formed else set()  # type: ignore[call-overload]
+        old_names = {str(x["name"]) for x in old_lanes} if well_formed else set()  # type: ignore[attr-defined]
+        if not measured:
+            reason = "tonight has an unmeasured lane"
+        elif not well_formed or old.get("measured") is not True:
+            reason = "the previous report wasn't measured, or isn't well formed"
+        elif old_names != names:
+            reason = f"the lane set changed: {sorted(old_names)} then {sorted(names)}"
+        else:
+            comparable, reason = True, "both nights measured the same lanes"
     by_namespace: dict[str, list[str]] = {}
     for tag in sorted(red):
         by_namespace.setdefault(tag.split(".")[0], []).append(tag)
@@ -213,21 +235,19 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "lanes": lanes,
         "red_steps": sorted(red),
         "red_by_namespace": by_namespace,
-        # Arithmetic over absence is how a missing lane becomes a fixed
-        # step. Without both nights measured, these stay null.
         "measured": measured,
-        "unmeasured_lanes": [lane["evidence"] for lane in lanes
+        "unmeasured_lanes": [lane["name"] for lane in lanes
                              if not (lane["complete"] and lane["failed_steps_recorded"])],
         "comparable": comparable,
+        "comparison_reason": reason,
+        # Intersected per step: a step that wasn't planned tonight didn't
+        # get fixed, it stopped being asked about.
         "new_red": sorted(red - before) if comparable else None,
         "still_red": sorted(red & before) if comparable else None,
-        "fixed": sorted(before - red) if comparable else None,
-        # Classification needs a person or a lane: a namespace red on a
-        # hosted runner is usually the runner, and saying so automatically
-        # would hide the night it isn't.
+        "fixed": sorted((before & planned) - red) if comparable else None,
+        "not_planned_tonight": sorted(before - planned) if comparable else None,
         "unclassified": sorted(red),
     }
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -239,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             child.add_argument("--cache", action="append", default=[],
                                help="a cache or target directory that must be empty; repeatable")
         if name == "report":
-            child.add_argument("evidence", nargs="+", help="validate evidence directories")
+            child.add_argument("evidence", nargs="+", help="lanes as NAME=DIR, since evidence directories can't repeat")
             child.add_argument("--previous", help="last night's report JSON")
     args = parser.parse_args(argv)
     if args.command == "inventory":
@@ -266,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
         else:
             print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
-                  f"not comparable; unmeasured lanes: {result['unmeasured_lanes']}")
+                  f"not comparable: {result['comparison_reason']}")
         for tag in result["red_steps"]:  # type: ignore[attr-defined]
             print(f"  {tag}")
     return 0

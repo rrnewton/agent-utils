@@ -44,8 +44,8 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a", "python.b"],
                                     "measured": True,
-                                    "lanes": [{"evidence": str(evidence)}]}))
-    result = nightly_report.report([str(evidence)], str(previous))
+                                    "lanes": [{"name": "lane"}]}))
+    result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["rust.a"]
     assert result["fixed"] == ["python.b"]
@@ -57,7 +57,7 @@ def test_a_lane_without_failed_steps_is_unmeasured_not_clean(tmp_path: Path) -> 
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
     (evidence / "records.json").write_text(json.dumps({"verdict": "FAILED", "exit_code": 1}))
-    result = nightly_report.report([str(evidence)], None)
+    result = nightly_report.report([f"lane={evidence}"], None)
     assert result["lanes"][0]["failed_steps_recorded"] is False  # type: ignore[index]
 
 
@@ -69,7 +69,7 @@ def test_an_unmeasured_lane_never_becomes_a_fixed_step(tmp_path: Path) -> None:
         json.dumps({"verdict": "FAILED", "exit_code": 1, "failed_steps": None}))
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True}))
-    result = nightly_report.report([str(evidence)], str(previous))
+    result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["measured"] is False
     assert result["fixed"] is None and result["new_red"] is None
     assert result["unmeasured_lanes"]
@@ -103,13 +103,13 @@ def test_a_bad_night_does_not_poison_the_chain(tmp_path: Path) -> None:
         json.dumps({"verdict": "OK", "exit_code": 0, "failed_steps": []}))
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"red_steps": ["rust.a"], "measured": False,
-                               "lanes": [{"evidence": str(evidence)}]}))
-    tonight = nightly_report.report([str(evidence)], str(bad))
+                               "lanes": [{"name": "lane"}]}))
+    tonight = nightly_report.report([f"lane={evidence}"], str(bad))
     assert tonight["measured"] is True and tonight["comparable"] is False
     assert tonight["fixed"] is None
     saved = tmp_path / "tonight.json"
     saved.write_text(json.dumps(tonight))
-    tomorrow = nightly_report.report([str(evidence)], str(saved))
+    tomorrow = nightly_report.report([f"lane={evidence}"], str(saved))
     assert tomorrow["comparable"] is True and tomorrow["fixed"] == []
 
 
@@ -121,7 +121,32 @@ def test_a_lane_left_out_is_not_comparable(tmp_path: Path) -> None:
         json.dumps({"verdict": "OK", "exit_code": 0, "failed_steps": []}))
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True,
-                                    "lanes": [{"evidence": str(evidence)},
-                                              {"evidence": "gone"}]}))
-    result = nightly_report.report([str(evidence)], str(previous))
+                                    "lanes": [{"name": "lane"},
+                                              {"name": "gone"}]}))
+    result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["comparable"] is False and result["fixed"] is None
+
+
+def test_fresh_directories_still_compare_and_a_dropped_step_is_not_fixed(
+    tmp_path: Path,
+) -> None:
+    """Validate refuses a non-empty evidence directory, so tonight's path
+    can't repeat last night's, and a step nobody planned didn't get fixed."""
+    def night(name: str, planned: list[str], failed: list[str]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
+        (root / "records.json").write_text(json.dumps(
+            {"verdict": "FAILED" if failed else "OK", "exit_code": 1 if failed else 0,
+             "failed_steps": failed}))
+        return root
+
+    first = nightly_report.report(
+        [f"lane={night('run-1', ['rust.a', 'rust.b'], ['rust.a', 'rust.b'])}"], None)
+    saved = tmp_path / "first.json"
+    saved.write_text(json.dumps(first))
+    second = nightly_report.report(
+        [f"lane={night('run-2', ['rust.a'], [])}"], str(saved))
+    assert second["comparable"] is True
+    assert second["fixed"] == ["rust.a"]
+    assert second["not_planned_tonight"] == ["rust.b"]
