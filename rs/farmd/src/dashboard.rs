@@ -348,7 +348,7 @@ pub(crate) fn build(
             .count() as u64
     });
     #[cfg(windows)]
-    let kvm_profiles = None;
+    let kvm_profiles: Option<u64> = None;
     Dashboard {
         schema: DASHBOARD_SCHEMA.into(),
         source: "live".into(),
