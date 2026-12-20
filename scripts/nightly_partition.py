@@ -28,6 +28,7 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
             or plan.get("mode") != "all" or plan.get("all_contract") is not True \
             or not isinstance(options, dict) or options.get("cross_all") is not True \
             or options.get("cross_differentials") is not False \
+            or options.get("include_disabled") is not False \
             or not isinstance(graph, dict):
         raise SystemExit("nightly_partition: want an --all --cross-all --json plan")
     named: list[str] = []
@@ -50,10 +51,13 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
             if not isinstance(node, dict):
                 raise SystemExit("nightly_partition: a graph node isn't an object")
             after, artifacts = node.get("after"), node.get("artifact_deps")
-            if not isinstance(after, list) or not isinstance(artifacts, list):
+            if not isinstance(after, list) or not isinstance(artifacts, list) \
+                    or not all(isinstance(d, str) and d in steps for d in after) \
+                    or not all(isinstance(d, dict) and isinstance(d.get("step"), str)
+                               for d in artifacts):
                 raise SystemExit("nightly_partition: a graph node lacks its edges")
-            for dep in [*after, *(d.get("step") for d in artifacts if isinstance(d, dict))]:
-                if isinstance(dep, str) and dep in steps and dep not in chosen:
+            for dep in [*after, *(d["step"] for d in artifacts)]:
+                if dep in steps and dep not in chosen:
                     chosen.add(dep); pending.append(dep)
         return chosen
 
@@ -61,16 +65,17 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
         # The plan's own resources, as ci_plan reads them. Guessing from a
         # namespace would break the first time a browser step moves, and a
         # node without resources refuses instead of skipping Chromium.
-        for tag in final:
+        found = False
+        for tag in sorted(final):
             node = graph[tag]
             resources = node.get("resources") if isinstance(node, dict) else None
-            if not isinstance(resources, dict):
-                raise SystemExit(f"nightly_partition: {tag} has no resources")
-            if isinstance(resources.get("browser"), (int, float)) \
-                    and not isinstance(resources.get("browser"), bool) \
-                    and resources["browser"] > 0:
-                return True
-        return False
+            amount = resources.get("browser", 0) if isinstance(resources, dict) else None
+            # Every node, whatever the order: a malformed amount mustn't
+            # read as no browser just because another step said yes first.
+            if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+                raise SystemExit(f"nightly_partition: {tag} has no honest resources")
+            found = found or amount > 0
+        return found
 
     rows = []
     for name in sorted({s.split(".")[0] for s in steps}):
