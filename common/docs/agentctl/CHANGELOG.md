@@ -7,6 +7,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-20
+
+### Fixed
+
+- A finished Muse lane whose top editor rule carries `ctrl+o to expand` reads idle again in both editions (#3165 agentctl-muse-collapsed-rule), so its queue drains. Quoted and indented lookalikes still refuse.
+- A tab-hygiene probe that can't run names the same reason in both editions (`cannot run systemctl: ... (os error 2)`, or the timeout), where Python said only that systemctl could not run.
+
 ## [0.42.0] - 2026-12-18
 
 ### Added

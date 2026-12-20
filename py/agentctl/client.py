@@ -631,12 +631,21 @@ def _muse_is_hint_prefix(
     )
 
 
+def _muse_is_divider(line: str) -> bool:
+    stripped = line.strip()
+    # The label must start at column 0 (#3165), so quoted and indented
+    # lookalikes refuse; trailing whitespace is harmless.
+    plain = stripped.removeprefix("── ctrl+o to expand ")
+    return (len(plain) >= 3 and set(plain) <= {"─", "━", "═"}
+            and (plain == stripped or line.startswith("── ctrl+o to expand ")))
+
+
 def _muse_divider_width(screen: str) -> int | None:
     """The frame's rule width in chars, or `None` without a ruled frame."""
     widths = [
         len(line.strip())
         for line in screen.splitlines()
-        if len(line.strip()) >= 3 and set(line.strip()) <= {"─", "━", "═"}
+        if _muse_is_divider(line)
     ]
     return widths[-1] if widths else None
 
@@ -749,7 +758,7 @@ def muse_auto_review_idle_composer(screen: str) -> bool:
     lines = screen.splitlines()
     dividers = [
         index for index, line in enumerate(lines)
-        if len(line.strip()) >= 3 and set(line.strip()) <= {"─", "━", "═"}
+        if _muse_is_divider(line)
     ]
     modes = _muse_footer_modes(lines[dividers[-1] + 1:])
     return modes == ("Auto-review",)
@@ -801,7 +810,7 @@ def muse_verified_process_goal_paused(screen: str) -> bool:
     lines = screen.splitlines()
     bottom = max(
         index for index, line in enumerate(lines)
-        if len(line.strip()) >= 3 and set(line.strip()) <= {"─", "━", "═"}
+        if _muse_is_divider(line)
     )
     # Muse draws it on a line of its own; the same notice right-aligned on the footer line counts
     # too, so tolerating goal notices on the footer never turns a paused goal into an idle editor.
@@ -836,7 +845,7 @@ def _muse_composer_regions(
     lines = screen.splitlines()
     dividers = [
         index for index, line in enumerate(lines)
-        if len(line.strip()) >= 3 and set(line.strip()) <= {"─", "━", "═"}
+        if _muse_is_divider(line)
     ]
     if len(dividers) < 2:
         return None
