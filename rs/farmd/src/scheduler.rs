@@ -313,9 +313,12 @@ impl Scheduler for ReferenceScheduler {
 /// like `NUL` would swallow an artifact while the summary still
 /// called the collect a success, and `< > " | ? *` can't appear in
 /// a name at all, so meeting one partway through a collect would
-/// leave the earlier artifacts standing beside a refusal. The wire
-/// keeps its Unix vocabulary; this client refuses the names it
-/// can't honour, before it writes anything.
+/// leave the earlier artifacts standing beside a refusal. A
+/// component shaped like an 8.3 short name joins them for a
+/// different reason: the filesystem may already be using it as the
+/// alias of a longer name, so it isn't reliably a file of its own.
+/// The wire keeps its Unix vocabulary; this client refuses the
+/// names it can't honour, before it writes anything.
 #[cfg(any(windows, test))]
 fn windows_output_refusal(path: &str) -> Option<String> {
     for part in path.split('/') {
@@ -334,8 +337,58 @@ fn windows_output_refusal(path: &str) -> Option<String> {
                  or declare the output under another name"
             ));
         }
+        if eight_dot_three_short_name(part) {
+            return Some(format!(
+                "output-path-unsupported: {path:?} has a component shaped \
+                 like an 8.3 short name, which Windows may already be using \
+                 as the alias of a longer name (JOB~1.JSO for job.json, \
+                 say), so writing it could land on that file instead; \
+                 collect this job on Linux, or declare the output under \
+                 another name"
+            ));
+        }
     }
     None
+}
+
+/// Whether one path component is shaped like a generated 8.3 short
+/// name: a stem of at most eight characters ending in a tilde and a
+/// number, beside an extension of at most three or none at all.
+///
+/// The client refuses the shape rather than predicting which aliases
+/// a directory holds. Whether short names exist at all, and which
+/// longer name won `~1`, depends on the volume's settings and on what
+/// the directory contained when each file arrived. Collect writes
+/// `job.json` first, and where short names are on that file commonly
+/// answers to `JOB~1.JSO` as well, so an artifact declared under the
+/// alias passed the case check — it's a different string — and landed
+/// on top of the record. An artifact pair has the same hole in either
+/// order, and a short-shaped directory component can alias a longer
+/// directory. A directory that already holds unrelated files makes
+/// prediction worse, since those aliases aren't in the record at all.
+///
+/// Only the shape refuses, which keeps an ordinary tilde ordinary.
+/// `notes~draft.txt` doesn't end in a number, `verylongname~1.txt` has
+/// too long a stem to be an alias, and `backup~1.json` has too long an
+/// extension, so all three collect fine. The rule errs on the refusing
+/// side where it's unsure — a generated alias never carries a space,
+/// say, but a short-shaped name with one still refuses — because the
+/// cost is one odd declared name, where the other mistake quietly
+/// overwrites a file. Installer directories aren't judged this way,
+/// since a person may supply `PROGRA~1` meaning exactly that alias.
+#[cfg(any(windows, test))]
+fn eight_dot_three_short_name(part: &str) -> bool {
+    let (stem, extension) = match part.split_once('.') {
+        Some((stem, extension)) => (stem, Some(extension)),
+        None => (part, None),
+    };
+    if extension.is_some_and(|e| e.is_empty() || e.chars().count() > 3 || e.contains('.')) {
+        return false;
+    }
+    stem.chars().count() <= 8
+        && stem.rsplit_once('~').is_some_and(|(_, number)| {
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 /// Why a whole collect can't be written on Windows, when it can't.
@@ -475,5 +528,63 @@ mod tests {
         assert!(windows_collect_refusal(&["out/ok", "NUL"])
             .unwrap()
             .contains("NUL"));
+    }
+
+    #[test]
+    fn a_windows_collect_wont_write_through_an_8_dot_3_alias() {
+        // The record's own alias first, in both spellings Windows
+        // treats as one name, then the shapes a generated alias
+        // takes elsewhere: nested, extensionless, a number long
+        // enough to shorten the prefix, an earlier tilde the prefix
+        // kept, and a directory component rather than the file.
+        for path in [
+            "JOB~1.JSO",
+            "job~1.jso",
+            "out/JOB~1.JSO",
+            "JOB~1",
+            "ABCDE~10.TXT",
+            "A~LONG~1.TXT",
+            "LONGDI~1/a.txt",
+        ] {
+            let err =
+                windows_output_refusal(path).unwrap_or_else(|| panic!("{path} should refuse"));
+            assert!(err.starts_with("output-path-unsupported:"), "{err}");
+            assert!(err.contains("8.3 short name"), "{err}");
+        }
+        // JOB~1.JSO on its own is the sharp case, since the record
+        // it can alias isn't an artifact and doesn't differ from it
+        // by case. Artifact pairs refuse in either order too, as
+        // does a short-shaped directory beside the longer directory
+        // it can alias, so nothing here depends on which file
+        // arrives first.
+        for paths in [
+            vec!["JOB~1.JSO"],
+            vec!["longfilename.txt", "LONGFI~1.TXT"],
+            vec!["LONGFI~1.TXT", "longfilename.txt"],
+            vec!["longdirname/a.txt", "LONGDI~1/b.txt"],
+        ] {
+            let err = windows_collect_refusal(&paths)
+                .unwrap_or_else(|| panic!("{paths:?} should refuse"));
+            assert!(err.starts_with("output-path-unsupported:"), "{err}");
+            assert!(err.contains("8.3 short name"), "{err}");
+        }
+        // An ordinary tilde stays ordinary. None of these can be a
+        // generated alias: the tilde doesn't end the stem in a
+        // number, or the stem, extension, or dotted tail is longer
+        // than a short name allows.
+        for path in [
+            "notes~draft.txt",
+            "a~b.txt",
+            "~backup.txt",
+            "file~.txt",
+            "file~1a.txt",
+            "verylongname~1.txt",
+            "backup~1.json",
+            "a~1.tar.gz",
+            "out/notes~1.json",
+        ] {
+            assert_eq!(windows_output_refusal(path), None, "{path}");
+            assert_eq!(windows_collect_refusal(&[path]), None, "{path}");
+        }
     }
 }
