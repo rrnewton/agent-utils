@@ -88,7 +88,7 @@ def test_init_sibling_import() -> None:
     except PidNamespaceUnavailable as unavailable:
         pytest.skip(f"pid namespaces unavailable: {unavailable.detail}")
 
-    def run(masked: bool, paths: list[str]) -> tuple[int, str, str]:
+    def run(masked: bool, paths: list[str], uid: str | None = None) -> tuple[int, str, str]:
         channel = StepEnvChannel()
         assert channel.read_fd is not None
         env = {"PATH": os.environ["PATH"]}
@@ -96,7 +96,7 @@ def test_init_sibling_import() -> None:
             env.update(
                 {
                     "DAGRUN_BUS_MASK_RUNTIME": str(root),
-                    "DAGRUN_BUS_JOB_UID": str(os.getuid()),
+                    "DAGRUN_BUS_JOB_UID": uid or str(os.getuid()),
                     "DAGRUN_BUS_JOB_GID": str(os.getgid()),
                 }
             )
@@ -144,6 +144,9 @@ def test_init_sibling_import() -> None:
     assert rc == 1
     assert "bus-masking-alias:" in stderr
     assert stdout == ""
+    for bad_uid in ("0", "4294967295", "9" * 5000):
+        rc, stdout, stderr = run(True, names, uid=bad_uid)
+        assert rc == 1 and "bus-masking-identity" in stderr and stdout == ""
 
 def _tree(root: Path) -> list[socket.socket]:
     socks = []
@@ -284,3 +287,12 @@ def test_contained_scheduler_masks(
     assert masked[3:] == ["NULL-111"]*5, masked
     exempt = (tmp_path/"exempt").read_text().split()
     assert all(x.startswith("SOCK") for x in exempt[3:]), exempt
+
+def test_path_and_mountinfo_refusals() -> None:
+    from dagrun.bus_masking import _parse_mounts, apply_mask
+    for bad in ("/run//user", "/run/../run", "/run/./user"):
+        with pytest.raises(OSError, match="bus-masking-path:"):
+            apply_mask(bad)
+    for raw in (b"", b"1 0 0:1 / /x rw - tmpfs t rw\n", b"garbage\n"):
+        with pytest.raises(OSError, match="bus-masking-mountinfo"):
+            _parse_mounts(raw)

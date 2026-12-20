@@ -100,7 +100,12 @@ pub(crate) fn apply_mask_with(
     } else {
         runtime.trim_end_matches('/')
     };
-    if !runtime.starts_with('/') || runtime.split('/').any(|x| x == ".." || x == ".") {
+    if !runtime.starts_with('/')
+        || runtime
+            .split('/')
+            .skip(1)
+            .any(|x| matches!(x, ".." | "." | ""))
+    {
         return Err(format!("bus-masking-path: {runtime}"));
     }
     let runtime_base = if runtime.starts_with("/run/") {
@@ -353,6 +358,19 @@ mod tests {
         .unwrap_err();
         assert!(e.starts_with("bus-masking-alias:"), "{e}");
         assert_eq!(apply_mask("").unwrap_err(), "bus-masking-runtime-absent");
+        for bad in ["/run//user", "/run/../run", "/run/./user"] {
+            assert!(
+                apply_mask(bad)
+                    .unwrap_err()
+                    .starts_with("bus-masking-path:"),
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_mounts(b"").unwrap_err(), "bus-masking-mountinfo");
+        assert_eq!(
+            parse_mounts(b"1 0 0:1 / /x rw - tmpfs t rw\n").unwrap_err(),
+            "bus-masking-mountinfo"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

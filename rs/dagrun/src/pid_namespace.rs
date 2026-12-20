@@ -670,6 +670,7 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
                     .and_then(|v| v.parse::<u32>().ok().map(|n| (v, n)))
                     .map(|(v, n)| {
                         v.bytes().all(|b| b.is_ascii_digit())
+                            && n != u32::MAX
                             && (*name != "DAGRUN_BUS_JOB_UID" || n != 0)
                     })
                     .unwrap_or(false)

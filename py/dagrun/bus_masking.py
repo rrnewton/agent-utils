@@ -56,6 +56,10 @@ def _mounts() -> list[tuple[bytes, bytes, bytes]]:
         raw = Path("/proc/self/mountinfo").read_bytes()
     except OSError:
         raise OSError(1, "bus-masking-mountinfo") from None
+    return _parse_mounts(raw)
+
+
+def _parse_mounts(raw: bytes) -> list[tuple[bytes, bytes, bytes]]:
     mounts = []
     for line in raw.splitlines():
         head, sep, tail = line.partition(b" - ")
@@ -88,7 +92,7 @@ def apply_mask(
     if not runtime:
         raise OSError(1, "bus-masking-runtime-absent")
     runtime = runtime.rstrip("/") or "/"
-    if not runtime.startswith("/") or any(x in ("..", ".") for x in runtime.split("/")):
+    if not runtime.startswith("/") or any(x in ("..", ".", "") for x in runtime.split("/")[1:]):
         raise OSError(1, f"bus-masking-path: {runtime}")
     runtime_base = "/run" if runtime.startswith("/run/") else str(Path(runtime).parent)
     targets = [(f"{runtime}/{x}", runtime_base) for x in SOCKETS]

@@ -180,7 +180,7 @@ def run_init(argv: list[str]) -> int:
 
         uid = step_env.get(b"DAGRUN_BUS_JOB_UID", b"")
         gid = step_env.get(b"DAGRUN_BUS_JOB_GID", b"")
-        if not uid.isdigit() or not gid.isdigit() or int(uid) == 0 or int(uid) > 4294967295 or int(gid) > 4294967295:
+        if len(uid) > 10 or len(gid) > 10 or not uid.isdigit() or not gid.isdigit() or int(uid) in (0, 4294967295) or int(uid) > 4294967295 or int(gid) >= 4294967295:
             print("bus-masking-identity", file=sys.stderr)
             return 1
         job_ids = (uid.decode(), gid.decode())
