@@ -10,9 +10,11 @@ storage census on this fixture (missing slot directories).
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -462,3 +464,396 @@ def test_doctor_nested_rows_match_python(tmp_path: Path) -> None:
     assert rust_human.returncode == 0, rust_human.stderr
     assert rust_human.stdout == python_human.stdout
     assert "nested-worktrees: 3 (rows of live-owned slots, not findings)" in rust_human.stdout
+
+
+# #1567: an Eden backing in a real config, through the real commands
+# in both editions. Rust's nested-layout unit built settings from a
+# raw object, so it never saw `load_config` normalize the backing
+# into pairs its settings parser refused; doctor swallowed that
+# parse error and dropped the scope line and the finding with it.
+
+
+def _real_python(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    child = dict(os.environ if env is None else env)
+    child["PYTHONPATH"] = str(AU_ROOT / "py")
+    return subprocess.run(
+        [sys.executable, "-m", "wrkslots.tests.idle_validation_host",
+         "--project-root", str(root), *args],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False,
+        timeout=900, env=child,
+    )
+
+
+def _real_rust(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    child = dict(os.environ if env is None else env)
+    child["WRKSLOTS_PYCOMPAT"] = "1"
+    return subprocess.run(
+        [str(rust_wrkslotsd()), "--project-root", str(root), *args],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False,
+        timeout=900, env=child,
+    )
+
+
+def _same_cli(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+    """One argv in both editions, agreeing on the code and on stdout.
+
+    Stderr isn't compared: each edition's load warning for an
+    unmounted image carries its own reason text, by design.
+    """
+
+    python = _real_python(root, *args, env=env)
+    rust = _real_rust(root, *args, env=env)
+    assert (rust.returncode, rust.stdout) == (python.returncode, python.stdout), (
+        args, rust.returncode, rust.stdout, rust.stderr,
+        python.returncode, python.stdout, python.stderr,
+    )
+    return python, rust
+
+
+def _image_project(base: Path, section: str, extra: str = "") -> Path:
+    rust_wrkslotsd()  # a cold release build must not age the fixture
+    root = _root(base)
+    _fixture(root)
+    config_path = root / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text() + extra
+        + "worktrees_image:\n  path: wt.img\n  size_bytes: 2147483648\n"
+        + section
+    )
+    # Python's load creates the empty mount directory on its way to
+    # finding no image file; making it first keeps both editions
+    # reading the same state, and the absent file keeps sudo away.
+    (root / "worktrees" / ".slots-image").mkdir(exist_ok=True)
+    # The records name ../upstream-repo, and worktrees-image status
+    # loads the registry with repositories required for its lock
+    # check, so the source has to be a real repository.
+    upstream = base / "upstream-repo"
+    upstream.mkdir(exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(upstream)], check=True, timeout=60)
+    subprocess.run(
+        ["git", "-C", str(upstream), "commit", "-q", "--allow-empty", "-m", "seed"],
+        check=True, timeout=60,
+        env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
+    )
+    # The shared fixture's heartbeat sits a minute from doctor's
+    # live-owner threshold; a fresh one keeps a hot host from
+    # straddling it between the two editions.
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for shard in (root / "worktrees").glob("ACTIVE.*.json"):
+        document = json.loads(shard.read_text())
+        for record in document["slots"]:
+            record["heartbeat_at"] = now
+        shard.write_text(json.dumps(document))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("label", "section", "names", "state"),
+    [
+        ("scalar", "  eden_backing_repo: repo\n", "repo", "not-mounted"),
+        ("list", "  eden_backing_repo: [repo-z, repo-a]\n",
+         "repo-z, repo-a", "not-mounted"),
+        # Written unsorted, with a nested suffix: a standalone Rust
+        # build once sorted config maps, so doctor and status both
+        # reported alpha first while Python kept the written order.
+        ("map",
+         "  eden_backing_repo:\n    zeta: zeta-store\n"
+         "    alpha: team/alpha-store\n",
+         "zeta, alpha", "not-mounted"),
+        ("direct",
+         "  mount_at: worktrees_dir\n  eden_backing_repo: repo\n",
+         "repo", "not-empty-unmounted"),
+    ],
+)
+def test_eden_backing_config_loads_in_doctor_and_status(
+    tmp_path: Path, label: str, section: str, names: str, state: str
+) -> None:
+    root = _image_project(tmp_path / label, section)
+
+    python = _real_python(root, "doctor", "--format", "json")
+    rust = _real_rust(root, "doctor", "--format", "json")
+    assert python.returncode == rust.returncode == 0, (python.stderr, rust.stderr)
+    documents = [cast(dict[str, object], json.loads(item.stdout))
+                 for item in (python, rust)]
+    # The whole envelope, bar the fields that describe the run
+    # itself: timings, the subprocess count, heartbeat ages.
+    assert _normalized(documents[1]) == _normalized(documents[0])
+    # Named outright, so two empty reports can't pass for agreement.
+    assert documents[1]["worktrees_image"] == f"applies: state={state}"
+    findings = [item for item in cast(list[dict[str, object]], documents[1]["findings"])
+                if item["kind"] == "eden-backing"]
+    assert [item["detail"] for item in findings] == [
+        f"configuration.worktrees_image.eden_backing_repo={names!r} "
+        f"cannot be checked: worktrees image is {state}; remedy: "
+        "wrkslots worktrees-image mount"
+    ]
+    assert findings[0]["slot"] is None and findings[0]["slot_type"] is None
+    _python_human, rust_human = _same_cli(root, "doctor")
+    assert f"worktrees-image: applies: state={state}" in rust_human.stdout
+    assert "eden-backing: -: " in rust_human.stdout
+
+    commands: tuple[tuple[str, str], ...] = (
+        ("worktrees-image", "status"), ("image", "status"))
+    for command in commands:
+        _same_cli(root, *command, "--format", "human")
+        _python_json, rust_json = _same_cli(root, *command, "--format", "json")
+        report = cast(dict[str, object], json.loads(rust_json.stdout))
+        if command[0] == "image":
+            report = cast(dict[str, object], report["worktrees_image"])
+        assert report["state"] == state
+        backing = report["eden_backing"]
+        entries = (cast(list[dict[str, object]], backing)
+                   if isinstance(backing, list) else [cast(dict[str, object], backing)])
+        assert [entry["configured_name"] for entry in entries] == names.split(", ")
+        assert [entry["present"] for entry in entries] == [False] * len(entries)
+        assert [entry["repo_ok"] for entry in entries] == [False] * len(entries)
+        if label == "map":
+            assert str(entries[0]["path"]).endswith(
+                "/.slots-image/.eden-backing/zeta-store"
+            )
+            assert str(entries[1]["path"]).endswith(
+                "/.slots-image/.eden-backing/team/alpha-store"
+            )
+        if label == "direct":
+            assert report["mount_point"] == str(root / "worktrees")
+            assert entries[0]["path"] == str(root / "worktrees/.eden-backing/repo")
+
+
+def test_eden_backing_on_a_skipped_host_loads_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    root = _image_project(
+        tmp_path / "skipped",
+        "  machines: [other-host]\n  eden_backing_repo: repo\n",
+    )
+    python = _real_python(root, "doctor", "--format", "json")
+    rust = _real_rust(root, "doctor", "--format", "json")
+    assert python.returncode == rust.returncode == 0, (python.stderr, rust.stderr)
+    documents = [cast(dict[str, object], json.loads(item.stdout))
+                 for item in (python, rust)]
+    assert _normalized(documents[1]) == _normalized(documents[0])
+    assert str(documents[1]["worktrees_image"]).startswith(
+        "skipped: configuration.worktrees_image applies on machines [other-host]"
+    )
+    assert not [item for item in cast(list[dict[str, object]], documents[1]["findings"])
+                if item["kind"] == "eden-backing"]
+    _same_cli(root, "doctor")
+    # The image commands read the same skipped section: one refuses
+    # by name, the other reports no worktrees image at all.
+    for fmt in ("human", "json"):
+        python_status, rust_status = _same_cli(
+            root, "worktrees-image", "status", "--format", fmt
+        )
+        assert rust_status.returncode == 3 and rust_status.stdout == ""
+        assert "does not apply on this host" in rust_status.stderr
+        assert "does not apply on this host" in python_status.stderr
+        _same_cli(root, "image", "status", "--format", fmt)
+
+
+def _fake_eden_bin(base: Path) -> Path:
+    """sl, git, eden and systemd-run stand-ins, answering by mount name.
+
+    `eden` lists nothing, so Python's cap census never queries a
+    real daemon a host process named; `git` delegates everything
+    except the discovery probe at a fixture mount; `systemd-run`
+    records its argv and execs what follows `--`.
+    """
+
+    import shutil
+
+    bin_dir = base / "fake-bin"
+    bin_dir.mkdir(parents=True)
+    scripts = {
+        "sl": '''
+import json, os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+with open(os.environ["FAKE_SL_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+if len(argv) != 3 or argv[0] not in ("-R", "--cwd") or argv[2] != "root":
+    sys.exit(1)
+mount = Path(argv[1])
+slot = mount.parent.name if mount.name == "checkout" else mount.name
+if slot == "slfail":
+    sys.exit(1)
+if slot in ("escape", "other") or (slot == "inimage" and argv[0] == "--cwd"):
+    print(os.environ["FAKE_OUTER_ROOT"])
+else:
+    print(argv[1])
+''',
+        "git": '''
+import os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+if argv[:1] == ["-C"] and argv[2:] == ["rev-parse", "--show-toplevel"]:
+    mount = Path(argv[1])
+    slot = mount.parent.name if mount.name == "checkout" else mount.name
+    if slot in ("gitfail", "healthy"):
+        if slot == "gitfail":
+            sys.exit(1)
+        print(argv[1])
+        sys.exit(0)
+real = os.environ["FAKE_REAL_GIT"]
+os.execv(real, [real, *argv])
+''',
+        "eden": "import sys\nsys.exit(0)\n",
+        "systemd-run": '''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_SYSTEMD_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+rest = argv[argv.index("--") + 1:]
+os.execvp(rest[0], rest)
+''',
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(f"#!{sys.executable}\n" + body)
+        path.chmod(0o755)
+    assert shutil.which("git") is not None
+    return bin_dir
+
+
+def test_doctor_eden_discovery_and_backing_match_python(tmp_path: Path) -> None:
+    import shutil
+
+    from wrkslots.tests.test_doctor_state_rust import _record
+
+    base = tmp_path / "discovery"
+    root = _image_project(
+        base, "", extra="eden_in_image_mounts: true\neden_probe_slice: app.slice\n"
+    )
+    control = root / "worktrees"
+    owner = json.loads((control / "ACTIVE.node-a.json").read_text())["slots"][0]["owner"]
+    for artifact in control.glob("HOLD.*"):
+        artifact.unlink()
+    image = control / ".slots-image"
+    host_backing = str(tmp_path / "host-backing/repo")
+
+    def record(
+        slot: str, machine: str = "node-a", path: str | None = None,
+        repository: str = host_backing,
+    ) -> dict[str, object]:
+        held = _record(slot, f"agent-{slot}", owner, machine=machine)
+        held["heartbeat_at"] = dt.datetime.now(dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        checkout = cast(list[dict[str, object]], held["checkouts"])[0]
+        checkout.update({
+            "name": "main",
+            "path": path if path is not None else f"worktrees/{slot}/checkout",
+            "repository": repository,
+            "branch": "eden", "remote": "eden",
+            "landed_ref": "refs/remotes/eden/main",
+            "containing_remote_refs": [], "vcs": "eden",
+        })
+        return held
+
+    slots = ["escape", "slfail", "gitfail", "healthy", "missing",
+             "inimage", "inimgok", "inside", "exempt"]
+    records = []
+    for slot in slots:
+        path = None
+        repository = host_backing
+        if slot in ("inimage", "inimgok"):
+            path = str(image / f"eden-mounts/agent/{slot}")
+        if slot == "inside":
+            repository = str(control / "inside/backing")
+        if slot == "exempt":
+            # The in-image root is exempt whenever a section applies,
+            # even with no configured backing and no mount.
+            repository = str(image / ".eden-backing/repo")
+        records.append(record(slot, path=path, repository=repository))
+        mount = (Path(path) if path is not None
+                 else control / slot / "checkout")
+        if slot != "missing":
+            mount.mkdir(parents=True)
+            if slot in ("gitfail", "healthy"):
+                (mount / ".git").write_text("gitdir: /nowhere\n")
+    (control / "ACTIVE.node-a.json").write_text(json.dumps(
+        {"schema": 2, "machine": "node-a", "revision": 7, "slots": records}
+    ))
+    other = record("other", machine="node-b",
+                   repository=str(control / "other/backing"))
+    (control / "other/checkout").mkdir(parents=True)
+    (control / "ACTIVE.node-b.json").write_text(json.dumps(
+        {"schema": 2, "machine": "node-b", "revision": 7, "slots": [other]}
+    ))
+
+    bin_dir = _fake_eden_bin(base)
+    answers: dict[str, list[dict[str, object]]] = {}
+    logs: dict[str, tuple[list[list[str]], list[list[str]]]] = {}
+    for label, run in (("python", _real_python), ("rust", _real_rust)):
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["FAKE_REAL_GIT"] = str(shutil.which("git"))
+        env["FAKE_OUTER_ROOT"] = str(root)
+        env["FAKE_SL_LOG"] = str(base / f"sl-{label}.jsonl")
+        env["FAKE_SYSTEMD_LOG"] = str(base / f"systemd-{label}.jsonl")
+        result = run(root, "doctor", "--all-machines", "--format", "json", env=env)
+        assert result.returncode == 0, (label, result.stderr)
+        findings = cast(list[dict[str, object]], json.loads(result.stdout)["findings"])
+        # Eden-cap stays out: Rust ports neither the cap census nor
+        # its `eden` section, a pre-existing gap this doesn't close.
+        answers[label] = [item for item in findings if item["kind"] in
+                          ("eden-discovery-mismatch", "eden-backing")]
+        logs[label] = tuple(
+            [json.loads(line) for line in Path(env[key]).read_text().splitlines()]
+            for key in ("FAKE_SL_LOG", "FAKE_SYSTEMD_LOG")
+        )  # type: ignore[assignment]
+    assert answers["rust"] == answers["python"]
+    findings = answers["rust"]
+    assert [(item["kind"], item["slot"]) for item in findings] == [
+        ("eden-discovery-mismatch", "escape"),
+        ("eden-discovery-mismatch", "slfail"),
+        ("eden-discovery-mismatch", "gitfail"),
+        ("eden-discovery-mismatch", "inimage"),
+        ("eden-backing", "inside"),
+    ]
+    assert all(item["checkout"] == "main" and item["slot_type"] is None
+               for item in findings)
+    details = [str(item["detail"]) for item in findings]
+    escape = control / "escape/checkout"
+    assert details[0] == (
+        f"sl root at Eden mount {escape} reports {str(root)!r}; mutating "
+        f"through it would move the outer checkout; use 'sl -R {escape}' "
+        "until the mount discovers as itself again"
+    )
+    assert "does not answer" in details[1] and ": sl root failed; use" in details[1]
+    assert "git toplevel does not answer" in details[2]
+    assert ": git rev-parse failed; use" in details[2]
+    inimage = image / "eden-mounts/agent/inimage"
+    assert details[3] == (
+        f"ERROR: in-image Eden mount: sl --cwd root at {inimage} reports "
+        f"{str(root)!r}, not the mount itself; use 'sl -R {inimage}' until "
+        "the mount discovers as itself again"
+    )
+    assert details[4] == (
+        f"Eden backing repository {control / 'inside/backing'} lives inside "
+        "slot storage; backings belong outside slots (host store or the "
+        "in-image .eden-backing root)"
+    )
+    # The host-namespace proof, argv for argv. Python probes twice,
+    # once for the findings and once for the status rows'
+    # `eden_discovery` field, which Rust doesn't port yet.
+    assert logs["python"][1] == logs["rust"][1] * 2
+    assert logs["rust"][1] == [
+        ["--user", "--wait", "--pipe", "--collect", "-p", "PrivateMounts=no",
+         "-p", "Slice=app.slice", "--", "sl", form, str(mount), "root"]
+        for mount in (inimage, image / "eden-mounts/agent/inimgok")
+        for form in ("-R", "--cwd")
+    ]
+    # The findings pass probes the same mounts in both editions;
+    # Python's row pass then probes every row, missing and
+    # other-machine ones included.
+    assert logs["python"][0][:len(logs["rust"][0])] == logs["rust"][0]
+    assert len(logs["python"][0]) > len(logs["rust"][0])
+    probed = [argv[1] for argv in logs["rust"][0]]
+    assert not [path for path in probed if "/missing/" in path or "/other/" in path]

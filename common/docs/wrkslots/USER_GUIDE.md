@@ -4063,11 +4063,30 @@ With a worktrees image, `configuration.worktrees_image.eden_backing_repo`
 names the in-image backing repositories `create --eden` may clone
 from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
---eden NAME=<name>` selects one by its configured name (or resolved
-in-image path); anything else refuses and lists the configured
-entries. Seed each with `wrkslots worktrees-image seed-eden-backing
+--eden NAME=<name>` selects one by its configured name, its suffix, or
+its in-image path; anything else refuses and lists the configured
+entries by those paths, and a damaged neighbour doesn't refuse the
+entry you asked for; configured names win first, so a name never
+loses to another entry's suffix. A link anywhere on the configured
+path `create` identifies refuses it, since the resolved path would
+record a host or neighbouring store nobody asked for. A configured
+store named by its own name or path is the exception: it wins over a
+neighbour's link pointing at it, while a store nobody configured
+still identifies the link and refuses. An alias that lands on a
+configured store records that standing entry too, even when the
+alias passes through another entry's link, so name the entry itself
+when the name matters. A linked or read-only lazy
+cache only warns once, because a `cgroup` lane can still use that
+store. Boxed lanes bind a
+configured in-image backing and its lazy cache writable, so Sapling
+works there; a host backing stays masked, and a configured store
+that's linked, missing, read-only or in an unmounted image refuses a
+writable view rather than binding something else. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
-upstream and fetches into an in-image cache. The list and map forms
+upstream and fetches into an in-image cache. That upstream has to
+be remote in its spelling, a scheme or `user@host:path`, because
+a bare, relative, absolute or `file:` default names this host and
+refuses before any staging is touched. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
 change: an older reader refuses a non-string `eden_backing_repo`
 value, so upgrade all readers before using them.
@@ -5390,9 +5409,15 @@ other slot's
 `.eden-state`, and the checkout's host backing store are masked, so the lane sees only its own
 checkout and its own `.eden-state`; the backing store's mask leaves a bare shared-directory
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
-`sl root` still works, while no host store file can be read; Sapling commands that read the store
-— status, diffs, commits — therefore don't work in this view yet (#1567), which is what `cgroup`
-is for. The namespace is also re-rooted on a
+`sl root` still works, while no host store file can be read. A
+configured in-image backing and its lazy cache bind writable
+instead, so Sapling works there; a host backing stays masked, and
+`cgroup` is still the answer for it. A closed set masks even a
+healthy backing and binds neither Eden path, though it doesn't hide
+the shared lazy cache or other configured backings, which stay
+readable through the ordinary read-only view like the rest of the
+image. The namespace
+is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same
 way: Sapling walks those ancestors checking that each is owned by the user or by root, a check a

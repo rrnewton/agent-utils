@@ -1,97 +1,38 @@
 {
-  "$defs": {
-    "HandoffSource": {
-      "description": "Handoff source kind.",
-      "oneOf": [
-        {
-          "const": "write-handoff",
-          "description": "Written by `write-handoff`.",
-          "type": "string"
-        },
-        {
-          "const": "legacy-slot-file",
-          "description": "Provenance-upgraded from a legacy slot file.",
-          "type": "string"
-        }
-      ]
-    },
-    "SourceIdentity": {
-      "description": "Identity of the handoff source file. Writers emit exactly these\nkeys; loaders accept (and ignore) extra keys, so the schema does.",
-      "properties": {
-        "identity": {
-          "description": "`[device, inode]` of the source file.",
-          "items": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 2,
-          "minItems": 2,
-          "type": "array"
-        },
-        "sha256": {
-          "description": "SHA-256 of the source file, lowercase hex.",
-          "maxLength": 64,
-          "minLength": 64,
-          "type": "string"
-        },
-        "size": {
-          "description": "Size of the source file in bytes.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "identity",
-        "size",
-        "sha256"
-      ],
-      "type": "object"
-    }
-  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
+  "title": "HandoffSidecarLegacy",
   "description": "A generation-bound handoff sidecar, schema 1 (legacy, read-only).",
+  "type": "object",
   "properties": {
-    "contents_utf8": {
-      "description": "Handoff contents as UTF-8 text.",
-      "type": "string"
-    },
-    "generation": {
-      "description": "Slot generation the handoff belongs to.",
-      "format": "uint64",
-      "minimum": 1,
-      "type": "integer"
+    "schema": {
+      "description": "Format schema; always 1.",
+      "type": "integer",
+      "const": 1
     },
     "machine": {
       "description": "Machine the slot lives on.",
-      "type": "string"
-    },
-    "recorded_at": {
-      "description": "When the handoff was recorded.",
-      "type": "string"
-    },
-    "schema": {
-      "const": 1,
-      "description": "Format schema; always 1.",
-      "type": "integer"
-    },
-    "sha256": {
-      "description": "SHA-256 of the contents, lowercase hex.",
-      "maxLength": 64,
-      "minLength": 64,
       "type": "string"
     },
     "slot": {
       "description": "Slot name.",
       "type": "string"
     },
+    "generation": {
+      "description": "Slot generation the handoff belongs to.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 1
+    },
+    "recorded_at": {
+      "description": "When the handoff was recorded.",
+      "type": "string"
+    },
     "source": {
-      "$ref": "#/$defs/HandoffSource",
-      "description": "How the handoff originated."
+      "description": "How the handoff originated.",
+      "$ref": "#/$defs/HandoffSource"
     },
     "source_identity": {
+      "description": "Identity of the source file, when recorded.",
       "anyOf": [
         {
           "$ref": "#/$defs/SourceIdentity"
@@ -99,10 +40,20 @@
         {
           "type": "null"
         }
-      ],
-      "description": "Identity of the source file, when recorded."
+      ]
+    },
+    "contents_utf8": {
+      "description": "Handoff contents as UTF-8 text.",
+      "type": "string"
+    },
+    "sha256": {
+      "description": "SHA-256 of the contents, lowercase hex.",
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
     }
   },
+  "additionalProperties": false,
   "required": [
     "contents_utf8",
     "generation",
@@ -114,6 +65,55 @@
     "source",
     "source_identity"
   ],
-  "title": "HandoffSidecarLegacy",
-  "type": "object"
+  "$defs": {
+    "HandoffSource": {
+      "description": "Handoff source kind.",
+      "oneOf": [
+        {
+          "description": "Written by `write-handoff`.",
+          "type": "string",
+          "const": "write-handoff"
+        },
+        {
+          "description": "Provenance-upgraded from a legacy slot file.",
+          "type": "string",
+          "const": "legacy-slot-file"
+        }
+      ]
+    },
+    "SourceIdentity": {
+      "description": "Identity of the handoff source file. Writers emit exactly these\nkeys; loaders accept (and ignore) extra keys, so the schema does.",
+      "type": "object",
+      "properties": {
+        "identity": {
+          "description": "`[device, inode]` of the source file.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "size": {
+          "description": "Size of the source file in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "SHA-256 of the source file, lowercase hex.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "identity",
+        "size",
+        "sha256"
+      ]
+    }
+  }
 }

@@ -7010,7 +7010,7 @@ def _config_from_raw(
         object.__setattr__(
             config,
             "worktrees_image_state",
-            worktreesimage.current_state(config.root, config.worktrees, config.worktrees_image),
+            worktreesimage.current_state(config.root, config.control, config.worktrees, config.worktrees_image),
         )
         if config.worktrees_image_state != worktreesimage.MOUNTED:
             if config.root not in _WARNED_UNMOUNTED_WORKTREES_IMAGE:
@@ -59729,44 +59729,80 @@ def _eden_backing_doctor_findings(
             )
         else:
             mount_point = settings.mount_point(config.control, config.worktrees)
+            backing_root = worktreesimage.eden_backing_root(mount_point)
             for backing in settings.eden_backing_repos:
-                try:
-                    resolved = worktreesimage.eden_backing_path(mount_point, backing)
-                except worktreesimage.WorktreesImageError as exc:
+                # The lexical path, judged the way a launch judges it:
+                # a resolved reading followed a linked root onto the
+                # host and called the store healthy (#1567).
+                lexical = backing_root / backing.path
+                shape = imagecmd._eden_store_shape_problem(
+                    mount_point, backing_root, lexical, missing_ok=True
+                )
+                if shape is not None:
                     findings.append(
                         _operational_finding(
-                            "eden-backing", None, config.machine, str(exc)
+                            "eden-backing", None, config.machine, shape
                         )
                     )
                     continue
-                problem = eden.backing_repo_problem(resolved)
+                problem = eden.backing_repo_problem(lexical)
                 if problem is not None:
+                    # A destination that already stands isn't seeded
+                    # past, so the seed verb alone would send the
+                    # operator to a refusal.
+                    detail = (
+                        f"{problem}; remedy: inspect it and remove it by "
+                        "hand first, because seeding refuses an existing "
+                        "destination, then wrkslots worktrees-image "
+                        "seed-eden-backing --from <host backing repo>"
+                        if os.path.lexists(lexical)
+                        else f"{problem}; remedy: wrkslots worktrees-image "
+                        "seed-eden-backing --from <host backing repo>"
+                    )
                     findings.append(
                         _operational_finding(
-                            "eden-backing",
-                            None,
-                            config.machine,
-                            f"{problem}; remedy: wrkslots worktrees-image "
-                            "seed-eden-backing --from <host backing repo>",
+                            "eden-backing", None, config.machine, detail
                         )
                     )
-            root = worktreesimage.eden_backing_root(mount_point)
-            if root.is_dir():
-                for entry in sorted(root.iterdir(), key=lambda item: item.name):
-                    if any(
-                        entry.name.startswith(f".seeding-{b.name}-")
-                        for b in settings.eden_backing_repos
-                    ):
-                        findings.append(
-                            _operational_finding(
-                                "eden-backing",
-                                None,
-                                config.machine,
-                                f"interrupted seed staging left at {entry}; "
-                                "inspect it, then rerun seed-eden-backing "
-                                "--yes --clean-staging",
-                            )
+                    continue
+                _w, _c, launch_problem = imagecmd._writable_eden(
+                    config, lexical, repair=False
+                )
+                if launch_problem is not None:
+                    findings.append(
+                        _operational_finding(
+                            "eden-backing", None, config.machine, launch_problem
                         )
+                    )
+            # Seeding's own scan, so doctor can't claim staging
+            # seeding wouldn't: the helper lists nothing under a
+            # linked root, and the exact eight-hex token keeps
+            # another backing's staging and a hand-made name out.
+            staging = sorted(
+                {
+                    item
+                    for backing in settings.eden_backing_repos
+                    for item in imagecmd._eden_staging_leftovers(
+                        backing_root, backing.name
+                    )
+                }
+            )
+            for item in staging:
+                entry = backing_root / item
+                detail = (
+                    f"interrupted seed staging left at {entry}; "
+                    "inspect it, then rerun seed-eden-backing "
+                    "--yes --clean-staging"
+                    if imagecmd._real_directory(entry)
+                    else f"interrupted seed staging left at {entry} is "
+                    "linked or not a directory; remove it by hand "
+                    "before seeding"
+                )
+                findings.append(
+                    _operational_finding(
+                        "eden-backing", None, config.machine, detail
+                    )
+                )
     for state in states:
         if state.machine != config.machine:
             continue
@@ -61750,15 +61786,42 @@ def _edenfs_unit_name(config_dir: str) -> str:
     return eden.unit_name(config_dir)
 
 
-def _resolve_eden_backing(config: Config, given: str) -> str:
+def _resolve_eden_backing(config: Config, given: str, *, warn: bool = True) -> str:
     """Resolve a create --eden backing against the in-image rule (#1567).
 
-    Unconfigured: the caller-supplied path stands. Configured: the
-    given name or its resolved in-image path is accepted and
-    normalised to the resolved path; anything else refuses before
-    anything is written (validate, never silently override: a
-    switched backing would orphan local-store-only commits). Create
-    never seeds; an unseeded backing refuses naming the seed verb.
+    Unconfigured: the caller-supplied path stands. When set, create
+    --eden accepts only a configured name, its suffix, or its
+    in-image path, refuses anything else, and refuses a link
+    anywhere on the configured path it identifies, so Eden metadata
+    stays in the image. That refusal lands before anything is written
+    (validate, never silently override: a switched backing would
+    orphan local-store-only commits). Create never seeds; a missing
+    backing refuses naming the seed verb, and a destination that
+    already stands without being a backing has to be removed by
+    hand first, because seeding refuses it.
+
+    Identification comes before judgement, and only the matched
+    entry is judged. Configured names win first, across the whole
+    configuration, so a name never loses to another entry's suffix;
+    then an exact suffix or lexical path wins in configuration
+    order, then an absolute path that only spelling (a trailing
+    slash, a ``./``) separates from a lexical one. None of those
+    resolves anything, so a damaged neighbour can't refuse a healthy
+    entry and a configured store named as itself beats a link that
+    points at it. Only a still-unmatched absolute path is compared
+    by ``realpath``, as strings, preferring an entry whose lexical
+    path is where the caller landed; that's what still identifies a
+    link by a store nobody configured. That
+    entry's escape check then runs before its shape check, so a
+    nested host link reads as an escape while an internal link and a
+    linked root refuse by their lexical path (#1567), because the
+    resolved path would quietly record a host or neighbouring store
+    the configuration never asked for. A linked or read-only cache
+    and a read-only backing are different: a cgroup lane can
+    genuinely use that store, so create warns in the launch's own
+    words and keeps the fallback. ``warn=False`` keeps that recheck
+    and drops only the printing, for the re-plan provisioning makes
+    after the warning already went out.
     """
 
     settings = config.worktrees_image
@@ -61771,33 +61834,89 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
             "'wrkslots worktrees-image mount' first"
         )
     mount_point = settings.mount_point(config.control, config.worktrees)
-    resolved: Path | None = None
-    for backing in settings.eden_backing_repos:
-        try:
-            candidate = worktreesimage.eden_backing_path(mount_point, backing)
-        except worktreesimage.WorktreesImageError as exc:
-            raise Refusal(str(exc)) from exc
-        if given in {backing.name, backing.path, str(candidate)}:
-            resolved = candidate
-            break
-    if resolved is None:
+    root = worktreesimage.eden_backing_root(mount_point)
+    entries = settings.eden_backing_repos
+    matched = next((e for e in entries if given == e.name), None)
+    if matched is None:
+        matched = next(
+            (
+                e
+                for e in entries
+                if given in {e.path, str(root / e.path)}
+            ),
+            None,
+        )
+    if matched is None and Path(given).is_absolute():
+        # Spelling only, still without resolving: a trailing slash
+        # or a ./ on a healthy store mustn't fall through to the
+        # resolved pass, where an earlier link to it would win.
+        # Relative spellings stay unmatched, as they always have.
+        normalized = os.path.normpath(given)
+        matched = next(
+            (e for e in entries if normalized == str(root / e.path)), None
+        )
+    if matched is None and Path(given).is_absolute():
+        # Strings only: eden_backing_path would refuse a damaged
+        # neighbour on the way past it, and identification isn't
+        # judgement. An entry that stands where the caller landed
+        # beats an earlier link that merely points there.
+        given_real = os.path.realpath(given)
+        resolved_matches = [
+            e
+            for e in entries
+            if given_real == os.path.realpath(root / e.path)
+        ]
+        matched = next(
+            (e for e in resolved_matches if str(root / e.path) == given_real),
+            resolved_matches[0] if resolved_matches else None,
+        )
+    if matched is None:
         configured = ", ".join(
-            f"{backing.name} ({worktreesimage.eden_backing_path(mount_point, backing)})"
+            f"{backing.name} ({root / backing.path})"
             for backing in settings.eden_backing_repos
         )
         raise Refusal(
             f"create --eden backing {given!r} does not match any "
             "configuration.worktrees_image.eden_backing_repo entry; "
-            f"configured: {configured}; pass main=<a configured name or "
-            "its in-image path>, or unset eden_backing_repo to use an "
-            "external backing"
+            f"configured: {configured}; pass main=<a configured name, "
+            "its suffix, or its in-image path>, or unset "
+            "eden_backing_repo to use an external backing"
         )
+    lexical = root / matched.path
+    try:
+        resolved = worktreesimage.eden_backing_path(mount_point, matched)
+    except worktreesimage.WorktreesImageError as exc:
+        raise Refusal(str(exc)) from exc
+    shape = imagecmd._eden_store_shape_problem(
+        mount_point, root, lexical, missing_ok=True
+    )
+    if shape is not None:
+        raise Refusal(shape)
     problem = eden.backing_repo_problem(resolved)
     if problem is not None:
+        if os.path.lexists(lexical):
+            # The seed verb alone isn't a remedy here, since seeding
+            # refuses a destination that already stands.
+            raise Refusal(
+                f"{problem}; inspect it and remove it by hand first, "
+                "because seeding refuses an existing destination, then "
+                "seed it with 'wrkslots worktrees-image "
+                "seed-eden-backing --from <host backing repo>' (dry run "
+                "by default), then retry"
+            )
         raise Refusal(
             f"{problem}; seed it with 'wrkslots worktrees-image "
             "seed-eden-backing --from <host backing repo>' (dry run by "
             "default), then retry"
+        )
+    _writable, _cache, launch_problem = imagecmd._writable_eden(
+        config, lexical, repair=False
+    )
+    if launch_problem is not None and warn:
+        print(
+            f"warning: {launch_problem}; a cgroup lane can still use "
+            "this store, but a file-system launch will refuse it",
+            file=sys.stderr,
         )
     return str(resolved)
 
@@ -61805,6 +61924,8 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
 def _eden_create_plan(
     config: Config,
     args: argparse.Namespace,
+    *,
+    warn: bool = True,
 ) -> tuple[str, str, str | None]:
     """Validate the single --eden assignment; writes nothing."""
 
@@ -61817,7 +61938,7 @@ def _eden_create_plan(
     unknown = sorted(set(rev_map) - set(eden_map))
     if unknown:
         raise Refusal(f"Eden revision supplied for unknown checkout: {', '.join(unknown)}")
-    return name, _resolve_eden_backing(config, backing), rev_map.get(name)
+    return name, _resolve_eden_backing(config, backing, warn=warn), rev_map.get(name)
 
 
 def _assert_eden_host_cap(config: Config) -> None:
@@ -62719,7 +62840,10 @@ def _provision_eden_slot(
     journal.
     """
 
-    name, backing, requested_rev = _eden_create_plan(config, args)
+    # The re-plan is a recheck, so it stays; the warning doesn't,
+    # since the create that planned this assignment already printed
+    # it and a successful create shouldn't warn twice.
+    name, backing, requested_rev = _eden_create_plan(config, args, warn=False)
     config_dir = slot_path / ".eden-state"
     mount = _eden_mount_path(config, args.slot, args.slot_type)
     in_slot_targets: list[str] = []

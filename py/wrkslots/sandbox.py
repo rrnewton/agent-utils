@@ -586,6 +586,11 @@ class SlotView:
     eden_checkout: Path | None = None
     #: The Eden checkout's host backing store, masked in the view.
     eden_backing: Path | None = None
+    #: True only for a configured in-image backing (#1567): bound
+    #: writable so Sapling works; a host backing stays masked.
+    eden_backing_writable: bool = False
+    eden_cache: Path | None = None
+    eden_problem: str | None = None
     #: Other slots' ``.eden-state`` directories, masked in the view.
     eden_hidden: tuple[Path, ...] = ()
     #: Absolute path at which the Eden checkout is also bound inside the
@@ -1198,6 +1203,8 @@ def checkout_alias_bind(
     target: Path | None,
     isolation: str,
     masks: Sequence[str],
+    eden_backing: Path | None = None,
+    eden_cache: Path | None = None,
 ) -> tuple[Path, Path] | None:
     """Validate ``view.checkout_alias``; return its (checkout, target) bind.
 
@@ -1255,6 +1262,9 @@ def checkout_alias_bind(
         )
     if overlaps(slot_path):
         raise SandboxError(f"--checkout-alias {target}{detail} must not overlap the slot {slot_path}")
+    for root, what in ((eden_backing, "the Eden backing"), (eden_cache, "the Eden cache")):
+        if root is not None and overlaps(root):
+            raise SandboxError(f"--checkout-alias {target}{detail} must not overlap {what} {root}")
     for mask in masks:
         if overlaps(mask):
             raise SandboxError(
@@ -1297,6 +1307,7 @@ def spec_masks(
     settings: SandboxSettings,
     aliases: Sequence[Path],
     git_config_policy: str = "inherit",
+    slot_writable: bool = True,
 ) -> tuple[list[str], dict[str, object]]:
     """The masks the view applies, in order, plus any policy members of the spec.
 
@@ -1323,7 +1334,11 @@ def spec_masks(
         for relative in EDEN_SHARED_CONFIG_DIRS:
             masks += [str(base / relative) for base in aliases]
         masks += [str(path) for path in view.eden_hidden]
-        if view.eden_backing is not None:
+        # A closed set binds neither Eden path, so it masks even a
+        # healthy configured store.
+        if view.eden_backing is not None and not (
+            view.eden_backing_writable and slot_writable
+        ):
             masks.append(str(view.eden_backing))
     policy: dict[str, object] = {}
     if git_config_policy == "isolated":
@@ -1342,24 +1357,48 @@ def _check_home(home: Path) -> None:
         raise SandboxError(f"refusing to box a command with HOME={home}")
 
 
-def preflight_checkout_alias(
-    view: SlotView, settings: SandboxSettings, home: Path, git_config_policy: str = "inherit"
+def preflight_eden_launch(
+    view: SlotView,
+    settings: SandboxSettings,
+    home: Path,
+    git_config_policy: str = "inherit",
+    *,
+    slot_writable: bool = True,
 ) -> tuple[Path, Path] | None:
-    """Refuse a bad alias before state is prepared or a command is printed.
+    """Judge the store and alias for one whole launch request.
 
-    :func:`build_spec` judges the alias again against the list it puts in
-    the spec; this is the same check moved early enough that a direct
-    ``run`` refuses in every isolation (cgroup builds no spec at all) and
-    ``shell-command`` refuses before a record or a pane stands.
+    This is the one early check ``run``, ``shell-command``,
+    ``enter_in_place`` and :func:`build_spec` share, so they can't
+    disagree about which problem comes first. A cgroup alias needs a
+    file-system view whatever the store looks like, and a closed set
+    masks the store rather than binding it, so neither route reports
+    the store; a writable view in a file-system isolation does. Only
+    then does an alias go through the home check, the masks the view
+    itself will apply and the closed-set refusal, in the order
+    :func:`build_spec` has always used. The return is the alias bind,
+    or None when no alias was asked for.
     """
 
+    if (
+        view.checkout_alias is not None
+        and view.eden_checkout is not None
+        and settings.isolation == "cgroup"
+    ):
+        raise SandboxError(
+            "--checkout-alias needs a file-system view; isolation cgroup has none"
+        )
+    if slot_writable and settings.isolation != "cgroup" and view.eden_problem is not None:
+        raise SandboxError(view.eden_problem)
     if view.checkout_alias is None:
         return None
     _check_home(home)
-    masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy)
-    return checkout_alias_bind(
-        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
+    masks, _policy = spec_masks(view, settings, path_aliases(home), git_config_policy, slot_writable)
+    bound = checkout_alias_bind(
+        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks, view.eden_backing, view.eden_cache
     )
+    if bound is not None and not slot_writable:
+        raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
+    return bound
 
 
 def build_spec(
@@ -1383,12 +1422,15 @@ def build_spec(
     (:func:`_mask_git_config`); the default ``inherit`` leaves the spec as it was.
     """
 
+    alias = preflight_eden_launch(
+        view, settings, home, git_config_policy, slot_writable=slot_writable
+    )
     _check_home(home)
     user = os.environ.get("USER") or home.name
     aliases = path_aliases(home)
     # Before the binds, because the alias is judged against this very list:
     # build_view masks last, so it decides what an alias may name.
-    masks, policy = spec_masks(view, settings, aliases, git_config_policy)
+    masks, policy = spec_masks(view, settings, aliases, git_config_policy, slot_writable)
     binds: list[list[str]] = []
 
     def add(source: Path, target: Path) -> None:
@@ -1412,14 +1454,15 @@ def build_spec(
             # An Eden mount outside the slot (#1730) is not under the
             # slot bind; bind it at its own recorded path.
             add(view.eden_checkout, view.eden_checkout)
+        if view.eden_backing_writable and view.eden_backing is not None:
+            add(view.eden_backing, view.eden_backing)
+            if view.eden_cache is not None:
+                # A print doesn't repair the cache, but its spec still
+                # names the bind the real entry will make.
+                add(view.eden_cache, view.eden_cache)
         for directory in (*view.git_directories, *view.writable):
             add(directory, directory)
-    alias = checkout_alias_bind(
-        view.slot_path, view.eden_checkout, view.checkout_alias, settings.isolation, masks
-    )
     if alias is not None:
-        if not slot_writable:
-            raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
         add(alias[0], alias[1])
     # A slot's box never writes the wrkslots control directory (registry,
     # journals, other slots, slot images, private HOME layers): registry commands
@@ -1555,7 +1598,7 @@ def writable_set(spec: Mapping[str, object], *, created_sources: Sequence[Path] 
     every mount (``/``). Bind sources that do not exist are left out, as the
     helper skips them, except ``created_sources``: directories that
     :func:`prepare_state` creates before the helper runs (see
-    :func:`planned_private_sources`), so a report made before preparing the
+    :func:`planned_created_sources`), so a report made before preparing the
     state names the binds the real entry will have.
     """
 
@@ -1578,14 +1621,24 @@ def writable_set(spec: Mapping[str, object], *, created_sources: Sequence[Path] 
     }
 
 
-def planned_private_sources(view: SlotView, settings: SandboxSettings) -> tuple[Path, ...]:
-    """The bind sources :func:`prepare_state` creates: every ``home_private`` directory in the layer.
+def planned_created_sources(view: SlotView, settings: SandboxSettings) -> tuple[Path, ...]:
+    """Bind sources a real entry creates before the helper runs.
 
-    Only these; an arbitrary missing ``read_write`` or shared path is not created
-    by anything and stays skipped.
+    Every ``home_private`` directory in the layer, which
+    :func:`prepare_state` creates, and a validated in-image Eden cache
+    that's still missing, which the entry's ``prepare_view`` repairs
+    (#1567). The spec names the cache bind either way, so leaving it
+    out here made a printed plan hand back expectations the real
+    entry then refused outright. Only these; an arbitrary missing
+    ``read_write`` or shared path isn't created by anything and stays
+    skipped, and a closed set's spec carries no cache bind for this
+    to keep.
     """
 
-    return tuple(private_home_directory(view, relative) for relative in settings.home_private)
+    created = [private_home_directory(view, relative) for relative in settings.home_private]
+    if view.eden_backing_writable and view.eden_problem is None and view.eden_cache is not None:
+        created.append(view.eden_cache)
+    return tuple(created)
 
 
 # ---------------------------------------------------------- building the view
@@ -2947,9 +3000,7 @@ def build_view(spec: Mapping[str, object], *, strict_fd: bool = False, strict_ro
             # arrived from the host while the view was being built.
             _drop_strict_mount_ids()
         keep = [*(target for _source, target in binds), "/tmp", *_ALWAYS_WRITABLE_PREFIXES]
-        if isinstance(spec.get("eden_backing"), str):
-            # The backing skeleton stays writable for Sapling's shared-dir
-            # write check; it is a per-launch tmpfs, never the host store.
+        if spec.get("eden_backing") in strings("masks"):
             keep.append(str(spec["eden_backing"]))
         failures = _remount_tree_read_only("/", keep, keep_exact=[home], strict_fd=strict_fd, strict_roots=strict_roots)
         if failures:
@@ -2965,7 +3016,7 @@ def build_view(spec: Mapping[str, object], *, strict_fd: bool = False, strict_ro
         _confirm_strict_masks(_STRICT_MASK_RECORDS, strict_roots)
         if spec.get("protect_system", True):
             audit_keep = [*(target for _source, target in binds), "/tmp", *_ALWAYS_WRITABLE_PREFIXES]
-            if isinstance(spec.get("eden_backing"), str):
+            if spec.get("eden_backing") in strings("masks"):
                 audit_keep.append(str(spec["eden_backing"]))
             _audit_strict_view_read_only(audit_keep, [home], strict_roots)
     for descriptor in pinned.values():
@@ -4191,6 +4242,7 @@ def run(
     print_only: bool = False,
     unit: str | None = None,
     require_in_place: bool = False,
+    prepare_view: Callable[[SlotView], SlotView] | None = None,
 ) -> int:
     """Replace this process with ``command`` boxed to the slot (or coordinator box).
 
@@ -4201,7 +4253,24 @@ def run(
     monitor never execs the command and so changes the process ID a
     caller such as a headless agent wrapper pinned at spawn (#3328).
     That promise covers the scope placement; root isolation still
-    execs ``sudo`` in front of the command, as it always has.
+    execs ``sudo`` in front of the command, as it always has. An
+    in-place run also skips the early missing-``systemd-run``
+    refusal, since it never execs that program, so the placement
+    itself is the judge.
+
+    ``prepare_view`` runs only for a
+    real file-system entry, and only once the refusals this route
+    orders ahead of it have passed: the handler's options and
+    reservation, the store, the alias and home, the coordinator-box
+    refusal, the full spec, and sudo for root (#1567). The spec built
+    for those refusals is discarded, because the helper's spec is
+    rebuilt from the repaired view below, and building it first means
+    a spec problem now refuses ahead of sudo on this route. That's
+    not a promise that nothing later fails: the private state, the
+    slice limits, the scope placement a ``require_in_place`` launch
+    refuses on, the helper and the exec all run after the callback
+    and can still fail beside whatever it created. A print and a
+    cgroup run never call it at all.
     """
 
     isolation = settings.isolation
@@ -4213,7 +4282,7 @@ def run(
     # Before the host probes, the state, the slices and the spec: cgroup
     # builds no spec, so build_spec alone would let a cgroup run ignore
     # an alias altogether.
-    preflight_checkout_alias(view, settings, home)
+    preflight_eden_launch(view, settings, home)
     # An in-place run never execs systemd-run, so its absence isn't
     # this launch's problem; the D-Bus placement below is the judge.
     if not require_in_place and shutil.which("systemd-run") is None:
@@ -4223,7 +4292,7 @@ def run(
     slot_slice = slice_name(view.slot_type, view.slot)
     workdir = cwd or view.slot_path
     if print_only:
-        spec = build_spec(view, settings, home, workdir)
+        spec = build_spec(view, settings, home, workdir) if isolation != "cgroup" else {}
         print(f"# isolation {isolation}; scope {unit_name} in {slot_slice}")
         for line in slice_limit_properties(settings.limits):
             print(f"# slice {slot_slice}: {line}")
@@ -4247,8 +4316,17 @@ def run(
             "`agentctl start ... --slot` (their terminal panes start outside this box), or run "
             "`wrkslots run` outside the box"
         )
+    if prepare_view is not None and isolation != "cgroup":
+        # The whole spec, for its refusals alone: an unreadable home
+        # or a bad spec directory used to surface after the callback
+        # had already created the cache. Gated on the callback, since
+        # that's the write being ordered -- a coordinator box passes
+        # none and keeps the order it always had.
+        build_spec(view, settings, home, workdir)
     if isolation == "root":
         check_sudo()
+    if prepare_view is not None and isolation != "cgroup":
+        view = prepare_view(view)
     if isolation != "cgroup":
         try:
             prepare_state(view, settings, home)
@@ -4402,8 +4480,9 @@ def in_scope_plan(
         git_config_policy=git_config_policy,
     )
     # Nothing is prepared here; the real entry creates the private
-    # directories first, and their binds are part of its writable set.
-    writable = writable_set(spec, created_sources=planned_private_sources(view, settings))
+    # directories and a missing Eden cache first, and their binds are
+    # part of its writable set.
+    writable = writable_set(spec, created_sources=planned_created_sources(view, settings))
     _check_expected_writable(writable, expected_writable)
     masks = mask_report(spec)
     _check_expected_masks(masks, expected_masks)
@@ -4476,6 +4555,7 @@ def enter_in_place(
     git_config_policy: str = "inherit",
     expected_masks: Mapping[str, object] | None = None,
     cgroup_file: Path = Path("/proc/self/cgroup"),
+    prepare_view: Callable[[SlotView], SlotView] | None = None,
 ) -> None:
     """Enter the slot's box from inside the caller's own scope; never creates or joins a scope.
 
@@ -4491,8 +4571,19 @@ def enter_in_place(
     and again from the spec about to be written; any difference refuses and
     nothing is executed. ``expected_masks`` (the ``masks`` object a ``--print``
     reported) is compared the same way, at the same two points, separately.
-    With ``git_config_policy="isolated"`` the helper masks the fixed Git
-    configuration locations strictly and confirms them inside the view before
+    One spec is built for those first comparisons whether or not
+    expectations came with the request, so an entry without them
+    doesn't skip the spec's refusals; ``prepare_view`` then runs for
+    a writable set after sudo, which is where a missing Eden cache
+    the plan already named gets created (#1567). The refusals ordered
+    ahead of it are
+    the handler's options and reservation, the scope, the store, the
+    alias and home, the full spec, both expectations and sudo, and a
+    spec problem therefore refuses ahead of sudo. The private state,
+    the helper and the exec still follow it and can fail beside
+    whatever it created; no slice limit is applied here at all.
+    With ``git_config_policy="isolated"`` the
+    helper masks the fixed Git configuration locations strictly and confirms them inside the view before
     the command starts. Returns only by raising.
     """
 
@@ -4504,25 +4595,27 @@ def enter_in_place(
         )
     verify_in_scope(view, unit, expected, deadline_ns=deadline_ns, cgroup_file=cgroup_file)
     home = Path(os.environ.get("HOME", str(Path.home())))
-    # As in run: a masked alias refuses before the private state is prepared.
-    preflight_checkout_alias(view, settings, home, git_config_policy)
+    # As in run, and with the whole request in hand: the store, a
+    # closed alias and a bad home all refuse before sudo or any
+    # private state, in the order the printed plan reports them.
+    preflight_eden_launch(
+        view, settings, home, git_config_policy, slot_writable=slot_writable
+    )
+    _check_home(home)
     workdir = cwd or view.slot_path
-    planned = planned_private_sources(view, settings)
-    if expected_writable is not None:
-        # Before anything is written: the same set the --print report derived.
-        _check_expected_writable(
-            writable_set(build_spec(view, settings, home, workdir, slot_writable=slot_writable,
-                                    git_config_policy=git_config_policy),
-                         created_sources=planned),
-            expected_writable,
-        )
-    if expected_masks is not None:
-        _check_expected_masks(
-            mask_report(build_spec(view, settings, home, workdir, slot_writable=slot_writable,
-                                   git_config_policy=git_config_policy)),
-            expected_masks,
-        )
+    planned = planned_created_sources(view, settings)
+    # One spec, unconditionally, and both comparisons from it (each
+    # check passes an absent expectation). Building it only for an
+    # expectation let an entry without one create the cache on its
+    # way to an unreadable home, and building it twice could compare
+    # two different reads of the same home.
+    spec = build_spec(view, settings, home, workdir, slot_writable=slot_writable,
+                      git_config_policy=git_config_policy)
+    _check_expected_writable(writable_set(spec, created_sources=planned), expected_writable)
+    _check_expected_masks(mask_report(spec), expected_masks)
     check_sudo(deadline_ns=deadline_ns)
+    if prepare_view is not None and slot_writable:
+        view = prepare_view(view)
     try:
         prepare_state(view, settings, home)
     except OSError as exc:

@@ -635,7 +635,10 @@ pub(crate) fn escape_ascii_json(text: &str) -> String {
 }
 
 pub(crate) fn atomic_write_json(path: &Path, payload: &Value) -> Result<()> {
-    let pretty = serde_json::to_string_pretty(payload).map_err(|error| error.to_string())?;
+    // Python `_atomic_write_json` sorts keys; serde_json now keeps
+    // insertion order for config maps, so the sort is explicit here.
+    let pretty = serde_json::to_string_pretty(&crate::batch_text::sort_keys(payload))
+        .map_err(|error| error.to_string())?;
     let mut text = escape_ascii_json(&pretty);
     text.push('\n');
     atomic_write_bytes(path, text.as_bytes())

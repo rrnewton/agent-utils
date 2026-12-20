@@ -2965,7 +2965,10 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                         if json {
                             println!(
                                 "{}",
-                                serde_json::to_string_pretty(&document).unwrap_or_default()
+                                serde_json::to_string_pretty(&crate::batch_text::sort_keys(
+                                    &document,
+                                ))
+                                .unwrap_or_default()
                             );
                         } else {
                             let blockers = document
@@ -4297,7 +4300,11 @@ pub(crate) fn dispatch(command: Command) -> u8 {
             ) {
                 Ok(value) => {
                     if format == "json" {
-                        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+                        println!(
+                            "{}",
+                            serde_json::to_string(&crate::batch_text::sort_keys(&value))
+                                .unwrap_or_default()
+                        );
                     } else {
                         print!("{}", crate::release_frozen::release_text(&value));
                     }

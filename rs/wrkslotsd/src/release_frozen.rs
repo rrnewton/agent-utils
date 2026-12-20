@@ -242,7 +242,8 @@ fn salvage_bundle(
     if !receipt.exists() {
         std::fs::write(
             &receipt,
-            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            serde_json::to_string_pretty(&crate::batch_text::sort_keys(&payload))
+                .unwrap_or_default(),
         )
         .map_err(|error| {
             format!(

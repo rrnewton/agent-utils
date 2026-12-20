@@ -8947,7 +8947,7 @@ pub(crate) fn audit_cli(
         return Ok((
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&payload)
+                serde_json::to_string_pretty(&crate::batch_text::sort_keys(&payload))
                     .map_err(|error| format!("cannot encode audit: {error}"))?
             ),
             code,

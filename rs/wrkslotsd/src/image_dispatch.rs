@@ -14,8 +14,8 @@ use crate::image_ops::{CommandSpec, PrivilegedRunner, RunOutcome};
 use crate::image_status::VfsFacts;
 use crate::imagecmd::HandlerOutcome;
 use crate::worktrees_image::{
-    classify_mount, settings_from_obj, status_report_with_quota, WorktreesImageSettings, WtCtx,
-    MOUNTED,
+    classify_mount, settings_from_normalized_obj, settings_from_obj, status_report_with_quota,
+    WorktreesImageSettings, WtCtx, MOUNTED,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -420,7 +420,7 @@ fn wt_report(
     else {
         return Ok(None);
     };
-    let settings: WorktreesImageSettings = settings_from_obj(section)?;
+    let settings: WorktreesImageSettings = settings_from_normalized_obj(section)?;
     let root = config_path(config, "root");
     let control = config_path(config, "control");
     let worktrees = config_path(config, "worktrees");
@@ -435,14 +435,7 @@ fn wt_report(
         skipped,
     };
     // The same mount directory `status_report_with_quota` reports.
-    let mount_dir = if settings.direct() {
-        worktrees.clone()
-    } else {
-        worktrees
-            .parent()
-            .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    let mount_dir = settings.mount_point(&control, &worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let quota = if classify_mount(&mount_dir, entries, exists, empty) == MOUNTED {
         Some(quota_mode_at(
@@ -1126,14 +1119,7 @@ fn wt_lock_missing(
         let project_root = config_path(config, "root");
         let control = config_path(config, "control");
         let worktrees = config_path(config, "worktrees");
-        let mount_dir = if settings.direct() {
-            worktrees.clone()
-        } else {
-            worktrees
-                .parent()
-                .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                .unwrap_or_default()
-        };
+        let mount_dir = settings.mount_point(&control, &worktrees);
         let (exists, empty) = dir_facts(&mount_dir);
         if classify_mount(&mount_dir, entries, exists, empty) != MOUNTED {
             return Ok(Vec::new());
@@ -1224,7 +1210,7 @@ impl WtInputs {
     fn load(root: Option<&Path>, machine: Option<&str>) -> Result<Self> {
         let config = crate::config_validate::load_config(root, machine)?;
         let settings = match config.get("worktrees_image") {
-            Some(section) if !section.is_null() => Some(settings_from_obj(section)?),
+            Some(section) if !section.is_null() => Some(settings_from_normalized_obj(section)?),
             _ => None,
         };
         Ok(Self {
@@ -1619,7 +1605,7 @@ pub(crate) fn wt_status_cli(
             ),
         });
     };
-    let settings = settings_from_obj(section)?;
+    let settings = settings_from_normalized_obj(section)?;
     let project_root = config_path(&config, "root");
     let control = config_path(&config, "control");
     let worktrees = config_path(&config, "worktrees");
@@ -1634,14 +1620,7 @@ pub(crate) fn wt_status_cli(
         entries: &entries,
         skipped,
     };
-    let mount_dir = if settings.direct() {
-        worktrees.clone()
-    } else {
-        worktrees
-            .parent()
-            .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-            .unwrap_or_default()
-    };
+    let mount_dir = settings.mount_point(&control, &worktrees);
     let (exists, empty) = dir_facts(&mount_dir);
     let quota = if classify_mount(&mount_dir, &entries, exists, empty) == MOUNTED {
         Some(quota_mode_at(

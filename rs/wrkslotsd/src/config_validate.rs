@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.0";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.27.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// Untracked per-host override beside the tracked configuration
@@ -3158,19 +3158,35 @@ pub(crate) fn load_config_with_sha(
     // warn once per project root per process, on stderr only, as
     // the Python loader does after its mount attempt. The Rust
     // loader never mounts, so the reason is the classified state.
+    // That state comes from the host table, as Python's
+    // `current_state` has it: a peer namespace's own table could
+    // warn about an image doctor then reports mounted. An unreadable
+    // host table refuses, again as Python does. `load_cfg` keeps its
+    // own state for replay; only this warning moves.
     if wt_value.is_object() {
         let direct = wt_value.get("mount_at").and_then(Value::as_str) == Some("worktrees_dir");
         let mount_dir = if direct {
             worktrees.clone()
         } else {
-            worktrees
-                .parent()
-                .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                .unwrap_or_default()
+            crate::worktrees_image::image_mount_dir(&control)
         };
-        let entries = std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|text| crate::image_mounts::parse_mountinfo(&text))
-            .unwrap_or_default();
+        if !direct {
+            // Python's establishing loader creates the binds mount
+            // directory before it classifies (`ensure_image_mounted`
+            // makes it, then a missing image file refuses), so a
+            // fresh project reads not-mounted there, never missing.
+            // This loader still never mounts; making the empty mount
+            // point is the part of that attempt every later Rust
+            // classification (the warning here, `load_cfg`, doctor,
+            // image status and migrate) needs to agree with it. The
+            // nested layout exposed the gap once both editions
+            // classified <control>/.slots-image: they had read the
+            // parent's directory before, which nobody created. A
+            // directory that can't be made (a read-only control, a
+            // file in the way) keeps the classification it has.
+            let _ = std::fs::create_dir_all(&mount_dir);
+        }
+        let entries = crate::image_dispatch::host_mount_entries()?;
         let exists = mount_dir.is_dir();
         let empty = if exists {
             std::fs::read_dir(&mount_dir)
