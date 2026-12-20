@@ -1,0 +1,351 @@
+//! Strict disk invariants for agent creation and their escalation ladder.
+//!
+//! `.wrkslots.yml` owns the declaration because wrkslots owns the image,
+//! cache root, and isolation the declaration describes. Agentctl asks
+//! wrkslots rather than parsing that file itself, so the two can't drift.
+//! Only provable violations may ever escalate past a notice; inferred
+//! signals report and stay there.
+
+use crate::agent::AgentError;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+type Result<T> = std::result::Result<T, AgentError>;
+
+fn fail(message: impl Into<String>) -> AgentError {
+    AgentError::Delivery(message.into())
+}
+
+/// The one temporary exception: the registry's designated top
+/// coordinator, by name. Sub-coordinators get slots like every lane.
+/// A slot-resident coordinator plus the spawn trampoline removes this.
+pub(crate) fn designated_coordinator(registry: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(registry.join("coordinator.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value["name"].as_str().map(str::to_owned)
+}
+
+pub(crate) fn project_root(registry: &Path, cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|directory| directory.join(".wrkslots.yml").is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let parent = registry.parent()?;
+            parent
+                .join(".wrkslots.yml")
+                .is_file()
+                .then(|| parent.to_path_buf())
+        })
+}
+
+fn ask_wrkslots(registry: &Path, project: &Path, slot: Option<&str>) -> Result<serde_json::Value> {
+    let binary = crate::subagents::project_wrkslots(registry).ok_or_else(|| {
+        fail(format!(
+            "strict disk mode can't be checked: {} has .wrkslots.yml but no wrkslots is configured; set AGENTCTL_WRKSLOTS_BIN or profiles.json wrkslots",
+            project.display()
+        ))
+    })?;
+    let mut command = Command::new(&binary);
+    command
+        .arg("--project-root")
+        .arg(project)
+        .arg("strict-provision");
+    if let Some(slot) = slot {
+        command.arg(slot);
+    }
+    let output = command
+        .output()
+        .map_err(|error| fail(format!("wrkslots strict-provision couldn't run: {error}")))?;
+    if !output.status.success() {
+        return Err(fail(format!(
+            "strict disk mode refused this lane: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| fail(format!("wrkslots strict-provision gave no JSON: {error}")))
+}
+
+/// Gate one lane creation. Returns the proved slot, or `None` when the
+/// workspace isn't strict or the launch is a coordinator.
+///
+/// Every created agent gets a slot, sub-coordinators included. The
+/// designated top coordinator is the one named, temporary exception.
+pub(crate) fn gate_creation(
+    registry: &Path,
+    cwd: &Path,
+    agent_name: &str,
+    mode: &str,
+    slot: Option<&str>,
+    project_box: bool,
+) -> Result<Option<String>> {
+    if designated_coordinator(registry).as_deref() == Some(agent_name) {
+        return Ok(None);
+    }
+    let Some(project) = project_root(registry, cwd) else {
+        return Ok(None);
+    };
+    let state = ask_wrkslots(registry, &project, None)?;
+    if state["strict_disk"] != serde_json::json!(true) {
+        return Ok(None);
+    }
+    if mode == "headless" && slot.is_none() {
+        return Err(fail(
+            "strict disk mode refuses this headless lane: headless agents can't take a slot yet (#3328), and leaving them unboxed would make headless the bypass. Coordinators here are headless too, but this agent isn't the designated top coordinator, so that one temporary exception doesn't apply. Start the lane interactively in a provisioned image slot instead",
+        ));
+    }
+    if project_box {
+        return Err(fail(
+            "strict disk mode refuses a lane in a project box: a box isn't a registered slot. Create an image slot and pass --slot, or start inside worktrees/slots/<name>",
+        ));
+    }
+    let slot = slot
+        .map(str::to_owned)
+        .or_else(|| crate::subagents::slot_from_cwd(cwd))
+        .ok_or_else(|| {
+            fail(format!(
+                "strict disk mode refuses a lane without a slot: {} isn't inside one. Create an image slot with wrkslots, then pass --slot NAME or start inside worktrees/slots/<name>",
+                cwd.display()
+            ))
+        })?;
+    ask_wrkslots(registry, &project, Some(&slot))?;
+    Ok(Some(slot))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Confidence {
+    Provable,
+    Inferred,
+    CouldNotCheck,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Violation {
+    pub(crate) agent: String,
+    pub(crate) kind: &'static str,
+    pub(crate) confidence: Confidence,
+    pub(crate) evidence: String,
+    pub(crate) fix: String,
+    pub(crate) first_seen: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Ladder {
+    Quiet,
+    Notice,
+    Louder,
+    /// Opt-in suspension. Agentctl's pause only holds automation input,
+    /// so nothing reaches this rung until #3334 lands a real pause.
+    PauseOwed,
+}
+
+/// Classify one registry record. False positives are named here rather
+/// than filtered later: coordinators, headless lanes until #3328,
+/// cloud agents, and teams still in their grace period never appear.
+pub(crate) fn classify(
+    agent: &str,
+    top_coordinator: bool,
+    headless: bool,
+    cloud: bool,
+    grace_team: bool,
+    slot: Option<&str>,
+    provision: Option<std::result::Result<(), String>>,
+    now: i64,
+) -> Option<Violation> {
+    if top_coordinator || headless || cloud || grace_team {
+        return None;
+    }
+    let Some(slot) = slot else {
+        return Some(Violation {
+            agent: agent.into(),
+            kind: "no-slot",
+            confidence: Confidence::Provable,
+            evidence: "registry record names no slot in a strict workspace".into(),
+            fix: "create an image slot and restart the lane inside it".into(),
+            first_seen: now,
+        });
+    };
+    match provision {
+        Some(Ok(())) => None,
+        Some(Err(reason)) => Some(Violation {
+            agent: agent.into(),
+            kind: "slot-not-provisioned",
+            confidence: Confidence::Provable,
+            evidence: reason,
+            fix: format!("migrate {slot} into an image and run wrkslots strict-provision {slot}"),
+            first_seen: now,
+        }),
+        None => Some(Violation {
+            agent: agent.into(),
+            kind: "could-not-check",
+            confidence: Confidence::CouldNotCheck,
+            evidence: "wrkslots couldn't answer".into(),
+            fix: "fix the checker before judging the lane".into(),
+            first_seen: now,
+        }),
+    }
+}
+
+/// Open files and I/O attribution stay inferred (#3330): deleted scopes
+/// vanish, direct writes include loop writeback, and another team's
+/// processes or a herdr-run shell can look exactly like a leak.
+pub(crate) fn inferred(agent: &str, evidence: String, now: i64) -> Violation {
+    Violation {
+        agent: agent.into(),
+        kind: "outside-designated-areas",
+        confidence: Confidence::Inferred,
+        evidence,
+        fix: "look at the named paths; this signal can't prove a leak alone".into(),
+        first_seen: now,
+    }
+}
+
+pub(crate) fn ladder(
+    violation: &Violation,
+    now: i64,
+    grace_secs: i64,
+    pause_opt_in: bool,
+) -> Ladder {
+    match violation.confidence {
+        Confidence::CouldNotCheck => Ladder::Notice,
+        Confidence::Inferred => Ladder::Notice,
+        Confidence::Provable => {
+            let age = now - violation.first_seen;
+            if age <= 0 {
+                Ladder::Notice
+            } else if age < grace_secs {
+                Ladder::Louder
+            } else if pause_opt_in {
+                Ladder::PauseOwed
+            } else {
+                Ladder::Louder
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_provable_violations_escalate() {
+        let provable = classify("a", false, false, false, false, None, None, 100).unwrap();
+        assert_eq!(ladder(&provable, 100, 3600, true), Ladder::Notice);
+        assert_eq!(ladder(&provable, 3699, 3600, true), Ladder::Louder);
+        assert_eq!(ladder(&provable, 3700, 3600, true), Ladder::PauseOwed);
+        assert_eq!(ladder(&provable, 99999, 3600, false), Ladder::Louder);
+        let inferred = inferred("a", "open files".into(), 100);
+        assert_eq!(ladder(&inferred, 99999, 3600, true), Ladder::Notice);
+        let unknown = classify("a", false, false, false, false, Some("s"), None, 100).unwrap();
+        assert_eq!(ladder(&unknown, 99999, 3600, true), Ladder::Notice);
+    }
+
+    #[test]
+    fn creation_gate_refuses_and_provisions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("strict-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let registry = root.join(".agentctl");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(root.join(".wrkslots.yml"), "strict_disk: true\n").unwrap();
+        let fake = root.join("bin/wrkslots");
+        std::fs::write(&fake, "#!/bin/sh\nif [ $# -gt 3 ]; then echo '{\"strict_disk\":true,\"slot\":\"s1\"}'; else echo '{\"strict_disk\":true}'; fi\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // No slot, headless lane, and project box all refuse by name.
+        assert!(
+            gate_creation(&registry, &root, "lane", "interactive", None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("without a slot")
+        );
+        let headless = gate_creation(&registry, &root, "lane", "headless", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(headless.contains("#3328") && headless.contains("designated top coordinator"));
+        assert!(gate_creation(&registry, &root, "lane", "interactive", Some("s1"), true).is_err());
+        // A sub-coordinator is a lane here; only the designated name passes.
+        assert_eq!(
+            gate_creation(
+                &registry,
+                &root,
+                "sub-coord",
+                "interactive",
+                Some("s1"),
+                false
+            )
+            .unwrap(),
+            Some("s1".into())
+        );
+        assert!(gate_creation(&registry, &root, "sub-coord", "interactive", None, false).is_err());
+        std::fs::write(registry.join("coordinator.json"), r#"{"name":"top"}"#).unwrap();
+        assert_eq!(
+            gate_creation(&registry, &root, "top", "headless", None, false).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exemptions_never_appear() {
+        for args in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(classify("a", args.0, args.1, args.2, args.3, None, None, 0).is_none());
+        }
+    }
+}
+
+pub(crate) fn detect(registry: &Path, now: i64) -> Result<serde_json::Value> {
+    let project = registry.parent().map(Path::to_path_buf);
+    let Some(project) = project.filter(|p| p.join(".wrkslots.yml").is_file()) else {
+        return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
+    };
+    if ask_wrkslots(registry, &project, None)?["strict_disk"] != serde_json::json!(true) {
+        return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
+    }
+    let top = designated_coordinator(registry);
+    let mut violations = Vec::new();
+    let agents = registry.join("agents");
+    for entry in std::fs::read_dir(&agents).map_err(|e| fail(e.to_string()))? {
+        let entry = entry.map_err(|e| fail(e.to_string()))?;
+        let Ok(text) = std::fs::read_to_string(entry.path().join("agent.json")) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let name = record["name"].as_str().unwrap_or_default();
+        let slot = record["slot"].as_str();
+        let provision = slot.map(|slot| {
+            ask_wrkslots(registry, &project, Some(slot))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        if let Some(v) = classify(
+            name,
+            top.as_deref() == Some(name),
+            record["mode"] == "headless",
+            record["harness"] == "agentcloud",
+            false,
+            slot,
+            provision,
+            now,
+        ) {
+            violations.push(serde_json::json!({
+                "agent": v.agent, "kind": v.kind,
+                "confidence": format!("{:?}", v.confidence).to_lowercase(),
+                "evidence": v.evidence, "fix": v.fix,
+                "ladder": format!("{:?}", ladder(&v, now, 3600, false)).to_lowercase(),
+            }));
+        }
+    }
+    Ok(
+        serde_json::json!({"strict_disk": true, "violations": violations,
+        "pause": "default off; agentctl pause only holds automation input (#3334)"}),
+    )
+}

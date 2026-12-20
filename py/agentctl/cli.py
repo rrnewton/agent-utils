@@ -1552,6 +1552,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "of agentctl implements; start the agent with the Rust agentctl rather than "
                     "launching unmasked"
                 )
+            _strict = next((d for d in (Path(args.cwd), *Path(args.cwd).parents)
+                            if (d / ".wrkslots.yml").exists()), None)
+            if _strict is not None and __import__("re").search(
+                    r"^strict_disk:\s*true\b", (_strict / ".wrkslots.yml").read_text(errors="ignore"), __import__("re").M):
+                raise ValueError(
+                    "this workspace declares strict_disk, which only the Rust edition "
+                    "enforces; start the agent with the Rust agentctl rather than launching it unboxed")
             if profile is not None and profile.write_sandbox:
                 raise ValueError(
                     f"profile {profile.name!r} declares write_sandbox, which only the Rust "

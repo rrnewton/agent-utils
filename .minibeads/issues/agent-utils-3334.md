@@ -1,0 +1,29 @@
+---
+title: 'spawn-trampoline: boxed agents spawn siblings through infrastructure'
+status: open
+priority: 0
+issue_type: feature
+created_at: 2026-12-20T05:30:00+00:00
+updated_at: 2026-12-20T05:30:00+00:00
+---
+
+# Description
+
+[galaxy-preview storage030] Owner 138: a sub-coordinator could "punch out of
+its container to make a call to the agent control infrastructure that lives
+outside of it... Any agent in our tree could register child agents and spawn
+them by trampolining back to the infrastructure layer and doing it properly."
+
+Nothing does this for agents today. Agentctl MCP is a stdio shell over the
+same CLI, so a boxed caller still needs registry access, and wrkslotsd has no
+daemon or socket. Farmd's HTCondor launcher is the precedent: a host-side Unix
+socket where the container sends a bounded request and the launcher validates
+caps before running anything.
+
+Mirror it. The infrastructure layer reads peer identity from the socket,
+records parentage itself, accepts only allowlisted profiles, enforces
+direct-report caps and strict slot plus build-cache provisioning, and never
+gives the caller registry or sibling writes. A confused lane can ask for a
+child it doesn't need; it can't name paths, widen isolation, or spawn past
+its cap. This bead also owns a real agentctl pause that preserves queue and
+session, since today's pause only holds automation input.

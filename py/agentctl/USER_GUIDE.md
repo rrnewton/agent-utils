@@ -6880,3 +6880,15 @@ Low-level compatibility arguments remain discoverable with each entry point's
 Use `agentctl COMMAND --help` for argument descriptions, defaults, units, and
 examples. These installed documentation commands are the operator reference;
 they do not require access to a source checkout or a web manual.
+
+## Strict disk creation
+
+A workspace whose `.wrkslots.yml` declares `strict_disk: true` gives every
+created agent a registered slot on a nested image plus its own build-cache
+directory, linked from the slot as `build-out`. Sub-coordinators get slots
+like every lane. The designated top coordinator is the one named, temporary
+exception, because it owns the registry and bridges today; boxed agents
+will spawn children through the infrastructure trampoline (#3334) rather
+than receiving registry access. Headless lanes refuse by name until #3328
+lands. `agentctl strict-check` reports provable and inferred violations
+apart, and pausing stays default off.

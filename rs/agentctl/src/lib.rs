@@ -66,6 +66,7 @@ pub(crate) mod skill_install;
 pub mod stale_composer;
 pub(crate) mod stale_draft;
 pub mod status_requests;
+pub(crate) mod strict_disk;
 pub mod stuck;
 pub mod subagents;
 pub mod submission;

@@ -732,6 +732,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "eden_host_cap",
         "eden_mount_root",
         "eden_in_image_mounts",
+        "strict_disk",
         "eden_mount_protocol",
         "eden_hand_unit_patterns",
         "eden_probe_slice",
@@ -872,6 +873,12 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "stay in the slot directory; only the mount moves. Absent derives a per-host "
         "default under the user's local directory. List the key in ignorable_keys so an "
         "older wrkslots ignores it instead of refusing."
+    ),
+    "strict_disk": (
+        "Strict disk usage for agent creation: every lane needs a registered slot on a "
+        "nested image plus its own build-cache directory, and launchers refuse lanes "
+        "without one. Absent or false keeps historical behaviour. Needs a configured "
+        "build_cache_root. List the key in ignorable_keys so an older wrkslots ignores it."
     ),
     "eden_in_image_mounts": (
         "Mount Eden checkouts inside the worktrees image (#2975 eden-in-image-mounts): "
@@ -1928,6 +1935,7 @@ class Config:
     #: create proves Sapling discovery from the host namespace
     #: before it records the slot. Requires worktrees_image.
     eden_in_image_mounts: bool = False
+    strict_disk: bool = False
     #: Eden mount protocol for new slots (#2974): "fuse" or "nfs".
     eden_mount_protocol: str = "fuse"
     #: Hand-made per-slot daemon unit patterns (#2758): unit names with
@@ -6818,6 +6826,8 @@ def _config_from_raw(
     ):
         raise StateError("configuration.eden_in_image_mounts must be a boolean")
     eden_in_image_mounts = raw.get("eden_in_image_mounts", False) is True
+    if "strict_disk" in raw and not isinstance(raw["strict_disk"], bool):
+        raise StateError("configuration.strict_disk must be a boolean")
     eden_mount_protocol = _as_str(
         raw.get("eden_mount_protocol", "fuse"), "configuration.eden_mount_protocol"
     )
@@ -6911,6 +6921,7 @@ def _config_from_raw(
             )
         ),
         eden_in_image_mounts=eden_in_image_mounts,
+        strict_disk=raw.get("strict_disk", False) is True,
         eden_mount_protocol=eden_mount_protocol,
         eden_hand_unit_patterns=(
             ()
@@ -55273,6 +55284,85 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
             print(f"- {blocker['kind']}{where}: {blocker['detail']}")
     return 0
 
+
+
+def _image_mount(path: Path) -> dict[str, str] | None:
+    """The topmost longest mount holding path, when it's an image."""
+
+    target = os.path.realpath(path)
+    hits: list[tuple[int, int, str, str, str]] = []
+    try:
+        lines = Path("/proc/mounts").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).splitlines()
+    except OSError:
+        return None
+    for index, line in enumerate(lines):
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source, point, fstype = sandbox._unescape(parts[0]), sandbox._unescape(parts[1]), parts[2]
+        if target == point or target.startswith(point.rstrip("/") + "/"):
+            hits.append((len(point), index, source, point, fstype))
+    if not hits:
+        return None
+    _length, _index, source, point, fstype = max(hits)
+    if re.fullmatch(r"/dev/loop[0-9]+", source) or fstype.startswith("fuse"):
+        return {"source": source, "mount_point": point, "fstype": fstype}
+    return None
+
+
+def _cmd_strict_provision(args: argparse.Namespace) -> int:
+    """Prove strict disk mode and provision one slot's build cache.
+
+    Without SLOT it reports whether this workspace declares strict
+    mode, which is how launchers ask without parsing this file. With
+    one, the slot must be registered and its directory must sit on an
+    image mount; then <base>/<slug>/<slot> is created and linked from
+    the slot as build-out. The link names exactly that directory, so
+    it can't reach a sibling, and a link pointing anywhere else
+    refuses rather than being replaced.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    document: dict[str, object] = {"strict_disk": config.strict_disk}
+    if args.slot is not None:
+        if not config.strict_disk:
+            raise Refusal("this workspace doesn't declare strict_disk; nothing to provision")
+        _validate_name(args.slot, "slot")
+        state = _load_active(config, require_repository=False)
+        record = next((item for item in state.slots if item.slot == args.slot), None)
+        if record is None:
+            raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+        slot_dir = _record_slot_directory(config, record)
+        mount = _image_mount(slot_dir)
+        if mount is None:
+            raise Refusal(
+                f"slot {args.slot} at {slot_dir} isn't on an image mount; "
+                "strict disk mode needs a nested image slot, so migrate it "
+                "with wrkslots migrate or recreate it as an image slot"
+            )
+        if config.build_cache_root is None:
+            raise Refusal("strict_disk needs a configured build_cache_root")
+        cache = _slot_build_cache_root(config, args.slot)
+        assert cache is not None
+        if _image_mount(cache) is None:
+            raise Refusal(f"build cache {cache} isn't on an image mount")
+        (cache / "cargo").mkdir(parents=True, exist_ok=True)
+        link = slot_dir / "build-out"
+        if link.is_symlink():
+            if os.path.realpath(link) != os.path.realpath(cache):
+                raise Refusal(f"{link} points at {os.readlink(link)}, not {cache}")
+        elif link.exists():
+            raise Refusal(f"{link} exists and isn't the build-cache symlink")
+        else:
+            link.symlink_to(cache)
+        document.update(
+            slot=args.slot, slot_dir=str(slot_dir), image_mount=mount,
+            build_cache=str(cache), build_out_link=str(link),
+        )
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
 
 def _checkout_registration_gone(vcs: _GitVcs, repository: Path, path: Path) -> bool:
     """Whether `path`'s Git admin registration is gone while its files remain.
@@ -134088,6 +134178,19 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="print {slot, generation, removable, blockers} as JSON (default: human list)",
     )
     slot_blockers.set_defaults(handler=_cmd_slot_blockers)
+
+    strict_provision = subparsers.add_parser(
+        "strict-provision",
+        help="report strict disk mode, or provision one slot's build cache",
+        description=(
+            "Without SLOT, print whether this workspace declares strict_disk. "
+            "With one, prove the registered slot sits on an image mount, create "
+            "<build_cache_root>/<project>/<slot>, and link it from the slot as "
+            "build-out. Launchers call this before creating a lane."
+        ),
+    )
+    strict_provision.add_argument("slot", nargs="?", help="active slot name to provision")
+    strict_provision.set_defaults(handler=_cmd_strict_provision)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",

@@ -495,6 +495,9 @@ enum Commands {
     /// Pause automation input without suspending the harness or its running work
     #[command(after_help = "Example: agentctl pause reviewer")]
     Pause(Named),
+    /// Report strict disk violations in this registry, provable and inferred apart. Report only: pausing is default off and agentctl pause only holds automation input (#3334)
+    #[command(after_help = "Example: agentctl --registry ~/project/.agentctl strict-check")]
+    StrictCheck,
     /// Reset an idle headless turn-runner worker's conversation context
     #[command(after_help = "Example: agentctl reset worker")]
     Reset(Named),
@@ -8057,6 +8060,18 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             write_json(&report).map_err(Failure::Output)?;
             return Ok(if report["ok"] == true { 0 } else { 1 });
         }
+        Commands::StrictCheck => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let report = crate::strict_disk::detect(&args.registry, now)?;
+            let bad = report["violations"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
+            write_json(&report).map_err(Failure::Output)?;
+            return Ok(if bad { 1 } else { 0 });
+        }
         Commands::Health(value) => {
             if !value.blank_working {
                 return Err(Failure::Usage(
@@ -10589,6 +10604,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         | Commands::WatchAgents(_)
         | Commands::Tabs(_)
         | Commands::Health(_)
+        | Commands::StrictCheck
         | Commands::Hold(_)
         | Commands::Tail(_)
         | Commands::History(_)
