@@ -4303,7 +4303,10 @@ def _split_verb(argv: list[str] | None) -> tuple[str | None, str | None, list[st
 
 def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | None = None) -> int:
     run_started = time.time()
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # Exact flags only: gate.py sniffs this command for --steps, --groups,
+    # --json and --base, and an abbreviation like --st would slip past it.
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     parser.add_argument("--base", default=None, help="compare against this ref (default: origin/main)")
     parser.add_argument(
         "--all",
