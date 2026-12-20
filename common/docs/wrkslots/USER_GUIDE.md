@@ -2403,11 +2403,13 @@ Each slot's work before its first deletion is limited to 60 seconds of CPU, with
 backstop beside it. The clock starts before the locks, around the pre-lock Eden pass, and the same
 budget resumes through the lock-free validation, the locked phase and the work up to the first
 deletion, so other clients waiting for the lock are not kept waiting past their own limits by work
-a slot could have done without it. Eden stretches don't spend either clock: enumeration, salvage,
-proof and accounting, peer unmounts and the removal sequence run under the Eden pools the Eden
-section below describes, in-process FUSE hashing included, because a lazy checkout's Sapling
-children would otherwise spend this budget many times over and refuse at whichever bounded step
-came next. Nothing else gets that exclusion, so a mixed row's Git work still counts in full. The limit scales with the salvage work the slot carries: each initialized submodule
+a slot could have done without it. Eden stretches don't spend either clock. Enumeration, salvage,
+proof and accounting, peer unmounts, the removal sequence and the teardown are each a stretch, and
+the in-process FUSE hashing beside their calls sits inside one too, because a lazy checkout's
+Sapling children would otherwise spend this budget many times over and refuse at whichever bounded
+step came next. The Eden pools the Eden section below describes bound the calls in those stretches,
+not the hashing beside them. Nothing else gets that exclusion, so a mixed row's Git work still
+counts in full. The limit scales with the salvage work the slot carries: each initialized submodule
 (and each recorded checkout beyond the first) adds 15 seconds, up to a 600-second cap, because
 salvage must visit each of them with its own Git commands. A budget refusal names the phase in
 progress when the budget ran out (for example `budget phase when it ran out: salvage`), as well
@@ -2422,9 +2424,14 @@ refused by the batch and removed by `remove --no-lock-budget`. Three stretches a
 partway would leave a removal that only `wrkslots recover` can finish: the local Git registration
 repair that follows the path-fence rename, a rollback of the path fence, and the deletion of the
 slot. Once the first file is deleted, the slot's removal runs to completion, and its duration grows
-with the number of files in the slot. The JSON report gives the limit in `item_budget_seconds` and,
-for each removed slot, `seconds_before_deletion`: the real wall time it took to reach its first
-deletion, Eden stretches included, since excluding them from the budget doesn't rewrite history.
+with the number of files in the slot. The JSON report gives the limit in `item_budget_seconds` and
+`seconds_before_deletion` for each removed slot. Where the finish ends the item deadline at its
+first deletion, which is what the Git finish (a mixed row's finish included) does when it reaches
+that point, the field holds the real wall time the item took to get there, Eden stretches included,
+since excluding them from the budget doesn't rewrite history. A pure-Eden item reports null. Its
+finish never ends the deadline, because no path fence or first Git deletion gives it the point to
+end one at, so the field has nothing to hold and the item's `seconds` is the only duration the
+report carries for it.
 
 An ordinary `remove` holds the project registry lock only for its state transitions: it validates
 the slot, writes the finish journal and renames the slot directory behind its fence, then releases
@@ -4233,13 +4240,22 @@ number. The numbers come from the per-call caps below
 and the shape of the sequence, not from timing a real
 removal.
 
-These pools are the only bound Eden work answers to. The
-60-second item budget an agent removal carries doesn't
-charge an Eden stretch on either of its clocks, whether the
-stretch is the pre-lock enumeration, a locked inline proof,
-the handoff tail's draft accounting or the removal sequence
-itself, and whether the time went to Sapling children or to
-this process hashing through the FUSE mount. That matters
+These pools are the only bound Eden *calls* answer to. The
+in-process work beside them now answers to no time bound at
+all: this process hashing through the FUSE mount, the archive
+re-hash and the storage teardown's recursive deletes sit
+outside the pools, as the paragraph above says, and the
+exclusion below takes the item budget off them as well, which
+is the honest consequence of that exclusion rather than a
+bound of its own. A hung daemon can still hang a plain FUSE
+read on the inline routes. The item budget an agent removal
+carries -- 60 seconds before the salvage work it carries
+scales it, up to 600 -- doesn't charge an Eden stretch on
+either of its clocks, whether the stretch is the pre-lock
+enumeration, the archive, a locked inline proof, the handoff
+tail's draft accounting, or the removal sequence and teardown
+themselves, and whether the time went to Sapling children or
+to this process hashing through the FUSE mount. That matters
 because the item clock starts before the pre-lock pass and
 counts reaped children in full: a clean checkout that fits
 its pools used to spend the budget many times over, and
