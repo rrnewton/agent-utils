@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.7] - 2026-12-19
+
+### Fixed
+
+- A rollback that doesn't finish keeps its journal for the next apply, planning follows recovery, and an unreachable backend no longer reads as a finished install (#3105 farmd-tray-dashboard).
+
 ## [0.37.6] - 2026-12-19
 
 ### Fixed
