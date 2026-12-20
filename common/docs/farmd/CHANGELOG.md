@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.1] - 2026-12-20
+
+### Fixed
+
+- The readiness reader's list cap is a function rather than a closure, which the farm rightly refused for a lifetime the closure couldn't name. Nothing else compiled behind that one error, so this claims nothing about the suite yet.
+
 ## [0.39.0] - 2026-12-20
 
 ### Added

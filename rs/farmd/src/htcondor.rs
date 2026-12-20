@@ -842,7 +842,13 @@ fn ad_readiness(
     // name the static tokens don't configure vouches for nothing,
     // and a list longer than sixty-four profiles could spell isn't
     // read past its cap at all.
-    let capped = |text: &str| if text.len() > 16384 { "" } else { text };
+    fn capped(text: &str) -> &str {
+        if text.len() > 16384 {
+            ""
+        } else {
+            text
+        }
+    }
     let mut ready: Vec<String> = Vec::new();
     for name in capped(list).split(',').take(128) {
         if safe_id(name) && configured.iter().any(|c| c == name) && !ready.iter().any(|r| r == name)
