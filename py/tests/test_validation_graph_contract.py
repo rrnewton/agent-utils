@@ -2024,6 +2024,22 @@ def test_a_commit_plan_never_reads_todays_manifest(
     assert json.loads(capsys.readouterr().out)["change"]["target"]
 
 
+def test_json_beside_evidence_keeps_the_closed_plan_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3242 review: gate.py appends an evidence directory to a gated
+    `--json` run, so the pair is the case that matters, not each flag."""
+    validate = _validate_module()
+    evidence = tmp_path / "evidence"
+    assert validate.main(
+        ["commit", "HEAD", "--json", "--evidence-dir", str(evidence)]) == 0
+    stdout = json.loads(capsys.readouterr().out)
+    written = json.loads((evidence / "plan.json").read_text())
+    assert "needs" in stdout and "change" in stdout
+    assert "needs" not in written and "change" not in written
+    assert all("labels" not in step for step in written["graph"].values())
+
+
 def test_the_old_spellings_still_parse_as_aliases() -> None:
     validate = _validate_module()
     assert validate._split_verb(["adv", "--groups", "rust"]) == (None, None, ["--groups", "rust"])
