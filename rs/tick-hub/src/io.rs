@@ -929,6 +929,72 @@ elif below_action or below_pct:
 raise SystemExit(0)
 "#;
 
+const CATALOG_GIT_HOOKS_DRIFT: &str = r#"
+import hashlib, os, subprocess, sys
+name, repo, git_ref, source_dir, hooks_dir = sys.argv[1:6]
+hooks = sys.argv[6:]
+if not hooks_dir:
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--git-path", "hooks"],
+            capture_output=True, text=True, errors="replace",
+        )
+    except OSError as error:
+        print(f"summary=could-not-check: {error}")
+        raise SystemExit(75)
+    if res.returncode != 0 or not res.stdout.strip():
+        detail = (res.stderr or res.stdout or "rev-parse failed").strip().splitlines()[0][:200]
+        print(f"summary=could-not-check: could not resolve hooks dir for {repo}: {detail}")
+        raise SystemExit(75)
+    raw = res.stdout.strip()
+    hooks_dir = raw if os.path.isabs(raw) else os.path.join(repo, raw)
+drifted = []
+unknown = []
+checked = 0
+for hook in hooks:
+    spec = f"{git_ref}:{source_dir.rstrip('/')}/{hook}"
+    try:
+        show = subprocess.run(
+            ["git", "-C", repo, "show", spec],
+            capture_output=True,
+        )
+    except OSError as error:
+        print(f"summary=could-not-check: {error}")
+        raise SystemExit(75)
+    if show.returncode != 0:
+        unknown.append(f"{hook} (could not read {spec})")
+        continue
+    landed = show.stdout
+    installed_path = os.path.join(hooks_dir, hook)
+    try:
+        with open(installed_path, "rb") as fh:
+            installed = fh.read()
+    except OSError as error:
+        drifted.append(f"{hook} (NOT INSTALLED at {installed_path}: {error.strerror or error})")
+        continue
+    checked += 1
+    if hashlib.sha256(installed).hexdigest() != hashlib.sha256(landed).hexdigest():
+        drifted.append(f"{hook} ({len(installed)}B installed vs {len(landed)}B landed)")
+if drifted:
+    joined = ", ".join(drifted)
+    safe = joined.replace("\\", "\\\\").replace('"', '\\"')
+    safe_ref = git_ref.replace("\\", "\\\\").replace('"', '\\"')
+    print(f'HEALTH: {name} stale age_secs=0 threshold_secs=0 detail="DRIFT in {safe} against {safe_ref}"')
+    print(
+        f'ACTION: git-hooks-drift ref={git_ref} drifted={len(drifted)} '
+        f'title="installed git hook(s) drifted from {safe_ref}: {safe}"'
+    )
+    raise SystemExit(0)
+if unknown:
+    joined = "; ".join(unknown)
+    print(f"summary=could-not-check: could not compare hook baseline(s) against {git_ref}: {joined}")
+    raise SystemExit(75)
+safe_dir = hooks_dir.replace("\\", "\\\\").replace('"', '\\"')
+safe_ref = git_ref.replace("\\", "\\\\").replace('"', '\\"')
+print(f'HEALTH: {name} ok age_secs=0 threshold_secs=0 detail="installed == {safe_ref} for {checked} hook(s) in {safe_dir}"')
+raise SystemExit(0)
+"#;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -985,6 +1051,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             30,
         ),
         ("eden-checkouts", &["max"], 3600, 30),
+        (
+            "git-hooks-drift",
+            &["repo", "ref", "source_dir", "hooks", "hooks_dir"],
+            1800,
+            30,
+        ),
         (
             "bridge-health",
             &["registry", "bridge_state", "agentctl"],
@@ -1087,6 +1159,42 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                 ),
                 String::new(),
             )
+        }
+        "git-hooks-drift" => {
+            let repo = catalog_str(object, "repo", where_, "")?;
+            let git_ref = catalog_str(object, "ref", where_, "origin/main")?;
+            if git_ref.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'ref' must not contain whitespace"
+                )));
+            }
+            let source_dir = catalog_str(object, "source_dir", where_, "scripts/git-hooks")?;
+            let hooks = opt_str_list(object, "hooks", where_)?;
+            if hooks.is_empty() {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'hooks' must name at least one hook file"
+                )));
+            }
+            for hook in &hooks {
+                if trim(hook).is_empty()
+                    || hook.contains('/')
+                    || hook.contains('\\')
+                    || hook.chars().any(is_whitespace)
+                {
+                    return Err(TickConfigError(format!(
+                        "{where_}: invalid hook name {hook:?}"
+                    )));
+                }
+            }
+            let hooks_dir = if object.get("hooks_dir").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "hooks_dir", where_, "")?
+            } else {
+                String::new()
+            };
+            relay = true;
+            let mut args = vec![name.clone(), repo, git_ref, source_dir, hooks_dir];
+            args.extend(hooks);
+            (catalog_cmd(CATALOG_GIT_HOOKS_DRIFT, &args), String::new())
         }
         "btrfs-metadata" => {
             let mount = catalog_str(object, "mount", where_, "")?;
@@ -2042,5 +2150,116 @@ mod tests {
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }
+    }
+
+    #[test]
+    fn git_hooks_drift_detects_missing_matching_drifted_and_unreadable_baselines() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!(
+            "tick-hub-hooks-drift-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(repo.join("scripts/git-hooks")).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join("scripts/git-hooks/pre-push"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("scripts/git-hooks/pre-commit"),
+            "#!/bin/sh\necho ok\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "hooks"]);
+
+        let repo_str = repo.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - use: git-hooks-drift\n    repo: \"{repo_str}\"\n    ref: main\n    hooks: [pre-push, pre-commit]\n"
+        );
+
+        // 1. Not installed -> DRIFT (stale + ACTION)
+        let missing = run_case(&cfg);
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-hooks-drift stale ")));
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: git-hooks-drift ref=main drifted=2 ")));
+
+        // 2. Installed identically -> ok, 0 actions
+        std::fs::write(repo.join(".git/hooks/pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\necho ok\n").unwrap();
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: git-hooks-drift ok ")));
+
+        // 3. Installed hook modified -> DRIFT
+        std::fs::write(repo.join(".git/hooks/pre-push"), "#!/bin/sh\n# old\n").unwrap();
+        let drifted = run_case(&cfg);
+        assert_eq!(drifted.actions_emitted, 1);
+        assert!(drifted
+            .lines
+            .iter()
+            .any(|l| l.contains("pre-push") && l.starts_with("ACTION: git-hooks-drift ")));
+
+        // 4. Unreadable ref baseline -> NO_RESULT (exit 75, never healthy)
+        let bad_ref = run_case(&format!(
+            "checks:\n  - use: git-hooks-drift\n    repo: \"{repo_str}\"\n    ref: nonexistent-ref\n    hooks: [pre-push]\n"
+        ));
+        assert!(bad_ref
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: git-hooks-drift ")));
+
+        // 5. Invalid config refused
+        for bad in [
+            r#"{"checks":[{"use":"git-hooks-drift","repo":"/tmp"}]}"#,
+            r#"{"checks":[{"use":"git-hooks-drift","repo":"/tmp","hooks":["../evil"]}]}"#,
+            r#"{"checks":[{"use":"git-hooks-drift","hooks":["pre-push"]}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

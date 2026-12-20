@@ -54,6 +54,7 @@ checks:
   - {use: btrfs-metadata, mount: /data}
   - {use: disk-free, path: /data, action_gb: 250, pressure_gb: 200, error_gb: 100}
   - {use: eden-checkouts, max: 5}
+  - {use: git-hooks-drift, repo: ~/work/team, ref: origin/main, hooks: [pre-push, pre-commit]}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
   - {use: slot-orphans, project_root: ~/work/team}
@@ -70,7 +71,10 @@ optional `pressure_gb`, `error_gb` (default 100), and optional `min_free_pct`,
 relaying a `HEALTH:` line plus `ACTION: disk-pressure` (and `ERROR:` below the
 error floor). `eden-checkouts` counts
 live `fuse.edenfs` mounts without touching the daemon, since asking Eden can
-start one. `bridge-health` treats only the documented down and degraded exits
+start one. `git-hooks-drift` hashes installed git hooks against a ref's
+`source_dir` (default `scripts/git-hooks`), emitting `ACTION: git-hooks-drift`
+when any hook is missing or modified and `NO_RESULT` when baselines cannot be
+read. `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.

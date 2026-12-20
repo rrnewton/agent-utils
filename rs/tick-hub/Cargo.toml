@@ -1,6 +1,6 @@
 [package]
 name = "tick-hub"
-version = "0.7.0"
+version = "0.8.0"
 description = "Run one scheduled tick that evaluates cadenced reminders and emits machine-readable health and action lines."
 readme = "README.md"
 keywords = ["scheduler", "automation", "reminders", "health-checks"]
