@@ -2519,7 +2519,9 @@ mod tests {
         client.write_all(head.as_bytes()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let (cache, n) = counting(fixture_doc("busy"));
-        handle(server, &cache, "secret", "127.0.0.1:9999");
+        let cache = Arc::new(cache);
+        let h: Handler = Arc::new(move |req| respond(&cache, "secret", "127.0.0.1:9999", req));
+        handle_within(server, &h, HEAD_DEADLINE);
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
