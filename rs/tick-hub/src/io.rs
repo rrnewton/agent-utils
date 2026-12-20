@@ -833,7 +833,7 @@ except Exception as error:
     raise SystemExit(75)
 print(f"teams={len(teams)}")
 print(f"gaps={len(gaps)}")
-print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
+print("detail=" + " ".join(("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant").split())[:300])
 raise SystemExit(0 if gaps else 1)
 "#;
 
@@ -842,6 +842,10 @@ fn catalog_quote(value: &str) -> String {
 }
 
 fn catalog_cmd(script: &str, args: &[String]) -> String {
+    let script = format!(
+        "try:\n{}\nexcept SystemExit:\n    raise\nexcept Exception as error:\n    print(f'summary=could-not-check: {{error}}')\n    raise SystemExit(75)\n",
+        script.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+    let script = &script;
     let mut parts = vec!["python3".to_string(), "-c".into(), catalog_quote(script)];
     parts.extend(args.iter().map(|a| catalog_quote(a)));
     // Python is a declared dependency of the catalog, and a missing
@@ -885,7 +889,7 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         ("agent-watch", &["registry", "agentctl"], 900, 300),
         ("slot-orphans", &["project_root", "wrkslots"], 21600, 600),
         ("vibe-talk-ready", &["url"], 300, 30),
-        ("disk-nested-images", &["checker", "teams", "top_coordinator_cwd"], 21600, 300),
+        ("disk-nested-images", &["checker", "teams", "top_coordinator"], 21600, 300),
     ];
     let Some((_, params, default_cadence, timeout)) = specs.iter().find(|(n, _, _, _)| *n == use_)
     else {
@@ -1005,9 +1009,9 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                 };
                 args.push(format!("{team}={root}"));
             }
-            if object.contains_key("top_coordinator_cwd") {
-                args.push("--top-coordinator-cwd".into());
-                args.push(catalog_str(object, "top_coordinator_cwd", where_, "")?);
+            if object.contains_key("top_coordinator") {
+                args.push("--top-coordinator".into());
+                args.push(catalog_str(object, "top_coordinator", where_, "")?);
             }
             (catalog_cmd(CATALOG_DISK, &args),
              "strict disk report: {gaps} gaps over {teams} teams — {detail} (report only, not enforcement)".into())

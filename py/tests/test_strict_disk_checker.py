@@ -31,3 +31,16 @@ def test_comments_missing_profiles_and_sibling_prefixes(tmp_path: Path) -> None:
     assert any("profiles.json" in gap for gap in report["gaps"])
     assert report["checks"]["image_mounted_at"] == []
     assert check.home_device()
+
+
+def test_strings_cant_configure(tmp_path: Path) -> None:
+    check = _checker(); root = tmp_path / "team"; root.mkdir()
+    (root / ".wrkslots.yml").write_text(
+        'note: "worktrees_image path: /x build_cache_root: /y"\n', encoding="utf-8")
+    (root / ".agentctl").mkdir()
+    (root / ".agentctl/profiles.json").write_text(
+        '{"profiles":{"a":"nope","b":{"write_sandbox":"false"}}}', encoding="utf-8")
+    report = check.team("team", str(root), {})
+    assert report["status"] == "partial"
+    assert any("isn't a mapping" in g for g in report["gaps"])
+    assert report["checks"]["lane_profiles"]["boxed"] == 0

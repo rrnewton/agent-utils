@@ -70,13 +70,11 @@ def config_text(root: Path) -> str:
 
 
 def find(text: str, key: str) -> str | None:
-    match = (
-        re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M)
-        or re.search(rf'"{key}":\s*"([^"]+)"', text)
-        or re.search(rf"^{key}:\s*(\S+)", text, re.M)
-        or re.search(rf"\b{key}: ([^,}}]+)", text)
-    )
-    return match.group(1).strip().strip('"\'') if match else None
+    for line in text.splitlines():
+        match = re.match(rf"{key}:\s*([^\s#]+)\s*$", line)
+        if match:
+            return match.group(1).strip(chr(34)+chr(39))
+    return None
 
 
 def unit(name: str) -> dict[str, object]:
@@ -102,7 +100,8 @@ def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
         return {"team": name, "status": "not started",
                 "gaps": ["no .wrkslots.yml"], "checks": checks}
     text = config_text(root)
-    section = text.split("worktrees_image", 1)[1] if "worktrees_image" in text else ""
+    section_match = re.search(r"(?m)^worktrees_image:\s*\n((?:[ \t]+[^\n]*\n?)*)", text)
+    section = "\n".join(line.strip() for line in section_match.group(1).splitlines()) if section_match else ""
     image = find(section, "path") if section else None
     machines = re.search(r"machines[^\]]*\[([^\]]*)\]", section)
     host = socket.gethostname().split(".")[0]
@@ -137,12 +136,13 @@ def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
                 gaps.append("profiles.json names no profiles")
             for profile_name, value in profiles.items() if isinstance(profiles, dict) else []:
                 if not isinstance(value, dict):
+                    gaps.append(f"profile {profile_name} isn't a mapping")
                     continue
                 if value.get("role") == "coordinator":
                     continue
                 if value.get("mode") == "headless":
                     headless += 1
-                if value.get("write_sandbox"):
+                if value.get("write_sandbox") is True:
                     boxed += 1
                 else:
                     unboxed += 1
@@ -212,10 +212,13 @@ def stores(mnt: dict[str, Mount]) -> dict[str, object]:
 
 
 def services() -> dict[str, dict[str, object]]:
-    output = subprocess.run(
+    run = subprocess.run(
         ["systemctl", "--user", "list-units", "--all", "--no-legend"],
         capture_output=True, text=True, check=False,
-    ).stdout
+    )
+    if run.returncode:
+        return {"systemctl": {"error": f"list-units exited {run.returncode}", "persistent": False}}
+    output = run.stdout
     names = [word for line in output.splitlines() for word in line.split()
              if word.endswith(".service")
              and re.search(r"(storage-|wrkslots-image|agent-watch|agentctl-watch|agentctl-slack|farmd-)", word)]
@@ -287,14 +290,17 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--team", action="append", default=[])
     parser.add_argument("--io", type=int, default=0)
-    parser.add_argument("--top-coordinator-cwd", default="")
+    parser.add_argument("--top-coordinator", default="")
     args = parser.parse_args()
     mnt = mounts()
     store = stores(mnt)
     service = services()
     report: dict[str, object] = {"teams": [], "stores": store, "services": service}
     # Eden list can start a daemon, so only ask when one already runs.
-    if subprocess.run(["pgrep", "-x", "edenfs"], capture_output=True, check=False).returncode == 0:
+    pgrep = subprocess.run(["pgrep", "-x", "edenfs"], capture_output=True, check=False)
+    if pgrep.returncode not in (0, 1):
+        report["eden_checkouts"] = "unknown"
+    elif pgrep.returncode == 0:
         try:
             report["eden_checkouts"] = len(subprocess.run(
                 ["eden", "list"], capture_output=True, text=True, timeout=30, check=False
@@ -341,13 +347,24 @@ def main() -> int:
         host_gaps.append(f"transient services won't survive reboot: {', '.join(transient[:6])}")
     if isinstance(report["eden_checkouts"], int) and report["eden_checkouts"] > 5:
         host_gaps.append(f"{report['eden_checkouts']} Eden checkouts on this host")
-    exempt = os.path.expanduser(args.top_coordinator_cwd)
-    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"
-               and not (exempt and r["cwd"] == exempt)]
+    exempt_name, _, exempt_cwd = args.top_coordinator.partition("=")
+    exempt_cwd = os.path.expanduser(exempt_cwd).rstrip("/")
+    registered = False
+    for root in roots.values():
+        record = Path(root) / ".agentctl/agents" / exempt_name / "agent.json"
+        try:
+            registered = json.loads(record.read_text(encoding="utf-8")).get("name") == exempt_name
+        except (OSError, ValueError):
+            pass
+    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"]
+    if exempt_name and exempt_cwd and registered:
+        matching = [r for r in outside if str(r["cwd"]).rstrip("/") == exempt_cwd]
+        if matching:
+            outside.remove(matching[0])
     farmd = store["farmd"]
-    if isinstance(farmd, dict) and farmd.get("images_in_home"):
+    if isinstance(farmd, dict) and farmd.get("images_in_home") and not on_image(str(farmd.get("state")), mnt):
         host_gaps.append(f"farmd images in home: {farmd['images_in_home']}")
-    opened = [r for r in outside if r["open_outside_designated"]]
+    opened = [r for r in fleet if r["team"] != "unattributed" and r["open_outside_designated"]]
     if opened:
         host_gaps.append(f"{len(opened)} team agents hold files outside designated areas (inferred)")
     failed_units = [n for n, v in service.items() if "error" in v]

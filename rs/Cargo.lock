@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "tick-hub"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "build-stamp",
  "glob",

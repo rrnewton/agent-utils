@@ -138,7 +138,7 @@ checks:
 
 Any entry may override name or cadence_secs. Unknown names, unknown
 parameters, and bad thresholds refuse by name. The disk check reports
-gaps without enforcing; top_coordinator_cwd names the one temporary exception.
+gaps without enforcing; top_coordinator names the one temporary exception.
 "#;
 
 fn quickstart(c: Palette) -> String {
@@ -827,7 +827,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.3.3\n"));
+        assert!(version.starts_with("tick-hub 0.3.4\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

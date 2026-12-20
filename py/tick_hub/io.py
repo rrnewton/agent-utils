@@ -508,7 +508,7 @@ except Exception as error:
     raise SystemExit(75)
 print(f"teams={len(teams)}")
 print(f"gaps={len(gaps)}")
-print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
+print("detail=" + " ".join(("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant").split())[:300])
 raise SystemExit(0 if gaps else 1)
 """
 
@@ -518,6 +518,9 @@ def _catalog_quote(value: str) -> str:
 
 
 def _catalog_cmd(script: str, *args: str) -> str:
+    script = "try:\n" + "\n".join("    " + line for line in script.splitlines()) + (
+        "\nexcept SystemExit:\n    raise\nexcept Exception as error:\n"
+        "    print(f'summary=could-not-check: {error}')\n    raise SystemExit(75)\n")
     inner = " ".join([_catalog_quote(sys.executable), "-c", _catalog_quote(script), *map(_catalog_quote, args)])
     return (f"{inner}; rc=$?; case $rc in 0|1|75) exit $rc;; *) "
             "echo \"summary=could-not-check: catalog wrapper exited $rc\"; exit 75;; esac")
@@ -542,7 +545,7 @@ def _check_from(value: object, where: str) -> Reminder:
         "agent-watch": (frozenset({"registry", "agentctl"}), 900, 300),
         "slot-orphans": (frozenset({"project_root", "wrkslots"}), 21600, 600),
         "vibe-talk-ready": (frozenset({"url"}), 300, 30),
-        "disk-nested-images": (frozenset({"checker", "teams", "top_coordinator_cwd"}), 21600, 300),
+        "disk-nested-images": (frozenset({"checker", "teams", "top_coordinator"}), 21600, 300),
     }
     if use not in specs:
         raise TickConfigError(
@@ -601,8 +604,8 @@ def _check_from(value: object, where: str) -> Reminder:
         args = [_catalog_str(obj, "checker", where)]
         for team in sorted(teams):
             args += ["--team", f"{team}={os.path.expanduser(teams[team])}"]
-        if "top_coordinator_cwd" in obj:
-            args += ["--top-coordinator-cwd", _catalog_str(obj, "top_coordinator_cwd", where)]
+        if "top_coordinator" in obj:
+            args += ["--top-coordinator", _catalog_str(obj, "top_coordinator", where)]
         cmd = _catalog_cmd(_CATALOG_DISK, *args)
         title = ("strict disk report: {gaps} gaps over {teams} teams — {detail} "
                  "(report only, not enforcement)")
