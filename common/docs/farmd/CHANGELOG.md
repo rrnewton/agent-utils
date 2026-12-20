@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.5] - 2026-12-19
+
+### Fixed
+
+- A crashed install recovers first on the next apply, through a lock and a checked journal written before anything moves, and the page no longer claims the farm answered when it didn't (#3105 farmd-tray-dashboard).
+
 ## [0.37.4] - 2026-12-19
 
 ### Added

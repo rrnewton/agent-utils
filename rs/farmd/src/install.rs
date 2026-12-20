@@ -202,11 +202,90 @@ fn systemd_word(s: &str) -> String {
 
 fn tray_unit(binary: &Path, client: &Path) -> Vec<u8> {
     format!(
-        "[Unit]\nDescription=farmd tray\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nExecStart={} tray --client-config {}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=graphical-session.target\n",
+        "[Unit]\nDescription=farmd tray\nStartLimitIntervalSec=300\nStartLimitBurst=3\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nExecStart={} tray --client-config {}\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=graphical-session.target\n",
         systemd_word(&binary.to_string_lossy()),
         systemd_word(&client.to_string_lossy())
     )
     .into_bytes()
+}
+
+/// One in-flight install, written before anything moves. A crash
+/// between the backups and the last rename would otherwise leave a
+/// mixture nobody could name; the next apply reads this first and
+/// restores the previous set before it plans its own.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    schema: String,
+    entries: Vec<JournalEntry>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalEntry {
+    path: PathBuf,
+    backup: PathBuf,
+    had_existing: bool,
+}
+
+fn install_lock(config_dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("install mkdir {}: {e}", config_dir.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(config_dir.join(".install.lock"))
+        .map_err(|e| format!("install lock: {e}"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("install-busy: another install holds the lock; wait for it rather than interleaving two transactions".into());
+    }
+    Ok(file)
+}
+
+/// Restore a crashed install, checked: the journal may name only
+/// this request's artifacts and backups beside them, so a planted
+/// journal can't turn recovery into a delete.
+fn recover(request: &Request, items: &[Artifact]) -> Result<(), String> {
+    let path = request.config_dir.join("install-journal.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    if bytes.len() > 65536 {
+        return Err("install-journal: past 64 KiB".into());
+    }
+    let journal: Journal = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("install-journal: {e}; nothing was touched"))?;
+    if journal.schema != "farmd/install-journal/v1" || journal.entries.len() > items.len() {
+        return Err("install-journal: shape this build didn't write; nothing was touched".into());
+    }
+    for entry in &journal.entries {
+        let Some(item) = items.iter().find(|a| a.path == entry.path) else {
+            return Err(format!(
+                "install-journal: {} isn't an artifact of this request",
+                entry.path.display()
+            ));
+        };
+        if entry.backup.parent() != item.path.parent()
+            || !entry
+                .backup
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".farmd-backup-"))
+        {
+            return Err("install-journal: a backup doesn't sit beside its artifact".into());
+        }
+    }
+    for entry in &journal.entries {
+        if entry.backup.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&entry.path);
+            std::fs::rename(&entry.backup, &entry.path)
+                .map_err(|e| format!("install recovery {}: {e}", entry.path.display()))?;
+        } else if !entry.had_existing {
+            let _ = std::fs::remove_file(&entry.path);
+        }
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("install journal: {e}"))?;
+    Ok(())
 }
 
 fn artifacts(request: &Request, self_bytes: &[u8]) -> Result<Vec<Artifact>, String> {
@@ -347,6 +426,26 @@ fn commit(
     }
     // Move what stands aside, then rename the staged set in. Any
     // failure restores backups and removes what landed.
+    let journal_path = request.config_dir.join("install-journal.json");
+    if !changed.is_empty() {
+        let journal = Journal {
+            schema: "farmd/install-journal/v1".into(),
+            entries: changed
+                .iter()
+                .enumerate()
+                .map(|(i, a)| JournalEntry {
+                    path: a.path.clone(),
+                    backup: a
+                        .path
+                        .parent()
+                        .unwrap()
+                        .join(format!(".farmd-backup-{stamp}-{i}")),
+                    had_existing: a.path.symlink_metadata().is_ok(),
+                })
+                .collect(),
+        };
+        atomic_write(&journal_path, &serde_json::to_vec(&journal).unwrap())?;
+    }
     let mut backups: Vec<Option<PathBuf>> = vec![None; changed.len()];
     let mut landed = 0usize;
     let result = (|| -> Result<(), String> {
@@ -391,6 +490,7 @@ fn commit(
             }
         }
         cleanup(&staged);
+        let _ = std::fs::remove_file(&journal_path);
         return Err(format!("{e}; the previous install stands unchanged"));
     }
     // The previous binary keeps the name install.sh taught people.
@@ -403,6 +503,7 @@ fn commit(
             }
         }
     }
+    let _ = std::fs::remove_file(&journal_path);
     Ok(())
 }
 
@@ -506,7 +607,10 @@ pub(crate) fn run_progress(
     let planned = actions(&items);
     let changed = planned.iter().any(|a| a.action != "unchanged");
     if mode == "apply" {
-        commit(&items, None, progress)?;
+        let _lock = install_lock(&request.config_dir)?;
+        recover(request, &items)?;
+        let items = artifacts(request, self_bytes)?;
+        commit(request, &items, None, progress)?;
     } else if mode != "plan" && mode != "status" {
         return Err("usage: farmd install plan|apply|status --request FILE|-".into());
     }
@@ -601,7 +705,10 @@ mod tests {
         let items = artifacts(&changed, b"new-binary").unwrap();
         // Fail at every commit position; the old set must stand whole.
         for at in 0..4 {
-            assert!(commit(&items, Some(at), &|_| {}).is_err(), "position {at}");
+            assert!(
+                commit(&changed, &items, Some(at), &|_| {}).is_err(),
+                "position {at}"
+            );
             assert_eq!(
                 std::fs::read(r.prefix.join("bin/farmd")).unwrap(),
                 b"old-binary",
@@ -619,6 +726,54 @@ mod tests {
                 "{at}"
             );
         }
+    }
+
+    #[test]
+    fn a_crashed_install_recovers_before_the_next_one() {
+        let d = scratch("journal");
+        let r = request(&d, true);
+        run("apply", &r, b"old-binary").unwrap();
+        // A crash after the binary landed and before the rest: the
+        // journal and the backup stand, the new binary is in place.
+        let binary = r.prefix.join("bin/farmd");
+        let backup = r.prefix.join("bin/.farmd-backup-crash-0");
+        std::fs::rename(&binary, &backup).unwrap();
+        std::fs::write(&binary, b"half-new").unwrap();
+        let journal = Journal {
+            schema: "farmd/install-journal/v1".into(),
+            entries: vec![JournalEntry {
+                path: binary.clone(),
+                backup,
+                had_existing: true,
+            }],
+        };
+        atomic_write(
+            &r.config_dir.join("install-journal.json"),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        let report = run("apply", &r, b"old-binary").unwrap();
+        assert!(
+            !report.changed,
+            "recovery plus the same request changes nothing"
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old-binary");
+        assert!(!r.config_dir.join("install-journal.json").exists());
+        // A planted journal naming anything else touches nothing.
+        let journal = Journal {
+            schema: "farmd/install-journal/v1".into(),
+            entries: vec![JournalEntry {
+                path: d.join("elsewhere"),
+                backup: d.join(".farmd-backup-x-0"),
+                had_existing: false,
+            }],
+        };
+        atomic_write(
+            &r.config_dir.join("install-journal.json"),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(run("apply", &r, b"old-binary").is_err());
     }
 
     #[test]
