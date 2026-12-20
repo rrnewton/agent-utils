@@ -1987,6 +1987,14 @@ refuses a profile declaring that key at start and on revive.
   and that isn't proof.
 - **Unknown TUI and headless**: none and n/a; neither takes a slot.
 
+The slot itself has to be an agent slot, for every harness alike (#3132
+slot-type-launch). Wrkslots infers the record's type and carries it in the
+reply, and a validate slot refuses by name in both editions — on start, the
+root relay line, revive and the owner bind — with a fresh agent slot or
+`wrkslots run` named instead. It adds and removes no per-harness support,
+since a validate lane never could finish its lifecycle; the row above is
+unchanged.
+
 Mount-sandboxed monorepo work isn't supported in any mode, a build tool or
 watcher through the alias isn't proven (#1685) — the alias's ancestors
 don't get the ownership cover the checkout and its backing get, so Sapling's
