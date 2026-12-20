@@ -859,8 +859,31 @@ mod tests {
                 "--",
                 "/bin/true",
             ])
-            .output();
-        if !matches!(probe, Ok(ref o) if o.status.success()) {
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let probe = probe.and_then(|mut child| {
+            let out = child.stdout.take().map(spawn_reader);
+            let err = child.stderr.take().map(spawn_reader);
+            let started = Instant::now();
+            let status = loop {
+                match child.try_wait()? {
+                    Some(s) => break s,
+                    None if started.elapsed() >= PROBE_TIMEOUT => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "probe timed out",
+                        ));
+                    }
+                    None => thread::sleep(POLL),
+                }
+            };
+            Ok((status, join_reader(out), join_reader(err)))
+        });
+        if !matches!(probe, Ok(ref o) if o.0.success()) {
             eprintln!("SKIP bus_init_identity_refusal: {probe:?}");
             return;
         }
