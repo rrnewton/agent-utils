@@ -464,6 +464,22 @@ steps:
     hint: *rust_test_hint
 
   - group: farmd
+    job: pytest-sapling-image
+    desc: farmd pytest/Sapling image recipe (pins, runner refusals, and dark terms agree)
+    # Light and offline by construction: no image is built and nothing is
+    # fetched, because a 6 GB base isn't a validation step. The disposable
+    # job on a real box is that proof, recorded in the recipe's README.
+    cmd: python3 rs/farmd/images/pytest-sapling/test_pytest_sapling_image.py
+    jobs_flag: ""
+    labels: [validation-workspace, validation-rust-workspace-tests, component-farmd]
+    timeout: 120
+    cpu_timeout: 60
+    hint:
+      est_duration_s: 2
+      classification: light
+      rss_baseline_bytes: 268435456
+
+  - group: farmd
     job: dashboard-js
     desc: farmd dashboard shell tests (a dead or hung server can't leave a green page)
     # Node rather than a browser: the shell's only logic is the token, the poll,

@@ -2572,6 +2572,18 @@ fn static_refusal(
     if profile.cpuset {
         return Err("manifest-cpuset-unmodelled".into());
     }
+    // No field carries this grant, deliberately, and the producer
+    // refuses it rather than hashing a bool. The id is an undeclared
+    // host input a job can read and write into its outputs, so a bool
+    // would let two boxes share a fingerprint for results that name
+    // different hosts, while keying the value (or its hash) would
+    // advertise a stable correlator for the box in every claim.
+    // Neither is an identity worth having, so such a profile simply
+    // has no manifest, on the host profile's terms, and the schema
+    // and sandbox version don't move for a grant nothing hashes.
+    if profile.executor.host_machine_id {
+        return Err("manifest-host-machine-id-unmodelled: the host machine identity is an undeclared input, so a profile mounting it has no manifest".into());
+    }
     if profile.executor.kind == "docker" {
         return Err(
             "manifest-docker-unproven: no recorded Docker inspect record proves its Digest arm"
@@ -2761,6 +2773,13 @@ mod producer_tests {
             ),
             (|p| p.classes = vec!["soak".into()], "background"),
             (|p| p.cpuset = true, "cpuset"),
+            // #3188: no field hashes the grant, so the producer
+            // refuses it rather than letting two boxes share a
+            // fingerprint for outputs that name different hosts.
+            (
+                |p| p.executor.host_machine_id = true,
+                "host-machine-id-unmodelled",
+            ),
             (|p| p.executor.kind = "host".into(), "no-producer"),
             (|p| p.executor.kind = "oci-runner".into(), "no-producer"),
             (|p| p.executor.kind = "docker".into(), "docker-unproven"),

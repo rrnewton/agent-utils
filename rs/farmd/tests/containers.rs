@@ -2153,6 +2153,16 @@ fn reap_retains_unparsable_idless_and_absent_runtime_records() {
                 "empty_mounts": ["/test", "/test"]}),
         ),
         (
+            "docker-machine-id-g1",
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(),
+                "host_machine_id": true}),
+        ),
+        (
+            "identity-machine-id-g1",
+            json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
+                "identity": {"uid": 0, "gid": 0}, "host_machine_id": true}),
+        ),
+        (
             "identity-device-g1",
             json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
                 "identity": {"uid": 0, "gid": 0},
@@ -4373,4 +4383,167 @@ fn empty_mount_argv_is_one_flag_and_default_is_unchanged() {
         !healthy && text.contains("empty-mount-not-allowlisted"),
         "{text}"
     );
+}
+
+#[test]
+fn host_machine_id_argv_is_one_read_only_bind_and_default_is_unchanged() {
+    if !amd64() {
+        return;
+    }
+    let farm = Farm::new("machineidfake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let base = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image.clone()),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 128,
+        ..Default::default()
+    };
+    let dirs = |name: &str| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout", "leaf"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        attempt
+    };
+    let plan = |ex: &farmd::executor::Executor, attempt: &Path, network: &str, governed: bool| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string()],
+            &governed_job(384 << 20),
+            &farmd::executor::AttemptDirs {
+                attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            network,
+            None,
+            governed
+                .then(|| farmd::executor::GovernedJob {
+                    leaf: attempt.join("leaf"),
+                    generation: 1,
+                    exe: PathBuf::from(BIN),
+                })
+                .as_ref(),
+        )
+    };
+    let runs = |log: &Path| -> Vec<Vec<String>> {
+        calls(log)
+            .into_iter()
+            .filter(|c| c.iter().any(|x| x == "--cidfile"))
+            .collect()
+    };
+    let attempt = dirs("plain-g1");
+    let mut p = plan(&base, &attempt, "none", false).unwrap();
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(!record.contains("host_machine_id"), "{record}");
+    assert!(p.program.output().unwrap().status.success());
+    let plain = runs(&log)[0].clone();
+    assert!(!plain.iter().any(|x| x.contains("machine-id")), "{plain:?}");
+
+    // The positive leg depends on the box this suite runs on, and
+    // that's stated rather than faked: config carries no path, so
+    // there's no honest way to point plan at a scratch file, and an
+    // environment override would be exactly the hole the bool exists
+    // to close. A box with an id proves the one bind; a container
+    // whose own /etc/machine-id is empty, which is where farm jobs
+    // run this suite, proves plan refuses by name instead. The probe
+    // itself is unit-tested against scratch files either way.
+    let ex = farmd::executor::Executor {
+        host_machine_id: true,
+        ..base.clone()
+    };
+    match farmd::executor::probe_host_machine_id() {
+        Ok(()) => {
+            let mut p = plan(&ex, &attempt, "none", false).unwrap();
+            let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+            assert!(record.contains(r#""host_machine_id":true"#), "{record}");
+            assert!(p.program.output().unwrap().status.success());
+            let flag = "/etc/machine-id:/etc/machine-id:ro,nosuid,nodev,noexec";
+            let run = runs(&log)[1].clone();
+            assert_eq!(run.iter().filter(|x| *x == flag).count(), 1, "{run:?}");
+            // Exactly one bind past the default, spelled as its own -v,
+            // and the root stays read-only beside it.
+            let at = run.iter().position(|x| x == flag).unwrap();
+            assert_eq!(run[at - 1], "-v", "{run:?}");
+            let mut without = run.clone();
+            without.drain(at - 1..=at);
+            assert_eq!(without, plain, "the bind changed something beside itself");
+            assert!(run.iter().any(|x| x == "--read-only"), "{run:?}");
+            // Governed rides the same bind, on /checkout's mechanism.
+            let gov = dirs("gov-g1");
+            let mut p = plan(&ex, &gov, "none", true).unwrap();
+            assert!(p.program.output().unwrap().status.success());
+            let run = runs(&log)[2].clone();
+            assert!(run.iter().any(|x| x == flag), "{run:?}");
+            assert!(run.iter().any(|x| x == "--cgroups=split"), "{run:?}");
+            let (lines, healthy) = ex.doctor("boxed", "none", false, false);
+            let text = lines.join("\n");
+            assert!(healthy, "{text}");
+            for want in [
+                "host machine identity",
+                "the value isn't reported",
+                "ro,nosuid,nodev,noexec",
+                "no manifest",
+                "doctor starts no container",
+            ] {
+                assert!(text.contains(want), "{want} in {text}");
+            }
+        }
+        Err(why) => {
+            let fresh = dirs("refused-g1");
+            let e = plan(&ex, &fresh, "none", false).err().unwrap();
+            assert_eq!(e, why, "plan didn't keep the probe's own name");
+            assert!(
+                !fresh.join("container.json").exists(),
+                "a refused attempt left a record"
+            );
+            let (lines, healthy) = ex.doctor("boxed", "none", false, false);
+            let text = lines.join("\n");
+            assert!(!healthy && text.contains(&why), "{text}");
+        }
+    }
+
+    // plan rechecks the shape, so a hand-built executor grants nothing
+    // config load would have refused, and it writes no record.
+    for (name, ex, network, why) in [
+        (
+            "docker",
+            farmd::executor::Executor {
+                kind: "docker".into(),
+                ..ex.clone()
+            },
+            "none",
+            "host-machine-id-executor-unproven",
+        ),
+        (
+            "host",
+            farmd::executor::Executor {
+                kind: "host".into(),
+                image: None,
+                binary: None,
+                ..ex.clone()
+            },
+            "none",
+            "host-machine-id-executor-unproven",
+        ),
+        (
+            "egress",
+            ex.clone(),
+            "egress",
+            "host-machine-id-network-unproven",
+        ),
+        (
+            "hostnet",
+            ex.clone(),
+            "host",
+            "host-machine-id-network-unproven",
+        ),
+    ] {
+        let attempt = dirs(name);
+        let e = plan(&ex, &attempt, network, false).err().unwrap();
+        assert!(e.starts_with(why), "{name}: {e}");
+        assert!(!attempt.join("container.json").exists(), "{name}");
+    }
 }

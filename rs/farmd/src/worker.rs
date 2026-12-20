@@ -25,6 +25,9 @@ type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;
 /// directory ancestry. The size is the whole question that varies,
 /// so profiles that share one share a probe.
 type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
+/// The cached machine identity probe and when it was taken; absent
+/// inside where no profile names the grant.
+type MachineIdCache = Arc<Mutex<(Option<Instant>, Option<Result<(), String>>)>>;
 
 /// What one poll learned about this host, taken before admission
 /// touches the accounting lock. A device open and an NSS lookup are
@@ -34,6 +37,11 @@ type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
 struct HostProbes {
     devices: DeviceProbes,
     identities: IdentityProbes,
+    /// The host machine identity probe (#3188), present only where
+    /// some profile names the grant. A result and never a value:
+    /// admission needs to know the file is mountable, not which box
+    /// this is.
+    machine_id: Option<Result<(), String>>,
     /// `CONTAINER_HOST` as the snapshot found it, carried along so
     /// the probes and the shape checks can't disagree about it.
     container_host: bool,
@@ -117,6 +125,31 @@ fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> O
                 i.size
             )),
         })
+    })
+}
+
+/// Why this profile refuses a job over the host machine identity, if
+/// so: the shape first, so a service keeps its own name, then the
+/// cached host probe. A missing probe refuses rather than guessing,
+/// exactly as a missing device probe does, and a plain profile never
+/// looks at the file at all.
+fn machine_id_refusal(profile: &Profile, probes: &HostProbes) -> Option<String> {
+    executor::host_machine_id_shape_error(
+        profile.executor.host_machine_id,
+        profile.executor.identity.is_some(),
+        &profile.executor.kind,
+        &profile.network,
+        probes.container_host,
+    )
+    .or_else(|| {
+        profile.executor.host_machine_id.then(|| match &probes.machine_id {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e.clone()),
+            None => Some(
+                "host-machine-id-unprobed: /etc/machine-id has no cached host probe; refusing rather than guessing"
+                    .into(),
+            ),
+        })?
     })
 }
 
@@ -366,6 +399,15 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = executor::host_machine_id_shape_error(
+            p.executor.host_machine_id,
+            p.executor.identity.is_some(),
+            &p.executor.kind,
+            &p.network,
+            false,
+        ) {
+            return Err(format!("{e} (profile {name})"));
+        }
         if let Some(e) = executor::seccomp_shape_error(
             &p.executor.seccomp,
             &p.executor.devices,
@@ -513,6 +555,14 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         if let Some(name) = cfg
             .profiles
             .iter()
+            .find(|(_, p)| p.executor.host_machine_id)
+            .map(|(name, _)| name)
+        {
+            return Err(format!("host-machine-id-trusted-submitters-required: profile {name} mounts the host's stable machine identity for job code to read, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+        }
+        if let Some(name) = cfg
+            .profiles
+            .iter()
             .find(|(_, p)| p.executor.wall_timeout_only())
             .map(|(name, _)| name)
         {
@@ -627,6 +677,8 @@ struct Ctx {
     /// The identity host probes on the same terms, in their own cache
     /// so a stale one doesn't also re-open every device.
     identities: Arc<Mutex<(Option<Instant>, IdentityProbes)>>,
+    /// The machine identity probe on the same terms, in its own cache.
+    machine_id: MachineIdCache,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
 }
@@ -680,12 +732,23 @@ fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
 /// maps, so a slow directory service can't hold that lock. It still
 /// refreshes on a vetoed or full worker's poll, at most once a
 /// minute, which is what the device cache already did.
+/// Probe the host machine identity where some profile names it, and
+/// not at all otherwise, which is what keeps a plain worker from
+/// reading a file it has no business opening.
+fn probe_configured_machine_id(cfg: &WorkerConfig) -> Option<Result<(), String>> {
+    cfg.profiles
+        .values()
+        .any(|p| p.executor.host_machine_id)
+        .then(executor::probe_host_machine_id)
+}
+
 fn host_snapshot(ctx: &Ctx) -> HostProbes {
     let container_host = executor::container_host_set();
     if container_host {
         return HostProbes {
             devices: probe_configured_devices(&ctx.cfg, true),
             identities: IdentityProbes::new(),
+            machine_id: None,
             container_host,
         };
     }
@@ -711,9 +774,21 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
         }
         cache.1.clone()
     };
+    let machine_id = {
+        let mut cache = lock_recover(&ctx.machine_id);
+        if cache
+            .0
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            cache.1 = probe_configured_machine_id(&ctx.cfg);
+            cache.0 = Some(Instant::now());
+        }
+        cache.1.clone()
+    };
     HostProbes {
         devices,
         identities,
+        machine_id,
         container_host,
     }
 }
@@ -962,6 +1037,10 @@ fn admit(
     // and no NSS lookup happens under this lock or in front of the
     // veto below.
     let identity = profile.and_then(|p| identity_refusal(p, gov.is_some(), probes));
+    // The machine identity on the same terms: a box with no id to
+    // mount, or a service that would resolve the path itself,
+    // refuses here and burns no attempt.
+    let machine_id = profile.and_then(|p| machine_id_refusal(p, probes));
     // A service is known before a claim, so a plain unconfined,
     // unmasked or systempaths profile refuses here too rather than plan burning an
     // attempt. Seccomp speaks first, as it does everywhere else.
@@ -1076,6 +1155,8 @@ fn admit(
         device
     } else if identity.is_some() {
         identity
+    } else if machine_id.is_some() {
+        machine_id
     } else if seccomp.is_some() {
         seccomp
     } else if build.is_some() {
@@ -1253,6 +1334,7 @@ pub fn run(
         bundles,
         devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
         identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
+        machine_id: Arc::new(Mutex::new((None, None))),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
@@ -4592,6 +4674,117 @@ mod tests {
             .profiles
             .iter()
             .any(|x| x.manifest.is_some()));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn host_machine_id_config_and_admission_refusals() {
+        let state = cache_state("machine-id");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let write = |network: &str, allowed: Vec<&str>, identity: bool| {
+            let f = state.join("worker.json");
+            let mut cfg = json!({"state_dir": state.join("w"), "slots": 1, "cpus": 4,
+                "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+                "allowed_submitters": allowed,
+                "profiles": {
+                    "named": {"argv": ["/guest"], "classes": ["ci"], "network": network,
+                        "executor": {"kind": "podman", "image": image, "pids": 128,
+                            "host_machine_id": true}},
+                    "plain": {"argv": ["/guest"], "classes": ["ci"],
+                        "executor": {"kind": "podman", "image": image}}}});
+            if identity {
+                cfg["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"});
+                cfg["profiles"]["named"]["executor"]["identity"] = json!({"uid": 0, "gid": 0});
+            }
+            std::fs::write(&f, cfg.to_string()).unwrap();
+            f
+        };
+        let cfg = load_config(&write("none", vec!["me"], false)).unwrap();
+        assert!(cfg.profiles["named"].executor.host_machine_id);
+        assert!(
+            !cfg.profiles["plain"].executor.host_machine_id,
+            "off by default"
+        );
+        let e = load_config(&write("none", vec![], false)).unwrap_err();
+        assert!(
+            e.starts_with("host-machine-id-trusted-submitters-required"),
+            "{e}"
+        );
+        let e = load_config(&write("egress", vec!["me"], false)).unwrap_err();
+        assert!(e.starts_with("host-machine-id-network-unproven"), "{e}");
+        let e = load_config(&write("none", vec!["me"], true)).unwrap_err();
+        assert!(e.contains("host-machine-id-identity-unproven"), "{e}");
+
+        let job = |profile: &str| -> Job {
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+                "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": profile,
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": 67_108_864u64,
+                        "disk_bytes": 0, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        // The probe result arrives in the snapshot, so this test needs
+        // no host file and never reads this box's id.
+        let probed = |result: Option<Result<(), String>>| HostProbes {
+            machine_id: result,
+            ..Default::default()
+        };
+        let mut running = vec![];
+        assert!(matches!(
+            admit(
+                &cfg,
+                None,
+                &mut running,
+                &job("named"),
+                1,
+                &probed(Some(Ok(())))
+            ),
+            Admission::Admitted(_, _)
+        ));
+        let service = HostProbes {
+            container_host: true,
+            ..Default::default()
+        };
+        for (probes, why) in [
+            (
+                probed(Some(Err(
+                    "host-machine-id-empty: /etc/machine-id holds no identity to mount".into(),
+                ))),
+                "host-machine-id-empty",
+            ),
+            (
+                probed(Some(Err(
+                    "host-machine-id-absent: /etc/machine-id (errno 2)".into(),
+                ))),
+                "host-machine-id-absent",
+            ),
+            (probed(None), "host-machine-id-unprobed"),
+            // The shape speaks first under a service, whose snapshot
+            // deliberately probed nothing.
+            (service, "host-machine-id-runtime-service-unproven"),
+        ] {
+            let mut running = vec![];
+            match admit(&cfg, None, &mut running, &job("named"), 1, &probes) {
+                Admission::Refused(e) => assert!(e.starts_with(why), "{why}: {e}"),
+                _ => panic!("admitted over {why}"),
+            }
+            assert!(running.is_empty(), "{why} inserted accounting");
+            // A plain profile on the same box doesn't look at the file.
+            let mut running = vec![];
+            assert!(
+                matches!(
+                    admit(&cfg, None, &mut running, &job("plain"), 1, &probes),
+                    Admission::Admitted(_, _)
+                ),
+                "a plain profile refused over {why}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&state);
     }
 }

@@ -35,3 +35,32 @@ The runner has to refuse a run whose collected count is zero, and it should prin
 - Standing farm profiles, vetoes, and tokens stay untouched; this is disposable-farm equipment until an operator says otherwise.
 
 Building it needs an operator decision about where pytest wheels and a Sapling package may come from, because the farm hosts have no general network route for image builds. That decision is the first step, not an implementation detail.
+
+## Progress, 2026-12-20
+
+The image, the runner, and the dark profile terms are in
+`rs/farmd/images/pytest-sapling/`, and the premise above needs one
+correction: the current Cargo image already carries git 2.43.0, so
+the recipe asserts it and fetches none. Pytest 9.2.0 with its whole
+closure and Sapling 0.2.20261103-145137+6282ac56 are pinned by their
+publishers' hashes, the build fetches, pulls, and networks nothing,
+and the baked digest and package versions are in the terms.
+
+Two conditions came with it, both declared in the terms. Public
+Sapling makes `.hg` repositories only in its test mode, so the runner
+sets `TESTTMP` and `SL_REPO_IDENTITY=hg` and names both on every
+result. The container also needs a machine identity, so farmd gained
+an opt-in `"host_machine_id": true` that binds the host file
+read-only for named trusted submitters at network none, rather than
+baking a synthetic id every worker would share.
+
+A disposable farmd job ran the whole Eden salvage suite for real:
+33 collected, 31 passed, 2 failed, none skipped. Both failures are
+`unknown command 'hide'`, because public Sapling hasn't got that
+command and no release extension provides it. The dark profile
+deselects those two by name, and that job succeeded at 31 of 31 with
+2 deselected in the counts. A masked Sapling tree makes the runner
+refuse by name at 78, and a missing identity bind refuses at 82.
+Standing profiles, vetoes, and tokens stayed untouched, and making
+the fixtures dotdir-agnostic, or giving them a hidden-draft seam
+public Sapling can serve, remains suite work rather than image work.

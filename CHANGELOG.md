@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-20 (Dec 20-26)
+
+**farmd**
+- farmd 0.37.0: a Podman profile can name `"host_machine_id": true` and get the host's `/etc/machine-id` bound read-only, off by default for named trusted submitters at network none, because an image's own id is empty and a baked synthetic one would make every worker claim to be the same host; farmd probes the file in admission, doctor, and each attempt without ever reporting the value, HTCondor refuses the grant, and a profile naming it has no manifest, since the id is an undeclared host input. Beside it, `rs/farmd/images/pytest-sapling/` pins pytest 9.2.0 and Sapling over the vendored Cargo image with a runner that refuses missing binaries, zero collected, and any skip as unevaluated, and the profile terms stay dark (#3188 farmd-pytest-sapling-image).
+
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**

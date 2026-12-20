@@ -1098,6 +1098,14 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
             json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"limits":"wall-timeout-only"}),
             "limits-scheduler-unproven",
         ),
+        (
+            // #3188: a stable host identifier isn't proven in this
+            // wrapper, and no startd attribute says a box has one.
+            "host-machine-id",
+            false,
+            json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"host_machine_id":true}),
+            "host-machine-id-scheduler-unproven",
+        ),
     ] {
         let f = Farm::new(name);
         f.submit(name);

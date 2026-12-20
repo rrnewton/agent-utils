@@ -1,0 +1,85 @@
+{
+ "schema": "farmd/pytest-sapling-image-inputs/v1",
+ "base": {
+  "image": "localhost/rust-cargo-focused-v6@sha256:9b71a93c036751fab57d119e02d4ebd8ba2f7e074e63d8d16f728db154f8c948",
+  "os": "Ubuntu 24.04.3 LTS",
+  "python": "3.12.3",
+  "git": {
+   "version": "2.43.0",
+   "package": "git 1:2.43.0-1ubuntu7.5 amd64",
+   "note": "already in the base; no git input is fetched or installed"
+  }
+ },
+ "inputs": [
+  {
+   "name": "pytest",
+   "version": "9.2.0",
+   "filename": "pytest-9.2.0-py3-none-any.whl",
+   "size": 411776,
+   "sha256": "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588",
+   "url": "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/pytest/json",
+   "role": "runtime"
+  },
+  {
+   "name": "iniconfig",
+   "version": "2.3.1",
+   "filename": "iniconfig-2.3.1-py3-none-any.whl",
+   "size": 7552,
+   "sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7",
+   "url": "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/iniconfig/json",
+   "role": "runtime"
+  },
+  {
+   "name": "packaging",
+   "version": "26.4",
+   "filename": "packaging-26.4-py3-none-any.whl",
+   "size": 140049,
+   "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+   "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/packaging/json",
+   "role": "runtime"
+  },
+  {
+   "name": "pluggy",
+   "version": "1.7.0",
+   "filename": "pluggy-1.7.0-py3-none-any.whl",
+   "size": 27082,
+   "sha256": "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec",
+   "url": "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/pluggy/json",
+   "role": "runtime"
+  },
+  {
+   "name": "pygments",
+   "version": "2.21.0",
+   "filename": "pygments-2.21.0-py3-none-any.whl",
+   "size": 1250147,
+   "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9",
+   "url": "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/pygments/json",
+   "role": "runtime"
+  },
+  {
+   "name": "sapling",
+   "version": "0.2.20261103-145137+6282ac56",
+   "filename": "sapling-0.2.20261103-145137+6282ac56-linux-x64.tar.xz",
+   "size": 36792204,
+   "sha256": "682f965b3abeae0a5ca0e1d64f35558679bad2fc79d5f6df34c7e82a52f9788c",
+   "url": "https://github.com/meta/sapling/releases/download/0.2.20261103-145137%2B6282ac56/sapling-0.2.20261103-145137%2B6282ac56-linux-x64.tar.xz",
+   "source": "https://api.github.com/repos/meta/sapling/releases (asset digest)",
+   "role": "runtime"
+  },
+  {
+   "name": "pip",
+   "version": "26.3.1",
+   "filename": "pip-26.3.1-py3-none-any.whl",
+   "size": 1951159,
+   "sha256": "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
+   "url": "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl",
+   "source": "https://pypi.org/pypi/pip/json",
+   "role": "build-bootstrap"
+  }
+ ]
+}

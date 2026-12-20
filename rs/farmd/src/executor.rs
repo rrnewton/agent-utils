@@ -17,7 +17,11 @@
 //! without enforcing them, or an empty tmpfs mount from a closed
 //! allowlist (default empty; today `/test`), for a test working
 //! directory that asserts its literal path rather than accepting one
-//! under `/work`. A profile may also name explicit
+//! under `/work`. The one bind past the two above is opt-in and off
+//! by default: the host's `/etc/machine-id`, read-only, for trusted
+//! submitters at network none, since an image's own id is usually
+//! empty and a baked synthetic one would make every worker claim to
+//! be the same host (#3188). A profile may also name explicit
 //! allowlisted devices (default empty; today `/dev/kvm` `rw`,
 //! ungoverned rootless Podman at network none only, host-probed per
 //! attempt) — never a privileged flag. Declared CPU, memory, and pids
@@ -760,6 +764,138 @@ pub fn empty_mount_shape_error(mounts: &[String], kind: &str) -> Option<String> 
     })
 }
 
+/// The one file [`host_machine_id_shape_error`] may mount. Config
+/// carries a bool and nothing else, so no profile can redirect this
+/// at another host file, a directory, or a writable target.
+pub const HOST_MACHINE_ID: &str = "/etc/machine-id";
+
+/// Why mounting the host's machine identity refuses in this shape
+/// (#3188 farmd-pytest-sapling-image).
+///
+/// The grant exists because a base image's `/etc/machine-id` is
+/// usually empty, and code that records which host owns a slot or a
+/// lease quite rightly refuses to invent one. Baking a synthetic id
+/// into an image is the worse answer, since every worker would then
+/// claim to be the same host. But the real id is a stable host
+/// identifier handed to job code, so it isn't a default on the empty
+/// mounts' terms: those carry no host bytes at all, and this one
+/// carries exactly the bytes that name the box. A profile names it,
+/// named trusted submitters are required where the config can see
+/// them, and the network stays none, because a container that could
+/// reach a network could also send the id somewhere.
+///
+/// Podman only, like the other mounts, and never under a service,
+/// which would resolve the path on its own terms rather than the
+/// probed client's. A subordinate identity refuses beside it until
+/// somebody probes that combination: the file is root-owned on the
+/// host, container root is a subordinate id, and nobody has shown
+/// what that mapping makes of the bind. The governor doesn't narrow
+/// it further. A read-only bind is the mechanism `/checkout` already
+/// rides governed and ungoverned alike, it adds no device and no
+/// syscall surface, and a tmpfs-style memory question doesn't arise
+/// for 33 bytes the kernel won't let the job write.
+pub fn host_machine_id_shape_error(
+    grant: bool,
+    identity: bool,
+    kind: &str,
+    network: &str,
+    container_host: bool,
+) -> Option<String> {
+    if !grant {
+        return None;
+    }
+    if kind != "podman" {
+        return Some(format!(
+            "host-machine-id-executor-unproven: {kind} (mounting the host machine identity is rootless podman only; no host fallback)"
+        ));
+    }
+    if network != "none" {
+        return Some(format!(
+            "host-machine-id-network-unproven: network {network:?} (a stable host identifier may not ride in a container that can reach a network)"
+        ));
+    }
+    if identity {
+        return Some("host-machine-id-identity-unproven: a subordinate mapping hasn't been probed beside a root-owned host file bind".into());
+    }
+    container_host.then(|| "host-machine-id-runtime-service-unproven: CONTAINER_HOST names a podman service, which would resolve /etc/machine-id itself rather than mount the file farmd probed; unset it".to_string())
+}
+
+/// Probe one machine identity file: `lstat` (a symlink refuses, never
+/// followed), a regular file, then a bounded `O_NOFOLLOW` read whose
+/// bytes are exactly the systemd shape, 32 lowercase hex digits and
+/// an optional newline. An empty file is the base-image case this
+/// grant exists for, so on the host it refuses by its own name
+/// rather than mounting the emptiness a job would have met anyway.
+/// The value itself never leaves this function: no error, doctor
+/// line, record, or log carries it, because farmd doesn't need to
+/// know which box it is in order to mount the file that says so.
+fn probe_machine_id_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let bad = |e: &std::io::Error| match e.raw_os_error() {
+        Some(libc::ENOENT) => format!(
+            "host-machine-id-absent: {} (errno {})",
+            path.display(),
+            libc::ENOENT
+        ),
+        _ => format!("host-machine-id-unreadable: {}: {e}", path.display()),
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(|e| bad(&e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "host-machine-id-malformed: {} symlink={} regular={}, want a regular file farmd won't follow a link to",
+            path.display(),
+            meta.file_type().is_symlink(),
+            meta.is_file()
+        ));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| bad(&e))?;
+    // The opened file, not the name: a swap between the lstat and the
+    // open shouldn't be able to hand back a device or a directory.
+    if !f.metadata().map_err(|e| bad(&e))?.is_file() {
+        return Err(format!(
+            "host-machine-id-malformed: {} didn't open as a regular file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut f)
+        .take(65)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad(&e))?;
+    if bytes.is_empty() {
+        return Err(format!(
+            "host-machine-id-empty: {} holds no identity to mount",
+            path.display()
+        ));
+    }
+    let digits = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    if digits.len() != 32
+        || !digits
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        return Err(format!(
+            "host-machine-id-malformed: {} holds {} bytes, want 32 lowercase hex digits and an optional newline (the value isn't reported)",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Probe the host's machine identity before a profile may mount it.
+/// Admission caches this, doctor repeats it, and each attempt probes
+/// again, on the device treatment: a box whose id vanished or emptied
+/// refuses could-not-run by name rather than leaving Podman to exit
+/// as the job's own failure.
+pub fn probe_host_machine_id() -> Result<(), String> {
+    probe_machine_id_path(Path::new(HOST_MACHINE_ID))
+}
+
 /// What the host probe saw for one identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySeen {
@@ -1070,6 +1206,13 @@ pub struct Executor {
     /// one as unparsable rather than mis-reaping it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_mounts: Vec<String>,
+    /// Mount the host's `/etc/machine-id` read-only at the same path
+    /// (default false; see [`host_machine_id_shape_error`]). Config
+    /// carries no source, target, or options. Skipped when false, like
+    /// `build_mount`, so a default record is byte-identical and an old
+    /// farmd retains a new one as unparsable rather than mis-reaping it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_machine_id: bool,
     /// `--read-only=false` for subordinate root setup (default
     /// false). The overlay upper layer is outside the governed disk
     /// declaration, which doctor says in words.
@@ -1116,6 +1259,7 @@ impl Default for Executor {
             capabilities: vec![],
             build_mount: false,
             empty_mounts: vec![],
+            host_machine_id: false,
             writable_rootfs: false,
             seccomp: seccomp_default(),
             unmask_proc: false,
@@ -1517,6 +1661,15 @@ impl Executor {
             return bad(e);
         }
         if let Some(e) = empty_mount_shape_error(&self.empty_mounts, &self.kind) {
+            return bad(e);
+        }
+        if let Some(e) = host_machine_id_shape_error(
+            self.host_machine_id,
+            self.identity.is_some(),
+            &self.kind,
+            "none",
+            false,
+        ) {
             return bad(e);
         }
         if let Some(e) = seccomp_shape_error(
@@ -2358,6 +2511,16 @@ impl Executor {
                 mounts.join(",")
             ));
         }
+        // The host file, probed: doctor starts no container, so this
+        // never claims a job read it, and it never prints the value.
+        match host_machine_id_shape_error(self.host_machine_id, self.identity.is_some(), &self.kind, network, container_host) {
+            Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            None if self.host_machine_id => match probe_host_machine_id() {
+                Ok(()) => lines.push("  host machine identity: /etc/machine-id probed as a regular file holding 32 lowercase hex digits (the value isn't reported), mounted read-only at the same path (ro,nosuid,nodev,noexec) for named trusted submitters at network none, so the job can read which host it is on and can't write, execute, or send that anywhere; the image needs the file as a mountpoint, doctor starts no container, and a profile naming it has no manifest, because the id is an undeclared host input".into()),
+                Err(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            },
+            None => {}
+        }
         match seccomp_shape_error(&self.seccomp, &self.devices, &self.kind, network, governed, container_host) {
             Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             None if self.seccomp == "unconfined" => lines.push("  seccomp unconfined: farmd names --security-opt seccomp=unconfined, trusted submitters at network none only; doctor starts no container".into()),
@@ -2720,6 +2883,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 // identity never rides beside a device.
                 && build_mount_shape_error(r.executor.build_mount, &r.executor.kind).is_none()
                 && empty_mount_shape_error(&r.executor.empty_mounts, &r.executor.kind).is_none()
+                && host_machine_id_shape_error(r.executor.host_machine_id, r.executor.identity.is_some(), &r.executor.kind, "none", false).is_none()
                 && (r.executor.identity.is_none() || r.executor.devices.is_empty())
                 && seccomp_shape_error(&r.executor.seccomp, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && unmask_shape_error(r.executor.unmask_proc, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
@@ -2950,6 +3114,15 @@ pub fn plan(
     if let Some(e) = empty_mount_shape_error(&ex.empty_mounts, &ex.kind) {
         return Err(e);
     }
+    if let Some(e) = host_machine_id_shape_error(
+        ex.host_machine_id,
+        ex.identity.is_some(),
+        &ex.kind,
+        network,
+        container_host_set(),
+    ) {
+        return Err(e);
+    }
     if let Some(e) = seccomp_shape_error(
         &ex.seccomp,
         &ex.devices,
@@ -3080,6 +3253,12 @@ pub fn plan(
     // here, never a Podman or crun exit reported as the job's failure.
     if let Some(i) = &ex.identity {
         probe_identity(i)?;
+    }
+    // And the identity file itself, for the same reason: an id that
+    // emptied after admission is could-not-run by name here, not a
+    // container the job then judges as a host with no name.
+    if ex.host_machine_id {
+        probe_host_machine_id()?;
     }
     if let Some(e) = ex.ambient_error() {
         return Err(e);
@@ -3250,6 +3429,21 @@ pub fn plan(
         "-v".into(),
         format!("{}:/checkout:ro", checkout.display()),
     ]);
+    if ex.host_machine_id {
+        // The one host bind past /work and /checkout, and the options
+        // are fixed in code like every other mount's. Read-only isn't
+        // enough on its own to state the contract, so nosuid, nodev,
+        // and noexec ride along: the job gets 33 bytes it can read and
+        // nothing it can execute, open as a device, or gain a set-id
+        // bit from. There's no alias under /work either, which keeps
+        // the id out of retained attempt bytes unless job code copies
+        // it there itself -- named trusted submitters are that
+        // boundary, exactly as they are for unconfined system paths.
+        args.extend([
+            "-v".into(),
+            format!("{HOST_MACHINE_ID}:{HOST_MACHINE_ID}:ro,nosuid,nodev,noexec"),
+        ]);
+    }
     // Exactly one flag per mount, sorted, with the options fixed in
     // code. It isn't noexec, unlike /tmp and /run, because a test
     // working directory is where programs get compiled and run, and
@@ -4782,6 +4976,155 @@ mod tests {
             serde_json::to_string(&r).unwrap(),
             r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
         );
+    }
+
+    #[test]
+    fn host_machine_id_shape_probe_and_record() {
+        // Off refuses nothing anywhere, which keeps an ordinary
+        // profile's argv, record, and host reads exactly where they were.
+        for kind in ["host", "podman", "docker", "oci-runner"] {
+            assert!(host_machine_id_shape_error(false, true, kind, "host", true).is_none());
+        }
+        assert!(host_machine_id_shape_error(true, false, "podman", "none", false).is_none());
+        for (identity, kind, network, host, why) in [
+            (
+                false,
+                "host",
+                "none",
+                false,
+                "host-machine-id-executor-unproven",
+            ),
+            (
+                false,
+                "docker",
+                "none",
+                false,
+                "host-machine-id-executor-unproven",
+            ),
+            (
+                false,
+                "oci-runner",
+                "none",
+                false,
+                "host-machine-id-executor-unproven",
+            ),
+            (
+                false,
+                "podman",
+                "egress",
+                false,
+                "host-machine-id-network-unproven",
+            ),
+            (
+                false,
+                "podman",
+                "host",
+                false,
+                "host-machine-id-network-unproven",
+            ),
+            (
+                true,
+                "podman",
+                "none",
+                false,
+                "host-machine-id-identity-unproven",
+            ),
+            (
+                false,
+                "podman",
+                "none",
+                true,
+                "host-machine-id-runtime-service-unproven",
+            ),
+        ] {
+            let e = host_machine_id_shape_error(true, identity, kind, network, host)
+                .unwrap_or_else(|| panic!("{why} ran"));
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        // No source, target, or options field exists beside the bool.
+        for field in ["machine_id_path", "host_machine_id_path", "bind_mounts"] {
+            let e = serde_json::from_str::<Executor>(&format!(
+                r#"{{"kind":"podman","{field}":"/etc"}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains(field), "{field}: {e}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("farmd-machine-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // A synthetic id, never this box's: the probe is the only thing
+        // in the tree that reads the real file, and it reports no value.
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(probe_machine_id_path(&at("ok", format!("{id}\n").as_bytes())).is_ok());
+        assert!(probe_machine_id_path(&at("bare", id.as_bytes())).is_ok());
+        for (path, why) in [
+            (dir.join("absent"), "host-machine-id-absent"),
+            (at("empty", b""), "host-machine-id-empty"),
+            (at("short", b"abc\n"), "host-machine-id-malformed"),
+            (
+                at("upper", format!("{}\n", id.to_uppercase()).as_bytes()),
+                "host-machine-id-malformed",
+            ),
+            (
+                at("junk", format!("{id} extra\n").as_bytes()),
+                "host-machine-id-malformed",
+            ),
+            (
+                at("two", format!("{id}\n{id}\n").as_bytes()),
+                "host-machine-id-malformed",
+            ),
+            (
+                at("crlf", format!("{id}\r\n").as_bytes()),
+                "host-machine-id-malformed",
+            ),
+            (dir.clone(), "host-machine-id-malformed"),
+        ] {
+            let e = probe_machine_id_path(&path).unwrap_err();
+            assert!(e.starts_with(why), "{why}: {e}");
+            assert!(!e.contains(id), "the refusal carried the value: {e}");
+        }
+        std::os::unix::fs::symlink(dir.join("ok"), dir.join("link")).unwrap();
+        let e = probe_machine_id_path(&dir.join("link")).unwrap_err();
+        assert!(
+            e.starts_with("host-machine-id-malformed") && e.contains("symlink=true"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An old record carries no field and still parses, a default
+        // serialises to it byte for byte, and the grant is named.
+        let r: Recorded = serde_json::from_str(
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#,
+        )
+        .unwrap();
+        assert!(!r.executor.host_machine_id);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+        let ex = Executor {
+            host_machine_id: true,
+            ..r.executor.clone()
+        };
+        assert!(serde_json::to_string(&ex)
+            .unwrap()
+            .contains(r#""host_machine_id":true"#));
+        // A wall-timeout-only profile keeps it, on the tmpfs terms: the
+        // bind adds no syscall surface and spends no cap that's missing.
+        let wall = Executor {
+            kind: "podman".into(),
+            host_machine_id: true,
+            limits: "wall-timeout-only".into(),
+            ..Default::default()
+        };
+        assert_eq!(wall.limits_refusal("none", false, false), None);
     }
 
     #[test]

@@ -271,8 +271,10 @@ memory (at least 1 and 8 MiB, no swap on top), the profile pids limit, a
 bounded tmpfs `/tmp`, and exactly two host bind mounts by default — work
 writable, verified checkout read-only, at absolute paths whatever shape
 `state_dir` had. A subordinate identity profile below changes the
-mapping, the root, and the mount count, and an empty mount adds one
-tmpfs farmd names itself; nothing else moves with either. Settled
+mapping, the root, and the mount count, an empty mount adds one
+tmpfs farmd names itself, and the host machine identity adds the one
+read-only bind past those two where a profile names it; nothing else
+moves with any of them. Settled
 Podman config doesn't get a vote on any of it. farmd names the scalars on argv — private
 PID, IPC, UTS, and cgroup namespaces, `--cgroups` in both shapes,
 `--privileged=false`, `--env-host=false` on a local call, and the
@@ -926,6 +928,87 @@ by name at the start instead of turning into a few hundred cell
 failures. Doctor starts no container, so its line says what the
 profile names and which ledger the bytes come out of, without claiming
 in-container use.
+
+### The host machine identity
+
+An image's `/etc/machine-id` is usually empty, and code that records
+which host owns a slot or a lease quite rightly refuses to invent
+one. Baking a synthetic id into the image is the worse answer, since
+every worker would then claim to be the same host. So a Podman
+profile can name the host's own file, and farmd binds it read-only at
+the same path:
+
+```json
+{"kind": "podman", "image": "name@sha256:<64 hex>",
+ "host_machine_id": true}
+```
+
+Config carries a bool and nothing else — no source, no target, no
+options — and the one flag farmd emits is fixed in code:
+
+```text
+-v /etc/machine-id:/etc/machine-id:ro,nosuid,nodev,noexec
+```
+
+It's off by default, and the reason is the difference from the empty
+mounts above. Those carry no host bytes at all, while this one
+carries exactly the bytes that name the box, so a profile names it,
+`allowed_submitters` can't be empty
+(`host-machine-id-trusted-submitters-required`), and the network
+stays none (`host-machine-id-network-unproven`), because a container
+that could reach a network could also send a stable host identifier
+somewhere. Named trusted submitters are the boundary for what job
+code copies into its artifacts, on the same terms as unconfined
+system paths. There's no alias under `/work`, though, so retained
+attempt bytes hold the id only where a job put it there itself.
+
+Only Podman may carry one (`host-machine-id-executor-unproven`), a
+Podman service refuses because it would resolve the path on its own
+terms rather than mounting the file farmd probed
+(`host-machine-id-runtime-service-unproven`), and a subordinate
+identity refuses beside it until somebody probes that combination,
+since the file is root-owned on the host and container root is a
+subordinate id (`host-machine-id-identity-unproven`). The governor
+doesn't narrow it further. A read-only bind is the mechanism
+`/checkout` already rides governed and ungoverned alike, it adds no
+device and no syscall surface, and a wall-timeout-only profile keeps
+it on the tmpfs terms.
+
+Farmd probes the file rather than assuming it. A symlink refuses
+unfollowed, an absent file is `host-machine-id-absent`, an empty one
+is `host-machine-id-empty`, and anything but 32 lowercase hex digits
+with an optional newline is `host-machine-id-malformed`. Admission
+caches that probe, so a box with nothing to mount requeues a job
+instead of burning an attempt, doctor repeats it, and each attempt
+probes again. The value never leaves the probe: no error, doctor
+line, record, or log carries it, because farmd doesn't need to know
+which box it is in order to mount the file that says so. A plain
+profile doesn't read the file at all.
+
+Two surfaces deliberately don't have it. HTCondor refuses the grant in
+both `attrs` and the wrapper
+(`host-machine-id-scheduler-unproven`), and a profile naming it has
+no manifest (`manifest-host-machine-id-unmodelled`). That second one
+is a decision rather than a gap. The id is an undeclared host input a
+job can write into its outputs, so hashing a bool would let two boxes
+share a fingerprint for results that name different hosts, while
+hashing the value would advertise a stable correlator for the box in
+every claim. Neither is an identity worth having, so the schema and
+the sandbox version don't move for a grant nothing hashes. A record
+farmd couldn't have written — the grant on Docker, or beside an
+identity — stays retained instead of being reaped on trust, and an
+old farmd retains a new record as unparsable, the device record's
+behaviour. A default profile's argv and `container.json` didn't move
+at all.
+
+The image owes the mountpoint. It should carry a real
+`/etc/machine-id` file, empty is fine, because a read-only root won't
+grow one at job time. Doctor starts no container, so its line says
+the host file probed clean and what the job may do with it, without
+claiming in-container use. The pinned pytest and Sapling image beside
+the crate, in `rs/farmd/images/pytest-sapling/`, is the worked
+example: its runner refuses an empty identity by name, so a profile
+that forgot the grant doesn't fail somewhere inside a fixture.
 
 An ungoverned host attempt on the reference worker has the same
 successor shape, because a parent-death signal is not custody: it

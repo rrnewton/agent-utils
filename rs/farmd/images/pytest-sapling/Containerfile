@@ -1,0 +1,31 @@
+# Pinned pytest and Sapling over the vendored Cargo image (#3188
+# farmd-pytest-sapling-image). inputs.json names every fetched byte by
+# the hash its publisher published, build_image.py passes the manifest's
+# own base in, and the default below is that same digest so a bare
+# `podman build` can't quietly pick another one. There's no network
+# step here at all: the build runs at --network=none, pip resolves from
+# the staged wheels alone, and git isn't installed, because the base
+# already carries it.
+ARG BASE=localhost/rust-cargo-focused-v6@sha256:9b71a93c036751fab57d119e02d4ebd8ba2f7e074e63d8d16f728db154f8c948
+
+FROM ${BASE} AS build
+COPY inputs.json image_inputs.py install_inputs.py /build/
+COPY inputs/ /build/inputs/
+RUN python3 /build/install_inputs.py /build
+
+FROM ${BASE}
+# Only the installed tree rides forward. The wheels, the Sapling
+# tarball, and pip itself stay in the build stage, so a job can't
+# install a package the manifest didn't name.
+COPY --from=build /opt/pytest-sapling /opt/pytest-sapling
+COPY --chmod=755 pytest_focused.py /usr/local/bin/pytest-focused
+# The toolchain answers in the image that will run jobs, not just in
+# the stage that built it, and the machine identity has a file to
+# mount over under a read-only root.
+RUN test -f /etc/machine-id \
+ && HOME=/tmp PYTHONPATH=/opt/pytest-sapling/site python3 -m pytest --version \
+ && HOME=/tmp /opt/pytest-sapling/sapling/sl --version \
+ && git --version \
+ && test -x /usr/local/bin/pytest-focused
+LABEL org.agent-utils.farmd.image="pytest-sapling" \
+      org.agent-utils.farmd.inputs="/opt/pytest-sapling/inputs.json"

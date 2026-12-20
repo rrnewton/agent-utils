@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.0] - 2026-12-20
+
+### Added
+
+- `"host_machine_id": true` binds the host's `/etc/machine-id`
+  read-only at the same path, off by default, beside a pinned pytest
+  and Sapling image that needed it (#3188
+  farmd-pytest-sapling-image). An image's own id is usually empty and
+  a baked synthetic one would make every worker claim to be the same
+  host, so the profile names the host file instead. Config carries a
+  bool and nothing else. It carries the bytes that name the box, so
+  named trusted submitters are required and the network stays none;
+  host, Docker, the OCI runner, a subordinate identity, a Podman
+  service, and HTCondor refuse it by name, while the governor doesn't
+  narrow a read-only bind. Admission, doctor, and each attempt probe
+  the file — a symlink, an absent or empty file, and anything but 32
+  lowercase hex digits refuse by name — and nothing reports the
+  value. A profile naming it has no manifest, because the id is an
+  undeclared host input and neither a bool nor its hash is an honest
+  fingerprint term, so the schema and sandbox version don't move. A
+  default profile's argv and `container.json` are unchanged, and an
+  old farmd retains a new record as unparsable.
+- `rs/farmd/images/pytest-sapling/` pins pytest 9.2.0 with its whole
+  closure and Sapling 0.2.20261103-145137+6282ac56 over the vendored
+  Cargo image, whose git 2.43.0 the recipe asserts rather than
+  fetching another. The build fetches and pulls nothing, runs at
+  network none, and refuses extra bytes as firmly as wrong ones. Its
+  `pytest-focused` runner takes targets and one filter from the
+  profile's argv, declares Sapling's test mode on every result, and
+  refuses a missing binary, zero collected, any skip, and an empty
+  machine identity as unevaluated. The terms are dark: no standing
+  profile, veto, or token changes.
+
 ## [0.36.0] - 2026-12-18
 
 ### Added

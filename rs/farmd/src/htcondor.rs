@@ -1698,6 +1698,15 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
             "empty-mount-scheduler-unproven: profile {name} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in its wrapper"
         ));
     }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.host_machine_id)
+    {
+        return Err(format!(
+            "host-machine-id-scheduler-unproven: profile {name} mounts the host machine identity; cooperation is assumed, but handing a stable host identifier to job code isn't proven in its wrapper, and no startd attribute says a box has an id to mount"
+        ));
+    }
     // Delegation first, because a valid delegated profile always
     // names the seccomp and systempaths grants below too; checking
     // either of those first would make this name unreachable for the
@@ -3755,6 +3764,12 @@ pub(crate) fn wrapper_admission<'a>(
     if !profile.executor.empty_mounts.is_empty() {
         return Err(format!(
             "empty-mount-scheduler-unproven: profile {} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in this wrapper",
+            job.spec.profile
+        ));
+    }
+    if profile.executor.host_machine_id {
+        return Err(format!(
+            "host-machine-id-scheduler-unproven: profile {} mounts the host machine identity; cooperation is assumed, but handing a stable host identifier to job code isn't proven in this wrapper",
             job.spec.profile
         ));
     }
