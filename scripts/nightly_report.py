@@ -49,6 +49,12 @@ LANES: tuple[dict[str, object], ...] = (
      "note": "hosted runners declare boxing, eight-CPU and pid-namespace skipped"},
     {"name": "disabled-optin", "venue": "real-host", "scheduled": False,
      "note": "report-only: how many pass today is data, not a gate"},
+    {"name": "vibe-talk-msrv", "venue": "hosted", "scheduled": False,
+     "note": "vibe-talk's own toolchain floor, on push only"},
+    {"name": "name-drift", "venue": "hosted", "scheduled": True,
+     "note": "weekly rather than nightly, which suits what it checks"},
+    {"name": "pages", "venue": "hosted", "scheduled": False,
+     "note": "a deploy, not a validation lane; listed so the inventory is whole"},
     {"name": "soak", "venue": "real-host", "scheduled": False,
      "note": "long-running suites no ordinary gate can carry"},
 )
@@ -124,7 +130,8 @@ def cold_receipt(caches: list[str]) -> dict[str, object]:
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = REPO_ROOT / path
-        entries = sorted(p.name for p in path.iterdir()) if path.is_dir() else []
+        entries = (sorted(p.name for p in path.iterdir()) if path.is_dir()
+                   else ["<not a directory>"] if path.exists() else [])
         checked.append({
             "path": raw, "exists": path.exists(),
             "empty": not entries, "entries": entries[:20],
@@ -163,8 +170,9 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         plan = _read_json(root / "plan.json") if (root / "plan.json").exists() else {}
         records = _read_json(root / "records.json") if (root / "records.json").exists() else {}
         phases = plan.get("phases") if isinstance(plan.get("phases"), dict) else {}
-        main = phases.get("main") if isinstance(phases, dict) else []
-        failed = records.get("failed_steps") or records.get("failed") or []
+        main = [x for key in ("main", "gate_exclusive")
+                for x in (phases.get(key) or [])] if isinstance(phases, dict) else []
+        failed = records.get("failed_steps")
         failed_tags = sorted(x for x in failed if isinstance(x, str)) if isinstance(failed, list) else []
         red.update(failed_tags)
         lanes.append({
@@ -177,14 +185,17 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # records.json carries no failed steps today, so a red lane
             # without them is unmeasured here rather than clean. Naming
             # that gap is the report's job until validate records them.
-            "failed_steps_recorded": "failed_steps" in records or "failed" in records,
+            "failed_steps_recorded": isinstance(records.get("failed_steps"), list),
             "complete": bool(records),
         })
     before: set[str] = set()
+    measured = all(bool(lane["complete"]) and bool(lane["failed_steps_recorded"])
+                   for lane in lanes)
     if previous:
         old = _read_json(Path(previous))
         raw_red = old.get("red_steps")
         before = {x for x in raw_red if isinstance(x, str)} if isinstance(raw_red, list) else set()
+        measured = measured and bool(old.get("measured", True))
     by_namespace: dict[str, list[str]] = {}
     for tag in sorted(red):
         by_namespace.setdefault(tag.split(".")[0], []).append(tag)
@@ -194,9 +205,14 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         "lanes": lanes,
         "red_steps": sorted(red),
         "red_by_namespace": by_namespace,
-        "new_red": sorted(red - before),
-        "still_red": sorted(red & before),
-        "fixed": sorted(before - red),
+        # Arithmetic over absence is how a missing lane becomes a fixed
+        # step. Without both nights measured, these stay null.
+        "measured": measured,
+        "unmeasured_lanes": [lane["evidence"] for lane in lanes
+                             if not (lane["complete"] and lane["failed_steps_recorded"])],
+        "new_red": sorted(red - before) if measured and previous else None,
+        "still_red": sorted(red & before) if measured and previous else None,
+        "fixed": sorted(before - red) if measured and previous else None,
         # Classification needs a person or a lane: a namespace red on a
         # hosted runner is usually the runner, and saying so automatically
         # would hide the night it isn't.
@@ -236,8 +252,12 @@ def main(argv: list[str] | None = None) -> int:
         for cache in result["caches"]:  # type: ignore[attr-defined]
             print(f"  {cache['path']}: {'empty' if cache['empty'] else cache['entries']}")
     else:
-        print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
-              f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
+        if result["measured"] and result["new_red"] is not None:
+            print(f"{len(result['red_steps'])} red step(s), {len(result['new_red'])} new, "  # type: ignore[arg-type]
+                  f"{len(result['still_red'])} still red, {len(result['fixed'])} fixed")  # type: ignore[arg-type]
+        else:
+            print(f"{len(result['red_steps'])} red step(s) recorded; "  # type: ignore[arg-type]
+                  f"unmeasured lanes: {result['unmeasured_lanes'] or 'no previous report'}")
         for tag in result["red_steps"]:  # type: ignore[attr-defined]
             print(f"  {tag}")
     return 0
