@@ -270,7 +270,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("rs/bin/wrkslotsd", frozenset({RUST, RUST_WORKSPACE_TESTS, RUST_PACKAGES})),
     ("rs/bin/wrkvizd", frozenset({RUST, RUST_WORKSPACE_TESTS, RUST_PACKAGES})),
     ("rs/bin/cargo-runner", frozenset(GROUPS)),
-    ("rustfmt.toml", frozenset({RUST, VIBE_TALK})),
+    # Step-level rules below (#1253): the two fmt steps, not both suites.
+    ("rustfmt.toml", frozenset()),
     (
         "py/pyproject.toml",
         frozenset({PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS, PYTHON_PACKAGES}),
@@ -390,7 +391,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # site/demos/ holds the Python that records the site's media clips; a Python file there owes
     # repository-wide strict typing, which the root-mypy rule in selection_for adds.
     ("site/", frozenset()),
-    ("scripts/check_no_any.py", frozenset({PYTHON, CROSS, VIBE_TALK})),
+    # Its component still adds PYTHON; PATH_STEPS adds the other callers.
+    ("scripts/check_no_any.py", frozenset()),
     # Submodules: each project under ext/ has its own repository, CI and releases, and nothing in
     # this repository builds, embeds or tests it, so a pin bump owes only the always-on hygiene
     # group. Exact rules, not "ext/": a new submodule must be classified on purpose.
@@ -473,6 +475,59 @@ FRAGMENTS: dict[str, str] = {
 }
 
 
+#: Exact paths and the only steps that can observe them (#1253
+#: validate-selection-narrow). Groups were the wrong unit here: a
+#: rustfmt policy change planned 285 steps, 247 of them vibe-talk browser
+#: checks, because the vibe-talk fmt step shares their label, and the
+#: no-Any checker planned 306 for the same reason three times over. Each
+#: tag below is a step whose command actually invokes the policy or the
+#: checker, which the graph contract pins by reading those commands. A
+#: tag the graph no longer has fails closed to the whole graph, because a
+#: renamed step mustn't quietly narrow a selection nobody re-reasoned.
+PATH_STEPS: dict[str, tuple[str, ...]] = {
+    "rustfmt.toml": ("repository.format.rust", "vibe-talk.check.fmt"),
+    "scripts/check_no_any.py": (
+        "repository.check.python-types", "cross.check.mypy",
+        "vibe-talk.check.scripts"),
+}
+
+
+def _close_over_deps(
+    steps: dict[str, dict[str, object]], chosen: set[str]
+) -> set[str]:
+    pending = list(chosen)
+    while pending:
+        deps = steps[pending.pop()].get("deps")
+        for dependency in deps if isinstance(deps, list) else []:
+            if isinstance(dependency, str) and dependency in steps \
+                    and dependency not in chosen:
+                chosen.add(dependency)
+                pending.append(dependency)
+    return chosen
+
+
+def path_steps(
+    steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
+) -> set[str]:
+    """Add the exact steps each step-routed path names (#1253)."""
+    tags = {tag for path in paths for tag in PATH_STEPS.get(path, ())}
+    if not tags:
+        return chosen
+    if not tags <= set(steps):
+        return set(steps)
+    return _close_over_deps(steps, set(chosen) | tags)
+
+
+def _groups_of_steps(
+    steps: dict[str, dict[str, object]], tags: set[str]
+) -> set[str]:
+    """The groups whose labels the chosen steps carry."""
+    by_label = {label: group for group, label in GROUP_LABELS.items()}
+    return {by_label[label] for tag in tags if tag in steps
+            for label in (steps[tag].get("labels") or [])  # type: ignore[attr-defined]
+            if isinstance(label, str) and label in by_label}
+
+
 def fragment_steps(
     steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
 ) -> set[str]:
@@ -485,14 +540,7 @@ def fragment_steps(
         tag for tag in steps
         if any(tag.startswith(f"{namespace}.") for namespace in namespaces)
     }
-    pending = list(chosen)
-    while pending:
-        deps = steps[pending.pop()].get("deps")
-        for dependency in deps if isinstance(deps, list) else []:
-            if isinstance(dependency, str) and dependency not in chosen:
-                chosen.add(dependency)
-                pending.append(dependency)
-    return chosen
+    return _close_over_deps(steps, chosen)
 
 def _rule_matches(path: str, prefix: str) -> bool:
     """Match a directory prefix or an exact file rule without prefix bleed.
@@ -2609,12 +2657,13 @@ def report(
     components: frozenset[str],
     component_because: dict[str, str],
     paths: list[str],
+    chosen_groups: set[str] | None = None,
 ) -> None:
     print(f"validate: {len(paths)} changed path(s)")
     for group in sorted(ALL_GROUPS):
         if group in selected:
             print(f"  RUN   {group:<11} — {WHY[group]} [{because.get(group, '?')}]")
-        elif components:
+        elif components or group in (chosen_groups or set()):
             print(
                 f"  narrow {group:<11} — no all-component sweep; matching component nodes "
                 "may still run below"
@@ -2626,7 +2675,7 @@ def report(
             f"  RUN   component:{component:<20} — owned tool and reverse-dependency checks "
             f"[{component_because.get(component, '?')}]"
         )
-    if selected <= ALWAYS and not components:
+    if selected <= ALWAYS and not components and not ((chosen_groups or set()) - ALWAYS):
         print("  (nothing selected by path: every changed path is prose or configuration)")
 
 
@@ -2927,11 +2976,13 @@ def _structured_plan(
     read the paths, which isn't the same as reading none. Runtime skips
     aren't here: nobody knows them until the graph runs, and a plan that
     guessed would be worse than one that says what it selected."""
+    chosen_tags = set(phases[0]) | set(phases[1])
+    chosen_groups = _groups_of_steps(steps, chosen_tags)
     groups: list[dict[str, object]] = []
     for group in GROUPS:
         if group in selected:
             state, reason = "run", WHY[group]
-        elif components:
+        elif components or group in chosen_groups:
             state = "narrow"
             reason = "no all-component sweep; matching component nodes may still run"
         else:
@@ -3496,8 +3547,8 @@ def self_test() -> int:
     )
     expect(
         ["rustfmt.toml"],
-        {RUST, VIBE_TALK},
-        "the repository formatting policy selects both Rust workspaces",
+        set(),
+        "the formatting policy names its two fmt steps, not both Rust suites",
     )
     expect(
         ["py/tests/__init__.py", "py/tests/conftest.py"],
@@ -3746,8 +3797,8 @@ def self_test() -> int:
     )
     expect(
         ["scripts/check_no_any.py"],
-        {PYTHON, CROSS, VIBE_TALK},
-        "the no-Any checker selects every validation mode that invokes it",
+        {PYTHON},
+        "the no-Any checker names the steps that invoke it, not their suites",
         {"repository-infrastructure"},
     )
     # #2808: generated schemas have one owner each; the always-on hygiene
@@ -4294,9 +4345,11 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             plan_because = {**because, CROSS: f"forced by {flag}"}
     if not all_contract:
         graph_chosen = fragment_steps(graph_steps, paths, graph_chosen)
+        graph_chosen = path_steps(graph_steps, paths, graph_chosen)
     if mode == "path":
         # After the forcing above, so the header and the steps agree.
-        report(plan_selected, plan_because, components, component_because, paths)
+        report(plan_selected, plan_because, components, component_because, paths,
+               chosen_groups=_groups_of_steps(graph_steps, graph_chosen))
     # Steps labelled `disabled-optin` are disabled by default in every
     # mode (owner reply 346; see DISABLED_OPTIN_LABEL): drop them (and
     # their dependents) before the gate-exclusive partition, and name
