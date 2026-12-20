@@ -3079,7 +3079,100 @@ fn handle_http_conn<S: Read + Write>(
     let client_ip = cf_ip
         .or(forwarded_ip)
         .unwrap_or_else(|| peer_ip.to_string());
-    if content_len > 4 * 1024 * 1024 {
+    let route = path.strip_prefix("/farm-api/v1").unwrap_or(path);
+
+    // Pre-body gates (HIGH-1): authenticate header token, apply per-IP rate
+    // limits, and enforce per-route body size caps BEFORE reading or parsing
+    // any request body bytes.
+    let (preauth_who, max_body_len) = match (method, route) {
+        ("POST", "/challenge") => {
+            if !limits.challenge.allow(&client_ip) {
+                write_http_json(
+                    &mut stream,
+                    429,
+                    &json!({"ok": false, "error": "rate-limited"}),
+                );
+                return;
+            }
+            (None, 16 * 1024usize)
+        }
+        ("POST", "/redeem") => {
+            if !limits.redeem.allow(&client_ip) {
+                write_http_json(
+                    &mut stream,
+                    429,
+                    &json!({"ok": false, "error": "rate-limited"}),
+                );
+                return;
+            }
+            (None, 16 * 1024usize)
+        }
+        ("POST", "/wire") => {
+            let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
+            let who = match authenticate(&cfg.state, &tok) {
+                Ok(w) => w,
+                Err(e) => {
+                    let status = if limits.auth_fail.allow(&client_ip) {
+                        401
+                    } else {
+                        429
+                    };
+                    write_http_json(&mut stream, status, &json!({"ok": false, "error": e}));
+                    return;
+                }
+            };
+            (Some(who), 4 * 1024 * 1024usize)
+        }
+        ("GET", "/releases") => {
+            let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
+            let who = match authenticate(&cfg.state, &tok) {
+                Ok(w) => w,
+                Err(_) => {
+                    let status = if limits.auth_fail.allow(&client_ip) {
+                        401
+                    } else {
+                        429
+                    };
+                    write_http_json(
+                        &mut stream,
+                        status,
+                        &json!({"ok": false, "error": "unauthorized"}),
+                    );
+                    return;
+                }
+            };
+            (Some(who), 0usize)
+        }
+        ("GET", p) if p.starts_with("/releases/") => {
+            let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
+            let who = match authenticate(&cfg.state, &tok) {
+                Ok(w) => w,
+                Err(_) => {
+                    let status = if limits.auth_fail.allow(&client_ip) {
+                        401
+                    } else {
+                        429
+                    };
+                    write_http_json(
+                        &mut stream,
+                        status,
+                        &json!({"ok": false, "error": "unauthorized"}),
+                    );
+                    return;
+                }
+            };
+            (Some(who), 0usize)
+        }
+        _ => {
+            write_http_json(
+                &mut stream,
+                404,
+                &json!({"ok": false, "error": "not-found"}),
+            );
+            return;
+        }
+    };
+    if content_len > max_body_len {
         write_http_json(
             &mut stream,
             413,
@@ -3108,17 +3201,8 @@ fn handle_http_conn<S: Read + Write>(
     }
     body.truncate(content_len);
 
-    let route = path.strip_prefix("/farm-api/v1").unwrap_or(path);
     match (method, route) {
         ("POST", "/challenge") => {
-            if !limits.challenge.allow(&client_ip) {
-                write_http_json(
-                    &mut stream,
-                    429,
-                    &json!({"ok": false, "error": "rate-limited"}),
-                );
-                return;
-            }
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
                 write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
                 return;
@@ -3143,14 +3227,6 @@ fn handle_http_conn<S: Read + Write>(
             );
         }
         ("POST", "/redeem") => {
-            if !limits.redeem.allow(&client_ip) {
-                write_http_json(
-                    &mut stream,
-                    429,
-                    &json!({"ok": false, "error": "rate-limited"}),
-                );
-                return;
-            }
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
                 write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
                 return;
@@ -3166,30 +3242,13 @@ fn handle_http_conn<S: Read + Write>(
             }
         }
         ("POST", "/wire") => {
+            let who = preauth_who.expect("preauth_who set for /wire");
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
                 write_http_json(&mut stream, 400, &json!({"ok": false, "error": "bad-json"}));
                 return;
             };
             let verb = v["verb"].as_str().unwrap_or("").to_string();
-            let token_str = v["token"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| (!bearer_token.is_empty()).then(|| bearer_token.clone()));
-            // Authenticate and check verb role BEFORE decoding blob_b64 or
-            // taking txn_lock; return HTTP 401/403 on auth/role failures (HIGH-1).
-            let who = match authenticate(&cfg.state, &token_str) {
-                Ok(w) => w,
-                Err(e) => {
-                    let status = if limits.auth_fail.allow(&client_ip) {
-                        401
-                    } else {
-                        429
-                    };
-                    write_http_json(&mut stream, status, &json!({"ok": false, "error": e}));
-                    return;
-                }
-            };
+            let token_str = Some(bearer_token.clone());
             let Some((allowed_roles, blob_cap)) = verb_caps(cfg, &verb) else {
                 write_http_json(
                     &mut stream,
@@ -3277,40 +3336,10 @@ fn handle_http_conn<S: Read + Write>(
             }
         }
         ("GET", "/releases") => {
-            if bearer_token.is_empty()
-                || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
-            {
-                let status = if limits.auth_fail.allow(&client_ip) {
-                    401
-                } else {
-                    429
-                };
-                write_http_json(
-                    &mut stream,
-                    status,
-                    &json!({"ok": false, "error": "unauthorized"}),
-                );
-                return;
-            }
             let (manifest, _) = scan_releases(cfg);
             write_http_json(&mut stream, 200, &serde_json::to_value(&manifest).unwrap());
         }
         ("GET", p) if p.starts_with("/releases/") => {
-            if bearer_token.is_empty()
-                || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
-            {
-                let status = if limits.auth_fail.allow(&client_ip) {
-                    401
-                } else {
-                    429
-                };
-                write_http_json(
-                    &mut stream,
-                    status,
-                    &json!({"ok": false, "error": "unauthorized"}),
-                );
-                return;
-            }
             // Gate binary downloads behind the bulk semaphore and stream in
             // 64 KiB chunks instead of loading 64 MiB binaries into RAM (HIGH-3).
             let Some(_bulk_permit) = try_acquire(&pools.bulk, 4) else {

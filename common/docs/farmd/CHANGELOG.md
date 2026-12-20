@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.6] - 2026-12-20
+
+### Security
+
+- Closed the remaining pre-body authentication gap in `POST /farm-api/v1/wire` (HIGH-1): `server.rs` now authenticates the `Authorization: Bearer` header, checks per-IP rate limits, and enforces per-route body caps (16 KiB on `/challenge` and `/redeem`, 0 on `GET /releases*`, 4 MiB on authenticated `/wire`) *before* reading or JSON-parsing any request body bytes. `https_wire.rs` sends the bearer token in the `Authorization: Bearer` header on `POST /farm-api/v1/wire` and rejects whitespace/control characters in bearer tokens.
+
 ## [0.49.5] - 2026-12-20
 
 ### Security

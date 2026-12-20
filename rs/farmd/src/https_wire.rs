@@ -238,6 +238,22 @@ fn post_json(
     deadline: Duration,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    post_json_auth(base_url, endpoint, None, payload, deadline, max_response)
+}
+
+fn post_json_auth(
+    base_url: &str,
+    endpoint: &str,
+    bearer_token: Option<&str>,
+    payload: &Value,
+    deadline: Duration,
+    max_response: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    if let Some(tok) = bearer_token {
+        if tok.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("bad-token: bearer token contains whitespace or control characters".into());
+        }
+    }
     let u = parse_url(base_url)?;
     let end = Instant::now() + deadline;
     let remaining = || -> Result<Duration, String> {
@@ -274,10 +290,15 @@ fn post_json(
 
     let body = serde_json::to_vec(payload).unwrap();
     let full_path = format!("{}{}", u.base_path, endpoint);
+    let auth_header = match bearer_token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
     let req_bytes = format!(
         "POST {full_path} HTTP/1.1\r\n\
          Host: {}\r\n\
          User-Agent: farmd/{}\r\n\
+         {auth_header}\
          Content-Type: application/json\r\n\
          Accept: application/json\r\n\
          Content-Length: {}\r\n\
@@ -611,7 +632,14 @@ pub(crate) fn https_request(
     if !blob.is_empty() {
         payload["blob_b64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(blob));
     }
-    let (status, resp_bytes) = post_json(base_url, "/wire", &payload, left, 8 * 1024 * 1024)?;
+    let (status, resp_bytes) = post_json_auth(
+        base_url,
+        "/wire",
+        token.filter(|t| !t.is_empty()),
+        &payload,
+        left,
+        8 * 1024 * 1024,
+    )?;
     let v: Value = serde_json::from_slice(&resp_bytes)
         .map_err(|e| format!("https-protocol: HTTP {status} invalid JSON from /wire: {e}"))?;
     if v["ok"].as_bool() != Some(true) {

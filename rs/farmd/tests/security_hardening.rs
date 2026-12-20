@@ -148,8 +148,8 @@ fn high1_wire_auth_http_codes_and_per_ip_rate_limit_isolation() {
     let (st_role, _) = http_post_json(
         &http_addr,
         "/farm-api/v1/wire",
-        &json!({"verb": "claim", "token": client_tok, "body": {}}),
-        &[],
+        &json!({"verb": "claim", "body": {}}),
+        &[("Authorization", &format!("Bearer {client_tok}"))],
     );
     assert_eq!(
         st_role, 403,
@@ -521,5 +521,63 @@ fn high7_install_gui_plan_rejects_code_file_and_never_execs_arbitrary_prefix() {
             .unwrap_or("")
             .contains("connection_code_file"),
         "expected /api/plan to refuse connection_code_file over HTTP, got: {body_cf}"
+    );
+}
+
+#[test]
+fn high1_wire_authenticates_header_before_reading_or_parsing_body() {
+    let tmp = TempDir::new("high1-prebody");
+    let state = tmp.0.join("server");
+    let releases = tmp.0.join("releases");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+
+    let (_srv, _wire, http_addr, _key) = start_server(&state, &releases);
+
+    // 1. Garbage non-JSON body with no Authorization header -> MUST be 401 (never 400 bad-json).
+    let req_garbage = format!(
+        "POST /farm-api/v1/wire HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nnot-json-at-all!!"
+    );
+    let mut s = TcpStream::connect(&http_addr).unwrap();
+    s.write_all(req_garbage.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let head = String::from_utf8_lossy(&raw);
+    assert!(
+        head.starts_with("HTTP/1.1 401 "),
+        "unauthenticated non-JSON POST /wire must return 401 before JSON parse; got: {head}"
+    );
+
+    // 2. Stalled huge body (Content-Length: 2000000, ZERO body bytes sent) with no token ->
+    //    server MUST respond 401 immediately without waiting for or reading the body!
+    let req_stalled = format!(
+        "POST /farm-api/v1/wire HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+    );
+    let mut s2 = TcpStream::connect(&http_addr).unwrap();
+    s2.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    s2.write_all(req_stalled.as_bytes()).unwrap();
+    let mut raw2 = Vec::new();
+    s2.read_to_end(&mut raw2).unwrap();
+    let head2 = String::from_utf8_lossy(&raw2);
+    assert!(
+        head2.starts_with("HTTP/1.1 401 "),
+        "unauthenticated stalled POST /wire must answer 401 before reading body; got: {head2}"
+    );
+
+    // 3. Oversized unauthenticated /challenge (>16 KiB) -> 413 before reading body.
+    let req_big_ch = format!(
+        "POST /farm-api/v1/challenge HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n"
+    );
+    let mut s3 = TcpStream::connect(&http_addr).unwrap();
+    s3.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    s3.write_all(req_big_ch.as_bytes()).unwrap();
+    let mut raw3 = Vec::new();
+    s3.read_to_end(&mut raw3).unwrap();
+    let head3 = String::from_utf8_lossy(&raw3);
+    assert!(
+        head3.starts_with("HTTP/1.1 413 "),
+        "oversized /challenge must return 413 before reading body; got: {head3}"
     );
 }
