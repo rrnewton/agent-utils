@@ -564,7 +564,12 @@ def _cargo_test_packages(
     i = 0
     in_vibe_talk = False
     while i < len(tokens):
-        if tokens[i] == "cd" and i + 1 < len(tokens):
+        # Only a cd in command position counts. One inside a comment or
+        # after `--` mustn't suppress rs/ tests, while a missed
+        # `if cd vibe-talk` leaks a package rs/ doesn't contain and
+        # fails loudly instead.
+        if (tokens[i] == "cd" and i + 1 < len(tokens)
+                and (i == 0 or tokens[i - 1] in separators)):
             in_vibe_talk = tokens[i + 1].strip("./") == "vibe-talk"
             i += 2
             continue
@@ -597,7 +602,7 @@ def _cargo_test_packages(
             i = j
             continue
         if subcommand not in ("test", "t", "nextest", "bench"):
-            unnamed = True
+            unnamed = unnamed or not in_vibe_talk
             i = j
             continue
         if subcommand == "nextest" and j < len(tokens) and tokens[j] == "run":
@@ -641,8 +646,10 @@ def _cargo_test_packages(
     if cmdtype in ("cargo-test", "cargo-nextest"):
         # The graph says this step tests Rust. Work the tokenizer can't
         # see — a script beside a named run included — stays unnamed.
-        # Extensionless helpers count too, apart from the two the
-        # current graph genuinely wraps its runs in. A wrapper step
+        # Extensionless helpers under scripts/ count too, apart from
+        # the two the current graph genuinely wraps its runs in; one
+        # elsewhere, a make run or a bash -c still isn't visible here.
+        # A wrapper step
         # without cmdtype still reports no work; the graph contract
         # requires cmdtype wherever cargo tests visibly, and a wholly
         # hidden wrapper needs that structural rule, not this reader.
