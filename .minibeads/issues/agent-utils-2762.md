@@ -1,6 +1,6 @@
 ---
 title: 'validate-skills-select-package-contract: a change under skills/ selects no check, though the package-contract check can go red for it'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: unassigned
@@ -8,7 +8,8 @@ labels:
 - validate
 - selection
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T00:14:00-05:00
+updated_at: 2026-12-20T16:00:00-08:00
+closed_at: 2026-12-20T16:00:00-08:00
 ---
 
 # Description
@@ -34,3 +35,22 @@ Gates are not exposed today: gate preflight runs package-contract on every gate.
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-04 by cl-flaketriage in the reserved-number batch. Unstaffed. Related: #2753.
+
+## Resolution
+
+[galaxy-preview mu-debloat] The gap isn't real, and mu-shadow's cold review
+caught me routing it anyway, so the routing is reverted and this issue
+closes with the evidence the acceptance criteria allowed.
+
+Only `skills/agentctl/SKILL.md` reaches a package. The embed script links
+it into both agentctl editions, the Python checker lists it as a declared
+resource, and a dedicated `skills/agentctl/` rule already selected the docs
+lane for it. The other skills appear nowhere in the package checkers, whose
+document lists come from `common/docs/` and the package trees. A Python
+helper under a skill already selects the Python lane, whose label includes
+package-contract.
+
+Hygiene's repository-wide name scan is the check that really reads skill
+prose, and it runs on every change. Adding package-contract to every skill
+would make a local plan run a check the change can't affect, then make the
+gate run that same check twice, so selection stays causal instead.
