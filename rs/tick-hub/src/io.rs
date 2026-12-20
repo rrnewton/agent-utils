@@ -752,7 +752,7 @@ mode, argv = sys.argv[1], sys.argv[2:]
 try:
     run = subprocess.run(argv, capture_output=True, text=True)
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 lines = [line.strip() for line in (run.stdout + run.stderr).splitlines() if line.strip()]
 detail = " ".join((lines[0] if lines else "no output").split())[:240]
@@ -769,12 +769,12 @@ try:
     out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
                          capture_output=True, text=True)
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 found = re.search(r"^Metadata,[^:]+: Size:(\d+), Used:(\d+)", out.stdout, re.M)
 free = re.search(r"Free \(estimated\):\s+(\d+)", out.stdout)
 if out.returncode or not found or not int(found.group(1)):
-    print("status=could-not-check\ndetail=btrfs usage gave no metadata row")
+    print("summary=could-not-check: btrfs usage gave no metadata row")
     raise SystemExit(75)
 size, used = int(found.group(1)), int(found.group(2))
 pct = used * 100.0 / size
@@ -789,7 +789,7 @@ maximum = int(sys.argv[1])
 try:
     mounts = open("/proc/mounts", encoding="utf-8", errors="replace").read()
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 points = [p[1] for line in mounts.splitlines()
           if len(p := line.split()) > 2 and p[2] == "fuse.edenfs"]
@@ -805,7 +805,7 @@ try:
     report = json.loads(run.stdout)
     teams = report["teams"]
 except Exception as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 gaps = [(t["team"], gap) for t in teams for gap in t.get("gaps", [])]
 print(f"teams={len(teams)}")
@@ -821,7 +821,12 @@ fn catalog_quote(value: &str) -> String {
 fn catalog_cmd(script: &str, args: &[String]) -> String {
     let mut parts = vec!["python3".to_string(), "-c".into(), catalog_quote(script)];
     parts.extend(args.iter().map(|a| catalog_quote(a)));
-    parts.join(" ")
+    // Python is a declared dependency of the catalog, and a missing
+    // one is could-not-check rather than a quiet 127.
+    format!(
+        "{}; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then echo 'summary=could-not-check: python3 is not available for catalog checks'; exit 75; fi; exit $rc",
+        parts.join(" ")
+    )
 }
 
 fn catalog_str(
@@ -836,7 +841,10 @@ fn catalog_str(
             "{where_}: field '{key}' must be non-empty"
         )));
     }
-    Ok(value)
+    Ok(match value.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+        None => value,
+    })
 }
 
 fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> {
@@ -878,10 +886,9 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         )));
     }
     let cadence = opt_nonnegative_int(object, "cadence_secs", *default_cadence, where_)?;
-    let mut note = false;
     let (cmd, title) = match use_.as_str() {
         "btrfs-metadata" => {
-            let mount = catalog_str(object, "mount", where_, "/data")?;
+            let mount = catalog_str(object, "mount", where_, "")?;
             let warn = opt_int(object, "warn_pct", 75, where_)?;
             if !(1..=99).contains(&warn) {
                 return Err(TickConfigError(format!(
@@ -969,20 +976,18 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             sorted.sort();
             for (team, root) in sorted {
                 args.push("--team".into());
+                let root = match root.strip_prefix("~/") {
+                    Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+                    None => root.clone(),
+                };
                 args.push(format!("{team}={root}"));
             }
-            note = true;
             (catalog_cmd(CATALOG_DISK, &args),
              "strict disk report: {gaps} gaps over {teams} teams — {detail} (reporter only; deleted scopes and loop writeback limit it, #3330)".into())
         }
     };
-    let emit = if note {
-        Emit::note(title)
-    } else {
-        let mut emit = Emit::action("health-check", title);
-        emit.fields.insert("check".into(), use_);
-        emit
-    };
+    let mut emit = Emit::action("health-check", title);
+    emit.fields.insert("check".into(), use_);
     Ok(Reminder {
         name,
         emit,
@@ -1693,8 +1698,8 @@ mod tests {
             names,
             ["btrfs-metadata", "eden-checkouts", "disk-nested-images"]
         );
-        // Disk reports; it never alarms (#3330).
-        assert_eq!(config.reminders[2].emit.kind, EmitKind::Note);
+        // Disk delivers as an action whose title says reporter (#3330).
+        assert_eq!(config.reminders[2].emit.kind, EmitKind::Action);
         assert!(config.reminders[2].emit.title.contains("loop writeback"));
         assert!(config
             .reminders

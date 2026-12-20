@@ -17,6 +17,8 @@ and every field's type is re-validated here, so no ``Any`` leaks into the model.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NoReturn
 
@@ -422,15 +424,20 @@ mode, argv = sys.argv[1], sys.argv[2:]
 try:
     run = subprocess.run(argv, capture_output=True, text=True)
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 lines = [line.strip() for line in (run.stdout + run.stderr).splitlines() if line.strip()]
 detail = " ".join((lines[0] if lines else "no output").split())[:240]
 print(f"exit={run.returncode}\ndetail={detail}")
 if run.returncode == 0:
     raise SystemExit(1)
-fire = {"bridge": {1, 3}, "nonzero": None, "ready": None}[mode]
-raise SystemExit(0 if fire is None or run.returncode in fire else 75)
+# Only documented verdict exits fire. A broken dependency, usage error,
+# or missing tool is could-not-check, never a host violation.
+fire = {"bridge": {1, 3}, "nonzero": {1}, "ready": {7, 22, 28}}[mode]
+if run.returncode not in fire:
+    print(f"summary=could-not-check: {argv[0]} exited {run.returncode}: {detail}")
+    raise SystemExit(75)
+raise SystemExit(0)
 """
 
 _CATALOG_BTRFS = r"""
@@ -440,12 +447,12 @@ try:
     out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
                          capture_output=True, text=True)
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 found = re.search(r"^Metadata,[^:]+: Size:(\d+), Used:(\d+)", out.stdout, re.M)
 free = re.search(r"Free \(estimated\):\s+(\d+)", out.stdout)
 if out.returncode or not found or not int(found.group(1)):
-    print("status=could-not-check\ndetail=btrfs usage gave no metadata row")
+    print("summary=could-not-check: btrfs usage gave no metadata row")
     raise SystemExit(75)
 size, used = int(found.group(1)), int(found.group(2))
 pct = used * 100.0 / size
@@ -461,7 +468,7 @@ maximum = int(sys.argv[1])
 try:
     mounts = open("/proc/mounts", encoding="utf-8", errors="replace").read()
 except OSError as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
 points = [p[1] for line in mounts.splitlines()
           if len(p := line.split()) > 2 and p[2] == "fuse.edenfs"]
@@ -472,15 +479,33 @@ raise SystemExit(0 if len(points) > maximum else 1)
 
 _CATALOG_DISK = r"""
 import json, subprocess, sys
+requested = [sys.argv[i + 1].split("=", 1)[0] for i, a in enumerate(sys.argv) if a == "--team"]
 try:
-    run = subprocess.run([sys.executable, *sys.argv[1:]],
-                         capture_output=True, text=True)
+    run = subprocess.run([sys.executable, *sys.argv[1:]], capture_output=True, text=True)
+    if run.returncode:
+        raise ValueError(f"checker exited {run.returncode}")
     report = json.loads(run.stdout)
+    if not isinstance(report, dict) or not isinstance(report.get("teams"), list):
+        raise ValueError("report has no teams list")
     teams = report["teams"]
+    seen = []
+    gaps = []
+    for team in teams:
+        if not isinstance(team, dict) or not isinstance(team.get("team"), str) \
+                or not isinstance(team.get("gaps"), list) \
+                or not all(isinstance(g, str) for g in team["gaps"]):
+            raise ValueError("a team row has no name or gaps list")
+        seen.append(team["team"])
+        gaps += [(team["team"], gap) for gap in team["gaps"]]
+    if sorted(seen) != sorted(requested):
+        raise ValueError(f"report covers {seen}, not the requested {requested}")
+    host = report.get("gaps", [])
+    if not isinstance(host, list) or not all(isinstance(g, str) for g in host):
+        raise ValueError("host gaps aren't a list of strings")
+    gaps += [("host", gap) for gap in host]
 except Exception as error:
-    print(f"status=could-not-check\ndetail={error}")
+    print(f"summary=could-not-check: {error}")
     raise SystemExit(75)
-gaps = [(t["team"], gap) for t in teams for gap in t.get("gaps", [])]
 print(f"teams={len(teams)}")
 print(f"gaps={len(gaps)}")
 print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
@@ -493,12 +518,12 @@ def _catalog_quote(value: str) -> str:
 
 
 def _catalog_cmd(script: str, *args: str) -> str:
-    return " ".join(["python3", "-c", _catalog_quote(script), *map(_catalog_quote, args)])
+    return " ".join([_catalog_quote(sys.executable), "-c", _catalog_quote(script), *map(_catalog_quote, args)])
 
 
 def _catalog_str(obj: Mapping[str, object], key: str, where: str, default: str = "") -> str:
     value = _opt_str(obj, key, default, where)
-    return _require_nonempty(value, key, where)
+    return os.path.expanduser(_require_nonempty(value, key, where))
 
 
 def _check_from(value: object, where: str) -> Reminder:
@@ -525,11 +550,10 @@ def _check_from(value: object, where: str) -> Reminder:
     _reject_unknown(obj, frozenset(common | params), where)
     name = _require_reminder_name(_opt_str(obj, "name", use, where), where)
     cadence = _opt_nonnegative_int(obj, "cadence_secs", cadence, where)
-    note = False
     if use == "btrfs-metadata":
         # 75% leaves room to act. The host that prompted this died with
         # metadata effectively full and data space to spare.
-        mount = _catalog_str(obj, "mount", where, "/data")
+        mount = _catalog_str(obj, "mount", where)
         warn = _opt_int(obj, "warn_pct", 75, where)
         if not 1 <= warn <= 99:
             raise TickConfigError(f"{where}: field 'warn_pct' must be between 1 and 99")
@@ -574,17 +598,14 @@ def _check_from(value: object, where: str) -> Reminder:
             raise TickConfigError(f"{where}: field 'teams' must name at least one team")
         args = [_catalog_str(obj, "checker", where)]
         for team in sorted(teams):
-            args += ["--team", f"{team}={teams[team]}"]
+            args += ["--team", f"{team}={os.path.expanduser(teams[team])}"]
         cmd = _catalog_cmd(_CATALOG_DISK, *args)
         title = ("strict disk report: {gaps} gaps over {teams} teams — {detail} "
                  "(reporter only; deleted scopes and loop writeback limit it, #3330)")
-        note = True
-    emit = (
-        Emit(kind=EmitKind.NOTE, title=title)
-        if note
-        else Emit(kind=EmitKind.ACTION, title=title, skill="health-check",
-                  fields={"check": use})
-    )
+    # Every check delivers as an action, disk included: tick-deliver
+    # never delivers notes, and the title carries the reporter limit.
+    emit = Emit(kind=EmitKind.ACTION, title=title, skill="health-check",
+                fields={"check": use})
     return Reminder(
         name=name, emit=emit, cadence_secs=cadence,
         gate=Gate(cmd=cmd, when=GateWhen.SUCCESS, capture=True, timeout_secs=timeout),

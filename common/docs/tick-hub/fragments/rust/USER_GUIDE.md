@@ -4,7 +4,7 @@
 cargo install tick-hub
 ```
 
-Rust 1.85 or newer is required. For library use, declare the dependency and
+Rust 1.85 or newer is required. Common health-check wrappers run under python3, and a missing interpreter reads as NO_RESULT rather than healthy. For library use, declare the dependency and
 import the crate as `tick_hub`:
 
 ```toml

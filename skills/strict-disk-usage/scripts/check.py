@@ -3,179 +3,349 @@
 
 Usage: check.py --team NAME=PROJECT_ROOT [--team ...] [--io SECONDS]
 Image paths come from each team's config and the containers storage.conf,
-never from constants here. --io stays opt-in because it sleeps.
+never from constants here. --io stays opt-in because it sleeps. The report
+is JSON with per-team gaps plus host gaps; it always exits 0, so callers
+must judge the JSON rather than the exit code (#3330).
 """
-import argparse, json, os, pathlib, re, socket, subprocess, time
 
-HOME = pathlib.Path.home()
+from __future__ import annotations
 
-def mounts():
-    out = {}
-    for line in pathlib.Path("/proc/mounts").read_text().splitlines():
-        p = line.split()
-        if len(p) > 2: out[p[1].replace("\\040"," ")] = {"source":p[0],"fstype":p[2],"options":p[3]}
-    return out
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import TypedDict
 
-def under(path, roots):
-    return any(path == r or path.startswith(r.rstrip("/")+"/") for r in roots if r)
+HOME = Path.home()
 
-def longest_mount(path, mnt):
-    hits = [k for k in mnt if path == k or path.startswith(k.rstrip("/")+"/")]
+
+class Mount(TypedDict):
+    source: str
+    fstype: str
+    options: str
+
+
+def mounts() -> dict[str, Mount]:
+    rows: dict[str, Mount] = {}
+    for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) > 3:
+            rows[parts[1].replace("\\040", " ")] = {
+                "source": parts[0], "fstype": parts[2], "options": parts[3]
+            }
+    return rows
+
+
+def under(path: str, roots: list[str]) -> bool:
+    return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots if root)
+
+
+def longest_mount(path: str, mnt: dict[str, Mount]) -> str | None:
+    hits = [key for key in mnt if path == key or path.startswith(key.rstrip("/") + "/")]
     return max(hits, key=len) if hits else None
 
-def on_image(path, mnt):
-    k = longest_mount(path, mnt)
-    return bool(k and mnt[k]["source"].startswith("/dev/loop"))
 
-def config_text(root):
+def on_image(path: str, mnt: dict[str, Mount]) -> bool:
+    key = longest_mount(os.path.expanduser(path), mnt)
+    return bool(key and re.fullmatch(r"/dev/loop[0-9]+", mnt[key]["source"]))
+
+
+def config_text(root: Path) -> str:
     text = ""
-    for n in (".wrkslots.yml", ".wrkslots.local.yml"):
-        f = root/n
-        if f.exists(): text += f.read_text(errors="ignore")+"\n"
+    for name in (".wrkslots.yml", ".wrkslots.local.yml"):
+        path = root / name
+        if path.exists():
+            # Comments aren't configuration. A commented build_cache_root
+            # once counted as configured, which is false health.
+            text += "\n".join(
+                line for line in path.read_text(errors="ignore").splitlines()
+                if not line.lstrip().startswith("#")
+            ) + "\n"
     return text
 
-def find(text, key):
-    m = (re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M) or re.search(rf'"{key}":\s*"([^"]+)"', text) or re.search(rf"^{key}:\s*(\S+)", text, re.M)
-         or re.search(rf"\b{key}: ([^,}}]+)", text))
-    return m.group(1) if m else None
 
-def unit(name):
-    x = subprocess.run(["systemctl","--user","show",name,"-p","LoadState,ActiveState,UnitFileState,FragmentPath"],
-                       capture_output=True,text=True)
-    d = dict(l.split("=",1) for l in x.stdout.splitlines() if "=" in l)
-    d["persistent"] = bool(d.get("FragmentPath")) and "/transient/" not in d.get("FragmentPath","")
-    return d
+def find(text: str, key: str) -> str | None:
+    match = (
+        re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M)
+        or re.search(rf'"{key}":\s*"([^"]+)"', text)
+        or re.search(rf"^{key}:\s*(\S+)", text, re.M)
+        or re.search(rf"\b{key}: ([^,}}]+)", text)
+    )
+    return match.group(1).strip().strip('"\'') if match else None
 
-def team(name, root, mnt):
-    root = pathlib.Path(root); gaps = []; checks = {}
-    if not (root/".wrkslots.yml").exists():
-        return {"team":name,"status":"not started","gaps":["no .wrkslots.yml"],"checks":checks}
+
+def unit(name: str) -> dict[str, object]:
+    run = subprocess.run(
+        ["systemctl", "--user", "show", name,
+         "-p", "LoadState,ActiveState,UnitFileState,FragmentPath"],
+        capture_output=True, text=True, check=False,
+    )
+    values: dict[str, object] = {k: v for k, v in (
+        line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)}
+    fragment = str(values.get("FragmentPath", ""))
+    values["persistent"] = bool(fragment) and "/transient/" not in fragment
+    return values
+
+
+def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
+    root = Path(os.path.expanduser(root_text))
+    gaps: list[str] = []
+    checks: dict[str, object] = {}
+    if not (root / ".wrkslots.yml").exists():
+        return {"team": name, "status": "not started",
+                "gaps": ["no .wrkslots.yml"], "checks": checks}
     text = config_text(root)
-    section = text.split("worktrees_image",1)[1] if "worktrees_image" in text else ""
-    image = find(section,"path") if section else None
+    section = text.split("worktrees_image", 1)[1] if "worktrees_image" in text else ""
+    image = find(section, "path") if section else None
     machines = re.search(r"machines[^\]]*\[([^\]]*)\]", section)
     host = socket.gethostname().split(".")[0]
     if image and machines and machines.group(1).strip() and host not in machines.group(1):
         gaps.append(f"worktrees_image scoped away from {host}: {machines.group(1).strip()}")
         image = None
-    cache = find(text,"build_cache_root")
+    cache = find(text, "build_cache_root")
     checks["worktrees_image"] = image
     checks["build_cache_root"] = cache
-    if not image: gaps.append("no worktrees_image section")
-    mounted = [k for k in mnt if k.startswith(str(root)) and ".slots-image" in k]
+    if not image:
+        gaps.append("no worktrees_image section")
+    # Path-aware, so a sibling project sharing a prefix can't claim this
+    # team's image.
+    slots_image = str(root / "worktrees/.slots-image")
+    mounted = [key for key in mnt if key == slots_image or key.startswith(slots_image + "/")]
     checks["image_mounted_at"] = mounted
-    if image and not mounted: gaps.append("worktrees image configured but not mounted")
-    if not cache: gaps.append("build_cache_root unset, so lanes fall back to agent_scratch")
-    elif not on_image(cache, mnt): gaps.append(f"build cache {cache} is not on a mounted image")
-    prof = root/".agentctl/profiles.json"; boxed = unboxed = headless = 0
-    if prof.exists():
+    if image and not mounted:
+        gaps.append("worktrees image configured but not mounted")
+    if not cache:
+        gaps.append("build_cache_root unset, so lanes fall back to agent_scratch")
+    elif not on_image(cache, mnt):
+        gaps.append(f"build cache {cache} is not on a mounted image")
+    profiles_path = root / ".agentctl/profiles.json"
+    boxed = unboxed = headless = 0
+    if not profiles_path.exists():
+        gaps.append("no .agentctl/profiles.json, so no lane profile can be boxed")
+    else:
         try:
-            d = json.load(open(prof))
-            for n,v in d.get("profiles",{}).items():
-                if v.get("role") == "coordinator" or "coordinator" in n or n.endswith("-coord"): continue
-                if v.get("mode") == "headless": headless += 1
-                if v.get("write_sandbox"): boxed += 1
-                else: unboxed += 1
-        except Exception as e: gaps.append(f"profiles unreadable: {e}")
-    checks["lane_profiles"] = {"boxed":boxed,"unboxed":unboxed,"headless":headless}
-    if unboxed: gaps.append(f"{unboxed} lane profiles without write_sandbox")
-    if headless: gaps.append(f"{headless} headless profiles; headless can't take a slot yet (#3328)")
-    slots = root/"worktrees/slots"
-    plain = sorted(p.name for p in slots.iterdir() if p.is_dir() and str(p) not in mnt and not p.name.startswith(".")) if slots.exists() else []
+            loaded: object = json.loads(profiles_path.read_text(encoding="utf-8"))
+            profiles = loaded.get("profiles", {}) if isinstance(loaded, dict) else {}
+            if not isinstance(profiles, dict) or not profiles:
+                gaps.append("profiles.json names no profiles")
+            for profile_name, value in profiles.items() if isinstance(profiles, dict) else []:
+                if not isinstance(value, dict):
+                    continue
+                if value.get("role") == "coordinator":
+                    continue
+                if value.get("mode") == "headless":
+                    headless += 1
+                if value.get("write_sandbox"):
+                    boxed += 1
+                else:
+                    unboxed += 1
+                del profile_name
+        except (OSError, ValueError) as error:
+            gaps.append(f"profiles unreadable: {error}")
+    checks["lane_profiles"] = {"boxed": boxed, "unboxed": unboxed, "headless": headless}
+    if unboxed:
+        gaps.append(f"{unboxed} lane profiles without write_sandbox")
+    if headless:
+        gaps.append(f"{headless} headless profiles; headless can't take a slot yet (#3328)")
+    slots = root / "worktrees/slots"
+    plain = sorted(
+        path.name for path in slots.iterdir()
+        if path.is_dir() and str(path) not in mnt and not path.name.startswith(".")
+    ) if slots.exists() else []
     checks["slots_not_image_mounts"] = plain
-    if plain: gaps.append(f"{len(plain)} slots aren't image mounts")
-    return {"team":name,"status":"compliant" if not gaps else "partial","gaps":gaps,"checks":checks}
+    if plain:
+        gaps.append(f"{len(plain)} slots aren't image mounts")
+    return {"team": name, "status": "compliant" if not gaps else "partial",
+            "gaps": gaps, "checks": checks}
 
-def agents(roots, mnt):
-    """Agent processes, their cwd, and open files outside designated areas."""
-    designated = ["/proc","/sys","/dev","/run","/usr","/lib","/etc","/tmp",
-                  str(HOME/".local/share/muse"),str(HOME/".cache/dotslash")]
-    rows = []
-    for p in pathlib.Path("/proc").iterdir():
-        if not p.name.isdigit(): continue
+
+def agents(mnt: dict[str, Mount]) -> list[dict[str, object]]:
+    designated = ["/proc", "/sys", "/dev", "/run", "/usr", "/lib", "/etc", "/tmp",
+                  str(HOME / ".local/share/muse"), str(HOME / ".cache/dotslash")]
+    rows: list[dict[str, object]] = []
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
         try:
-            cmd = (p/"cmdline").read_bytes().decode(errors="ignore")
-            if not any(k in cmd for k in ("muse.real","claude_code/native","/codex")): continue
-            cwd = os.readlink(p/"cwd")
-            outside = []
-            for fd in (p/"fd").iterdir():
-                try: t = os.readlink(fd)
-                except OSError: continue
-                if t.startswith("/") and not under(t, designated) and not on_image(t, mnt): outside.append(t)
-        except OSError: continue
-        rows.append({"pid":int(p.name),"cwd":cwd,"cwd_in_slot":"/worktrees/slots/" in cwd,
-                     "open_outside_designated":sorted(set(outside))[:12]})
+            cmd = (process / "cmdline").read_bytes().decode(errors="ignore")
+            if not any(key in cmd for key in ("muse.real", "claude_code/native", "/codex")):
+                continue
+            cwd = os.readlink(process / "cwd")
+            outside: list[str] = []
+            for fd in (process / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target.startswith("/") and not under(target, designated) \
+                        and not on_image(target, mnt):
+                    outside.append(target)
+        except OSError:
+            continue
+        rows.append({"pid": int(process.name), "cwd": cwd,
+                     "cwd_in_slot": "/worktrees/slots/" in cwd,
+                     "open_outside_designated": sorted(set(outside))[:12]})
     return rows
 
-def stores(mnt):
-    out = {}
-    conf = HOME/".config/containers/storage.conf"
-    graph = (find(conf.read_text(errors="ignore"),"graphroot") or "").strip(chr(34)) or None if conf.exists() else None
-    out["podman"] = {"graphroot":graph,"on_mounted_image":bool(graph and on_image(graph,mnt)),
-                     "default_store_still_present":(HOME/".local/share/containers/storage").exists()}
-    state = HOME/".local/state/farmd"
-    out["farmd"] = {"state":str(state) if state.exists() else None,
-                    "images_in_home":[q.name for q in state.iterdir() if "images" in q.name] if state.exists() else [],
-                    "worker":unit("farmd-worker.service"),"tunnel":unit("farmd-tunnel.service")}
-    return out
 
-def services():
-    x = subprocess.run(["systemctl","--user","list-units","--all","--no-legend"],capture_output=True,text=True).stdout
-    names = [w for l in x.splitlines() for w in l.split() if w.endswith(".service") and re.search(r"(storage-|wrkslots-image|agent-watch|agentctl-watch|agentctl-slack|farmd-)",w)]
-    return {n:unit(n) for n in sorted(set(names))}
+def stores(mnt: dict[str, Mount]) -> dict[str, object]:
+    conf = HOME / ".config/containers/storage.conf"
+    graph = (find(conf.read_text(errors="ignore"), "graphroot") or None) if conf.exists() else None
+    state = HOME / ".local/state/farmd"
+    return {
+        "podman": {"graphroot": graph,
+                   "on_mounted_image": bool(graph and on_image(graph, mnt)),
+                   "default_store_still_present": (HOME / ".local/share/containers/storage").exists()},
+        "farmd": {"state": str(state) if state.exists() else None,
+                  "images_in_home": [q.name for q in state.iterdir() if "images" in q.name]
+                  if state.exists() else [],
+                  "worker": unit("farmd-worker.service"),
+                  "tunnel": unit("farmd-tunnel.service")},
+    }
 
-def io_sample(seconds, mnt):
-    """Cgroup writes by slice. Loop writes also land on the underlying
-    device, so devices can't separate them; cgroups can, and parents
-    matter because children often lack the io controller."""
-    base = pathlib.Path("/sys/fs/cgroup/user.slice")
-    def read():
-        out = {}
-        for f in base.rglob("io.stat"):
-            vals = {}
-            for l in f.read_text(errors="ignore").splitlines():
-                p = l.split(); vals[p[0]] = dict(x.split("=") for x in p[1:])
-            out[str(f.parent)] = vals
-        return out
-    a = read(); time.sleep(seconds); b = read()
-    rows = {}
-    for k in sorted(set(a) | set(b)):
+
+def services() -> dict[str, dict[str, object]]:
+    output = subprocess.run(
+        ["systemctl", "--user", "list-units", "--all", "--no-legend"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    names = [word for line in output.splitlines() for word in line.split()
+             if word.endswith(".service")
+             and re.search(r"(storage-|wrkslots-image|agent-watch|agentctl-watch|agentctl-slack|farmd-)", word)]
+    return {name: unit(name) for name in sorted(set(names))}
+
+
+def home_device() -> str | None:
+    try:
+        info = os.stat("/data" if Path("/data").exists() else HOME)
+    except OSError:
+        return None
+    return f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+
+
+def io_sample(seconds: int) -> dict[str, object]:
+    """Cgroup writes by slice, with the home device read from the host.
+
+    Loop writes also land on the underlying device, so devices can't
+    separate them; cgroups can, and parents matter because children
+    often lack the io controller. Deleted scopes vanish between samples
+    unless a watcher keeps last-seen counters (#3330).
+    """
+
+    base = Path("/sys/fs/cgroup/user.slice")
+    device = home_device()
+
+    def read() -> dict[str, dict[str, dict[str, str]]]:
+        rows: dict[str, dict[str, dict[str, str]]] = {}
+        for path in base.rglob("io.stat"):
+            values: dict[str, dict[str, str]] = {}
+            for line in path.read_text(errors="ignore").splitlines():
+                parts = line.split()
+                if parts:
+                    values[parts[0]] = dict(item.split("=") for item in parts[1:] if "=" in item)
+            rows[str(path.parent)] = values
+        return rows
+
+    before = read()
+    time.sleep(seconds)
+    after = read()
+    rows: dict[str, dict[str, object]] = {}
+    for key in sorted(set(before) | set(after)):
         loop = home = 0
-        for dev in set(a.get(k,{})) | set(b.get(k,{})):
-            # Deleted cgroups keep their last counters rather than vanishing;
-            # a cgroup that appeared mid-sample counts from zero.
-            delta = int(b.get(k,{}).get(dev,{}).get("wbytes", a.get(k,{}).get(dev,{}).get("wbytes",0))) - int(a.get(k,{}).get(dev,{}).get("wbytes",0))
-            if dev.startswith("7:"): loop += delta
-            elif dev == "9:0": home += delta
-        if loop or home: rows[k] = {"loop_write_gb":round(loop/1e9,3),"md0_write_gb":round(home/1e9,3),
-                                    "deleted": k not in b}
-    # Leaves only for totals: parents repeat their children's bytes.
-    leaves = {k:v for k,v in rows.items() if not any(o != k and o.startswith(k+"/") for o in rows)}
-    md0_rate = sum(v["md0_write_gb"] for v in leaves.values()) / max(seconds,1)
-    loop_rate = sum(v["loop_write_gb"] for v in leaves.values()) / max(seconds,1)
-    # 20 MB/s direct for the whole sample: watchers and logs stay under it,
-    # a build outside an image doesn't.
-    return {"cgroups":leaves,"md0_gb_per_s":round(md0_rate,4),"loop_gb_per_s":round(loop_rate,4),
-            "warning":"sustained direct md0 writes above 20 MB/s; something may build outside an image"
-            if md0_rate > .02 and md0_rate > loop_rate else None}
+        for dev in set(before.get(key, {})) | set(after.get(key, {})):
+            start = int(before.get(key, {}).get(dev, {}).get("wbytes", 0))
+            end = int(after.get(key, {}).get(dev, {}).get("wbytes", start))
+            if dev.startswith("7:"):
+                loop += end - start
+            elif dev == device:
+                home += end - start
+        if loop or home:
+            rows[key] = {"loop_write_gb": round(loop / 1e9, 3),
+                         "home_write_gb": round(home / 1e9, 3),
+                         "deleted": key not in after}
+    leaves = {key: value for key, value in rows.items()
+              if not any(other != key and other.startswith(key + "/") for other in rows)}
+    def total(key: str) -> float:
+        values = [v[key] for v in leaves.values()]
+        return sum(float(v) for v in values if isinstance(v, float))
+    home_rate = total("home_write_gb") / max(seconds, 1)
+    loop_rate = total("loop_write_gb") / max(seconds, 1)
+    return {"cgroups": leaves, "home_device": device,
+            "home_gb_per_s": round(home_rate, 4), "loop_gb_per_s": round(loop_rate, 4),
+            "warning": "sustained direct home writes above 20 MB/s; something may build outside an image"
+            if home_rate > .02 and home_rate > loop_rate else None}
 
-ap=argparse.ArgumentParser(); ap.add_argument("--team",action="append",default=[]); ap.add_argument("--io",type=int,default=0)
-a=ap.parse_args(); mnt=mounts()
-report={"teams":[],"stores":stores(mnt),"services":services()}
-# Eden list can start a daemon, so only ask when one already runs.
-if subprocess.run(["pgrep","-x","edenfs"],capture_output=True).returncode == 0:
-    try: report["eden_checkouts"]=len(subprocess.run(["eden","list"],capture_output=True,text=True,timeout=30).stdout.splitlines())
-    except Exception: report["eden_checkouts"]="unknown"
-else: report["eden_checkouts"]="daemon not running; not asked"
-for t in a.team:
-    n,r=t.split("=",1); report["teams"].append(team(n,r,mnt))
-fleet=agents(a.team,mnt)
-roots={t.split("=",1)[0]:t.split("=",1)[1] for t in a.team}
-for r in fleet:
-    r["team"]=next((n for n,root in roots.items() if (r["cwd"] == root or r["cwd"].startswith(root.rstrip("/")+"/"))),"unattributed")
-report["agents"]={"by_team":{n:{"total":sum(1 for r in fleet if r["team"]==n),
-    "outside_slots":sum(1 for r in fleet if r["team"]==n and not r["cwd_in_slot"])} for n in list(roots)+["unattributed"]},
-    "total":len(fleet),"outside_slots":[r for r in fleet if not r["cwd_in_slot"]],
-                  "with_open_files_outside":[r for r in fleet if r["open_outside_designated"]]}
-if a.io: report["io"]=io_sample(a.io,mnt)
-print(json.dumps(report,indent=1))
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--team", action="append", default=[])
+    parser.add_argument("--io", type=int, default=0)
+    args = parser.parse_args()
+    mnt = mounts()
+    store = stores(mnt)
+    service = services()
+    report: dict[str, object] = {"teams": [], "stores": store, "services": service}
+    # Eden list can start a daemon, so only ask when one already runs.
+    if subprocess.run(["pgrep", "-x", "edenfs"], capture_output=True, check=False).returncode == 0:
+        try:
+            report["eden_checkouts"] = len(subprocess.run(
+                ["eden", "list"], capture_output=True, text=True, timeout=30, check=False
+            ).stdout.splitlines())
+        except (OSError, subprocess.TimeoutExpired):
+            report["eden_checkouts"] = "unknown"
+    else:
+        report["eden_checkouts"] = "daemon not running; not asked"
+    teams: list[dict[str, object]] = []
+    roots: dict[str, str] = {}
+    for entry in args.team:
+        name, root = entry.split("=", 1)
+        roots[name] = os.path.expanduser(root)
+        teams.append(team(name, root, mnt))
+    report["teams"] = teams
+    fleet = agents(mnt)
+    for row in fleet:
+        cwd = str(row["cwd"])
+        row["team"] = next(
+            (name for name, root in roots.items()
+             if cwd == root or cwd.startswith(root.rstrip("/") + "/")),
+            "unattributed",
+        )
+    report["agents"] = {
+        "by_team": {name: {"total": sum(1 for r in fleet if r["team"] == name),
+                           "outside_slots": sum(1 for r in fleet
+                                                if r["team"] == name and not r["cwd_in_slot"])}
+                    for name in [*roots, "unattributed"]},
+        "total": len(fleet),
+        "outside_slots": [r for r in fleet if not r["cwd_in_slot"]],
+        "with_open_files_outside": [r for r in fleet if r["open_outside_designated"]],
+    }
+    # Host violations feed gaps too. A report whose teams pass while the
+    # podman store sits on home and bridges are transient isn't compliant.
+    host_gaps: list[str] = []
+    podman = store["podman"]
+    if isinstance(podman, dict) and podman.get("graphroot") and not podman.get("on_mounted_image"):
+        host_gaps.append("podman graphroot isn't on a mounted image")
+    if isinstance(podman, dict) and podman.get("default_store_still_present") and not podman.get("graphroot"):
+        host_gaps.append("podman has no configured graphroot and its default store remains")
+    transient = [name for name, value in service.items()
+                 if value.get("ActiveState") == "active" and not value.get("persistent")]
+    if transient:
+        host_gaps.append(f"transient services won't survive reboot: {', '.join(transient[:6])}")
+    if isinstance(report["eden_checkouts"], int) and report["eden_checkouts"] > 5:
+        host_gaps.append(f"{report['eden_checkouts']} Eden checkouts on this host")
+    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"]
+    if outside:
+        host_gaps.append(f"{len(outside)} team agents aren't working in slots")
+    report["gaps"] = host_gaps
+    if args.io:
+        report["io"] = io_sample(args.io)
+    print(json.dumps(report, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

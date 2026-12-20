@@ -76,7 +76,7 @@ from tick_hub.state import (
     state_lines,
 )
 
-__version__: str = "0.3.1"
+__version__: str = "0.3.2"
 
 __all__ = [
     "__version__",
