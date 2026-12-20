@@ -470,7 +470,7 @@ steps:
   - group: format
     job: rust
     desc: rustfmt checks the workspace
-    cmd: cargo fmt --locked --all --manifest-path rs/Cargo.toml -- --check
+    cmd: cargo fmt --all --manifest-path rs/Cargo.toml -- --check
     jobs_flag: ""
     labels: [validation-workspace, validation-rust]
     timeout: 480
