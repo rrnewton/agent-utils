@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.49.2] - 2026-12-20
+
+### Security
+
+- Hardened `/farm-api/v1/*` against unauthenticated DoS and RAM/lock exhaustion (HIGH-1, HIGH-3):
+  - Isolated HTTP API connection slots from the raw wire `preauth` semaphore, enforced an overall wall-clock read deadline on HTTP connections, and replaced global rate windows with bounded per-IP rate limits (`CF-Connecting-IP` / `X-Forwarded-For` / peer IP).
+  - Authenticated `POST /farm-api/v1/wire` and checked verb roles and `blob_cap` *before* decoding `blob_b64` or acquiring `txn_lock`, returning HTTP `401`/`403`/`413` on auth/role/size refusals.
+  - Cached release manifests by directory stat fingerprint, served `releases` / `get-release` outside `txn_lock`, gated HTTP release downloads behind the `bulk` pool, and streamed release files in 64 KiB chunks instead of buffering 64 MiB binaries in RAM.
+- Closed pairing revocation and single-use durability gaps (HIGH-4): `token revoke` now purges all pending `pairings/` for the revoked ID and `fsync`s `pairings/`; `redeem_pairing` fails closed if unlinking fails and `fsync`s `pairings/` before minting; `gc_state` cleans expired pairing records.
+
 ## [0.49.1] - 2026-12-20
 
 ### Security

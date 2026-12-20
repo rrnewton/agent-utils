@@ -1,0 +1,234 @@
+//! Regression tests for Pre-Exposure Security Blockers (HIGH-1, HIGH-3, HIGH-4).
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p =
+            std::env::temp_dir().join(format!("farmd-sec-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct KillOnDrop(Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_farmd"))
+}
+
+fn start_server(state: &Path, releases: &Path) -> (KillOnDrop, String, String, String) {
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(bin())
+        .args(["serve", "--state"])
+        .arg(state)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--http-listen",
+            "127.0.0.1:0",
+            "--releases-dir",
+        ])
+        .arg(releases)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    (
+        KillOnDrop(child),
+        v["listening"].as_str().unwrap().to_string(),
+        v["http_listening"].as_str().unwrap().to_string(),
+        v["server_key"].as_str().unwrap().to_string(),
+    )
+}
+
+fn http_post_json(
+    addr: &str,
+    path: &str,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
+    let payload = serde_json::to_vec(body).unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(&payload).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&raw[split + 4..]).to_string(),
+    )
+}
+
+#[test]
+fn high1_wire_auth_http_codes_and_per_ip_rate_limit_isolation() {
+    let tmp = TempDir::new("high1");
+    let state = tmp.0.join("server");
+    let releases = tmp.0.join("releases");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+
+    let (_srv, _wire, http_addr, _key) = start_server(&state, &releases);
+
+    // 1. Unauthenticated POST /farm-api/v1/wire MUST return HTTP 401 (not 200).
+    let (st_unauth, _) = http_post_json(
+        &http_addr,
+        "/farm-api/v1/wire",
+        &json!({"verb": "ping", "token": "", "body": {}}),
+        &[],
+    );
+    assert_eq!(
+        st_unauth, 401,
+        "missing token on /wire must return HTTP 401"
+    );
+
+    let (st_bad, _) = http_post_json(
+        &http_addr,
+        "/farm-api/v1/wire",
+        &json!({"verb": "ping", "token": "not-a-valid-token", "body": {}}),
+        &[],
+    );
+    assert_eq!(st_bad, 401, "invalid token on /wire must return HTTP 401");
+
+    // 2. Wrong-role verb on /wire MUST return HTTP 403 (not 200).
+    let out = Command::new(bin())
+        .args(["token", "mint", "--state"])
+        .arg(&state)
+        .args(["--id", "c1", "--role", "client"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let client_tok = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let (st_role, _) = http_post_json(
+        &http_addr,
+        "/farm-api/v1/wire",
+        &json!({"verb": "claim", "token": client_tok, "body": {}}),
+        &[],
+    );
+    assert_eq!(
+        st_role, 403,
+        "wrong-role verb on /wire must return HTTP 403"
+    );
+
+    // 3. Per-IP rate limit isolation: saturating /redeem from IP A must NOT lock out IP B.
+    let mut got_429 = false;
+    for _ in 0..20 {
+        let (st, _) = http_post_json(
+            &http_addr,
+            "/farm-api/v1/redeem",
+            &json!({"pairing_token": "bogus"}),
+            &[("X-Forwarded-For", "203.0.113.10")],
+        );
+        if st == 429 {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "attacker IP should hit 429 on /redeem");
+
+    let (st_other_ip, _) = http_post_json(
+        &http_addr,
+        "/farm-api/v1/redeem",
+        &json!({"pairing_token": "bogus"}),
+        &[("X-Forwarded-For", "203.0.113.20")],
+    );
+    assert_eq!(
+        st_other_ip, 401,
+        "second IP must NOT be locked out by first IP's rate limit"
+    );
+}
+
+#[test]
+fn high4_token_revoke_purges_pending_pairings() {
+    let tmp = TempDir::new("high4");
+    let state = tmp.0.join("server");
+    let releases = tmp.0.join("releases");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+
+    let (_srv, _wire, http_addr, _key) = start_server(&state, &releases);
+
+    // Mint an active token AND a pending pairing code for the same ID.
+    assert!(Command::new(bin())
+        .args(["token", "mint", "--state"])
+        .arg(&state)
+        .args(["--id", "victim-1", "--role", "client"])
+        .status()
+        .unwrap()
+        .success());
+    let pair_out = Command::new(bin())
+        .args(["token", "mint-pairing", "--state"])
+        .arg(&state)
+        .args(["--id", "victim-1", "--role", "client", "--ttl-secs", "600"])
+        .output()
+        .unwrap();
+    assert!(pair_out.status.success());
+    let pv: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let pairing_tok = pv["pairing_token"].as_str().unwrap();
+
+    // Revoke victim-1.
+    assert!(Command::new(bin())
+        .args(["token", "revoke", "--state"])
+        .arg(&state)
+        .args(["--id", "victim-1"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Pending pairing code for victim-1 MUST now be rejected (HTTP 401).
+    let (st, body) = http_post_json(
+        &http_addr,
+        "/farm-api/v1/redeem",
+        &json!({"pairing_token": pairing_tok}),
+        &[],
+    );
+    assert_eq!(
+        st, 401,
+        "revoking token must invalidate pending pairings for that id; got {st} {body}"
+    );
+}

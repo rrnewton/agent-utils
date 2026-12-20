@@ -217,92 +217,179 @@ struct ReleaseCandidate {
     hash_override: Option<String>,
 }
 
-/// Scan `releases_dir` (either an explicit `releases.json` manifest or
-/// standard `farmd` / `farmd.exe` binaries) and sign each entry with the
-/// server's pinned Ed25519 key.
+/// Compute SHA-256 of a file by streaming 64 KiB chunks (never reads a 64 MiB
+/// binary wholly into RAM — HIGH-3).
+fn sha256_file(path: &Path) -> Result<(String, u64), String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hex(&h.finalize()), total))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReleaseDirStamp {
+    dir: PathBuf,
+    key_hex: String,
+    files: Vec<(String, u64, u128)>,
+}
+
+struct CachedReleases {
+    stamp: ReleaseDirStamp,
+    manifest: self_update::ReleaseManifest,
+    paths: BTreeMap<String, PathBuf>,
+}
+
+static RELEASE_CACHE: std::sync::OnceLock<Mutex<Option<CachedReleases>>> =
+    std::sync::OnceLock::new();
+
+fn dir_stamp(dir: &Path, key_hex: &str) -> ReleaseDirStamp {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            files.push((
+                e.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                mtime,
+            ));
+        }
+    }
+    files.sort();
+    ReleaseDirStamp {
+        dir: dir.to_path_buf(),
+        key_hex: key_hex.to_string(),
+        files,
+    }
+}
+
+/// Scan `releases_dir` (cached by directory stat fingerprint and streaming
+/// SHA-256 in 64 KiB chunks so request handlers never re-read 64 MiB binaries
+/// into RAM or hold `txn_lock` — HIGH-3).
 fn scan_releases(
     cfg: &ServerConfig,
     key: &ed25519_dalek::SigningKey,
 ) -> (self_update::ReleaseManifest, BTreeMap<String, PathBuf>) {
     use ed25519_dalek::Signer as _;
-    let mut entries = Vec::new();
-    let mut paths = BTreeMap::new();
-    if let Some(dir) = effective_releases_dir(cfg) {
-        let mut candidates: Vec<ReleaseCandidate> = Vec::new();
-        let manifest_path = dir.join("releases.json");
-        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, ReleaseOverride>>(&text) {
-                for (platform, ov) in map {
-                    let fname = Path::new(&ov.file)
-                        .file_name()
-                        .map(PathBuf::from)
-                        .unwrap_or_default();
-                    if fname.as_os_str().is_empty() {
-                        continue;
-                    }
-                    candidates.push(ReleaseCandidate {
-                        platform,
-                        path: dir.join(fname),
-                        version: ov.version,
-                        sig_override: ov.signature,
-                        hash_override: ov.sha256,
-                    });
-                }
+    let Some(dir) = effective_releases_dir(cfg) else {
+        return (
+            self_update::ReleaseManifest {
+                schema: self_update::RELEASE_SCHEMA.into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
+                releases: Vec::new(),
+            },
+            BTreeMap::new(),
+        );
+    };
+    let key_hex = hex(key.verifying_key().as_bytes());
+    let stamp = dir_stamp(&dir, &key_hex);
+    let cache = RELEASE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some(ref cached) = *g {
+            if cached.stamp == stamp {
+                return (cached.manifest.clone(), cached.paths.clone());
             }
-        } else {
-            for (platform, fname) in [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")] {
-                let p = dir.join(fname);
-                if p.is_file() {
-                    let ver_sidecar = dir.join(format!("{fname}.version"));
-                    let ver = std::fs::read_to_string(&ver_sidecar)
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-                    candidates.push(ReleaseCandidate {
-                        platform: platform.into(),
-                        path: p,
-                        version: ver,
-                        sig_override: None,
-                        hash_override: None,
-                    });
-                }
-            }
-        }
-        for c in candidates {
-            let Ok(meta) = std::fs::metadata(&c.path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() == 0 || meta.len() > self_update::RELEASE_MAX_BYTES {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&c.path) else {
-                continue;
-            };
-            let size = bytes.len() as u64;
-            let sha256 = c.hash_override.unwrap_or_else(|| sha256_hex(&bytes));
-            let signature = c.sig_override.unwrap_or_else(|| {
-                let msg = self_update::signing_message(&c.platform, &c.version, &sha256, size);
-                hex(&key.sign(&msg).to_bytes())
-            });
-            entries.push(self_update::ReleaseEntry {
-                platform: c.platform.clone(),
-                version: c.version,
-                sha256,
-                size,
-                signature,
-            });
-            paths.insert(c.platform, c.path);
         }
     }
-    (
-        self_update::ReleaseManifest {
-            schema: self_update::RELEASE_SCHEMA.into(),
-            server_version: env!("CARGO_PKG_VERSION").into(),
-            releases: entries,
-        },
-        paths,
-    )
+    let mut entries = Vec::new();
+    let mut paths = BTreeMap::new();
+    let mut candidates: Vec<ReleaseCandidate> = Vec::new();
+    let manifest_path = dir.join("releases.json");
+    if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, ReleaseOverride>>(&text) {
+            for (platform, ov) in map {
+                let fname = Path::new(&ov.file)
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                if fname.as_os_str().is_empty() {
+                    continue;
+                }
+                candidates.push(ReleaseCandidate {
+                    platform,
+                    path: dir.join(fname),
+                    version: ov.version,
+                    sig_override: ov.signature,
+                    hash_override: ov.sha256,
+                });
+            }
+        }
+    } else {
+        for (platform, fname) in [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")] {
+            let p = dir.join(fname);
+            if p.is_file() {
+                let ver_sidecar = dir.join(format!("{fname}.version"));
+                let ver = std::fs::read_to_string(&ver_sidecar)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                candidates.push(ReleaseCandidate {
+                    platform: platform.into(),
+                    path: p,
+                    version: ver,
+                    sig_override: None,
+                    hash_override: None,
+                });
+            }
+        }
+    }
+    for c in candidates {
+        let Ok(meta) = std::fs::metadata(&c.path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > self_update::RELEASE_MAX_BYTES {
+            continue;
+        }
+        let Ok((computed_sha, size)) = sha256_file(&c.path) else {
+            continue;
+        };
+        let sha256 = c.hash_override.unwrap_or(computed_sha);
+        let signature = c.sig_override.unwrap_or_else(|| {
+            let msg = self_update::signing_message(&c.platform, &c.version, &sha256, size);
+            hex(&key.sign(&msg).to_bytes())
+        });
+        entries.push(self_update::ReleaseEntry {
+            platform: c.platform.clone(),
+            version: c.version,
+            sha256,
+            size,
+            signature,
+        });
+        paths.insert(c.platform, c.path);
+    }
+    let manifest = self_update::ReleaseManifest {
+        schema: self_update::RELEASE_SCHEMA.into(),
+        server_version: env!("CARGO_PKG_VERSION").into(),
+        releases: entries,
+    };
+    if let Ok(mut g) = cache.lock() {
+        *g = Some(CachedReleases {
+            stamp,
+            manifest: manifest.clone(),
+            paths: paths.clone(),
+        });
+    }
+    (manifest, paths)
 }
 
 /// Public identity key (64 hex) clients pin with `--server-key`.
@@ -389,10 +476,16 @@ pub fn redeem_pairing(
     }
     let _lock = txn_lock(state)?;
     let hash = sha256_hex(trimmed.as_bytes());
-    let path = state.join("pairings").join(format!("{hash}.json"));
+    let pairings_dir = state.join("pairings");
+    let path = pairings_dir.join(format!("{hash}.json"));
     let text = std::fs::read_to_string(&path)
         .map_err(|_| "pairing-invalid: connection code is unknown or already used".to_string())?;
-    let _ = std::fs::remove_file(&path);
+    // Fail closed on unlink failure and fsync pairings/ BEFORE minting so a
+    // crash or permission fault can never allow single-use replay (HIGH-4).
+    std::fs::remove_file(&path).map_err(|e| format!("pairing-consume-failed: {e}"))?;
+    std::fs::File::open(&pairings_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("pairing-consume-sync: {e}"))?;
     let rec: PairingRecord = serde_json::from_str(&text)
         .map_err(|_| "pairing-invalid: corrupt pairing record".to_string())?;
     if now_ms() >= rec.expires_ms {
@@ -483,7 +576,36 @@ pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
     // A revoke a crash resurrects is no revoke.
     std::fs::File::open(state.join("tokens"))
         .and_then(|f| f.sync_all())
-        .map_err(|e| format!("token-revoke-sync: {e}"))
+        .map_err(|e| format!("token-revoke-sync: {e}"))?;
+    // Also purge any pending unredeemed pairing codes for this id and fsync
+    // pairings/ so a revoked id cannot re-mint via an older pairing code (HIGH-4).
+    let pairings_dir = state.join("pairings");
+    if pairings_dir.is_dir() {
+        let mut removed_any = false;
+        let entries =
+            std::fs::read_dir(&pairings_dir).map_err(|e| format!("pairing-revoke-scan: {e}"))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(rec) = serde_json::from_str::<PairingRecord>(&text) {
+                    if rec.id == id {
+                        std::fs::remove_file(&p)
+                            .map_err(|e| format!("pairing-revoke-remove: {e}"))?;
+                        removed_any = true;
+                    }
+                }
+            }
+        }
+        if removed_any {
+            std::fs::File::open(&pairings_dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("pairing-revoke-sync: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -637,6 +759,24 @@ fn gc_state(state: &Path, all: &[Job]) {
                 || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
             {
                 let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // Sweep expired pending pairing records so they don't accumulate (HIGH-4).
+    let pairings_dir = state.join("pairings");
+    if let Ok(entries) = std::fs::read_dir(&pairings_dir) {
+        let now = now_ms();
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(rec) = serde_json::from_str::<PairingRecord>(&text) {
+                    if now >= rec.expires_ms {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
             }
         }
     }
@@ -1427,6 +1567,39 @@ fn handle(
     blob: Incoming,
     lock_wait: Duration,
 ) -> Result<(Value, Outgoing), String> {
+    // Serve release manifests & binary streams outside txn_lock so downloads
+    // never block worker claims or lease renewals (HIGH-3).
+    if matches!(req.verb.as_str(), "releases" | "get-release") {
+        let who = authenticate(&cfg.state, &req.token)?;
+        role(
+            &who,
+            req.verb.as_str(),
+            &["client", "submitter", "worker", "admin"],
+        )?;
+        let key = read_signing_key_unlocked(&cfg.state)?;
+        let (manifest, paths) = scan_releases(cfg, &key);
+        if req.verb == "releases" {
+            return Ok((serde_json::to_value(&manifest).unwrap(), no_blob()));
+        }
+        let platform = req.body["platform"]
+            .as_str()
+            .filter(|p| !p.is_empty() && p.len() <= 64)
+            .ok_or("bad-platform")?;
+        let entry = manifest
+            .releases
+            .iter()
+            .find(|r| r.platform == platform)
+            .ok_or_else(|| format!("no-release-for-platform: {platform}"))?;
+        let path = paths
+            .get(platform)
+            .ok_or_else(|| format!("no-release-for-platform: {platform}"))?;
+        let (actual_hash, _) = sha256_file(path)?;
+        let f = std::fs::File::open(path).map_err(|e| format!("release open: {e}"))?;
+        return Ok((
+            serde_json::to_value(entry).unwrap(),
+            Outgoing::Blob(f, actual_hash),
+        ));
+    }
     let _lock = txn_lock_wait(&cfg.state, lock_wait)?;
     // Re-authenticated under the lock: a token revoked while its blob
     // was arriving or staging does not transact.
@@ -2658,16 +2831,20 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     let sem = || Arc::new((Mutex::new(Counts::default()), Condvar::new()));
     let preauth: Sem = sem();
+    let http_preauth: Sem = sem();
     let pools = Arc::new(Pools {
         bulk: sem(),
         small: sem(),
         lease: sem(),
     });
     if let Some((http_l, _)) = http_listener {
-        let (hcfg, hkey, hpreauth) = (cfg.clone(), key.clone(), preauth.clone());
+        // Isolate HTTP connection slots from raw wire `preauth` so internet
+        // traffic can never starve internal/SSH-tunnelled workers (HIGH-1).
+        let (hcfg, hkey, hpreauth, hpools) =
+            (cfg.clone(), key.clone(), http_preauth, pools.clone());
         std::thread::spawn(move || match http_l {
-            HttpListener::Tcp(l) => serve_http_api_tcp(l, hcfg, hkey, hpreauth),
-            HttpListener::Unix(l) => serve_http_api_unix(l, hcfg, hkey, hpreauth),
+            HttpListener::Tcp(l) => serve_http_api_tcp(l, hcfg, hkey, hpreauth, hpools),
+            HttpListener::Unix(l) => serve_http_api_unix(l, hcfg, hkey, hpreauth, hpools),
         });
     }
     loop {
@@ -2690,34 +2867,66 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
     }
 }
 
-struct RateWindow {
-    hits: Mutex<Vec<Instant>>,
+const MAX_RATE_BUCKETS: usize = 4096;
+
+/// Bounded per-client-IP sliding-window rate limiter (HIGH-1): prevents one
+/// unauthenticated IP from locking out legitimate clients globally.
+struct PerIpRateWindow {
+    buckets: Mutex<BTreeMap<String, Vec<Instant>>>,
     max_per_min: usize,
 }
 
-impl RateWindow {
+impl PerIpRateWindow {
     fn new(max_per_min: usize) -> Self {
         Self {
-            hits: Mutex::new(Vec::new()),
+            buckets: Mutex::new(BTreeMap::new()),
             max_per_min,
         }
     }
-    fn allow(&self) -> bool {
+    fn allow(&self, ip: &str) -> bool {
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let mut g = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|&t| t >= cutoff);
-        if g.len() >= self.max_per_min {
+        let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_RATE_BUCKETS && !g.contains_key(ip) {
+            g.retain(|_, hits| {
+                hits.retain(|&t| t >= cutoff);
+                !hits.is_empty()
+            });
+            if g.len() >= MAX_RATE_BUCKETS {
+                if let Some(first_key) = g.keys().next().cloned() {
+                    g.remove(&first_key);
+                }
+            }
+        }
+        let hits = g.entry(ip.to_string()).or_default();
+        hits.retain(|&t| t >= cutoff);
+        if hits.len() >= self.max_per_min {
             return false;
         }
-        g.push(now);
+        hits.push(now);
         true
     }
 }
 
 struct HttpLimits {
-    challenge: RateWindow,
-    redeem: RateWindow,
+    challenge: PerIpRateWindow,
+    redeem: PerIpRateWindow,
+    auth_fail: PerIpRateWindow,
+}
+
+fn new_http_limits() -> Arc<HttpLimits> {
+    Arc::new(HttpLimits {
+        challenge: PerIpRateWindow::new(60),
+        redeem: PerIpRateWindow::new(15),
+        auth_fail: PerIpRateWindow::new(30),
+    })
+}
+
+struct HttpContext {
+    cfg: Arc<ServerConfig>,
+    key: ed25519_dalek::SigningKey,
+    limits: Arc<HttpLimits>,
+    pools: Arc<Pools>,
 }
 
 fn serve_http_api_tcp(
@@ -2725,24 +2934,29 @@ fn serve_http_api_tcp(
     cfg: Arc<ServerConfig>,
     key: Arc<ed25519_dalek::SigningKey>,
     preauth: Sem,
+    pools: Arc<Pools>,
 ) {
-    let limits = Arc::new(HttpLimits {
-        challenge: RateWindow::new(120),
-        redeem: RateWindow::new(15),
+    let ctx = Arc::new(HttpContext {
+        cfg,
+        key: (*key).clone(),
+        limits: new_http_limits(),
+        pools,
     });
     loop {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((stream, peer)) = listener.accept() else {
             continue;
         };
         let Some(permit) = try_acquire(&preauth, 128) else {
             continue;
         };
-        let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let (cfg, key, limits) = (cfg.clone(), key.clone(), limits.clone());
-        let _ = std::thread::Builder::new()
-            .spawn(move || handle_http_conn(&cfg, &key, &limits, stream, permit));
+        let peer_ip = peer.ip().to_string();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            handle_http_conn(&ctx, &peer_ip, deadline, stream, permit);
+        });
     }
 }
 
@@ -2751,10 +2965,13 @@ fn serve_http_api_unix(
     cfg: Arc<ServerConfig>,
     key: Arc<ed25519_dalek::SigningKey>,
     preauth: Sem,
+    pools: Arc<Pools>,
 ) {
-    let limits = Arc::new(HttpLimits {
-        challenge: RateWindow::new(120),
-        redeem: RateWindow::new(15),
+    let ctx = Arc::new(HttpContext {
+        cfg,
+        key: (*key).clone(),
+        limits: new_http_limits(),
+        pools,
     });
     loop {
         let Ok((stream, _)) = listener.accept() else {
@@ -2763,12 +2980,13 @@ fn serve_http_api_unix(
         let Some(permit) = try_acquire(&preauth, 128) else {
             continue;
         };
-        let timeout = Duration::from_millis(cfg.connection_deadline_ms.min(30_000));
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let (cfg, key, limits) = (cfg.clone(), key.clone(), limits.clone());
-        let _ = std::thread::Builder::new()
-            .spawn(move || handle_http_conn(&cfg, &key, &limits, stream, permit));
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            handle_http_conn(&ctx, "unix", deadline, stream, permit);
+        });
     }
 }
 
@@ -2778,10 +2996,13 @@ fn write_http_json<S: Write>(stream: &mut S, status: u16, body: &Value) {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -2798,18 +3019,30 @@ fn write_http_json<S: Write>(stream: &mut S, status: u16, body: &Value) {
 }
 
 fn handle_http_conn<S: Read + Write>(
-    cfg: &ServerConfig,
-    key: &ed25519_dalek::SigningKey,
-    limits: &HttpLimits,
+    ctx: &HttpContext,
+    peer_ip: &str,
+    read_deadline: Instant,
     mut stream: S,
     _permit: Permit,
 ) {
+    let cfg = ctx.cfg.as_ref();
+    let key = &ctx.key;
+    let limits = ctx.limits.as_ref();
+    let pools = ctx.pools.as_ref();
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut head_end = None;
     while head_end.is_none() {
+        if Instant::now() >= read_deadline {
+            write_http_json(
+                &mut stream,
+                408,
+                &json!({"ok": false, "error": "request-timeout"}),
+            );
+            return;
+        }
         let Ok(n) = stream.read(&mut chunk) else {
             return;
         };
@@ -2843,17 +3076,38 @@ fn handle_http_conn<S: Read + Write>(
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     let mut content_len = 0usize;
     let mut bearer_token = String::new();
+    let mut forwarded_ip: Option<String> = None;
+    let mut cf_ip: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            } else if k.trim().eq_ignore_ascii_case("authorization") {
-                if let Some(tok) = v.trim().strip_prefix("Bearer ") {
+            let kl = k.trim();
+            let vl = v.trim();
+            if kl.eq_ignore_ascii_case("content-length") {
+                content_len = vl.parse().unwrap_or(0);
+            } else if kl.eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = vl.strip_prefix("Bearer ") {
                     bearer_token = tok.trim().to_string();
+                }
+            } else if kl.eq_ignore_ascii_case("cf-connecting-ip")
+                && !vl.is_empty()
+                && vl.len() <= 64
+            {
+                cf_ip = Some(vl.to_string());
+            } else if kl.eq_ignore_ascii_case("x-forwarded-for") && forwarded_ip.is_none() {
+                if let Some(first_hop) = vl
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                {
+                    forwarded_ip = Some(first_hop.to_string());
                 }
             }
         }
     }
+    let client_ip = cf_ip
+        .or(forwarded_ip)
+        .unwrap_or_else(|| peer_ip.to_string());
     if content_len > 4 * 1024 * 1024 {
         write_http_json(
             &mut stream,
@@ -2864,6 +3118,14 @@ fn handle_http_conn<S: Read + Write>(
     }
     let mut body = buf[split + 4..].to_vec();
     while body.len() < content_len {
+        if Instant::now() >= read_deadline {
+            write_http_json(
+                &mut stream,
+                408,
+                &json!({"ok": false, "error": "request-timeout"}),
+            );
+            return;
+        }
         let need = (content_len - body.len()).min(chunk.len());
         let Ok(n) = stream.read(&mut chunk[..need]) else {
             return;
@@ -2878,7 +3140,7 @@ fn handle_http_conn<S: Read + Write>(
     let route = path.strip_prefix("/farm-api/v1").unwrap_or(path);
     match (method, route) {
         ("POST", "/challenge") => {
-            if !limits.challenge.allow() {
+            if !limits.challenge.allow(&client_ip) {
                 write_http_json(
                     &mut stream,
                     429,
@@ -2910,7 +3172,7 @@ fn handle_http_conn<S: Read + Write>(
             );
         }
         ("POST", "/redeem") => {
-            if !limits.redeem.allow() {
+            if !limits.redeem.allow(&client_ip) {
                 write_http_json(
                     &mut stream,
                     429,
@@ -2938,12 +3200,60 @@ fn handle_http_conn<S: Read + Write>(
                 return;
             };
             let verb = v["verb"].as_str().unwrap_or("").to_string();
-            let token = v["token"].as_str().unwrap_or("").to_string();
+            let token_str = v["token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| (!bearer_token.is_empty()).then(|| bearer_token.clone()));
+            // Authenticate and check verb role BEFORE decoding blob_b64 or
+            // taking txn_lock; return HTTP 401/403 on auth/role failures (HIGH-1).
+            let who = match authenticate(&cfg.state, &token_str) {
+                Ok(w) => w,
+                Err(e) => {
+                    let status = if limits.auth_fail.allow(&client_ip) {
+                        401
+                    } else {
+                        429
+                    };
+                    write_http_json(&mut stream, status, &json!({"ok": false, "error": e}));
+                    return;
+                }
+            };
+            let Some((allowed_roles, blob_cap)) = verb_caps(cfg, &verb) else {
+                write_http_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": format!("unknown-verb: {verb}")}),
+                );
+                return;
+            };
+            if let Err(e) = role(&who, &verb, allowed_roles) {
+                write_http_json(&mut stream, 403, &json!({"ok": false, "error": e}));
+                return;
+            }
             let req_body = v.get("body").cloned().unwrap_or_else(|| json!({}));
             let blob_bytes = match v.get("blob_b64").and_then(|b| b.as_str()) {
                 Some(s) if !s.is_empty() => {
+                    if blob_cap == 0
+                        || (s.len() as u64) > blob_cap.saturating_mul(2).saturating_add(64)
+                    {
+                        write_http_json(
+                            &mut stream,
+                            413,
+                            &json!({"ok": false, "error": "blob-too-large"}),
+                        );
+                        return;
+                    }
                     match base64::engine::general_purpose::STANDARD.decode(s) {
-                        Ok(b) => b,
+                        Ok(b) if (b.len() as u64) <= blob_cap => b,
+                        Ok(_) => {
+                            write_http_json(
+                                &mut stream,
+                                413,
+                                &json!({"ok": false, "error": "blob-too-large"}),
+                            );
+                            return;
+                        }
                         Err(_) => {
                             write_http_json(
                                 &mut stream,
@@ -2961,7 +3271,7 @@ fn handle_http_conn<S: Read + Write>(
             let req = Request {
                 schema: WIRE.into(),
                 verb,
-                token: (!token.is_empty()).then_some(token),
+                token: token_str,
                 body: req_body,
                 blob_len,
                 blob_sha256: Some(blob_sha256),
@@ -2999,9 +3309,14 @@ fn handle_http_conn<S: Read + Write>(
             if bearer_token.is_empty()
                 || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
             {
+                let status = if limits.auth_fail.allow(&client_ip) {
+                    401
+                } else {
+                    429
+                };
                 write_http_json(
                     &mut stream,
-                    401,
+                    status,
                     &json!({"ok": false, "error": "unauthorized"}),
                 );
                 return;
@@ -3013,13 +3328,28 @@ fn handle_http_conn<S: Read + Write>(
             if bearer_token.is_empty()
                 || authenticate(&cfg.state, &Some(bearer_token.clone())).is_err()
             {
+                let status = if limits.auth_fail.allow(&client_ip) {
+                    401
+                } else {
+                    429
+                };
                 write_http_json(
                     &mut stream,
-                    401,
+                    status,
                     &json!({"ok": false, "error": "unauthorized"}),
                 );
                 return;
             }
+            // Gate binary downloads behind the bulk semaphore and stream in
+            // 64 KiB chunks instead of loading 64 MiB binaries into RAM (HIGH-3).
+            let Some(_bulk_permit) = try_acquire(&pools.bulk, 4) else {
+                write_http_json(
+                    &mut stream,
+                    503,
+                    &json!({"ok": false, "error": "busy: release download pool full"}),
+                );
+                return;
+            };
             let platform = p.trim_start_matches("/releases/");
             let (manifest, paths) = scan_releases(cfg, key);
             let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
@@ -3038,7 +3368,15 @@ fn handle_http_conn<S: Read + Write>(
                 );
                 return;
             };
-            let Ok(bytes) = std::fs::read(path) else {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                write_http_json(
+                    &mut stream,
+                    500,
+                    &json!({"ok": false, "error": "release-read-failed"}),
+                );
+                return;
+            };
+            let Ok(meta) = file.metadata() else {
                 write_http_json(
                     &mut stream,
                     500,
@@ -3053,11 +3391,24 @@ fn handle_http_conn<S: Read + Write>(
                  X-Content-Sha256: {}\r\n\
                  Cache-Control: no-store\r\n\
                  Connection: close\r\n\r\n",
-                bytes.len(),
+                meta.len(),
                 entry.sha256,
             );
-            let _ = stream.write_all(hdr.as_bytes());
-            let _ = stream.write_all(&bytes);
+            if stream.write_all(hdr.as_bytes()).is_err() {
+                return;
+            }
+            let mut copy_buf = [0u8; 65_536];
+            loop {
+                let Ok(n) = file.read(&mut copy_buf) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                if stream.write_all(&copy_buf[..n]).is_err() {
+                    return;
+                }
+            }
             let _ = stream.flush();
         }
         _ => write_http_json(
