@@ -31,7 +31,7 @@ check: check-workspace check-validate-selector check-validation-components check
 check-workspace: check-deps mypy check-test-suite-selector
 	@host_target="$$(rustc -vV | sed -n 's/^host: //p')"; \
 	test -n "$$host_target"; \
-	cargo clippy --release --workspace --all-targets --manifest-path rs/Cargo.toml \
+	cargo clippy --locked --release --workspace --all-targets --manifest-path rs/Cargo.toml \
 		--target "$$host_target" -- -D warnings
 
 # Stdlib-only smoke check: every console entrypoint must start cleanly (--help / --version /
@@ -65,7 +65,7 @@ validate-all:
 # Usage: make soak-agent-teams SEEDS=20000
 SEEDS ?= 5000
 soak-agent-teams:
-	AGENT_TEAMS_SOAK_SEEDS=$(SEEDS) cargo test --release --manifest-path rs/Cargo.toml \
+	AGENT_TEAMS_SOAK_SEEDS=$(SEEDS) cargo test --locked --release --manifest-path rs/Cargo.toml \
 		-p agent-teams --test model_harness model_harness_soak -- --ignored --nocapture
 
 # The selector must not be able to silently under-run. Offline, no build, no network.
@@ -155,7 +155,7 @@ endif
 ifneq ($(TEST_SUITE),python)
 	@host_target="$$(rustc -vV | sed -n 's/^host: //p')"; \
 	test -n "$$host_target"; \
-	cargo test --release --workspace --manifest-path rs/Cargo.toml \
+	cargo test --locked --release --workspace --manifest-path rs/Cargo.toml \
 		--target "$$host_target"
 endif
 

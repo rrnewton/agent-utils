@@ -2997,3 +2997,27 @@ def test_visible_cargo_tests_carry_a_cmdtype() -> None:
         packages, unnamed = validate._cargo_test_packages(tag, str(step.get("cmd", "")))
         if packages or unnamed:
             assert step.get("cmdtype") in ("cargo-test", "cargo-nextest"), tag
+
+
+def test_every_cargo_step_runs_locked() -> None:
+    """#3246: a gate mustn't rewrite Cargo.lock, or a clean checkout
+    proves a different dependency graph than the one that lands. The
+    schema scripts a hygiene step calls answer to the same rule, while
+    the pinned minibeads build is another repository's lockfile."""
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for tag, step in steps.items():
+        cmd = str(step.get("cmd", "")).replace("\\\n", " ")
+        for segment in re.split(r"&&|;|\||\n", cmd):
+            if re.search(r"\bcargo\s+(?:[+-]\S+\s+)*"
+                         r"(?:test|t|nextest|bench|clippy|build|b|check|c|run|r|fmt)\b",
+                         segment):
+                assert "--locked" in segment.split(), (tag, segment)
+    for name in ("check_wrkslots_schemas.py", "check_wrkviz_schemas.py",
+                 "check_agent_queue_schemas.py", "check_local_ci_hub_schemas.py",
+                 "build_stamped.py", "check_rust_packages.py"):
+        text = (REPO_ROOT / "scripts" / name).read_text()
+        assert '"--locked"' in text, name
+    for line in (REPO_ROOT / "Makefile").read_text().splitlines():
+        if re.search(r"\bcargo\s+(?:test|clippy)\b", line):
+            assert "--locked" in line, line
