@@ -3409,25 +3409,35 @@ def test_node22_runtime_skip_names_the_graphs_setup_steps(
     assert all("provision-node22" in str(steps[t]["cmd"]) for t in setup)
 
     def fake(provision_rc: int, node: str) -> object:
-        def run(command: list[str], **_kw: object) -> object:
+        def run(command: list[str], **kw: object) -> object:
             if "provision-node22" in command[0]:
+                assert kw["timeout"] == 2400 and isinstance(kw["env"], dict)
                 return validate.subprocess.CompletedProcess(
                     command, provision_rc, "", "download failed" if provision_rc else "")
             return validate.subprocess.CompletedProcess(command, 0, node, "")
         return run
 
     monkeypatch.setattr(validate.subprocess, "run", fake(1, "v16.20.2"))
-    skips = validate._node22_runtime_skips(set(whole))
+    skips = validate._node22_runtime_skips(set(whole), {})
     assert {s.split("=", 1)[0] for s in skips} == setup
     assert all("host node v16.20.2 < 20" in s for s in skips)
     # Only the chosen setup step, and nothing when none is chosen.
-    assert len(validate._node22_runtime_skips({"timeline.setup.node22", "rust.farmd.test"})) == 1
-    assert validate._node22_runtime_skips({"rust.farmd.test"}) == []
-    # Provisioning that succeeds, or a usable host node, skips nothing.
+    assert len(validate._node22_runtime_skips({"timeline.setup.node22", "rust.farmd.test"}, {})) == 1
+    assert validate._node22_runtime_skips({"rust.farmd.test"}, {}) == []
+    # Provisioning that succeeds skips nothing. A newer host node also
+    # skips nothing today, and dagrun's setup step still reds there.
     monkeypatch.setattr(validate.subprocess, "run", fake(0, "v16.20.2"))
-    assert validate._node22_runtime_skips(set(whole)) == []
+    assert validate._node22_runtime_skips(set(whole), {}) == []
     monkeypatch.setattr(validate.subprocess, "run", fake(1, "v22.23.3"))
-    assert validate._node22_runtime_skips(set(whole)) == []
+    assert validate._node22_runtime_skips(set(whole), {}) == []
+
+    def hung(command: list[str], **kw: object) -> object:
+        if "provision-node22" in command[0]:
+            return validate.subprocess.CompletedProcess(command, 1, "", "offline")
+        raise validate.subprocess.TimeoutExpired(command, 30)
+
+    monkeypatch.setattr(validate.subprocess, "run", hung)
+    assert len(validate._node22_runtime_skips(set(whole), {})) == len(setup)
 
 
 def test_every_skill_owes_the_package_contract(
@@ -3450,3 +3460,31 @@ def test_every_skill_owes_the_package_contract(
     # Owned skills keep their components beside the docs lane.
     _g, _b, components, _cb = validate.selection_for(["skills/agentctl/SKILL.md"])
     assert "agentctl" in components
+
+
+def test_run_emits_node_skips_with_the_graph_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#867 wiring: the preflight sees the host mirror, and dagrun gets
+    the skips. This seam is the one that broke originally."""
+    validate = _validate_module()
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake(command: list[str], **kw: object) -> object:
+        seen.append((command, kw))
+        if "provision-node22" in command[0]:
+            return validate.subprocess.CompletedProcess(command, 1, "", "offline")
+        if command[0] == "node":
+            return validate.subprocess.CompletedProcess(command, 0, "v16.20.2", "")
+        return validate.subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(validate.subprocess, "run", fake)
+    tags = ["timeline.setup.node22", "vibe-talk.setup.node22"]
+    assert validate.run(frozenset(), frozenset(), all_contract=False,
+                        host={"AGENT_UTILS_NODE_DIST_URL": "https://mirror.invalid/dist"},
+                        gate_exclusive_phases=(tags, [])) == 0
+    provision = next(kw for c, kw in seen if "provision-node22" in c[0])
+    assert provision["env"]["AGENT_UTILS_NODE_DIST_URL"] == "https://mirror.invalid/dist"  # type: ignore[index]
+    dagrun = next(c for c, _kw in seen if c[0].endswith("dagrun"))
+    skips = [dagrun[i + 1] for i, x in enumerate(dagrun) if x == "--skip"]
+    assert {s.split("=", 1)[0] for s in skips} == set(tags)
