@@ -4663,6 +4663,14 @@ def _validate_script_index(command: list[str]) -> int | None:
     directory nor the plan-only pass-through."""
     script = (_repo_root() / "scripts" / "validate.py").resolve()
     index = 1 if command and Path(command[0]).name.startswith("python") else 0
+    if index:
+        # Interpreter flags that take no argument can sit before the
+        # script, so `python -u scripts/validate.py` is still validate.
+        # -c and -m aren't here, because what follows them isn't a script.
+        while index < len(command) and re.fullmatch(r"-[uBsSEIOqvd]+|--", command[index]):
+            index += 1
+            if command[index - 1] == "--":
+                break
     if index >= len(command):
         return None
     try:
