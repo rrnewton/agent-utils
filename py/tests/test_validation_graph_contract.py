@@ -3011,8 +3011,10 @@ def test_every_cargo_step_runs_locked() -> None:
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
     # Fail closed: every subcommand needs --locked unless it's named
     # here, so update, vendor or a plugin can't walk in unguarded.
-    exempt = {"fmt", "clean", "--version", "-V", "--help", "-h", "help",
-              "search", "version", "deny", "audit"}
+    # Only what provably never resolves. Deny and audit aren't here:
+    # one exposes --locked precisely so it won't rewrite a stale lock,
+    # and the other can rewrite the manifest outright.
+    exempt = {"fmt", "clean", "help", "search", "version"}
 
     def unlocked_in(tokens: list[str]) -> list[str]:
         """The subcommands in one token stream that resolve unlocked."""
@@ -3026,11 +3028,11 @@ def test_every_cargo_step_runs_locked() -> None:
                 if word in separators:
                     break
                 rest.append(word)
-            global_locked = "--locked" in rest[:next(
-                (j for j, w in enumerate(rest) if not w.startswith(("+", "-"))),
-                len(rest))]
+            global_locked = False
             while rest and rest[0].startswith(("+", "-")):
-                rest = rest[2:] if rest[0] in ("--color", "--config", "-Z") else rest[1:]
+                global_locked = global_locked or rest[0] in ("--locked", "--frozen")
+                rest = rest[2:] if rest[0] in (
+                    "--color", "--config", "-Z", "-C", "--directory") else rest[1:]
             if token.rsplit("/", 1)[-1] == "cargo-nextest":
                 subcommand = "nextest"
             elif rest:
@@ -3048,14 +3050,17 @@ def test_every_cargo_step_runs_locked() -> None:
         return found
 
     def check_command(where: str, cmd: str) -> None:
-        spaced = re.sub(r"(&&|\|\||[;|&()])", r" \1 ",
-                        cmd.replace("\\\n", " ").replace("\n", " ; "))
-        try:
-            # No comments=True: newlines are already flattened, so shlex
-            # would treat everything after a # as one comment.
-            tokens = shlex.split(spaced)
-        except ValueError:
-            tokens = spaced.split()
+        # Comments per original line, before flattening: afterwards a #
+        # would swallow every following command, and without it a
+        # comment mentioning cargo would read as work.
+        tokens: list[str] = []
+        for line in cmd.replace("\\\n", " ").splitlines():
+            spaced = re.sub(r"(&&|\|\||[;|&()])", r" \1 ", line)
+            try:
+                tokens.extend(shlex.split(spaced, comments=True))
+            except ValueError:
+                tokens.extend(spaced.split())
+            tokens.append(";")
         assert not unlocked_in(tokens), (where, cmd)
 
     for tag, step in steps.items():
@@ -3087,9 +3092,12 @@ def test_every_cargo_step_runs_locked() -> None:
     # The holes a resolving-set guard left, checked directly.
     for cmd in ("cargo doc --no-deps", "cargo clippy --no-deps", "cargo update",
                 "cargo -q test", "cargo test -- --locked", "cargo vendor",
-                "echo hi # note\ncargo test"):
-        spaced = cmd.replace("\n", " ; ")
-        assert unlocked_in(shlex.split(spaced)), cmd
+                "cargo deny check", "cargo audit fix"):
+        assert unlocked_in(shlex.split(cmd)), cmd
+    with pytest.raises(AssertionError):
+        check_command("probe", "echo hi # note\ncargo test")
+    check_command("probe", "cargo test --locked # cargo build is slower")
     for cmd in ("cargo metadata --no-deps", "cargo fmt --all", "cargo --version",
-                "cargo --locked test", "cargo test --frozen"):
+                "cargo --locked test", "cargo test --frozen", "cargo --frozen test",
+                "cargo --color always --locked test", "cargo -C rs fmt --all"):
         assert not unlocked_in(shlex.split(cmd)), cmd
