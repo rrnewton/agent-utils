@@ -2371,7 +2371,9 @@ def _runs(job: dict[str, object]) -> list[str]:
 
 def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     validate_job = _job(_workflow("cross-dagrun.yml"), "validate")
-    assert any("python3 scripts/validate.py --keep-going $VALIDATE_ARGS" in run
+    # The verb comes first (#3242): $VALIDATE_ARGS can open with `range`,
+    # and validate.py only accepts a verb in the first position.
+    assert any("python3 scripts/validate.py $VALIDATE_ARGS --keep-going" in run
                for run in _runs(validate_job))
     nightly = _job(_workflow("nightly-all.yml"), "contract")
     assert "python3 scripts/validate.py --groups ${{ matrix.groups }} --keep-going" in _runs(nightly)
