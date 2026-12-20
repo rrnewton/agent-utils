@@ -5178,7 +5178,10 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                            base_sha_at_start=preflight_base,
                            merge_base_sha=preflight_merge_base,
                            invalid_reason=midrun_change(preflight_identity, identity_at_end),
-                           base_ref=base_ref, spool_facts=spool_facts)
+                           base_ref=base_ref, spool_facts=spool_facts,
+                           checkout=preflight_root,
+                           defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
+                           memory_waiting=memory_ever, memory_wait_s=memory_wait_s)
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
         preflight = "passed"
@@ -5204,7 +5207,9 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         # row that named one would read as a verdict on it.
         _record_ledger(args, command, now_s, now_s, PREFLIGHT_EXIT, set(), set(),
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
-                       local_preflight="missing", payload_started=False, base_ref=base_ref, spool_facts=spool_facts)
+                       local_preflight="missing", payload_started=False, base_ref=base_ref, spool_facts=spool_facts,
+                       defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
+                       memory_waiting=memory_ever, memory_wait_s=memory_wait_s)
         return PREFLIGHT_EXIT
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
@@ -5348,10 +5353,12 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
               "(beside the ledger, not this worktree)", flush=True)
     rss_peak_gib = 0.0
     # #2311: the checkout this run tests, read again when it ends.
+    admitted_root = Path.cwd()
+    _toolchain()  # before the payload, so a mid-gate upgrade isn't credited
     identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
-        Path.cwd(), base_ref)
+        admitted_root, base_ref)
     spool_facts = _measure_effective_base(
-        spool_facts, Path.cwd(), base_ref, identity_at_start[0], command)
+        spool_facts, admitted_root, base_ref, identity_at_start[0], command)
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5475,7 +5482,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        # #3142: the process gate.py holds is the proof it
                        # has. An abort before the spawn leaves proc None,
                        # and so does a spawn that raised.
-                       payload_started=proc is not None, evidence_dir=evidence_dir, spool_facts=spool_facts)
+                       payload_started=proc is not None, evidence_dir=evidence_dir, spool_facts=spool_facts,
+                       checkout=admitted_root)
         # Logs and evidence prune only now: the receipt above had to read
         # this run's journal and records before retention could take them.
         prune_gate_logs()
@@ -6018,7 +6026,7 @@ def _toolchain() -> dict[str, str | None]:
 
     A mypy red can't be attributed without knowing which mypy ran, and
     cold or warm can't be answered from target bytes alone. Best effort
-    throughout: a missing tool records null rather than delaying a gate.
+    throughout: a missing tool records null though a hanging rustc can add seconds after the slot is released.
     The Python here is gate.py's own interpreter, which is also the one
     it hands validate.py in the drop-in spelling.
     """
@@ -6088,6 +6096,7 @@ def _record_ledger(
     payload_started: bool = False,
     evidence_dir: Path | None = None,
     spool_facts: dict[str, object] | None = None,
+    checkout: Path | None = None,
 ) -> None:
     """Append one durable ledger line for the finished run (#827). Best effort:
     a ledger failure must never change the gate's own result. `queued_utc` and
@@ -6199,7 +6208,7 @@ def _record_ledger(
             # when the runner recorded no usable sample).
             **_load_summary(Path(log_path) if log_path else None),
             "toolchain": _toolchain(),
-            "checkout": str(Path.cwd()),
+            "checkout": str(checkout) if checkout is not None else None,
         }
         path = ledger_path(getattr(args, "ledger", None))
         path.parent.mkdir(parents=True, exist_ok=True)
