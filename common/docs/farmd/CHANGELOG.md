@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.6] - 2026-12-20
+
+### Fixed
+
+- The per-image gate holds only the bounded preflight. Planning runs in three phases now, with shape checks first and device probes, identity lookup, path work, and custody afterward, because a wedged NSS lookup inside the gate stalled every slot waiting on that image rather than its own. Token types keep custody unreachable around a skipped preflight, the HTCondor wrapper still calls whole-plan, and error priority holds except where it's named: a job with its own shape fault hears about that fault, and only preflight corrects the image cache.
+
 ## [0.39.5] - 2026-12-20
 
 ### Fixed

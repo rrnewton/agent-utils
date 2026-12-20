@@ -217,7 +217,7 @@ fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> O
 /// if so: the cached probe's error verbatim while that verdict is
 /// still inside its window, `readiness-stale` past it, or no probe
 /// yet. Every reader comes through here — the advertisement,
-/// admission, the execute thread's first look, and the plan gate —
+/// admission, the execute thread's first look, and the preflight gate —
 /// because expiry that's judged in one place and forgotten in
 /// another isn't expiry at all. Judging the date before the result
 /// is what a pool verdict gets too, and for the same reason: an old
@@ -316,18 +316,19 @@ fn fresh_image_refusal(cache: &Mutex<ImageCache>, name: &str, profile: &Profile)
 /// that share a probe share its gate for the same reason.
 type ImageGates = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
 
-/// What planning under the image gate came to. `Refused` is the
-/// cache speaking before plan ran, which requeues the job without
-/// consuming an attempt, and `Failed` is plan's own error, which
-/// keeps the could-not-run it always had.
+/// What planning through the image gate came to. `Refused` is the
+/// cache speaking before preflight ran, which requeues the job
+/// without consuming an attempt, and `Failed` is one of planning's
+/// own errors, which keeps the could-not-run it always had.
 enum GatedPlan<T> {
     Planned(T),
     Refused(String),
     Failed(String),
 }
 
-/// Plan one job with its image's gate held, and only after the live
-/// cache has been asked again inside that gate.
+/// Plan one job in its three phases, with the image's gate held
+/// over the bounded middle alone, and only after the live cache
+/// has been asked again inside that gate.
 ///
 /// A fresh recheck alone wouldn't bound what a flipped image
 /// costs, because jobs claimed while it was warm set up in
@@ -335,7 +336,7 @@ enum GatedPlan<T> {
 /// from reading a warm cache together and both learning the truth
 /// in preflight, a could-not-run each. Serialising this stretch
 /// per probe key is what makes the first preflight the only one
-/// that can pay. The job that plans first corrects the cache
+/// that can pay. The job that preflights first corrects the cache
 /// before it releases the gate, so every job behind it — on this
 /// profile or a sibling sharing the store and digest — rechecks
 /// after that correction and refuses attempt-free, however many
@@ -343,62 +344,102 @@ enum GatedPlan<T> {
 /// background round that turns the cache cold during setup lands
 /// in the same place: the recheck sees it and nobody pays at all.
 ///
-/// The gate covers the recheck, plan, and the correction, and
-/// nothing else. Setup stays outside it, since holding a store's
-/// gate through a bundle fetch would serialise the work that's
-/// actually long, and the report stays outside it too, so a slow
-/// server can't hold jobs behind a correction they could already
-/// read. Different images keep planning in parallel, and host or
-/// `oci-runner` work has no key and takes no lock. Warm jobs on
-/// one image do plan one at a time now; plan is runtime CLI calls
-/// and local files beside a job that then runs for as long as it
-/// runs, and that's the price of one job paying for a store that
-/// changed rather than every job that happened to be claimed.
+/// The gate covers the recheck, `executor::plan_preflight`, and
+/// the correction, and nothing else. That phase is at most three
+/// runtime CLI calls at fifteen seconds each, so the gate is held
+/// for three bounds however the store behaves. The checks in
+/// front of it touch nothing external, and everything after it
+/// runs with the gate already released, because that stretch has
+/// no deadline anybody can impose: an NSS lookup in the identity
+/// probe, device opens, path resolution, and the custody write
+/// can each hold an attempt for as long as a directory service or
+/// a filesystem likes. Holding the whole plan once let one such
+/// lookup stall every slot on the image indefinitely, while the
+/// siblings behind it had a warm cache and nothing wrong with
+/// them. Now a wedged attempt costs its own slot, and jobs on one
+/// image only ever wait out each other's preflights. Setup and
+/// the report were always outside, since holding a store's gate
+/// through a bundle fetch would serialise the work that's
+/// actually long, and a slow server shouldn't hold jobs behind a
+/// correction they could already read. Different images keep
+/// planning in parallel, and host or `oci-runner` work has no key
+/// and takes no lock at all.
 ///
-/// Only the probe's own vocabulary corrects the cache, as before:
-/// a rootful socket or a missing controller isn't a fact about the
-/// digest, and the next background round would erase it.
-fn plan_under_image_gate<T>(
+/// One priority moves deliberately, and it's the check's. A shape
+/// or declaration refusal now speaks before the cache recheck, so
+/// a job that's doubly broken — an unproven shape on an image
+/// that flipped during setup — gets the could-not-run naming its
+/// own fault where it once got an attempt-free refusal. Waiting
+/// for the image wouldn't have fixed that fault, either; the job
+/// would've requeued until the digest came back and then failed
+/// by the same name. Everything else keeps its place, because the
+/// phases run in the order the whole plan ran them.
+///
+/// Only preflight corrects the cache, and only in the probe's own
+/// vocabulary. A rootful socket or a missing controller isn't a
+/// fact about the digest, as before, and neither is anything the
+/// finish meets, even where a per-attempt hooks pin borrows the
+/// probe's `runtime-endpoint-pin` name: that pin is this attempt's
+/// hooks directory, not the store the siblings share, so recording
+/// it would refuse them all over one job's paths.
+#[allow(clippy::too_many_arguments)]
+fn plan_through_image_gate<C, P, T>(
     cfg: &WorkerConfig,
     cache: &Mutex<ImageCache>,
     gates: &ImageGates,
     name: &str,
     profile: &Profile,
-    plan: impl FnOnce() -> Result<T, String>,
+    check: impl FnOnce() -> Result<C, String>,
+    preflight: impl FnOnce(C) -> Result<P, String>,
+    finish: impl FnOnce(P) -> Result<T, String>,
 ) -> GatedPlan<T> {
+    let checked = match check() {
+        Ok(c) => c,
+        Err(e) => return GatedPlan::Failed(e),
+    };
     let Some(key) = profile.executor.image_probe_key() else {
-        return match plan() {
+        return match preflight(checked).and_then(finish) {
             Ok(p) => GatedPlan::Planned(p),
             Err(e) => GatedPlan::Failed(e),
         };
     };
-    // The map lock goes before the gate itself is taken, so a job
-    // waiting on one store can't stop another store's job from
-    // finding its own gate. The gate is then the only lock held
-    // across the cache, and nothing takes them the other way round.
-    let gate = lock_recover(gates)
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone();
-    let _gate = lock_recover(&gate);
-    if let Some(e) = fresh_image_refusal(cache, name, profile) {
-        return GatedPlan::Refused(e);
-    }
-    match plan() {
-        Ok(p) => GatedPlan::Planned(p),
-        Err(e) => {
-            if executor::image_probe_error(&e) {
-                // The full fresh preflight just judged the store the
-                // background probe called warm — the image left, was
-                // replaced badly, or the runtime itself stopped
-                // answering since that round. Recording it here,
-                // still inside the gate, is what the jobs behind
-                // this one recheck against; a probe already in
-                // flight can't overwrite it either.
-                correct_image_profiles(cfg, &mut lock_recover(cache), profile, &e);
-            }
-            GatedPlan::Failed(e)
+    let preflighted = {
+        // The map lock goes before the gate itself is taken, so a
+        // job waiting on one store can't stop another store's job
+        // from finding its own gate. The gate is then the only lock
+        // held across the cache, and nothing takes them the other
+        // way round.
+        let gate = lock_recover(gates)
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _gate = lock_recover(&gate);
+        if let Some(e) = fresh_image_refusal(cache, name, profile) {
+            return GatedPlan::Refused(e);
         }
+        match preflight(checked) {
+            Ok(p) => p,
+            Err(e) => {
+                if executor::image_probe_error(&e) {
+                    // The full fresh preflight just judged the
+                    // store the background probe called warm — the
+                    // image left, was replaced badly, or the
+                    // runtime itself stopped answering since that
+                    // round. Recording it here, still inside the
+                    // gate, is what the jobs behind this one
+                    // recheck against; a probe already in flight
+                    // can't overwrite it either.
+                    correct_image_profiles(cfg, &mut lock_recover(cache), profile, &e);
+                }
+                return GatedPlan::Failed(e);
+            }
+        }
+        // The gate goes with this block, before the finish below
+        // can wedge on anything.
+    };
+    match finish(preflighted) {
+        Ok(p) => GatedPlan::Planned(p),
+        Err(e) => GatedPlan::Failed(e),
     }
 }
 
@@ -912,8 +953,8 @@ struct Ctx {
     /// Image probes from the background thread, corrected in place
     /// when a job's own preflight proves one stale.
     images: Arc<Mutex<ImageCache>>,
-    /// The per-image plan gates that keep a flipped store to one
-    /// job's could-not-run (see `plan_under_image_gate`).
+    /// The per-image preflight gates that keep a flipped store to
+    /// one job's could-not-run (see `plan_through_image_gate`).
     image_gates: Arc<ImageGates>,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
@@ -3475,23 +3516,26 @@ fn execute(
         },
         _ => None,
     };
-    // Plan under the image's gate, with the live cache asked again
-    // inside it: setup took however long it took, and a job that
-    // planned ahead of this one may have corrected the image while
-    // a bundle was fetching. That job paid the could-not-run, and
-    // this one doesn't pay it again (see `plan_under_image_gate`).
-    // The phase turns running inside the gate for the same reason:
-    // a job waiting on another job's preflight is still setting
-    // up, and a refusal never ran at all.
-    let plan = match plan_under_image_gate(
+    // Plan through the image's gate, which holds the bounded
+    // preflight alone, with the live cache asked again inside it:
+    // setup took however long it took, and a job that preflighted
+    // ahead of this one may have corrected the image while a bundle
+    // was fetching. That job paid the could-not-run, and this one
+    // doesn't pay it again (see `plan_through_image_gate`). The
+    // shapes in front and the device and identity probes behind
+    // run with no gate held, so this attempt's NSS lookup can't
+    // stall the slots behind it. The phase turns running as
+    // preflight starts for the same reason it did before: a job
+    // waiting on another job's preflight is still setting up, and
+    // a refusal never ran at all.
+    let plan = match plan_through_image_gate(
         &ctx.cfg,
         &ctx.images,
         &ctx.image_gates,
         &job.spec.profile,
         profile,
         || {
-            *lease.phase.lock().unwrap() = "running".into();
-            executor::plan(
+            executor::plan_check(
                 &profile.executor,
                 &profile.argv,
                 job,
@@ -3505,6 +3549,11 @@ fn execute(
                 governed.as_ref(),
             )
         },
+        |checked| {
+            *lease.phase.lock().unwrap() = "running".into();
+            executor::plan_preflight(checked)
+        },
+        executor::plan_with,
     ) {
         GatedPlan::Planned(p) => p,
         GatedPlan::Refused(e) => {
@@ -3541,8 +3590,9 @@ fn execute(
             }
             // An image error was already recorded against this
             // profile and its probe siblings inside the gate, before
-            // any job behind this one could recheck. Plan records
-            // custody only on its success path.
+            // any job behind this one could recheck. Planning spawns
+            // nothing and records custody where it always did, past
+            // every probe, so nothing here holds the slot.
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
@@ -3553,7 +3603,7 @@ fn execute(
         || lease.reclaimed.load(Ordering::SeqCst)
         || lease.stale.load(Ordering::SeqCst)
     {
-        // Cancelled, reclaimed, or fenced during runtime preflight: spawn nothing,
+        // Cancelled, reclaimed, or fenced while planning: spawn nothing,
         // so the pre-spawn record is proven moot.
         if let Some(c) = &plan.container {
             c.discard_records();
@@ -4958,18 +5008,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    #[test]
-    fn a_flipped_image_costs_one_plan_and_refuses_the_jobs_behind_it() {
-        // Jobs claimed while an image read warm set up in parallel,
-        // so a fresh recheck before plan wouldn't bound anything on
-        // its own: two jobs can read a warm cache together and both
-        // learn the truth in preflight. The gate makes plan and its
-        // correction one stretch per probe key, which this drives
-        // with channels rather than sleeps — the first plan is held
-        // open while a sibling job arrives, and another store's job
-        // has to finish in that window.
+    /// Two profiles sharing one probe key, a second store, an
+    /// unprobed image, and host work: every shape the gate tells
+    /// apart.
+    fn image_gate_cfg() -> Arc<WorkerConfig> {
         let image = format!("localhost/x@sha256:{}", "a".repeat(64));
-        let cfg = Arc::new(
+        Arc::new(
             serde_json::from_value::<WorkerConfig>(json!({
                 "state_dir": "/tmp/farmd-image-gate-test", "slots": 4, "cpus": 4,
                 "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
@@ -4985,7 +5029,63 @@ mod tests {
                             "image": format!("localhost/y@sha256:{}", "b".repeat(64))}},
                     "plain": {"argv": ["/bin/true"], "classes": ["ci"]}}}))
             .unwrap(),
-        );
+        )
+    }
+
+    /// One job through the gate with its phases injected, labelled.
+    /// The phases carry no plan here, since what the gate promises
+    /// is when each one runs and what its error does, not what a
+    /// real preflight finds; the executor's own test drives the
+    /// real phases and their custody.
+    fn gated(
+        cfg: &WorkerConfig,
+        cache: &Mutex<ImageCache>,
+        gates: &ImageGates,
+        name: &str,
+        check: impl FnOnce() -> Result<(), String>,
+        preflight: impl FnOnce() -> Result<(), String>,
+        finish: impl FnOnce() -> Result<(), String>,
+    ) -> String {
+        match plan_through_image_gate(
+            cfg,
+            cache,
+            gates,
+            name,
+            &cfg.profiles[name],
+            check,
+            |()| preflight(),
+            |()| finish(),
+        ) {
+            GatedPlan::Planned(()) => "planned".into(),
+            GatedPlan::Refused(e) => format!("refused:{e}"),
+            GatedPlan::Failed(e) => format!("failed:{e}"),
+        }
+    }
+
+    /// A job whose check and finish both pass, for the cases where
+    /// preflight and the cache are the whole question.
+    fn gated_preflight(
+        cfg: &WorkerConfig,
+        cache: &Mutex<ImageCache>,
+        gates: &ImageGates,
+        name: &str,
+        preflight: impl FnOnce() -> Result<(), String>,
+    ) -> String {
+        gated(cfg, cache, gates, name, || Ok(()), preflight, || Ok(()))
+    }
+
+    #[test]
+    fn a_flipped_image_costs_one_preflight_and_refuses_the_jobs_behind_it() {
+        // Jobs claimed while an image read warm set up in parallel,
+        // so a fresh recheck before preflight wouldn't bound
+        // anything on its own: two jobs can read a warm cache
+        // together and both learn the truth in preflight. The gate
+        // makes the recheck, preflight, and its correction one
+        // stretch per probe key, which this drives with channels
+        // rather than sleeps — the first preflight is held open
+        // while a sibling job arrives, and another store's job has
+        // to finish in that window.
+        let cfg = image_gate_cfg();
         let mut settled = ImageCache::default();
         settled.record(
             &["boxed".into(), "twin".into(), "other".into()],
@@ -4994,13 +5094,6 @@ mod tests {
         );
         let cache = Arc::new(Mutex::new(settled));
         let gates: Arc<ImageGates> = Arc::new(Mutex::new(BTreeMap::new()));
-        fn label(r: GatedPlan<()>) -> String {
-            match r {
-                GatedPlan::Planned(()) => "planned".into(),
-                GatedPlan::Refused(e) => format!("refused:{e}"),
-                GatedPlan::Failed(e) => format!("failed:{e}"),
-            }
-        }
         let absent = "image-absent: the digest left since the probe".to_string();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -5008,60 +5101,64 @@ mod tests {
             let (cfg, cache, gates, absent) =
                 (cfg.clone(), cache.clone(), gates.clone(), absent.clone());
             std::thread::spawn(move || {
-                label(plan_under_image_gate(
+                gated(
                     &cfg,
                     &cache,
                     &gates,
                     "boxed",
-                    &cfg.profiles["boxed"],
+                    || Ok(()),
                     || {
                         let _ = entered_tx.send(());
                         let _ = release_rx.recv();
                         Err(absent)
                     },
-                ))
+                    || panic!("a failed preflight still finished the plan"),
+                )
             })
         };
         entered_rx
             .recv_timeout(Duration::from_secs(30))
-            .expect("the first plan never started");
-        // The sibling arrives while that plan is still open. Its own
-        // plan must never run, whenever it reaches the gate.
-        let sibling_planned = Arc::new(AtomicBool::new(false));
+            .expect("the first preflight never started");
+        // The sibling arrives while that preflight is still open.
+        // Its check runs straight away, since no gate is held over
+        // it, but its own preflight must never run, whenever it
+        // reaches the gate.
+        let sibling_preflighted = Arc::new(AtomicBool::new(false));
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let sibling = {
-            let (cfg, cache, gates, planned) = (
+            let (cfg, cache, gates, preflighted) = (
                 cfg.clone(),
                 cache.clone(),
                 gates.clone(),
-                sibling_planned.clone(),
+                sibling_preflighted.clone(),
             );
             std::thread::spawn(move || {
-                label(plan_under_image_gate(
+                gated(
                     &cfg,
                     &cache,
                     &gates,
                     "twin",
-                    &cfg.profiles["twin"],
                     || {
-                        planned.store(true, Ordering::SeqCst);
+                        let _ = checked_tx.send(());
                         Ok(())
                     },
-                ))
+                    || {
+                        preflighted.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || Ok(()),
+                )
             })
         };
+        checked_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the sibling's check waited on the first job's gate");
         // A different store doesn't wait on this one's gate.
         let (other_tx, other_rx) = std::sync::mpsc::channel();
         {
             let (cfg, cache, gates) = (cfg.clone(), cache.clone(), gates.clone());
             std::thread::spawn(move || {
-                let _ = other_tx.send(label(plan_under_image_gate(
-                    &cfg,
-                    &cache,
-                    &gates,
-                    "other",
-                    &cfg.profiles["other"],
-                    || Ok(()),
-                )));
+                let _ = other_tx.send(gated_preflight(&cfg, &cache, &gates, "other", || Ok(())));
             });
         }
         assert_eq!(
@@ -5078,22 +5175,17 @@ mod tests {
             "the sibling paid for a correction the worker already held"
         );
         assert!(
-            !sibling_planned.load(Ordering::SeqCst),
-            "a refused job still ran plan"
+            !sibling_preflighted.load(Ordering::SeqCst),
+            "a refused job still ran preflight"
         );
         // And it stays refused for the next job on either profile,
         // until a background round that started after the correction
         // says otherwise.
         for name in ["boxed", "twin"] {
             assert_eq!(
-                label(plan_under_image_gate(
-                    &cfg,
-                    &cache,
-                    &gates,
-                    name,
-                    &cfg.profiles[name],
-                    || -> Result<(), String> { panic!("{name} planned over a cold cache") },
-                )),
+                gated_preflight(&cfg, &cache, &gates, name, || {
+                    panic!("{name} preflighted over a cold cache")
+                }),
                 format!("refused:{absent}")
             );
         }
@@ -5101,38 +5193,21 @@ mod tests {
         // fails the job that met it and leaves the cache warm for
         // the next one.
         assert_eq!(
-            label(plan_under_image_gate(
-                &cfg,
-                &cache,
-                &gates,
-                "other",
-                &cfg.profiles["other"],
-                || Err("runtime-rootful: docker is not rootless".into()),
-            )),
+            gated_preflight(&cfg, &cache, &gates, "other", || {
+                Err("runtime-rootful: docker is not rootless".into())
+            }),
             "failed:runtime-rootful: docker is not rootless"
         );
         assert_eq!(
-            label(plan_under_image_gate(
-                &cfg,
-                &cache,
-                &gates,
-                "other",
-                &cfg.profiles["other"],
-                || Ok(()),
-            )),
+            gated_preflight(&cfg, &cache, &gates, "other", || Ok(())),
             "planned"
         );
         // No probe yet refuses rather than guessing, and host work
         // has no image question to take a gate for.
         assert_eq!(
-            label(plan_under_image_gate(
-                &cfg,
-                &cache,
-                &gates,
-                "unseen",
-                &cfg.profiles["unseen"],
-                || -> Result<(), String> { panic!("an unprobed image planned") },
-            )),
+            gated_preflight(&cfg, &cache, &gates, "unseen", || {
+                panic!("an unprobed image preflighted")
+            }),
             "refused:image-unprobed: profile unseen has no cached image probe; \
              refusing rather than guessing"
         );
@@ -5140,9 +5215,9 @@ mod tests {
         // twice over, because setup can run for minutes after
         // admission believed it. The look at the thread's start and
         // the recheck inside the gate ask the same question, and
-        // both refuse it without running plan, so the job requeues
-        // with its attempt whole rather than paying a could-not-run
-        // for a probe thread that stopped.
+        // both refuse it without running preflight, so the job
+        // requeues with its attempt whole rather than paying a
+        // could-not-run for a probe thread that stopped.
         lock_recover(&cache).record(
             &["unseen".into()],
             Instant::now() - IMAGE_VERDICT_MAX_AGE - Duration::from_secs(1),
@@ -5155,26 +5230,241 @@ mod tests {
             "{stale}"
         );
         assert_eq!(
-            label(plan_under_image_gate(
-                &cfg,
-                &cache,
-                &gates,
-                "unseen",
-                &cfg.profiles["unseen"],
-                || -> Result<(), String> { panic!("an expired image planned") },
-            )),
+            gated_preflight(&cfg, &cache, &gates, "unseen", || {
+                panic!("an expired image preflighted")
+            }),
             format!("refused:{stale}")
         );
         assert_eq!(
-            label(plan_under_image_gate(
+            gated_preflight(&cfg, &cache, &gates, "plain", || Ok(())),
+            "planned"
+        );
+    }
+
+    #[test]
+    fn a_wedged_finish_holds_only_its_own_job() {
+        // The finish has no deadline anybody can impose, since an
+        // NSS lookup, a device open, and a custody write into a
+        // hung filesystem all answer when they answer. Holding the
+        // whole plan under the gate meant one such attempt stalled
+        // every slot on its image behind a warm cache, indefinitely.
+        // This chains on events rather than timing anything: the
+        // wedged phase announces itself and then waits, the sibling
+        // has to plan whole in that window, and only then does the
+        // test release the first job. A gate that still covered the
+        // phase couldn't get the sibling through at all.
+        let cfg = image_gate_cfg();
+        let mut settled = ImageCache::default();
+        settled.record(&["boxed".into(), "twin".into()], Instant::now(), &Ok(()));
+        let cache = Arc::new(Mutex::new(settled));
+        let gates: Arc<ImageGates> = Arc::new(Mutex::new(BTreeMap::new()));
+        // The sibling, whole, on the profile that shares the wedged
+        // job's probe key. It runs on its own thread so a gate that
+        // wrongly holds it fails this test at the timeout instead
+        // of hanging the suite.
+        let sibling_plans = |window: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (cfg, cache, gates) = (cfg.clone(), cache.clone(), gates.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(gated(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "twin",
+                    || Ok(()),
+                    || Ok(()),
+                    || Ok(()),
+                ));
+            });
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|_| panic!("the sibling waited out {window}")),
+                "planned",
+                "{window}"
+            );
+        };
+        // A finish wedged in the identity probe, which is where the
+        // unbounded lookup lives. Its error still belongs to it
+        // when it finally answers, and it isn't a store verdict, so
+        // the next job on the image plans too.
+        let identity = "identity-tmpdir-ancestry: a mode-700 ancestor".to_string();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = {
+            let (cfg, cache, gates, identity) =
+                (cfg.clone(), cache.clone(), gates.clone(), identity.clone());
+            std::thread::spawn(move || {
+                gated(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "boxed",
+                    || Ok(()),
+                    || Ok(()),
+                    || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Err(identity)
+                    },
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first finish never started");
+        sibling_plans("a wedged identity probe");
+        release_tx.send(()).unwrap();
+        assert_eq!(wedged.join().unwrap(), format!("failed:{identity}"));
+        assert_eq!(
+            gated_preflight(&cfg, &cache, &gates, "boxed", || Ok(())),
+            "planned",
+            "an identity failure corrected the image cache"
+        );
+        // The same shape in front of the gate. The real check
+        // touches nothing external and can't wedge, but it runs
+        // before the gate is taken all the same, and this is what
+        // proves the order rather than the comment.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = {
+            let (cfg, cache, gates) = (cfg.clone(), cache.clone(), gates.clone());
+            std::thread::spawn(move || {
+                gated(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "boxed",
+                    || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(())
+                    },
+                    || Ok(()),
+                    || Ok(()),
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first check never started");
+        sibling_plans("a wedged check");
+        release_tx.send(()).unwrap();
+        assert_eq!(wedged.join().unwrap(), "planned");
+    }
+
+    #[test]
+    fn the_phases_keep_their_order_and_only_preflight_corrects() {
+        // Which name a doubly-broken job gets, phase by phase. The
+        // check speaks first now, deliberately: it runs in front of
+        // the gate, so an unproven shape on an image that flipped
+        // during setup names the job's own fault where it once got
+        // an attempt-free refusal, and waiting for the digest
+        // wouldn't have fixed the shape anyway. Past that, every
+        // priority is where the whole plan left it, and the phases
+        // a failure skips really don't run — preflight never sees a
+        // cold cache, and custody never follows a failed preflight.
+        let cfg = image_gate_cfg();
+        let absent = "image-absent: the digest left since the probe".to_string();
+        let mut settled = ImageCache::default();
+        settled.record(
+            &["boxed".into(), "twin".into()],
+            Instant::now(),
+            &Err(absent.clone()),
+        );
+        settled.record(&["other".into(), "unseen".into()], Instant::now(), &Ok(()));
+        let cache = Arc::new(Mutex::new(settled));
+        let gates: Arc<ImageGates> = Arc::new(Mutex::new(BTreeMap::new()));
+        let shape =
+            "seccomp-network-unproven: network \"egress\" (only network none may drop the filter)";
+        assert_eq!(
+            gated(
+                &cfg,
+                &cache,
+                &gates,
+                "boxed",
+                || Err(shape.into()),
+                || panic!("a failed check still preflighted"),
+                || panic!("a failed check still finished"),
+            ),
+            format!("failed:{shape}"),
+            "the cold cache outranked the job's own shape"
+        );
+        assert_eq!(
+            gated(
+                &cfg,
+                &cache,
+                &gates,
+                "boxed",
+                || Ok(()),
+                || panic!("a cold cache still preflighted"),
+                || panic!("a refusal still finished"),
+            ),
+            format!("refused:{absent}")
+        );
+        // Preflight's image error beats anything the finish would
+        // have found, and it's the one error that corrects: the
+        // next job on that store refuses without preflighting.
+        assert_eq!(
+            gated(
+                &cfg,
+                &cache,
+                &gates,
+                "other",
+                || Ok(()),
+                || Err(absent.clone()),
+                || panic!("a failed preflight still finished"),
+            ),
+            format!("failed:{absent}")
+        );
+        assert_eq!(
+            gated_preflight(&cfg, &cache, &gates, "other", || {
+                panic!("the correction didn't reach the next job")
+            }),
+            format!("refused:{absent}")
+        );
+        // Nothing the finish meets corrects the cache. A missing
+        // device and a closed temp directory aren't store facts,
+        // and neither is a per-attempt hooks pin, even though that
+        // one borrows the probe's own vocabulary: recording it
+        // would refuse every sibling over this attempt's paths.
+        for why in [
+            "device-absent: /dev/kvm (errno 2)",
+            "identity-subordinate-range: size 65536 needs that many subordinate IDs",
+            "runtime-endpoint-pin: hooks path isn't TOML-safe",
+            "container-path-unmountable: attempt path contains ':' or ','",
+        ] {
+            assert_eq!(
+                gated(
+                    &cfg,
+                    &cache,
+                    &gates,
+                    "unseen",
+                    || Ok(()),
+                    || Ok(()),
+                    || Err(why.into())
+                ),
+                format!("failed:{why}")
+            );
+            assert_eq!(
+                gated_preflight(&cfg, &cache, &gates, "unseen", || Ok(())),
+                "planned",
+                "{why} corrected the image cache"
+            );
+        }
+        // Host work takes no gate and still runs its phases in
+        // order, so a refusal the cache can't make doesn't turn
+        // into a phase nobody checked.
+        assert_eq!(
+            gated(
                 &cfg,
                 &cache,
                 &gates,
                 "plain",
-                &cfg.profiles["plain"],
-                || Ok(()),
-            )),
-            "planned"
+                || Err(shape.into()),
+                || panic!("a failed host check still preflighted"),
+                || panic!("a failed host check still finished"),
+            ),
+            format!("failed:{shape}")
         );
     }
 

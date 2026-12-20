@@ -1704,7 +1704,7 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
             .any(|c| c.first().map(String::as_str) == Some("image"))
     };
     // The phase turns running inside the image gate, just before
-    // plan, so progress is what proves a job is past its cache
+    // preflight, so progress is what proves a job is past its cache
     // recheck and holding the gate. State alone wouldn't: a claimed
     // job is running server-side from the grant, and a background
     // round released at the same moment could turn the cache cold
@@ -1799,11 +1799,11 @@ fn cold_image_queues_without_an_attempt_and_stale_warm_corrects() {
     // The race the stale farm can't show, on the config's two slots:
     // both jobs claim while the cache still says warm, because the
     // held inspect keeps the background probe from learning
-    // anything first. One of them plans and pays the could-not-run.
+    // anything first. One of them preflights and pays the could-not-run.
     // The other was claimed too early for admission to save it, so
     // it's the gate that has to: it rechecks the cache after the
     // correction and goes back to the queue refused, with
-    // max_attempts still whole. Which job plans first doesn't
+    // max_attempts still whole. Which job preflights first doesn't
     // matter and isn't asserted.
     let mut farm = Farm::new("raced-image");
     let (bin, log) = fake_cli(&farm.dir, "docker", "ok", &image);
