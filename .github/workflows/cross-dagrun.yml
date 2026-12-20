@@ -117,7 +117,7 @@ jobs:
           # checkout cannot answer that question and must not silently become a full run.
           fetch-depth: 0
           # Hygiene builds the pinned issue reader from ext/minibeads, and a hosted
-          # runner has no sibling clone to recover it from (#3336). Without this,
+          # runner has no sibling clone to recover it from (#3241). Without this,
           # both issue-parse steps failed on every hosted run.
           submodules: true
       - uses: actions/setup-python@v6
@@ -132,7 +132,7 @@ jobs:
       - name: install validation dependencies
         # PyYAML is a workspace runtime dep; Playwright and websockets are optional vibe-talk
         # runtime deps. All three must be installed for the repository-wide strict mypy gate.
-        # Mypy is pinned to the version gates run today (#3336): a floating install took a
+        # Mypy is pinned to the version gates run today (#3241): a floating install took a
         # release that reports errors in untouched files. Nothing pins the local side
         # yet, so the two can still drift; one pin file for both is the follow-up. Bump it deliberately, with its new diagnostics fixed.
         run: python -m pip install --upgrade 'setuptools>=77' 'mypy==1.18.2' 'playwright==1.61.0' pytest pyyaml types-PyYAML 'websockets>=12'
