@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.0] - 2026-12-19
+
+### Added
+
+- The GUI installer's typed backend (#3105, owner 321):
+  `farmd install plan|apply|status` takes one JSON request and
+  self-copies the binary, writes `client.json`, and manages the tray
+  user unit with its enabled link, transactionally and idempotently.
+  Credentials stay out, status is read-only, and `tray --stream`
+  prints one JSON line per real health poll under the dashboard's
+  poll contract. No tray adapter stands in this change.
+
 ## [0.36.0] - 2026-12-18
 
 ### Added
