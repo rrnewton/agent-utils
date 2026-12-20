@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -238,9 +238,50 @@ def _validate_reverse_dependencies(components: Mapping[str, Component]) -> None:
 
 def _load_manifest(path: Path) -> Manifest:
     try:
-        raw_value: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
         raise ManifestError(f"cannot read {path}: {error}") from error
+    return _parse_manifest(
+        text,
+        source=str(path),
+        exists=lambda prefix: (REPO_ROOT / prefix.rstrip("/")).exists(),
+        discovered=_discover_test_files(),
+    )
+
+
+def load_manifest_at(text: str, tree_paths: frozenset[str], *, source: str) -> Manifest:
+    """The manifest of another tree, judged against that tree (#3242).
+
+    Planning a commit with today's manifest would route its paths by
+    boundaries that commit never had, so the inventory and the source
+    prefixes both come from the target's own path list. The component
+    names still have to match what this planner knows: the rules are
+    today's either way, and a tree whose components differ gets a clear
+    refusal rather than a plan built on a guess.
+    """
+
+    discovered = frozenset(
+        path for path in tree_paths
+        if Path(path).parts[:1] == ("py",) and _is_pytest_file(Path(path))
+    )
+    return _parse_manifest(
+        text,
+        source=source,
+        exists=lambda prefix: (
+            any(path.startswith(prefix) for path in tree_paths)
+            if prefix.endswith("/") else prefix in tree_paths
+        ),
+        discovered=discovered,
+    )
+
+
+def _parse_manifest(
+    text: str, *, source: str, exists: Callable[[str], bool], discovered: frozenset[str]
+) -> Manifest:
+    try:
+        raw_value: object = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ManifestError(f"cannot read {source}: {error}") from error
     raw = _object_mapping(raw_value, "manifest")
     expected = {"schema_version", "components", "separate_test_files"}
     if set(raw) != expected:
@@ -285,12 +326,11 @@ def _load_manifest(path: Path) -> Manifest:
                 raise ManifestError(
                     f"source prefix {prefix!r} is assigned to both {previous} and {name}"
                 )
-            target = REPO_ROOT / prefix.rstrip("/")
-            if not target.exists():
+            if not exists(prefix):
                 raise ManifestError(f"components.{name} source prefix does not exist: {prefix}")
 
     manifest = Manifest(components=components, separate_test_files=separate)
-    problems = _inventory_problems(manifest, _discover_test_files())
+    problems = _inventory_problems(manifest, discovered)
     if problems:
         raise ManifestError("\n".join(problems))
     return manifest
