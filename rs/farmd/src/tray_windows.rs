@@ -406,7 +406,7 @@ unsafe extern "system" {
 /// `WM_CLOSE` and wait briefly for its window to disappear.
 #[cfg(windows)]
 pub(crate) fn close_existing_tray() {
-    let class = wide(CLASS_NAME);
+    let class = wide("agent-utils-farmd-tray");
     let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     if hwnd.is_null() {
         return;

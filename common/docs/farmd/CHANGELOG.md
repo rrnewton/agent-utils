@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.1] - 2026-12-20
+
+### Fixed
+
+- Fixed Windows-only compilation and clippy issues in `0.44.0` (`tray_windows.rs` tray class name in `close_existing_tray`, `ssh_tunnel: None` in Windows test fixture in `install.rs`, and `#[allow(irrefutable_let_patterns)]` on `BackendChoice::Reference` in `cli.rs`) (#3105 farmd-tray-dashboard).
+
 ## [0.44.0] - 2026-12-20
 
 ### Changed

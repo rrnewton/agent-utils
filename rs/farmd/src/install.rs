@@ -1625,6 +1625,7 @@ mod tests {
                 token_file: Some(token),
                 backend_config: None,
                 worker_config: None,
+                ssh_tunnel: None,
             },
         }
     }

@@ -1086,6 +1086,7 @@ fn initial_control(o: &Opts, path: Option<&Path>) -> Result<tray::ControlState, 
 }
 
 fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRow> {
+    #[allow(irrefutable_let_patterns)]
     let BackendChoice::Reference {
         addr,
         token_file,
@@ -1186,6 +1187,7 @@ fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRo
 }
 
 fn fetch_live_log(choice: &BackendChoice, job_id: &str, timeout: u64) -> Result<String, String> {
+    #[allow(irrefutable_let_patterns)]
     let BackendChoice::Reference {
         addr,
         token_file,
