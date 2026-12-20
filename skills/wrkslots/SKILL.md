@@ -322,13 +322,35 @@ worktrees/wrkslots outputs collect slot01 --store-plugin /opt/store/plugin
 worktrees/wrkslots outputs check slot01 --json
 ```
 
-`check` rehashes the outputs against the generation-bound receipt and reports those problems beside
-every blocker remove would raise. Run it before removing a slot, since remove doesn't enforce
-outputs yet (#3344 output-removal-gate) and the check is the only thing standing between an
-uncollected slot and deletion. Treat anything undeclared as internal state rather than a result
-somebody meant to keep. The lifecycle, the warm-slot timer, and the home for agents arriving from
-another machine are designed in `ai_docs/plans/2026-12-19-ephemeral-agent-slots.md` (#3340
-ephemeral-agent-slots).
+Collect before `finish`, never as part of it. Finish won't run the plugin, since it's
+owner-authenticated and the plugin holds the credential; it rehashes the receipt instead and
+records `collected_outputs` (schema level 4) in the handoff. A declared slot whose outputs are
+uncollected, changed, vanished, or no longer covered by its receipt refuses finish by name, and
+`--archive-ignored` doesn't get you past that, so recollect and rerun. Collected ignored files
+leave the ignored inventory by exact triple, while undeclared ones keep refusing or archiving, and
+a collected file that's untracked rather than ignored still reads as dirt.
+
+Removal rechecks the declaration and receipt itself before salvage and again before the fence, in
+both editions, and `slot-blockers` carries the same kinds. `retire-pending`, the removal batch,
+`ttl-teardown`, and recycle admission honour the gate too (#3344 output-removal-gate). Don't
+assume an undeclared slot is gated, though: it keeps the existing rules, and `outputs check` is
+what calls it not ready. Treat anything undeclared as internal state rather than a result somebody
+meant to keep. The plugin still comes from the collect argument rather than host configuration, a
+declared output inside an initialized submodule isn't partitioned out of that submodule's ignored
+set, Eden's dirty rules can still refuse a collected checkout output, and no real store has been
+touched yet.
+
+Keeping a finished slot past handoff takes `wrkslots warm request SLOT --duration-seconds N
+--reason TEXT --expected-generation N --coordinator-authorized` (#3343 warm-slot-timer). There's no
+default duration and a week is the ceiling. The slot must already be a cache entry -- finish
+handoff, declared outputs collected and current, no hold, a matching retirement-queued handoff
+read, and no blocker beyond live processes -- so don't ask for warmth as a way to hold unfinished
+work; that's what `hold` is for. The sweep skips the slot with its deadline as the reason until the
+deadline passes, and then ordinary removal judges it whole. Nothing deletes it unattended, evicts
+it under disk pressure, or matches it to a new lane, and a direct `remove` can still evict the cache
+on purpose. `warm report` rechecks every record, and re-running `request` is the only renewal. The
+lifecycle and the home for agents arriving from another machine are designed in
+`ai_docs/plans/2026-12-19-ephemeral-agent-slots.md` (#3340 ephemeral-agent-slots).
 
 ## Migrate an existing worktree manager
 

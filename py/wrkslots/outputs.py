@@ -16,12 +16,12 @@ hash, a size, a content-derived key, and one staging path. Wrkslots'
 declaration is the authorization, the same relationship cache custody
 already has between the two tools.
 
-Nothing here deletes anything, and nothing here is wired into removal.
-``check`` says whether a slot's outputs are collected, and the CLI puts
-that beside the blockers remove would raise. Refusing removal over
-uncollected state is #3344 output-removal-gate, in both editions, and a
-readiness report that claimed the gate already existed would be worse
-than one that names the gap.
+Nothing here deletes anything. ``check_collected`` says whether a slot's
+outputs are collected and current, and it returns the verified record in
+the same read, so the CLI gate (#3344 output-removal-gate) never records
+a receipt it judged in one read and copied in another. A slot with no
+declaration keeps the existing rules, because stranding every slot that
+never opted in isn't this slice.
 
 Slots diverge from farm jobs in one place. A job's oversized output drops
 and the job still ends, because the alternative loses the small
@@ -79,6 +79,82 @@ class Declared:
 
     def label(self) -> str:
         return f"{self.root}={self.path}"
+
+
+@dataclass(frozen=True)
+class CollectedOutput:
+    """One output a receipt proves reached the store, rehashed current."""
+
+    root: str
+    path: str
+    required: bool
+    size: int
+    sha256: str
+    key: str
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "root": self.root,
+            "path": self.path,
+            "required": self.required,
+            "bytes": self.size,
+            "sha256": self.sha256,
+            "key": self.key,
+        }
+
+
+@dataclass(frozen=True)
+class MissingOutput:
+    """One declared output the receipt names missing, still absent."""
+
+    root: str
+    path: str
+
+    def to_obj(self) -> dict[str, object]:
+        return {"root": self.root, "path": self.path}
+
+
+@dataclass(frozen=True)
+class CollectedOutputs:
+    """The handoff's ``collected_outputs`` record (#3344, schema level 4).
+
+    Entries keep declaration order, which is sorted by root and path.
+    An empty pair of lists is the ``--none`` slot: somebody said its
+    commits are the only result, and collection confirmed it.
+    """
+
+    declaration_sha256: str
+    collected_at: str
+    missing: tuple[MissingOutput, ...] = ()
+    outputs: tuple[CollectedOutput, ...] = ()
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "declaration_sha256": self.declaration_sha256,
+            "collected_at": self.collected_at,
+            "missing": [item.to_obj() for item in self.missing],
+            "outputs": [item.to_obj() for item in self.outputs],
+        }
+
+    @classmethod
+    def from_obj(cls, value: object, label: str = "collected_outputs") -> "CollectedOutputs":
+        """Parse one handoff record strictly, or refuse it by name."""
+
+        return _collected_outputs_from_obj(value, label)
+
+
+@dataclass(frozen=True)
+class CheckedOutputs:
+    """One gate read: whether a declaration exists, its problems, and,
+    only when there are none, the verified collected record.
+
+    ``declaration_present`` stays true for a malformed declaration, so a
+    caller can't mistake a broken opt-in for a legacy slot.
+    """
+
+    declaration_present: bool
+    problems: tuple[dict[str, object], ...] = ()
+    collected: CollectedOutputs | None = None
 
 
 @dataclass(frozen=True)
@@ -730,47 +806,185 @@ def _receipt_entries(
     return entries, missing
 
 
-def check(record: SlotOutputs, roots: Mapping[str, Path]) -> list[dict[str, object]]:
-    """Every reason this slot's outputs aren't collected, rehashed now.
+def _assert_collected_keys(
+    keys: Sequence[tuple[str, str]], label: str
+) -> None:
+    """Refuse one (root, path) named twice, or on both lists.
+
+    Ancestor paths stay legal, matching the Rust reader: two optional
+    outputs can both be missing when neither exists, and subtraction
+    works on exact triples, so one receipt line can't excuse a
+    directory's worth of ignored files.
+    """
+
+    if len(set(keys)) != len(keys):
+        raise OutputError(f"{label} names one output twice")
+
+
+def _collected_root_path(
+    entry: Mapping[str, object], label: str
+) -> tuple[str, str]:
+    root, path = entry["root"], entry["path"]
+    if (
+        not isinstance(root, str)
+        or not root
+        or not isinstance(path, str)
+        or not safe_output_path(path)
+    ):
+        raise OutputError(f"{label} doesn't name a root and a safe output path")
+    return root, path
+
+
+def collected_entries_from_obj(
+    value: object, label: str = "collected_outputs"
+) -> tuple[CollectedOutput, ...]:
+    """One strict collected-output list, as a salvage receipt carries it.
+
+    Exact keys, a hex digest whose content key matches, a safe path, a
+    non-negative size, a real boolean, and no duplicate entry.
+    Writers keep declaration order, while readers accept any order the
+    Rust reader does. Nothing here trusts a key the
+    writer chose: the key is content-derived, so a different one names
+    other bytes.
+    """
+
+    if not isinstance(value, list) or len(value) > MAX_OUTPUTS:
+        raise OutputError(f"{label} isn't a list of at most {MAX_OUTPUTS}")
+    outputs: list[CollectedOutput] = []
+    for index, raw in enumerate(value):
+        entry_label = f"{label}[{index}]"
+        if not isinstance(raw, dict) or set(raw) != {
+            "root", "path", "required", "bytes", "sha256", "key"
+        }:
+            raise OutputError(
+                f"{entry_label} doesn't hold exactly root, path, required, "
+                "bytes, sha256, key"
+            )
+        root, path = _collected_root_path(raw, entry_label)
+        required, size, sha256 = raw["required"], raw["bytes"], raw["sha256"]
+        if (
+            not isinstance(required, bool)
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
+            or not isinstance(sha256, str)
+            or not _HASH_RE.match(sha256)
+            or raw["key"] != content_key(sha256)
+        ):
+            raise OutputError(f"{entry_label} doesn't name valid collected content")
+        outputs.append(
+            CollectedOutput(
+                root=root,
+                path=path,
+                required=required,
+                size=size,
+                sha256=sha256,
+                key=content_key(sha256),
+            )
+        )
+    _assert_collected_keys([(item.root, item.path) for item in outputs], label)
+    return tuple(outputs)
+
+
+def _collected_outputs_from_obj(value: object, label: str) -> CollectedOutputs:
+    if not isinstance(value, dict) or set(value) != {
+        "declaration_sha256", "collected_at", "missing", "outputs"
+    }:
+        raise OutputError(
+            f"{label} doesn't hold exactly declaration_sha256, collected_at, "
+            "missing, outputs"
+        )
+    digest, collected_at = value["declaration_sha256"], value["collected_at"]
+    if not isinstance(digest, str) or not _HASH_RE.match(digest):
+        raise OutputError(f"{label} names no declaration hash")
+    if not isinstance(collected_at, str):
+        raise OutputError(f"{label} names no collection time")
+    raw_missing = value["missing"]
+    if not isinstance(raw_missing, list) or len(raw_missing) > MAX_OUTPUTS:
+        raise OutputError(f"{label}.missing isn't a list of at most {MAX_OUTPUTS}")
+    missing: list[MissingOutput] = []
+    for index, raw in enumerate(raw_missing):
+        entry_label = f"{label}.missing[{index}]"
+        if not isinstance(raw, dict) or set(raw) != {"root", "path"}:
+            raise OutputError(f"{entry_label} doesn't hold exactly root, path")
+        root, path = _collected_root_path(raw, entry_label)
+        missing.append(MissingOutput(root=root, path=path))
+    missing_keys = [(item.root, item.path) for item in missing]
+    collected = collected_entries_from_obj(value["outputs"], f"{label}.outputs")
+    if len(missing) + len(collected) > MAX_OUTPUTS:
+        raise OutputError(
+            f"{label} holds more than {MAX_OUTPUTS} outputs across "
+            "outputs and missing"
+        )
+    _assert_collected_keys(
+        [*missing_keys, *[(item.root, item.path) for item in collected]], label
+    )
+    return CollectedOutputs(
+        declaration_sha256=digest,
+        collected_at=collected_at,
+        missing=tuple(missing),
+        outputs=collected,
+    )
+
+
+def check_collected(
+    record: SlotOutputs, roots: Mapping[str, Path]
+) -> CheckedOutputs:
+    """Every reason this slot's outputs aren't collected, rehashed now,
+    plus the verified record when there are none.
 
     The receipt alone can't answer this. A slot whose output changed after
     collection, or whose declaration grew since, holds bytes no store has,
-    and only reading the slot again can see that. An empty list means every
+    and only reading the slot again can see that. No problems means every
     declared output is in the store under the hash the receipt names, or
-    that the slot declared it produces none.
+    that the slot declared it produces none, and the collected record
+    comes from this same read: the declaration decides the entries and
+    their order, and the rehash decides whether the receipt still covers
+    them. A caller that records the result therefore never trusts a
+    second read of a file the first one judged.
     """
 
     try:
         declared = load_declaration(record)
     except OutputError as exc:
-        return [{"kind": "outputs-declaration-invalid", "detail": str(exc)}]
+        return CheckedOutputs(
+            True, ({"kind": "outputs-declaration-invalid", "detail": str(exc)},)
+        )
     if declared is None:
-        return [
-            {
-                "kind": "outputs-not-declared",
-                "detail": (
-                    f"slot {record.slot} generation {record.generation} hasn't declared "
-                    "its outputs, so nobody can tell its results from its internal "
-                    "state; run outputs declare, with --none when its commits are "
-                    "the only result"
-                ),
-            }
-        ]
+        return CheckedOutputs(
+            False,
+            (
+                {
+                    "kind": "outputs-not-declared",
+                    "detail": (
+                        f"slot {record.slot} generation {record.generation} hasn't declared "
+                        "its outputs, so nobody can tell its results from its internal "
+                        "state; run outputs declare, with --none when its commits are "
+                        "the only result"
+                    ),
+                },
+            ),
+        )
     try:
         receipt = load_receipt(record)
         entries, missing = _receipt_entries(receipt) if receipt is not None else ({}, set())
     except OutputError as exc:
-        return [{"kind": "outputs-receipt-invalid", "detail": str(exc)}]
+        return CheckedOutputs(
+            True, ({"kind": "outputs-receipt-invalid", "detail": str(exc)},)
+        )
     if receipt is None:
-        return [
-            {
-                "kind": "outputs-not-collected",
-                "detail": (
-                    f"slot {record.slot} declares {len(declared)} output(s) and no "
-                    "receipt says they reached a durable store; run outputs collect"
-                ),
-            }
-        ]
+        return CheckedOutputs(
+            True,
+            (
+                {
+                    "kind": "outputs-not-collected",
+                    "detail": (
+                        f"slot {record.slot} declares {len(declared)} output(s) and no "
+                        "receipt says they reached a durable store; run outputs collect"
+                    ),
+                },
+            ),
+        )
     problems: list[dict[str, object]] = []
     if receipt["declaration_sha256"] != declaration_digest(declared):
         problems.append(
@@ -852,4 +1066,40 @@ def check(record: SlotOutputs, roots: Mapping[str, Path]) -> list[dict[str, obje
                     "detail": f"the receipt names {root}={path}, which this slot hasn't declared",
                 }
             )
-    return problems
+    if problems:
+        return CheckedOutputs(True, tuple(problems))
+    # No problems means every declared output is either a receipt entry
+    # the rehash matched or a named-missing absence, with nothing extra
+    # in the receipt. The declaration supplies required, so a receipt
+    # entry that disagrees with it can't weaken the record finish keeps.
+    return CheckedOutputs(
+        True,
+        (),
+        CollectedOutputs(
+            declaration_sha256=declaration_digest(declared),
+            collected_at=str(receipt["collected_at"]),
+            missing=tuple(
+                MissingOutput(root=item.root, path=item.path)
+                for item in declared
+                if (item.root, item.path) in missing
+            ),
+            outputs=tuple(
+                CollectedOutput(
+                    root=item.root,
+                    path=item.path,
+                    required=item.required,
+                    size=int(str(entries[(item.root, item.path)]["bytes"])),
+                    sha256=str(entries[(item.root, item.path)]["sha256"]),
+                    key=str(entries[(item.root, item.path)]["key"]),
+                )
+                for item in declared
+                if (item.root, item.path) in entries
+            ),
+        ),
+    )
+
+
+def check(record: SlotOutputs, roots: Mapping[str, Path]) -> list[dict[str, object]]:
+    """Every reason this slot's outputs aren't collected, rehashed now."""
+
+    return list(check_collected(record, roots).problems)

@@ -5,6 +5,69 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.0] - 2026-12-20
+
+### Added
+
+- Finish and removal enforce a declared slot's outputs in both editions
+  (#3344 output-removal-gate), so `outputs check` isn't the only thing
+  standing between an uncollected slot and deletion any more. The
+  coordinator collects first and finish rehashes that receipt rather
+  than collecting itself, because finish is owner-authenticated while
+  the store plugin holds the credential, and it records the verified
+  result as `collected_outputs` in the handoff. Uncollected, changed,
+  vanished, grown, or missing-receipt state refuses by kind and detail
+  even under `--archive-ignored`. Collection replaces the ignored tar
+  only for exact path, size, and hash triples, so an undeclared sibling
+  in the same collapsed ignored directory keeps refusing, archiving, or
+  discarding, and an untracked rather than ignored output still reads
+  as dirt. Removal reads the declaration and receipt itself before
+  salvage and again before the fence (Rust: under the locks, before its
+  first event), the salvage receipt journals the triples for the fenced
+  recheck, and `slot-blockers`, `retire-pending`, the removal batch
+  probe, `ttl-teardown`, and recycle admission all honour the same
+  gate, with one refusal body and each edition's older exit code and
+  prefix. A slot with no declaration keeps the existing rules, because
+  stranding every slot that never opted in wasn't this slice; `check`
+  still calls it not ready, and validate slots aren't gated. The
+  handoff field is schema level 4, so a project pinned at
+  `writer_ceiling: 3` refuses a declared finish, and a removal whose
+  receipt would carry triples, instead of gaining a level-4 record
+  quietly, while an older reader refuses to act on a slot carrying it.
+  The store plugin still comes from an explicit collect argument rather
+  than host configuration, which is what remains of the issue, a
+  declared output inside an initialized submodule isn't partitioned
+  out of that submodule's ignored set, and Eden's own dirty rules can
+  still refuse a collected checkout output.
+- `wrkslots warm request|report` keeps a finished slot past handoff on
+  an explicit timer (#3343 warm-slot-timer, first slice). A request
+  needs a duration and a reason with no default for either, a week is a
+  bound rather than a measured policy, and the slot must already be a
+  cache entry: a finish handoff, declared outputs collected and
+  current, no hold, a matching retirement-queued handoff read, and no
+  blocker beyond live processes. The generation-bound record lives
+  under `control/warm/`, one blocked reason in the retirement
+  derivation covers the queue, `retire-pending`, and the finisher,
+  Rust's retirement queue reads the same record in the same words,
+  holds keep precedence, and `ttl-teardown` refuses a warm slot by name
+  while `ttl-report` shows `blocked: warm`. Past the deadline the block
+  simply lifts and ordinary remove does the work with every guard
+  intact, so no new deletion code exists. `warm report` rechecks
+  everything and classifies each record warm, expired-ready,
+  expired-blocked, invalidated, unreadable, or stale, expired first
+  and least-recently-used leading, with the disk signals that exist and
+  no invented threshold; renewal appends history and no read renews.
+  Nothing deletes a slot unattended, which needs #3334
+  spawn-trampoline, nothing evicts under disk pressure or matches a
+  warm slot to a new lane, warmth doesn't gate a direct remove, and
+  `--coordinator-authorized` is still self-asserted. No real store,
+  slot, or teardown has been touched: the evidence is disposable
+  registries with a fixture plugin, including a real finish, a
+  changed-output refusal, recollection, real removal in both editions,
+  a Python-finished slot removed through Rust, and an expired warm
+  slot retiring in a sweep that didn't attempt a warm one. 0.20.0
+  stays another lane's, which is why this release takes 0.21.0.
+
 ## [0.19.0] - 2026-12-19
 
 ### Added

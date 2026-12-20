@@ -67,7 +67,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, kachedoctor, outputs, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, outputs, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, warm, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -1636,10 +1636,11 @@ class _PartialUpdateFound(StateError):
 #: Highest record schema level this build writes (#1788). Level 1 is every
 #: shape written before handoff ignored-file accounting and seal fs_id;
 #: level 2 is those additions; level 3 is the bounded ignored-evidence
-#: summary with its manifest receipt (#1772). A reader that meets unknown
+#: summary with its manifest receipt (#1772); level 4 is the handoff's
+#: collected-outputs accounting (#3344). A reader that meets unknown
 #: keys at load preserves them raw and warns once; only a command acting
 #: on the affected slot refuses, with SchemaSkewRefusal.
-SCHEMA_LEVEL = 3
+SCHEMA_LEVEL = 4
 _WARNED_SKEW_KEYS: set[tuple[str, str]] = set()
 
 
@@ -2169,6 +2170,10 @@ class Handoff:
     #: Keys a newer writer added, preserved raw at load (#1788).
     unknown_fields: tuple[tuple[str, str], ...] = ()
     ignored_summary: IgnoredEvidenceSummary | None = None
+    #: Declared outputs finish verified in a durable store (#3344,
+    #: level 4), present whenever a declaration exists, ``--none``
+    #: included. None is a legacy slot that never declared.
+    collected_outputs: outputs.CollectedOutputs | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11160,6 +11165,10 @@ def _pregather_salvage_facts(
         _assert_handoff_read(
             config, record, _record_slot_directory(config, record)
         )
+        # Nothing is published or bundled early for outputs the store
+        # doesn't hold current (#3344); the locked removal reports the
+        # gate's refusal there, as it reports every refusal dropped here.
+        _assert_outputs_collected(config, record)
         if archive_root is not None:
             # An explicit local archive root has its own remote-recheck
             # refusals under the lock; publishing into it early would
@@ -11568,6 +11577,8 @@ def _handoff_to_obj(handoff: Handoff | None) -> object:
             }
             for item in handoff.ignored_archives
         ]
+    if handoff.collected_outputs is not None:
+        value["collected_outputs"] = handoff.collected_outputs.to_obj()
     for key, encoded in handoff.unknown_fields:
         value[key] = json.loads(encoded)
     return value
@@ -11580,7 +11591,13 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
     unknown_fields = _skew_unknown_fields(
         raw,
         {"recorded_at", "validation", "limitations", "continuation"},
-        {"discarded_unaccounted", "ignored_files", "ignored_archives", "ignored_summary"},
+        {
+            "discarded_unaccounted",
+            "ignored_files",
+            "ignored_archives",
+            "ignored_summary",
+            "collected_outputs",
+        },
         label,
     )
     recorded_at = _as_str(raw["recorded_at"], f"{label}.recorded_at")
@@ -11699,6 +11716,17 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
                     ),
                 ),
             )
+    collected_outputs: outputs.CollectedOutputs | None = None
+    if "collected_outputs" in raw:
+        # Strict, unlike the summary above (#3344): this record decides
+        # what finish verified in the store, so a shape this build can't
+        # judge refuses by name instead of riding along raw.
+        try:
+            collected_outputs = outputs.CollectedOutputs.from_obj(
+                raw["collected_outputs"], f"{label}.collected_outputs"
+            )
+        except outputs.OutputError as exc:
+            raise StateError(str(exc)) from exc
     # A pre-#1772 handoff may list more than the inline limit; history
     # stays readable, only new writers cap the list.
     return Handoff(
@@ -11711,6 +11739,7 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
         tuple(ignored_archives),
         unknown_fields,
         ignored_summary,
+        collected_outputs,
     )
 
 
@@ -17354,6 +17383,37 @@ def _complete_legacy_projection(
     )
 
 
+def _warm_block(
+    config: Config, record: ActiveRecord, now: dt.datetime
+) -> tuple[str, str] | None:
+    """Why this generation's warm deadline blocks a sweep, if it does.
+
+    Returns ``("warm", reason)`` inside the deadline and
+    ``("unreadable", reason)`` for a record nobody can parse strictly,
+    because a malformed record must never expose a slot, exactly as an
+    unreadable hold doesn't. Past the deadline the answer is None and
+    nothing else happens here: the block simply lifts, and ordinary
+    remove re-proves the slot whole (#3343 warm-slot-timer). Warmth
+    covers agent slots only, so a stray file beside a validate row
+    proves nothing and isn't read. One small sidecar read per queued
+    slot, in the class of the hold snapshot beside it, so the shared
+    lock the queue derivation holds never covers slow work.
+    """
+
+    if record.slot_type != "agent":
+        return None
+    location = warm.slot_warm(
+        config.control, record.machine, record.slot, record.generation
+    )
+    try:
+        current = warm.load(location, expected_agent=record.agent)
+    except warm.WarmError as exc:
+        return "unreadable", warm.unreadable_reason(exc)
+    if current is None or current.expired(now):
+        return None
+    return "warm", warm.blocked_reason(current)
+
+
 def _retirement_candidates(
     config: Config,
     state: ActiveState,
@@ -17413,6 +17473,9 @@ def _retirement_candidates(
             else:
                 if snapshot is not None:
                     holds[slot] = snapshot
+    # One clock for the whole derivation, so two slots in one queue
+    # can't be judged on opposite sides of a deadline they share.
+    now = dt.datetime.now(dt.timezone.utc)
     for record in state.slots:
         if record.slot_type != "agent":
             continue
@@ -17451,6 +17514,22 @@ def _retirement_candidates(
         except Refusal as exc:
             blocked_reason = str(exc)
         release, release_void = _owner_release_state(config, record, events, releases)
+        # A warm deadline blocks here and nowhere else in the sweep
+        # (#3343): the queue, retire-pending, and the finisher all
+        # derive from this list, so one named reason keeps a cache
+        # entry out of every bounded batch until its deadline passes,
+        # and then ordinary remove judges it whole, outputs gate
+        # included. A direct remove stays ungated, because a
+        # coordinator evicting a cache on purpose isn't a hazard. The
+        # warm reason replaces a handoff-artifact one the way a hold
+        # already does, since the deadline is why no attempt runs now;
+        # `warm report` carries the fuller recheck. Holds keep
+        # precedence over warmth when both apply: a hold is a hard
+        # human protection with no deadline of its own, so naming the
+        # timer would promise a release the hold won't allow.
+        warm_block = _warm_block(config, record, now)
+        if warm_block is not None:
+            blocked_reason = warm_block[1]
         if hold is not None:
             hold_reason = hold.get("reason")
             if isinstance(hold_reason, str) and hold_reason.strip():
@@ -39167,6 +39246,12 @@ def _ttl_report_rows(
         )
         bundle = str(config.control / "ttl-rescue" / f"{record.slot}.bundle")
         blocked = _ttl_blocked_reason(config, record)
+        if blocked is None:
+            # A warm cache entry isn't an abandoned lane (#3343):
+            # ttl-teardown refuses it by name, so the row says so.
+            warm_block = _warm_block(config, record, now)
+            if warm_block is not None:
+                blocked = ("blocked: warm", warm_block[1])
         blocked_label = blocked[0] if blocked is not None else None
         # Consumer refinement (#1491): a live-owner slot past expiry reads
         # "expired (owner live)" with no ladder next-step — most slots have
@@ -39771,16 +39856,50 @@ def _execute_ttl_slot_rescue(
     }
 
 
-def _assert_ttl_teardown_safe(config: Config, record: ActiveRecord) -> None:
+def _assert_ttl_teardown_safe(
+    config: Config, record: ActiveRecord, *, now: dt.datetime | None = None
+) -> None:
     """Remove-grade gates for TTL teardown (#1576).
 
     Deletion needs more than the #1491 live/held guards: an unread
     handoff and any process still using the tree (cwd, executable,
     descriptors, mappings, mounts, cgroup) refuse exactly as they
-    refuse ``remove``.  Rescue alone keeps only the #1491 guards;
-    it deletes nothing.
+    refuse ``remove``.  Declared outputs the store doesn't hold
+    current refuse the same way (#3344), before the rescue and again
+    under the locks, because a rescue bundle keeps commits and the
+    working tree it staged, not an ignored report.  A warm slot inside
+    its deadline refuses by name too (#3343), and so does a warm record
+    nobody can parse: TTL isn't the warm timer, and a cache entry a
+    coordinator asked to keep shouldn't be rescued as though it were
+    an abandoned lane.  ``now`` is the caller's clock, so a teardown
+    judged with ``--now`` judges warmth at that same moment rather
+    than mixing two clocks in one decision.  Rescue alone keeps only
+    the #1491 guards; it deletes nothing.
     """
     _assert_ttl_not_blocked(config, record)
+    warm_block = _warm_block(
+        config,
+        record,
+        dt.datetime.now(dt.timezone.utc) if now is None else now,
+    )
+    if warm_block is not None:
+        kind, reason = warm_block
+        remedy = (
+            "inspect the warm record under the control directory's warm/ "
+            "tree and repair or remove it by hand, then retry"
+            if kind == "unreadable"
+            else (
+                "let the deadline pass and run retire-pending, which removes "
+                "it through ordinary remove, or evict the cache on purpose "
+                "with a direct remove"
+            )
+        )
+        raise Refusal(
+            f"ttl-teardown refused for slot {record.slot}: {reason}. "
+            "state: REFUSED -- no checkout was rescued or removed. "
+            f"remedy: {remedy}"
+        )
+    _assert_outputs_collected(config, record)
     slot_path = _record_slot_directory(config, record)
     _assert_handoff_read(config, record, slot_path)
     _assert_slot_unused(
@@ -39812,7 +39931,7 @@ def _execute_ttl_slot_teardown(
     ``remove`` refuses. Archiving the registry row stays with the
     removal machinery; this core is proven on fixture projects only.
     """
-    _assert_ttl_teardown_safe(config, record)
+    _assert_ttl_teardown_safe(config, record, now=now)
     stage, _expired_at, _teardown_at = _ttl_slot_stage(record, now, thresholds)
     if stage != "teardown":
         raise Refusal(
@@ -39995,7 +40114,7 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
         )
     # #1576: deletion also needs the handoff and occupancy gates
     # remove runs; checked again under the locks below.
-    _assert_ttl_teardown_safe(config, before)
+    _assert_ttl_teardown_safe(config, before, now=now)
     hook = (
         _command_ttl_hook(args.rescue_hook_command)
         if args.rescue_hook_command
@@ -40041,7 +40160,7 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
         # #1491 re-check under the locks: the owner could have appeared
         # or a hold could have been placed while the rescue ran lock-free.
         # #1576: the handoff and occupancy gates re-check with it.
-        _assert_ttl_teardown_safe(config, current)
+        _assert_ttl_teardown_safe(config, current, now=now)
         if current != before:
             raise Refusal(
                 f"slot {args.slot} changed in the registry while its rescue ran; "
@@ -42903,6 +43022,7 @@ def _assert_checkout_safe(
     ignored_mode: _IgnoredMode = "refuse",
     ignored_sink: dict[str, tuple[_IgnoredFile, ...]] | None = None,
     expected_ignored: tuple[_IgnoredFile, ...] | None = None,
+    collected_triples: tuple[tuple[str, int, str], ...] | None = None,
     eden_slot: str | None = None,
     eden_generation: int | None = None,
     eden_created_at: str | None = None,
@@ -43010,32 +43130,14 @@ def _assert_checkout_safe(
     for entry in checkout.provisioned:
         if not _provisioned_unchanged(path, entry):
             raise _provisioned_changed_refusal(checkout.name, entry)
-    if expected_ignored is not None:
-        # A remove recheck of a finish-recorded decision (#1686): the
-        # ignored files must still be exactly what finish recorded.
-        current_ignored = _ignored_files_outside_caches(config, checkout, path, vcs)
-        current_ignored = _finish_ignored_subset(
-            current_ignored,
-            tolerated_provisioned,
-            nested_prefixes,
-            config.provisioned_allowlist,
-        )
-        if _ignored_triples(current_ignored) != _ignored_triples(expected_ignored):
-            raise Refusal(
-                f"checkout {checkout.name} gitignored files changed after finish "
-                f"recorded them: {_ignored_diff(_ignored_triples(expected_ignored), _ignored_triples(current_ignored), path, vcs)}; "
-                "restore the recorded files exactly (path, size "
-                "and sha256 in the handoff) and rerun remove"
-            )
-        status_lines = [
+    if expected_ignored is None and status and ignored_mode != "refuse":
+        # Finish with --archive-ignored/--discard-ignored (#1686): only
+        # ignored lines may remain; tracked or untracked work still
+        # refuses, a collected untracked output included, because
+        # collection replaces the archive for ignored files only.
+        blocking = [
             line for line in status.splitlines() if not line.startswith("! ")
         ]
-        status = "\n".join(status_lines) + ("\n" if status_lines else "")
-    elif status and ignored_mode != "refuse":
-        # Finish with --archive-ignored/--discard-ignored (#1686): only
-        # ignored lines may remain; tracked or untracked work still refuses.
-        lines = status.splitlines()
-        blocking = [line for line in lines if not line.startswith("! ")]
         if blocking:
             raise Refusal(
                 f"checkout {checkout.name} is dirty or has untracked/ignored files "
@@ -43043,13 +43145,66 @@ def _assert_checkout_safe(
                 "gitignored files only: commit intended work and publish it before "
                 "finishing; keep a handoff out of commits (use write-handoff)"
             )
-        collected = _ignored_files_outside_caches(config, checkout, path, vcs)
-        collected = _finish_ignored_subset(
-            collected, tolerated_provisioned, nested_prefixes, config.provisioned_allowlist
+    if (
+        expected_ignored is not None
+        or (
+            collected_triples
+            and any(line.startswith("! ") for line in status.splitlines())
         )
-        if collected and ignored_sink is not None:
-            ignored_sink[checkout.name] = collected
-        status = ""
+        or (status and ignored_mode != "refuse")
+    ):
+        # One inventory judges every ignored decision (#3344). Git may
+        # collapse an ignored directory into one status line, so status
+        # text never decides: exact collected triples leave the
+        # inventory, and the remainder keeps refusing, archiving,
+        # discarding, or matching the finish record exactly as before.
+        # Callers that don't pass triples, recycle and recovery among
+        # them, judge the whole inventory.
+        current_ignored = _ignored_files_outside_caches(config, checkout, path, vcs)
+        current_ignored = _finish_ignored_subset(
+            current_ignored,
+            tolerated_provisioned,
+            nested_prefixes,
+            config.provisioned_allowlist,
+        )
+        current_ignored = _without_collected_outputs(
+            current_ignored, collected_triples
+        )
+        if expected_ignored is not None:
+            # A remove recheck of a finish-recorded decision (#1686): the
+            # ignored files finish judged must still be exactly what it
+            # recorded, beside the outputs the store already holds. The
+            # recorded side drops collected triples too, so a report
+            # archived before the gate existed and collected since
+            # doesn't wedge its slot.
+            expected_ignored = _without_collected_outputs(
+                expected_ignored, collected_triples
+            )
+            if _ignored_triples(current_ignored) != _ignored_triples(expected_ignored):
+                raise Refusal(
+                    f"checkout {checkout.name} gitignored files changed after finish "
+                    f"recorded them: {_ignored_diff(_ignored_triples(expected_ignored), _ignored_triples(current_ignored), path, vcs)}; "
+                    "restore the recorded files exactly (path, size "
+                    "and sha256 in the handoff) and rerun remove"
+                )
+            status_lines = [
+                line for line in status.splitlines() if not line.startswith("! ")
+            ]
+            status = "\n".join(status_lines) + ("\n" if status_lines else "")
+        elif ignored_mode == "refuse":
+            if not current_ignored:
+                status_lines = [
+                    line
+                    for line in status.splitlines()
+                    if not line.startswith("! ")
+                ]
+                status = "\n".join(status_lines) + ("\n" if status_lines else "")
+            # A remainder leaves the status whole, so the refusal below
+            # keeps its established words for an undeclared ignored file.
+        else:
+            if current_ignored and ignored_sink is not None:
+                ignored_sink[checkout.name] = current_ignored
+            status = ""
     if status:
         first = status.splitlines()[0]
         raise Refusal(
@@ -50612,6 +50767,28 @@ def _assert_receipt_ignored_files(
 
     recorded = receipt.get("ignored_files", [])
     current = _ignored_files_outside_caches(config, checkout, path, vcs)
+    if "collected_outputs" in receipt:
+        # The receipt's own collected entries (#3344), parsed strictly,
+        # so this recheck works at a moved fenced path without reading
+        # the declaration again. Subtraction is by exact triple: a
+        # report that changed after salvage stays in the inventory and
+        # refuses below, while the store's copy never has to be archived
+        # a second time to prove it safe.
+        try:
+            collected = outputs.collected_entries_from_obj(
+                receipt["collected_outputs"], "salvage receipt.collected_outputs"
+            )
+        except outputs.OutputError as exc:
+            raise StateError(str(exc)) from exc
+        if not collected or any(item.root != checkout.name for item in collected):
+            raise StateError(
+                "salvage receipt.collected_outputs doesn't name this "
+                f"checkout's collected outputs: {checkout.name}"
+            )
+        current = _without_collected_outputs(
+            current,
+            tuple((item.path, item.size, item.sha256) for item in collected),
+        )
     observed: list[dict[str, object]] = []
     archive = receipt.get("ignored_archive")
     summary_raw = receipt.get("ignored_summary")
@@ -50702,6 +50879,7 @@ def _salvage_agent_slot(
     owner_proven_dead: bool = False,
     archive_private_history: bool = False,
     ignored_mode: _IgnoredMode = "refuse",
+    collected_outputs: outputs.CollectedOutputs | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Salvage every checkout and initialized submodule of an agent slot.
 
@@ -50806,6 +50984,14 @@ def _salvage_agent_slot(
     ignored_by_checkout: dict[str, tuple[_IgnoredFile, ...]] = {}
     for checkout, path, _detached, _drift, _never_push in candidates:
         files = _ignored_files_outside_caches(config, checkout, path, vcs)
+        # Exact collected triples leave the unfiltered inventory first
+        # (#3344), before the recorded-decision comparison and the
+        # refuse/archive/discard branch alike. Finish's decision only
+        # ever covered the remainder, and a submodule candidate's name
+        # is no declaration root, so its files stay whole.
+        files = _without_collected_outputs(
+            files, _collected_triples(collected_outputs, checkout.name)
+        )
         if files:
             ignored_by_checkout[checkout.name] = files
     _assert_record_actable(record, "remove")
@@ -50813,7 +50999,17 @@ def _salvage_agent_slot(
         # A finish-recorded ignored decision (#1686) is enforced here:
         # the files must still match it exactly, and a remove flag that
         # disagrees with it refuses.
-        recorded_ignored = _handoff_ignored_by_checkout(config, record.handoff)
+        recorded_ignored = {
+            name: remainder
+            for name, files in _handoff_ignored_by_checkout(
+                config, record.handoff
+            ).items()
+            if (
+                remainder := _without_collected_outputs(
+                    files, _collected_triples(collected_outputs, name)
+                )
+            )
+        }
         recorded_mode: _IgnoredMode = (
             "archive"
             if record.handoff.ignored_files[0].disposition == "archived"
@@ -51120,6 +51316,21 @@ def _salvage_agent_slot(
                         )
                 if name in ignored_archives:
                     receipt["ignored_archive"] = ignored_archives[name]
+    if collected_outputs is not None:
+        # Each checkout receipt carries that root's collected entries
+        # (#3344), ignored remainder or not, so the recheck after the
+        # fence can subtract exact triples at the moved path. Build-cache
+        # outputs belong to no checkout receipt: they live in the handoff
+        # and the receipt file outside the slot.
+        for receipt in receipts:
+            name = _as_str(receipt.get("checkout"), "salvage receipt.checkout")
+            collected = [
+                item.to_obj()
+                for item in collected_outputs.outputs
+                if item.root == name
+            ]
+            if collected:
+                receipt["collected_outputs"] = collected
     prepared_facts = {
         checkout.name: facts for checkout, _p, _d, _dr, _n, facts in prepared
     }
@@ -53654,6 +53865,7 @@ def _handoff_preconditions(
     ignored_mode: _IgnoredMode = "refuse",
     ignored_sink: dict[str, tuple[_IgnoredFile, ...]] | None = None,
     expected_ignored: Mapping[str, tuple[_IgnoredFile, ...]] | None = None,
+    collected_outputs: outputs.CollectedOutputs | None = None,
     eden_candidates_since: str | None = None,
     removal_eden: bool = False,
 ) -> tuple[Path, tuple[Checkout, ...]]:
@@ -53672,6 +53884,7 @@ def _handoff_preconditions(
             expected_ignored=(
                 None if expected_ignored is None else expected_ignored.get(item.name, ())
             ),
+            collected_triples=_collected_triples(collected_outputs, item.name),
             eden_slot=record.slot,
             eden_generation=record.generation,
             eden_created_at=record.created_at,
@@ -53695,6 +53908,7 @@ def _remove_preconditions(
     owner_consented: bool = False,
     agent_batch: _AgentRemoveBatchContext | None = None,
     ignore_invoking_ancestry: bool = False,
+    collected_outputs: outputs.CollectedOutputs | None = None,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     if record.handoff is None:
         raise Refusal(
@@ -53705,6 +53919,12 @@ def _remove_preconditions(
     # still be landed or open. Containing remote refs legitimately move
     # as pull requests land and branches are deleted, so identity is the
     # checkout heads, not the recorded containment.
+    if collected_outputs is None:
+        # The gate reads the declaration again (#3344), so a handoff
+        # that only collected outputs doesn't read as dirt and a receipt
+        # that went missing since finish refuses by name. A legacy slot
+        # answers None here and keeps the existing rules.
+        collected_outputs = _assert_outputs_collected(config, record)
     accounting_sink: list[dict[str, object]] = []
     expected_ignored = (
         _handoff_ignored_by_checkout(config, record.handoff)
@@ -53718,6 +53938,7 @@ def _remove_preconditions(
         accounting=True,
         accounting_sink=accounting_sink,
         expected_ignored=expected_ignored,
+        collected_outputs=collected_outputs,
         eden_candidates_since=record.handoff.recorded_at,
         removal_eden=True,
     )
@@ -53793,6 +54014,20 @@ def _slot_blockers(
                 ),
             }
         )
+    # The output gate (#3344) reads once here: its problems join the
+    # blockers below with their own kinds and details, and a verified
+    # record keeps a collected report from also reading as dirt. A
+    # legacy slot answers None, so it gains no output blocker.
+    checked_outputs: outputs.CheckedOutputs | None = None
+    try:
+        checked_outputs = _output_gate(config, record)
+    except Refusal as exc:
+        blockers.append({"kind": "slot-inconsistent", "detail": str(exc)})
+    collected_outputs = (
+        None
+        if checked_outputs is None or checked_outputs.problems
+        else checked_outputs.collected
+    )
     accounting_sink: list[dict[str, object]] = []
     expected_ignored = (
         _handoff_ignored_by_checkout(config, record.handoff)
@@ -53814,6 +54049,9 @@ def _slot_blockers(
                         None
                         if expected_ignored is None
                         else expected_ignored.get(item.name, ())
+                    ),
+                    collected_triples=_collected_triples(
+                        collected_outputs, item.name
                     ),
                     eden_slot=record.slot,
                     eden_generation=record.generation,
@@ -53869,6 +54107,8 @@ def _slot_blockers(
                     ),
                 }
             )
+    if checked_outputs is not None:
+        blockers.extend(dict(problem) for problem in checked_outputs.problems)
     try:
         _assert_slot_unused(
             slot_path,
@@ -53917,6 +54157,141 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
     return 0
 
 
+def _outputs_roots(config: Config, record: ActiveRecord) -> dict[str, Path]:
+    """The roots one slot may declare outputs under (#3341, #3344)."""
+
+    roots: dict[str, Path] = {}
+    for checkout in record.checkouts:
+        if checkout.name == outputs.BUILD_CACHE_ROOT:
+            raise Refusal(
+                f"slot {record.slot} has a checkout named {outputs.BUILD_CACHE_ROOT!r}, "
+                "which outputs reserve for the build cache; rename the checkout"
+            )
+        roots[checkout.name] = _stored_path(config, checkout.path, "checkout path")
+    cache = _slot_build_cache_root(config, record.slot)
+    if cache is not None:
+        roots[outputs.BUILD_CACHE_ROOT] = cache
+    return roots
+
+
+def _slot_output_record(
+    config: Config, record: ActiveRecord
+) -> outputs.SlotOutputs:
+    return outputs.slot_outputs(
+        config.control, record.machine, record.slot, record.generation, record.agent
+    )
+
+
+def _output_gate(
+    config: Config, record: ActiveRecord
+) -> outputs.CheckedOutputs | None:
+    """One gate read, or None for a slot the gate doesn't cover (#3344).
+
+    Validate slots aren't gated, and neither is an agent slot with no
+    declaration for its current generation: it never opted in, so the
+    existing rules judge it exactly as before. The declaration's
+    presence decides before the roots do, because a legacy slot with a
+    checkout named like the reserved build-cache root must not start
+    refusing over a declaration it never made. A malformed declaration
+    still counts as present, and its problem refuses by name.
+    """
+
+    if record.slot_type != "agent":
+        return None
+    slot_outputs = _slot_output_record(config, record)
+    if not os.path.lexists(slot_outputs.declaration_path):
+        return None
+    checked = outputs.check_collected(
+        slot_outputs, _outputs_roots(config, record)
+    )
+    return checked if checked.declaration_present else None
+
+
+def _output_refusal(
+    record: ActiveRecord,
+    problems: Sequence[Mapping[str, object]],
+    state: str,
+) -> Refusal:
+    """The gate's refusal, in the words both editions share (#3344)."""
+
+    named = "; ".join(
+        f"{problem['kind']}: {problem['detail']}" for problem in problems
+    )
+    return Refusal(
+        f"slot {record.slot} declared outputs aren't collected and "
+        f"current: {named}. state: REFUSED -- {state}. remedy: collect "
+        "the declared outputs again with "
+        f"'wrkslots outputs collect {record.slot} --store-plugin PLUGIN', "
+        "then rerun"
+    )
+
+
+def _assert_outputs_collected(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    state: str = "nothing was removed",
+) -> outputs.CollectedOutputs | None:
+    """Refuse a declared slot whose outputs aren't collected and current.
+
+    Returns the verified record for a declared slot and None for a
+    legacy or validate one. Nothing here spawns the store plugin: the
+    coordinator collects first, and the command that would delete the
+    slot only rehashes what the receipt names.
+    """
+
+    checked = _output_gate(config, record)
+    if checked is None:
+        return None
+    if checked.problems:
+        raise _output_refusal(record, checked.problems, state)
+    assert checked.collected is not None
+    return checked.collected
+
+
+def _collected_triples(
+    collected: outputs.CollectedOutputs | None, root: str
+) -> tuple[tuple[str, int, str], ...] | None:
+    """One checkout's collected (path, bytes, sha256) triples, or None.
+
+    None means the caller didn't ask for the carve-out, which is how
+    recycle and recovery keep judging ignored files whole. An empty
+    tuple is a declared slot with nothing collected under this root.
+    """
+
+    if collected is None:
+        return None
+    return tuple(
+        (item.path, item.size, item.sha256)
+        for item in collected.outputs
+        if item.root == root
+    )
+
+
+def _without_collected_outputs(
+    files: tuple[_IgnoredFile, ...],
+    triples: Sequence[tuple[str, int, str]] | None,
+) -> tuple[_IgnoredFile, ...]:
+    """The ignored inventory minus exact collected triples (#3344).
+
+    Exact means path, size, and sha256 together, so a changed report
+    and an undeclared sibling in the same collapsed ignored directory
+    both stay for the existing rules to judge. A symlink never leaves
+    this way either: its triple hashes a target string, and a collected
+    output is a regular file the gate rehashed without following links.
+    """
+
+    if not triples:
+        return files
+    collected = set(triples)
+    return tuple(
+        item
+        for item in files
+        if item.link_target is not None
+        or (item.path, item.size, item.sha256) not in collected
+    )
+
+
 def _outputs_record(
     args: argparse.Namespace,
 ) -> tuple[Config, ActiveRecord, outputs.SlotOutputs, dict[str, Path]]:
@@ -53946,24 +54321,11 @@ def _outputs_record(
             f"slot {args.slot} generation {record.generation} does not match "
             f"--expected-generation {expected}"
         )
-    roots: dict[str, Path] = {}
-    for checkout in record.checkouts:
-        if checkout.name == outputs.BUILD_CACHE_ROOT:
-            raise Refusal(
-                f"slot {record.slot} has a checkout named {outputs.BUILD_CACHE_ROOT!r}, "
-                "which outputs reserve for the build cache; rename the checkout"
-            )
-        roots[checkout.name] = _stored_path(config, checkout.path, "checkout path")
-    cache = _slot_build_cache_root(config, record.slot)
-    if cache is not None:
-        roots[outputs.BUILD_CACHE_ROOT] = cache
     return (
         config,
         record,
-        outputs.slot_outputs(
-            config.control, record.machine, record.slot, record.generation, record.agent
-        ),
-        roots,
+        _slot_output_record(config, record),
+        _outputs_roots(config, record),
     )
 
 
@@ -53994,9 +54356,12 @@ def _cmd_outputs(args: argparse.Namespace) -> int:
     ``check`` is the teardown readiness question in full: whether the
     slot's declared outputs reached a durable store, beside every blocker
     remove would raise for its commits, checkouts, handoff, and live
-    processes. The two lists stay apart, because remove doesn't enforce
-    outputs yet (#3344 output-removal-gate) and a report that merged them
-    would claim a gate that isn't there.
+    processes. Remove enforces a declared slot's outputs now (#3344
+    output-removal-gate), so those problems appear in both lists.
+    ``output_problems`` stays the full readiness list, because it alone
+    carries ``outputs-not-declared``: an undeclared slot keeps the
+    existing removal rules, and readiness still asks somebody to say
+    what the slot owed.
     """
 
     config, record, slot_outputs, roots = _outputs_record(args)
@@ -54060,7 +54425,7 @@ def _cmd_outputs(args: argparse.Namespace) -> int:
         "ready_for_teardown": ready,
         "output_problems": problems,
         "remove_blockers": blockers,
-        "removal_enforces_outputs": False,
+        "removal_enforces_outputs": True,
     }
     if args.json:
         print(json.dumps(document, indent=2, sort_keys=True))
@@ -54076,10 +54441,621 @@ def _cmd_outputs(args: argparse.Namespace) -> int:
         for blocker in blockers:
             print(f"- remove {blocker['kind']}: {blocker['detail']}")
         print(
-            "note: remove doesn't enforce outputs yet (#3344), so this check is "
-            "the only thing standing between an uncollected slot and deletion"
+            "note: remove enforces a declared slot's outputs, while an "
+            "undeclared slot keeps the existing rules"
         )
     return 0 if ready else 1
+
+
+def _warm_hold_reason(
+    config: Config,
+    record: ActiveRecord,
+    events: Sequence[Mapping[str, object]],
+) -> str | None:
+    """The hold blocking this slot, in the queue's words, or None.
+
+    Holds replay from the events when the log exists and read the
+    snapshot otherwise, which is ``_load_hold``'s rule. An unreadable
+    snapshot still holds, because it must never expose the slot.
+    """
+
+    try:
+        hold = _load_hold(config, record.slot, record.machine, events=events)
+    except Refusal:
+        return "slot is held: hold record is unreadable"
+    if hold is None:
+        return None
+    reason = hold.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return f"slot is held: {reason}"
+    return "slot is held: hold record is unreadable"
+
+
+def _warm_handoff_read(
+    config: Config,
+    record: ActiveRecord,
+    events: Sequence[Mapping[str, object]],
+) -> tuple[_HandoffRead | None, str | None]:
+    """The matching enqueued handoff read, or why there isn't one.
+
+    Warmth needs the exact state the retirement queue derives from: a
+    handoff artifact whose provenance matches the latest coordinator
+    read, with retirement enqueued. That read hands the record its
+    artifact digest and event sequence cleanly, so both ride along.
+    A corrupt event log still raises, as it does in the queue; only an
+    ordinary refusal becomes a named problem here.
+    """
+
+    latest = _latest_handoff_read(record, events)
+    try:
+        artifact = _resolve_handoff_artifact(
+            config, record, _record_slot_directory(config, record), events=events
+        )
+    except StateError:
+        raise
+    except Refusal as exc:
+        return None, str(exc)
+    if artifact is None:
+        return None, (
+            f"slot {record.slot} has no handoff artifact, so no coordinator "
+            "read can queue it for retirement"
+        )
+    if latest is None or not _handoff_read_matches_artifact(latest, artifact):
+        return None, (
+            f"slot {record.slot} contains a handoff no matching coordinator "
+            "read covers; run read-handoff and read its output first"
+        )
+    if not latest.retirement_enqueued:
+        return None, (
+            f"slot {record.slot}'s handoff was read but not queued for "
+            "retirement; run read-handoff again so the sweep owns it"
+        )
+    return latest, None
+
+
+def _warm_checkouts(record: ActiveRecord) -> tuple[warm.WarmCheckout, ...]:
+    return tuple(
+        warm.WarmCheckout(
+            name=checkout.name,
+            head=checkout.head,
+            landed_ref=checkout.landed_ref,
+            start_point=checkout.start_point,
+        )
+        for checkout in record.checkouts
+    )
+
+
+def _warm_now(args: argparse.Namespace) -> dt.datetime:
+    # --now follows ttl-report's precedent, so tests and operators can
+    # judge a deadline at a named moment instead of sleeping.
+    return (
+        _parse_timestamp(args.now, "--now")
+        if args.now is not None
+        else dt.datetime.now(dt.timezone.utc)
+    )
+
+
+def _cmd_warm_request(args: argparse.Namespace) -> int:
+    """Keep one finished slot as a cache entry, or renew its deadline.
+
+    Eligibility is the plan's definition of a cache entry, judged in
+    an order that names the real cause first: an agent slot with a
+    finish handoff, declared outputs collected and current, no hold,
+    a matching enqueued handoff read, and no checkout blocker other
+    than live processes. The outputs rule is stricter than the removal
+    gate on purpose, because an undeclared slot keeps the existing
+    removal rules while nobody can tell its results from its internal
+    state, and that isn't a cache entry. Live processes don't refuse:
+    a coordinator naturally asks right after reading the handoff while
+    the lane is still exiting, so the owner needn't be dead and the
+    report classifies the live use instead.
+    """
+
+    _require_coordinator_authorized(args, "keeping a slot warm")
+    if args.coordinator_pid is not None:
+        _capture_caller_process(args.coordinator_pid, "coordinator")
+    config = _load_config(args.project_root, args.machine)
+    _validate_name(args.slot, "slot")
+    state = _load_active(config, require_repository=False)
+    record = next((item for item in state.slots if item.slot == args.slot), None)
+    if record is None:
+        raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+    if record.generation != args.expected_generation:
+        raise Refusal(
+            f"slot {args.slot} generation {record.generation} does not match "
+            f"--expected-generation {args.expected_generation}"
+        )
+    if record.slot_type != "agent":
+        raise Refusal(
+            f"slot {record.slot} has type {record.slot_type}, and warm slots "
+            "cover agent slots only; a validation slot's evidence already "
+            "lives outside it, and its checkout isn't a cache a later lane "
+            "starts from (#3343 warm-slot-timer). state: REFUSED -- no warm "
+            "record was written"
+        )
+    try:
+        term = warm.make_term(
+            _warm_now(args), args.duration_seconds, args.reason
+        )
+    except warm.WarmError as exc:
+        raise Refusal(
+            f"{exc}. state: REFUSED -- no warm record was written"
+        ) from exc
+    if record.handoff is None:
+        raise Refusal(
+            f"slot {record.slot} has no finish handoff, so it isn't a cache "
+            "entry; its commits aren't accounted for yet. state: REFUSED -- "
+            "no warm record was written. remedy: finish the slot, read its "
+            "handoff, then ask again"
+        )
+    if not record.checkouts or len(record.checkouts) > warm.MAX_CHECKOUTS:
+        raise Refusal(
+            f"slot {record.slot} records {len(record.checkouts)} checkouts, "
+            f"and a warm record carries 1 to {warm.MAX_CHECKOUTS}; there's "
+            "no checkout state a later lane could start from. state: "
+            "REFUSED -- no warm record was written"
+        )
+    checked = _output_gate(config, record)
+    if checked is None:
+        raise Refusal(
+            f"slot {record.slot} hasn't declared its outputs, so it isn't a "
+            "cache entry; an undeclared slot keeps the existing removal "
+            "rules, but warmth is stricter on purpose, because nobody can "
+            "tell its results from its internal state. state: REFUSED -- no "
+            "warm record was written. remedy: declare its outputs, with "
+            "--none when its commits are the only result, collect them, "
+            "finish and read the handoff, then ask again"
+        )
+    if checked.problems:
+        raise _output_refusal(record, checked.problems, "no warm record was written")
+    assert checked.collected is not None
+    events = _load_events(config, record.machine)
+    hold = _warm_hold_reason(config, record, events)
+    if hold is not None:
+        raise Refusal(
+            f"{hold}; a held slot isn't a cache entry a timer may release. "
+            "state: REFUSED -- no warm record was written. remedy: unhold "
+            "the slot only when the hold is no longer needed, then ask again"
+        )
+    read, problem = _warm_handoff_read(config, record, events)
+    if read is None:
+        raise Refusal(
+            f"{problem}. state: REFUSED -- no warm record was written"
+        )
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    with _remote_containment_scope(mirror_root):
+        blockers = _slot_blockers(config, record, _GitVcs())
+    live = [item for item in blockers if item["kind"] == "live-processes"]
+    other = [item for item in blockers if item["kind"] != "live-processes"]
+    if other:
+        named = "; ".join(f"{item['kind']}: {item['detail']}" for item in other)
+        raise Refusal(
+            f"slot {record.slot} isn't a cache entry yet: {named}. state: "
+            "REFUSED -- no warm record was written. remedy: clear every "
+            "named blocker, then ask again; live processes alone wouldn't "
+            "have refused"
+        )
+    location = warm.slot_warm(
+        config.control, record.machine, record.slot, record.generation
+    )
+    with warm.locked(location):
+        # The census above ran with no lock held, as slow work here
+        # always does, so the row this record names gets re-proved
+        # before the write. A heartbeat may legitimately move while a
+        # lane exits; the generation, agent, handoff, and checkouts
+        # may not, and neither may a hold arrive in the interval.
+        current_state = _load_active(config, require_repository=False)
+        current = next(
+            (item for item in current_state.slots if item.slot == record.slot), None
+        )
+        if current is None or (
+            current.generation,
+            current.agent,
+            current.slot_type,
+            current.handoff,
+            current.checkouts,
+        ) != (
+            record.generation,
+            record.agent,
+            record.slot_type,
+            record.handoff,
+            record.checkouts,
+        ):
+            raise Refusal(
+                f"slot {record.slot} changed in the registry while its warm "
+                "request was being judged. state: REFUSED -- no warm record "
+                "was written. remedy: look at the slot again, then ask again"
+            )
+        if _warm_hold_reason(
+            config, record, _load_events(config, record.machine)
+        ) is not None:
+            raise Refusal(
+                f"slot {record.slot} was held while its warm request was "
+                "being judged. state: REFUSED -- no warm record was written"
+            )
+        try:
+            existing = warm.load(location, expected_agent=record.agent)
+        except warm.WarmError as exc:
+            raise Refusal(
+                f"{warm.unreadable_reason(exc)}; a request won't silently "
+                "replace a record nobody can parse. state: REFUSED -- no "
+                "warm record was written. remedy: inspect "
+                f"{location.path} by hand"
+            ) from exc
+        if existing is not None and len(existing.renewals) >= warm.MAX_RENEWALS:
+            raise Refusal(
+                f"slot {record.slot} already carries {warm.MAX_RENEWALS} "
+                "renewals, and its history won't grow without bound. state: "
+                "REFUSED -- no warm record was written"
+            )
+        # Re-running request is the renewal: it appends this term to
+        # the history and moves the deadline, rather than silently
+        # replacing the record. Nothing else renews a cache, and a
+        # read least of all. The snapshot refreshes to the state this
+        # request just re-proved, while requested_at and last_used_at
+        # stay at the first request.
+        written = warm.WarmRecord(
+            machine=record.machine,
+            slot=record.slot,
+            generation=record.generation,
+            agent=record.agent,
+            requested_at=(
+                term.requested_at if existing is None else existing.requested_at
+            ),
+            expires_at=term.expires_at,
+            duration_seconds=term.duration_seconds,
+            reason=term.reason,
+            last_used_at=(
+                term.requested_at if existing is None else existing.last_used_at
+            ),
+            renewals=() if existing is None else (*existing.renewals, term),
+            declaration_sha256=checked.collected.declaration_sha256,
+            handoff_sha256=read.sha256,
+            handoff_read_sequence=read.sequence,
+            checkouts=_warm_checkouts(record),
+        )
+        warm.write(location, written)
+    document: dict[str, object] = {
+        **written.to_obj(),
+        "record": str(location.path),
+        "renewal": existing is not None,
+        "renewals_count": len(written.renewals),
+        "live_processes": [str(item["detail"]) for item in live],
+        "note": (
+            "the retirement sweep honours this deadline and ordinary "
+            "remove judges the slot whole after it; a direct remove can "
+            "still evict the cache on purpose, and nothing deletes the "
+            "slot unattended"
+        ),
+    }
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
+_WARM_CLASSIFICATIONS = (
+    "warm",
+    "expired-ready",
+    "expired-blocked",
+    "invalidated",
+    "unreadable",
+    "stale",
+)
+_WARM_REPORT_NOTES = (
+    "nothing evicts a warm slot under disk pressure yet, and no warm "
+    "eviction threshold is configured; the disk signals above are the "
+    "ones that already exist, not a policy",
+    "nothing matches a warm slot to a new lane yet, so last_used_at stays "
+    "seeded at the first request until matchmaking records a real use",
+    "nothing deletes a warm slot unattended: past its deadline the block "
+    "lifts, and a coordinator-run retire-pending or finisher --apply "
+    "removes it through ordinary remove with every guard intact",
+    "direct remove stays ungated, because a coordinator evicting a cache "
+    "on purpose isn't a hazard; the deadline binds the sweep and "
+    "ttl-teardown, not that decision",
+    "requests and renewals are countable now, but recycle hit rates "
+    "aren't measured, so there's still no default duration worth guessing",
+)
+
+
+def _warm_allocated_image_bytes(config: Config, record: ActiveRecord) -> int | None:
+    """Allocated slot and state image bytes, when they're cheap to know.
+
+    Two ``lstat`` calls on the recorded image files, never a tree walk:
+    a report that measures every cache to say which deadline passed
+    would cost more than the question is worth. A slot with no image
+    record, or one this host can't read, answers None rather than a
+    confident zero.
+    """
+
+    try:
+        image = _slot_image_at(config, _record_slot_directory(config, record))
+    except Refusal:
+        return None
+    if image is None:
+        return None
+    total = 0
+    found = False
+    for path in (image.slot_image, image.state_image):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            total += info.st_blocks * 512
+            found = True
+    return total if found else None
+
+
+def _warm_invalidated_reasons(
+    config: Config,
+    record: ActiveRecord,
+    current: warm.WarmRecord,
+    blockers: Sequence[Mapping[str, object]],
+    events: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """Why this slot stopped being the cache entry somebody asked for.
+
+    Heads, outputs, or the handoff moving after the request all mean
+    the slot holds state the request didn't prove, and eviction should
+    refuse by name rather than treat it as warmth. The output problems
+    come from the blockers the caller already collected, so a large
+    report file isn't rehashed twice for one report; only the small
+    declaration is read again, to compare its digest.
+    """
+
+    reasons: list[str] = []
+    if record.handoff is None:
+        reasons.append("the finish handoff is gone, so the slot isn't finished now")
+    recorded = {item.name: item for item in current.checkouts}
+    present = {item.name: item for item in _warm_checkouts(record)}
+    for name in sorted(set(recorded) | set(present)):
+        before, after = recorded.get(name), present.get(name)
+        if before is None:
+            reasons.append(f"checkout {name} appeared after the warm request")
+        elif after is None:
+            reasons.append(f"checkout {name} vanished after the warm request")
+        elif before != after:
+            reasons.append(
+                f"checkout {name} moved after the warm request: recorded "
+                f"head {before.head} on {before.landed_ref} from "
+                f"{before.start_point}, now head {after.head} on "
+                f"{after.landed_ref} from {after.start_point}"
+            )
+    try:
+        declared = outputs.load_declaration(_slot_output_record(config, record))
+    except outputs.OutputError as exc:
+        reasons.append(f"the output declaration is unreadable: {exc}")
+    else:
+        if declared is None:
+            reasons.append("the output declaration vanished after the warm request")
+        elif outputs.declaration_digest(declared) != current.declaration_sha256:
+            reasons.append("the output declaration changed after the warm request")
+    for blocker in blockers:
+        kind = str(blocker["kind"])
+        if kind.startswith("outputs-") or kind == "heads-changed-since-handoff":
+            reasons.append(f"{kind}: {blocker['detail']}")
+    read, problem = _warm_handoff_read(config, record, events)
+    if read is None:
+        reasons.append(str(problem))
+    elif (read.sha256, read.sequence) != (
+        current.handoff_sha256,
+        current.handoff_read_sequence,
+    ):
+        reasons.append(
+            "the handoff read moved after the warm request: recorded "
+            f"{current.handoff_sha256} at sequence "
+            f"{current.handoff_read_sequence}, now {read.sha256} at "
+            f"sequence {read.sequence}"
+        )
+    return reasons
+
+
+def _cmd_warm_report(args: argparse.Namespace) -> int:
+    """Classify every warm record by rechecking it, changing nothing.
+
+    The record is never trusted: each current slot goes through
+    ``_slot_blockers`` again, beside its hold and its handoff read, so
+    a slot somebody wrote into after asking reads ``invalidated``
+    instead of borrowing the request's clean answer. Expired records
+    come first and the least-recently-used leads inside each group,
+    which is the order a future eviction policy would want; unreadable
+    and stale records close the list, because neither is a candidate
+    and recycle orphaning a record is information, not litter to drop
+    silently. A read never renews anything here.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    now = _warm_now(args)
+    state = _load_active(config, require_repository=False)
+    _assert_validate_root_config_matches_rows(config, [state])
+    events = _load_events(config, state.machine)
+    active = {record.slot: record for record in state.slots}
+    entries: list[tuple[int, str, str, int, dict[str, object]]] = []
+    valid = 0
+    renewals = 0
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    try:
+        locations = warm.discover(config.control, config.machine)
+    except warm.WarmError as exc:
+        raise Refusal(str(exc)) from exc
+    with _remote_containment_scope(mirror_root):
+        for location in locations:
+            try:
+                current = warm.load(location)
+            except warm.WarmError as exc:
+                entries.append(
+                    (
+                        2,
+                        "",
+                        location.slot,
+                        location.generation,
+                        {
+                            "slot": location.slot,
+                            "generation": location.generation,
+                            "classification": "unreadable",
+                            "record": str(location.path),
+                            "reasons": [warm.unreadable_reason(exc)],
+                            "blockers": [],
+                            "hold": None,
+                            "live_processes": False,
+                            "allocated_image_bytes": None,
+                        },
+                    )
+                )
+                continue
+            if current is None:
+                continue
+            valid += 1
+            renewals += len(current.renewals)
+            entry: dict[str, object] = {
+                **current.to_obj(),
+                "record": str(location.path),
+                "renewals_count": len(current.renewals),
+                "blockers": [],
+                "hold": None,
+                "live_processes": False,
+                "allocated_image_bytes": None,
+                "reasons": [],
+            }
+            record = active.get(current.slot)
+            stale: str | None = None
+            if record is None:
+                stale = (
+                    f"slot {current.slot} isn't active on {config.machine} "
+                    "anymore, so this record names a generation nobody holds"
+                )
+            elif record.generation != current.generation:
+                stale = (
+                    f"slot {current.slot} moved to generation "
+                    f"{record.generation} for agent {record.agent}; recycle "
+                    f"orphaned this generation {current.generation} record, "
+                    "which is information rather than a deadline"
+                )
+            elif record.agent != current.agent or record.slot_type != "agent":
+                stale = (
+                    f"slot {current.slot} generation {current.generation} now "
+                    f"belongs to agent {record.agent} as a {record.slot_type} "
+                    f"slot, not agent {current.agent}"
+                )
+            if stale is not None:
+                entry["classification"] = "stale"
+                entry["reasons"] = [stale]
+                entries.append(
+                    (
+                        3,
+                        warm.format_timestamp(current.last_used_at),
+                        current.slot,
+                        current.generation,
+                        entry,
+                    )
+                )
+                continue
+            assert record is not None
+            blockers = _slot_blockers(config, record, _GitVcs())
+            hold = _warm_hold_reason(config, record, events)
+            invalidated = _warm_invalidated_reasons(
+                config, record, current, blockers, events
+            )
+            entry["blockers"] = blockers
+            entry["hold"] = hold
+            entry["live_processes"] = any(
+                item["kind"] == "live-processes" for item in blockers
+            )
+            entry["allocated_image_bytes"] = _warm_allocated_image_bytes(
+                config, record
+            )
+            expired = current.expired(now)
+            if invalidated:
+                entry["classification"] = "invalidated"
+                entry["reasons"] = invalidated
+            elif not expired:
+                entry["classification"] = "warm"
+                entry["reasons"] = [warm.blocked_reason(current)]
+            elif hold is not None or blockers:
+                entry["classification"] = "expired-blocked"
+                entry["reasons"] = [
+                    *([] if hold is None else [hold]),
+                    *(
+                        f"{item['kind']}: {item['detail']}"
+                        for item in blockers
+                    ),
+                ]
+            else:
+                entry["classification"] = "expired-ready"
+                entry["reasons"] = [
+                    "the deadline passed and every removal precondition "
+                    "passes now; retire-pending removes it through ordinary "
+                    "remove"
+                ]
+            entries.append(
+                (
+                    0 if expired else 1,
+                    warm.format_timestamp(current.last_used_at),
+                    current.slot,
+                    current.generation,
+                    entry,
+                )
+            )
+    ordered = [entry[4] for entry in sorted(entries, key=lambda item: item[:4])]
+    document: dict[str, object] = {
+        "schema": "wrkslots/warm-report/v1",
+        "machine": config.machine,
+        "now": warm.format_timestamp(now),
+        "disk": _disk_status(config),
+        "counts": {
+            "records": len(ordered),
+            "initial_requests": valid,
+            "renewals": renewals,
+            "by_classification": {
+                name: sum(
+                    1 for entry in ordered if entry["classification"] == name
+                )
+                for name in _WARM_CLASSIFICATIONS
+            },
+        },
+        "slots": ordered,
+        "notes": list(_WARM_REPORT_NOTES),
+    }
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    disk = cast(Mapping[str, object], document["disk"])
+    print(
+        f"warm slots at {document['now']} on {config.machine}: "
+        f"{len(ordered)} record(s), {valid} initial request(s), "
+        f"{renewals} renewal(s)"
+    )
+    print(f"disk: state={disk['state']} free_bytes={disk['free_bytes']}")
+    for entry in ordered:
+        line = (
+            f"- {entry['slot']} generation={entry['generation']} "
+            f"classification={entry['classification']}"
+        )
+        if entry.get("expires_at") is not None:
+            line += (
+                f" expires_at={entry['expires_at']} "
+                f"last_used_at={entry['last_used_at']} "
+                f"renewals={entry['renewals_count']} "
+                f"live_processes={str(entry['live_processes']).lower()} "
+                f"allocated_image_bytes={entry['allocated_image_bytes']} "
+                f"reason={entry['reason']}"
+            )
+        print(line)
+        for reason in cast(Sequence[str], entry["reasons"]):
+            print(f"  {reason}")
+        for blocker in cast(Sequence[Mapping[str, object]], entry["blockers"]):
+            print(f"  blocker {blocker['kind']}: {blocker['detail']}")
+    for note in _WARM_REPORT_NOTES:
+        print(f"note: {note}")
+    return 0
+
+
+def _cmd_warm(args: argparse.Namespace) -> int:
+    """Request or report warm-slot deadlines (#3343)."""
+
+    if args.warm_command == "request":
+        return _cmd_warm_request(args)
+    return _cmd_warm_report(args)
 
 
 def _checkout_registration_gone(vcs: _GitVcs, repository: Path, path: Path) -> bool:
@@ -54160,6 +55136,11 @@ def _reclaim_preconditions(
 
     _assert_record_paths(config, record)
     slot_path = _assert_slot_contents(config, record)
+    # The output gate again, before the fence (#3344): salvage may have
+    # been prepared lock-free, and a report that changed since then
+    # must not ride that stale preparation into deletion. Validate and
+    # legacy slots answer None.
+    collected_outputs = _assert_outputs_collected(config, record)
     # A validate checkout whose Git registration is already gone is at the
     # midpoint of a removal a prepared finish journal proves began (see
     # _prepared_finish_journal): it has no Git left to judge, and its files
@@ -54334,6 +55315,7 @@ def _reclaim_preconditions(
             ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
                 finish, record
             ),
+            collected_outputs=collected_outputs,
         )
     else:
         raise StateError("agent slot reclaim has neither salvage nor an owner handoff")
@@ -59173,6 +60155,10 @@ def _eden_salvage_before_locks(
             "salvage. remedy: finish the slot, or rerun remove on "
             "the gated path once the owner is dead"
         )
+    # The output gate before any Eden archive (#3344), once admission
+    # has had its say: an uncollected report must not be salvaged
+    # around, and the removal would refuse it anyway.
+    _assert_outputs_collected(config, record)
     proofs: list[_EdenSalvageProof] = []
     for checkout, manifest in needed:
         proof = _salvage_eden_checkout(
@@ -65622,6 +66608,13 @@ def _recycle_admission(
             refusal_class="owner",
         )
     _assert_no_gate_in_slot(record.slot, slot_path)
+    # Declared outputs the store doesn't hold current refuse here too
+    # (#3344), a preflight included: a clean deletes the ignored report
+    # as surely as a removal does. The archive below isn't partitioned,
+    # so a collected report still rides the recycle tar with the rest of
+    # the cruft. That's wasteful rather than unsafe, and teaching the
+    # clean manifest a second decision belongs with the recycle work.
+    _assert_outputs_collected(config, record)
     if not preflight:
         # Host-wide on purpose: the scoped cgroup census can't see a
         # coordinator shell sitting in the slot, and it reads neither
@@ -90996,6 +91989,28 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 "only; Eden checkouts keep refusing ignored content. "
                 "state: REFUSED -- no handoff was recorded"
             )
+        # The output gate, under the locks and after owner authorization
+        # (#3344). Finish never spawns the store plugin: it's
+        # owner-authenticated, so collecting here would put the store
+        # credential in the agent's ancestry. The coordinator collects
+        # first, and this rehashes the receipt it left. The gate runs
+        # before the prepared accounting can be reused, because that
+        # lock-free gather succeeds for a build-cache-only output, and
+        # the record finish keeps must come from the gate rather than
+        # from an ignored sink that never saw the cache. Neither
+        # ignored flag weakens it, since archiving a report locally
+        # isn't the collection the declaration promised.
+        collected_outputs = _assert_outputs_collected(
+            config, record, state="no handoff was recorded"
+        )
+        if collected_outputs is not None:
+            # Level 4 before any archive side effect (#1788): a discard
+            # bundle or an ignored tar written for a handoff the ceiling
+            # then refuses would be evidence nobody asked the record to
+            # keep, and the older form can't name the outputs anyway.
+            _assert_writer_level(
+                config, 4, "handoff collected-outputs accounting"
+            )
         accounting_sink: list[dict[str, object]] = []
         ignored_sink: dict[str, tuple[_IgnoredFile, ...]] = {}
         vcs = _GitVcs()
@@ -91024,6 +92039,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 accounting_sink=accounting_sink,
                 ignored_mode=ignored_mode,
                 ignored_sink=ignored_sink,
+                collected_outputs=collected_outputs,
             )
         ignored_checkouts: dict[str, tuple[Checkout, Path]] = {
             item.name: (item, _stored_path(config, item.path, "checkout path"))
@@ -91255,6 +92271,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 ignored_files=tuple(ignored_entries),
                 ignored_archives=tuple(ignored_archive_entries),
                 ignored_summary=ignored_summary,
+                collected_outputs=collected_outputs,
             ),
         )
         _write_active_state(
@@ -91299,6 +92316,13 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                         }
                         for item in ignored_archive_entries
                     ],
+                    **(
+                        {
+                            "collected_outputs": collected_outputs.to_obj()
+                        }
+                        if collected_outputs is not None
+                        else {}
+                    ),
                 },
             },
         )
@@ -91334,6 +92358,21 @@ def _cmd_finish(args: argparse.Namespace) -> int:
         )
     for ignored_archive in ignored_archive_entries:
         print(f"ignored_archive checkout={ignored_archive.checkout} path={ignored_archive.path}")
+    if collected_outputs is not None:
+        for collected in collected_outputs.outputs:
+            print(
+                f"collected_output root={collected.root} path={collected.path} "
+                f"bytes={collected.size} sha256={collected.sha256} "
+                f"key={collected.key}"
+            )
+        for missing in collected_outputs.missing:
+            print(f"collected_output_missing root={missing.root} path={missing.path}")
+        print(
+            f"collected_outputs count={len(collected_outputs.outputs)} "
+            f"missing={len(collected_outputs.missing)} "
+            f"declaration_sha256={collected_outputs.declaration_sha256} "
+            f"collected_at={collected_outputs.collected_at}"
+        )
     print(
         f"recorded handoff slot={record.slot} generation={record.generation}; "
         "physical storage retained"
@@ -91711,6 +92750,17 @@ def _removal_salvage(
         return (), (
             "slot type validate: authored work is excluded by construction, so salvage was not run",
         ), ()
+    # Nothing is salvaged for outputs the store doesn't hold current
+    # (#3344), however the removal arrived here: ordinary remove, a
+    # batch item, or retire-pending's lock-free preparation. The gate
+    # covers the Eden checkouts below as well, because it judges the
+    # declaration's roots rather than one salvage mechanism.
+    collected_outputs = _assert_outputs_collected(config, record)
+    if collected_outputs is not None and collected_outputs.outputs:
+        # The salvage receipt carries collected triples, a level-4
+        # record like the handoff field, so a pinned project refuses
+        # here rather than gaining one quietly.
+        _assert_writer_level(config, 4, "handoff collected-outputs accounting")
     if not record.checkouts and record.import_source is not None:
         return (), (
             "historical agent slot contains no checkout and its exact contents were "
@@ -91777,6 +92827,7 @@ def _removal_salvage(
         owner_proven_dead=owner_proven_dead,
         archive_private_history=archive_private_history,
         ignored_mode=ignored_mode,
+        collected_outputs=collected_outputs,
     )
     evidence = tuple(
         f"checkout {item['checkout']}: {item['disposition']} commit "
@@ -92508,6 +93559,9 @@ def _prefetch_remote_containment(
         _assert_handoff_read(
             config, record, _record_slot_directory(config, record)
         )
+        # As in the pregather (#3344): no early bundle for a slot whose
+        # declared outputs aren't collected and current.
+        _assert_outputs_collected(config, record)
         archive_root = salvage_archive_root or _default_salvage_archive_root(config)
         vcs = _GitVcs()
         # (checkout, path, facts, drifted, never_push, detached)
@@ -98472,6 +99526,16 @@ def _remove_agent_batch(args: argparse.Namespace) -> dict[str, object]:
                 continue
             ignored_by_checkout: dict[str, tuple[_IgnoredFile, ...]] = {}
             try:
+                # A declared slot's collected triples leave the probe's
+                # inventory the way they leave salvage's (#3344). A slot
+                # whose outputs aren't current is left for removal, which
+                # refuses it by the gate's name rather than as ignored
+                # files this probe happened to see first.
+                checked = _output_gate(config, record)
+                if checked is not None and checked.problems:
+                    uncondemned.append((slot, generation, slot_path))
+                    continue
+                collected = None if checked is None else checked.collected
                 for checkout in record.checkouts:
                     if checkout.vcs == "eden":
                         continue
@@ -98480,6 +99544,9 @@ def _remove_agent_batch(args: argparse.Namespace) -> dict[str, object]:
                         checkout,
                         _stored_path(config, checkout.path, "checkout path"),
                         probe_vcs,
+                    )
+                    files = _without_collected_outputs(
+                        files, _collected_triples(collected, checkout.name)
                     )
                     if files:
                         ignored_by_checkout[checkout.name] = files
@@ -127883,7 +128950,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         description=(
             "deterministic teardown of one slot past its TTL teardown rung (#1293): "
             "rescue every checkout to dated rescue refs (verified bundle fallback), "
-            "archive the registry row, then remove the slot tree"
+            "archive the registry row, then remove the slot tree. A slot inside a "
+            "coordinator's warm deadline refuses by name (#3343), because TTL isn't "
+            "the warm timer and a cache entry shouldn't be rescued as an abandoned lane"
         ),
         help="deterministically tear down one slot past its TTL teardown rung",
     )
@@ -129256,7 +130325,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "retirement-queue",
         description=(
             "Read the current generation-bound retirement queue derived from append-only "
-            "handoff-read events. This command never changes a slot or sidecar."
+            "handoff-read events. A held slot and a warm slot inside its deadline stay "
+            "listed with that reason (#3343). This command never changes a slot or sidecar."
         ),
         help="inspect handoff-read slots awaiting safe retirement",
     )
@@ -129274,7 +130344,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "Attempt one bounded group of handoff-read agent slots. Each target runs the "
             "ordinary remove state machine under its own lock scope; every liveness, hold, "
             "process-use, Git salvage, remote, digest, and path-fence refusal remains active."
-            " A held target is never selected, and a target whose recorded owner is still"
+            " A held target is never selected, and neither is a warm target inside the "
+            "deadline a coordinator requested (#3343); past that deadline ordinary remove "
+            "judges it whole. A target whose recorded owner is still"
             " alive is selected only with --include-owner-consented; only then is it removed,"
             " and only under the owner-consented-handoff conditions documented for remove,"
             " which include --coordinator-authorized and an expired heartbeat."
@@ -129387,7 +130459,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "and a coordinator-descended runner applies it. TTL teardown "
             "candidates are reported, never applied by the finisher: "
             "teardown rescues to dated refs under its own policy and "
-            "stays an explicit operator decision."
+            "stays an explicit operator decision. A warm slot inside its deadline "
+            "is skipped with that deadline as its reason (#3343)."
         ),
         help="report (default) or apply bounded scheduled slot retirement",
         formatter_class=_HelpFormatter,
@@ -130577,7 +131650,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "accounts for. Collection speaks farmd's host-store plugin protocol, so one "
             "operator plugin serves farm jobs and slots alike, and the plugin sees "
             "content rather than the slot, the agent, or the declared path. Nothing "
-            "here deletes anything, and remove doesn't enforce outputs yet (#3344)."
+            "here deletes anything. Finish and remove enforce a declared slot's "
+            "outputs (#3344), while an undeclared slot keeps the existing rules."
         ),
         epilog=(
             "examples:\n"
@@ -130671,9 +131745,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "Rehash the slot's declared outputs against its receipt, then report "
             "those problems beside every blocker remove would raise for its commits, "
             "checkouts, handoff, and live processes. Ready means both lists are "
-            "empty. The lists stay apart because remove doesn't enforce outputs yet "
-            "(#3344 output-removal-gate), so an uncollected slot can still be removed "
-            "by a caller who skips this check. Read-only. Exit 0 when the slot is "
+            "empty. Remove enforces a declared slot's outputs (#3344 "
+            "output-removal-gate), so those problems appear in both lists; "
+            "output_problems alone carries outputs-not-declared, because an "
+            "undeclared slot keeps the existing removal rules. Read-only. Exit 0 when the slot is "
             "ready and 1 when it isn't."
         ),
         epilog="examples:\n  wrkslots outputs check slot01\n  wrkslots outputs check slot01 --json",
@@ -130690,6 +131765,139 @@ usage or audit gate unknown, 3 fail-closed refusal.
             help="refuse unless the slot is still at this generation",
         )
         _outputs_action.set_defaults(handler=_cmd_outputs)
+
+    warm_parser = subparsers.add_parser(
+        "warm",
+        help="keep a finished slot as a cache, or report those deadlines",
+        description=(
+            "Teardown at handoff stays the default. A slot kept past handoff is a "
+            "cache entry, so keeping it takes an explicit coordinator request with a "
+            "duration and a reason, and the retirement sweep honours that deadline "
+            "(#3343 warm-slot-timer). When the deadline passes the block simply "
+            "lifts: a coordinator-run retire-pending or finisher --apply removes the "
+            "slot through ordinary remove, with every guard intact and the outputs "
+            "gate included. Nothing here deletes anything, evicts under disk "
+            "pressure, or matches a warm slot to a new lane, and direct remove stays "
+            "ungated because a coordinator evicting a cache on purpose isn't a hazard."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm request slot01 --duration-seconds 86400 \\\n"
+            "    --reason 'likely follow-up lane on the same base' \\\n"
+            "    --expected-generation 3 --coordinator-authorized\n"
+            "  wrkslots warm report --json"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_actions = warm_parser.add_subparsers(
+        dest="warm_command", metavar="ACTION", required=True
+    )
+    warm_request = warm_actions.add_parser(
+        "request",
+        help="ask to keep one finished slot warm, or renew its deadline",
+        description=(
+            "Record a generation-bound warm deadline for one agent slot that already "
+            "is a cache entry: a finish handoff, declared outputs collected and "
+            "current, no hold, a matching handoff read queued for retirement, and no "
+            "checkout blocker other than live processes. The outputs rule is stricter "
+            "than the removal gate on purpose, since an undeclared slot isn't a cache "
+            "entry even though removal keeps its existing rules. Live processes don't "
+            "refuse, because a coordinator naturally asks while the lane is still "
+            "exiting; the report classifies the live use. Re-running request is the "
+            "renewal: it re-proves eligibility, appends the term to the history, and "
+            "moves the deadline, while no read ever renews a cache. The record lives "
+            "under control/warm/<machine>/<slot>/, outside the registry and the event "
+            "log, and printing it as JSON is this command's whole output."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm request slot01 --duration-seconds 86400 \\\n"
+            "    --reason 'likely follow-up lane on the same base' \\\n"
+            "    --expected-generation 3 --coordinator-authorized \\\n"
+            "    --coordinator-pid \"$COORDINATOR_PID\"\n"
+            "  wrkslots warm request slot01 --duration-seconds 3600 \\\n"
+            "    --reason 'the follow-up is scheduled for this afternoon' \\\n"
+            "    --expected-generation 3 --coordinator-authorized"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_request.add_argument("slot", help="active agent slot name")
+    warm_request.add_argument(
+        "--duration-seconds", type=int, required=True, metavar="SECONDS",
+        help=(
+            f"how long the sweep keeps the slot, {warm.MIN_DURATION_SECONDS} to "
+            f"{warm.MAX_DURATION_SECONDS} seconds (a week); required, with no "
+            "default, because nobody has measured a recycle hit rate yet"
+        ),
+    )
+    warm_request.add_argument(
+        "--reason", required=True, metavar="TEXT",
+        help=(
+            "why this cache is worth keeping, as one non-empty line of at most "
+            f"{warm.MAX_REASON_CHARS} characters; the queue and the report repeat it"
+        ),
+    )
+    warm_request.add_argument(
+        "--expected-generation", type=int, required=True, metavar="N",
+        help="refuse unless the slot is still at this generation",
+    )
+    warm_request.add_argument(
+        "--coordinator-authorized", action="store_true",
+        help=(
+            "record that the coordinator authorized keeping this slot; keeping a "
+            "slot warm is coordinator-owned and refuses without it"
+        ),
+    )
+    warm_request.add_argument(
+        "--coordinator-pid", type=int, metavar="PID",
+        help=(
+            "live coordinator PID in the invoking process ancestry, checked when "
+            "named (default: no process check beyond --coordinator-authorized)"
+        ),
+    )
+    warm_request.add_argument(
+        "--now", metavar="ISO8601", default=None,
+        help=(
+            "timestamp to start the deadline at, with a time zone (default: the "
+            "current UTC time); tests pass a fixed value, as ttl-report allows"
+        ),
+    )
+    warm_report = warm_actions.add_parser(
+        "report",
+        help="classify every warm record by rechecking it, changing nothing",
+        description=(
+            "Recheck each warm record on this machine instead of trusting it: the "
+            "slot's removal blockers, its hold, and its handoff read all run again. "
+            "A record reads warm, expired-ready, expired-blocked with named reasons, "
+            "invalidated when heads, outputs, or the handoff moved after the request, "
+            "unreadable when nobody can parse it strictly, or stale when the "
+            "generation moved on and recycle orphaned it. Expired records come first "
+            "and the least-recently-used leads inside each group. The report carries "
+            "the disk signals that exist, free bytes and disk state plus allocated "
+            "image bytes when two stats can say, without inventing an eviction "
+            "threshold nobody configured. Read-only, and a read never renews a cache."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm report\n"
+            "  wrkslots warm report --json\n"
+            "  wrkslots warm report --now 2026-12-21T09:00:00+00:00"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_report.add_argument(
+        "--now", metavar="ISO8601", default=None,
+        help=(
+            "timestamp to judge the deadlines against, with a time zone (default: "
+            "the current UTC time); tests pass a fixed value, as ttl-report allows"
+        ),
+    )
+    warm_report.add_argument(
+        "--json", action="store_true",
+        help="print {machine, now, disk, counts, slots, notes} as JSON (default: human list)",
+    )
+    for _warm_action in (warm_request, warm_report):
+        _warm_action.set_defaults(handler=_cmd_warm)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",

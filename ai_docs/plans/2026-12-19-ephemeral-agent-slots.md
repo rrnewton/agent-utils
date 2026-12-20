@@ -1,12 +1,19 @@
 # Ephemeral agent slots: declared outputs, then teardown
 
-Status: design, with the first slice landed beside it. #3340
-ephemeral-agent-slots is the umbrella, #3341 slot-output-collection is
-that slice, #3342 remote-worktrees-home, #3343 warm-slot-timer, and
-#3344 output-removal-gate are what's still to build. The slice adds
-`wrkslots outputs declare|collect|check` in the Python edition, proven
-in a disposable registry against a fixture store plugin. Nothing uploads
-to a real store, and nothing tears a real slot down.
+Status: living design, with three slices landed or partly landed as of
+wrkslots 0.21.0 (2026-12-20). #3340 ephemeral-agent-slots is the
+umbrella. #3341 slot-output-collection landed the declaration,
+collection, receipt, and readiness check. The gate half of #3344
+output-removal-gate landed after it, so finish and removal now enforce
+a declared slot's outputs in both editions, while pinning the store
+plugin in host configuration and deciding what an undeclared slot owes
+teardown remain. The first slice of #3343 warm-slot-timer landed in the
+same release: `wrkslots warm request|report` records a deadline the
+retirement sweep honours, and pressure eviction, warm matchmaking, and
+the delegation a timer needs remain. #3342 remote-worktrees-home hasn't
+started. The evidence is still disposable registries against a fixture
+store plugin, real finish and real removal included. Nothing uploads to
+a real store, and nothing has torn a real slot down.
 
 The owner's request, paraphrased because this tree doesn't name the
 projects that consume it, is that the system should behave like
@@ -296,25 +303,42 @@ so store records can't become a second registry.
 the handoff names the receipt. The interaction with ignored files is the
 one place this design has to change existing behaviour rather than sit
 beside it. A declared output in a checkout will almost always be an
-ignored file, and today finish refuses it, archives it locally, or records
+ignored file, and finish used to refuse it, archive it locally, or record
 it as discarded. None of those is right for a file that's already in a
-durable store. The wiring slice should collect declared outputs first and
-record them in the handoff as collected, while undeclared ignored files
-keep refusing. Until then, `--archive-ignored` plus collection is
-redundant but safe, and the readiness check doesn't pretend otherwise.
+durable store. This paragraph originally said the wiring slice should
+collect declared outputs first, and that sentence was wrong about who
+collects: the lifecycle above already put collection before handoff, and
+finish is owner-authenticated while the store plugin holds the credential,
+so a finish that collected would put that credential in the agent's
+ancestry. The coordinator collects, then finish verifies. As landed in
+#3344 output-removal-gate, finish rehashes the declaration and receipt
+under the locks, refuses uncollected or changed state by name even under
+`--archive-ignored`, records the verified result as `collected_outputs`
+at schema level 4, and drops exactly the collected path, size, and hash
+triples out of the ignored inventory. Undeclared ignored files keep the
+rules they always had, siblings in a collapsed ignored directory included.
 
 **Teardown, or a timer.** Once code is committed, outputs are collected,
 and the handoff is read, the slot has no reason to exist. Teardown is the
 default and it should happen at handoff rather than during a later cleanup
 sweep. Keeping a slot is the exception, so it takes an explicit request
 with a duration and a reason, and the slot expires on that timer whether or
-not anyone remembers it. Warmth is a cache, and caches get evicted.
+not anyone remembers it. Warmth is a cache, and caches get evicted. The
+first slice doesn't reach that last sentence yet: expiry lifts the
+retirement block and a coordinator-run sweep removes the slot through
+ordinary remove, because nothing may delete a slot unattended until the
+delegation below exists.
 
 Uncommitted or uncollected state refuses teardown rather than losing it.
-That's already true for commits and it has to become true for outputs: a
-declared output with no receipt, a receipt from an earlier generation, a
-receipt that doesn't cover a declaration added since, and an output whose
-bytes changed after collection are all refusals by name. The abandonment
+That was already true for commits and #3344 output-removal-gate made it
+true for declared outputs: a declared output with no receipt, a receipt
+from an earlier generation, a receipt that doesn't cover a declaration
+added since, and an output whose bytes changed after collection are all
+refusals by name, at removal, in the retirement and batch sweeps, in
+`ttl-teardown`, and at recycle admission. A slot that never declared
+anything still keeps the existing rules, since stranding every slot that
+never opted in wasn't that slice, and whether it should refuse remains
+the open decision. The abandonment
 ladder stays as the backstop for a slot whose owner never came back, rescue
 included, because a timer that deletes unrescued work would be worse than
 the clutter it removes.
@@ -421,6 +445,24 @@ the record carries the deadline, and the slot goes when the deadline passes.
 Renewing takes another explicit request, because a cache that renews itself
 on every read is a leak with a justification attached.
 
+The first slice of #3343 warm-slot-timer landed that request, that record,
+and that renewal, and it stopped there on purpose. `wrkslots warm request`
+needs a duration and a reason with no default, caps a request at a week as a
+bound rather than a measured policy, and accepts only a slot that already is
+a cache entry: a finish handoff, declared outputs collected and current, no
+hold, a matching retirement-queued handoff read, and no blocker beyond live
+processes. The generation-bound sidecar lives under `control/warm/`, and one
+blocked reason in the retirement derivation keeps the slot out of the queue's
+attempts, `retire-pending`, and the finisher, with Rust's queue reading the
+same record in the same words, holds keeping precedence, and `ttl-teardown`
+refusing a warm slot by name. Past the deadline the block simply lifts and
+ordinary remove does the work, so no new deletion code exists to keep honest.
+`warm report` rechecks every record and classifies it warm, expired-ready,
+expired-blocked, invalidated, unreadable, or stale, expired first and
+least-recently-used leading, without inventing a pressure threshold nobody
+configured. A direct remove can still evict the cache on purpose. Everything
+below this paragraph is still design.
+
 Pressure beats the timer. A slot inside its window can still be evicted
 when the image is over its high threshold, least-recently-used first, which
 is the image collector's policy applied to slots rather than container
@@ -448,8 +490,9 @@ scoped to slots whose receipt and handoff it can prove.
 
 ## The first slice, and why it's this one
 
-#3341 adds `wrkslots outputs declare|collect|check`, and I picked it over a
-remote provisioning dry run because outputs are the load-bearing half.
+#3341 slot-output-collection added `wrkslots outputs declare|collect|check`,
+and I picked it over a remote provisioning dry run because outputs are the
+load-bearing half.
 Remote provisioning without collection just litters someone else's machine
 more neatly, while collection is useful locally on the day it lands and it's
 the piece every later slice needs a receipt from.
@@ -466,10 +509,11 @@ The slice is deliberately narrow:
   declaration as its proof, which is the same relationship cache custody
   already has between the two tools.
 - `check` reports output readiness beside the blockers remove would raise,
-  and it says which is which. It isn't a new `slot-blockers` entry, because
-  that command promises every reason remove would refuse, and remove
-  doesn't enforce outputs yet. Claiming a blocker that removal doesn't
-  honour would be worse than admitting the gap.
+  and it says which is which. It wasn't a new `slot-blockers` entry at first,
+  because that command promises every reason remove would refuse and remove
+  didn't enforce outputs yet. Claiming a blocker that removal didn't honour
+  would have been worse than admitting the gap. The gate slice closed that
+  gap, so `slot-blockers` carries the same kinds now.
 - The plugin comes from an explicit argument, so the caller is the
   coordinator or the infrastructure and a receipt is only as trustworthy as
   whoever collected it. Pinning the plugin in host configuration belongs
@@ -485,37 +529,63 @@ collection, an earlier generation's receipt, uncommitted work, and a slot
 that's genuinely ready. No test reaches a real store, a live registry, or a
 real slot.
 
-What it doesn't prove is worth saying out loud. A fixture plugin isn't a
-store, so latency, credential expiry, and a real ceiling are all unmeasured.
-Nothing here stops a caller from removing a slot with uncollected outputs,
-because the gate isn't wired into removal. And no remote host has been
-touched.
+What it doesn't prove is worth saying out loud, and the slices since haven't
+changed that part. A fixture plugin isn't a store, so latency, credential
+expiry, and a real ceiling are all unmeasured. The gate is wired into finish
+and removal now, with a real finish, a changed-output refusal, recollection,
+real removal in both editions, and a Python-finished slot removed through
+Rust in the disposable evidence, but no real store, slot, or teardown has
+been touched. And no remote host has been touched either.
 
 ## Order of work
 
 1. #3341 slot-output-collection: declaration, collection, receipt, and the
-   readiness check. Landed with this plan.
-2. #3344 output-removal-gate: finish collects declared outputs and records
-   them as collected, remove and ttl-teardown refuse uncollected state, and
-   the plugin moves into host configuration. Both editions, since finish and
-   remove route to Rust in the soak while `slot-blockers` and `ttl-teardown`
-   stay in Python.
-3. #3343 warm-slot-timer: the deadline, eviction under pressure, warm
-   matchmaking through recycle, and the delegation a timer needs.
+   readiness check. Landed with this plan and closed; a real store stays
+   unverified.
+2. #3344 output-removal-gate: the gate landed in wrkslots 0.21.0, and the
+   issue stays open for what's left. The coordinator collects and finish
+   verifies and records `collected_outputs` at schema level 4, removal reads
+   the declaration and receipt itself before salvage and again before the
+   fence, and `slot-blockers`, `retire-pending`, the removal batch probe,
+   `ttl-teardown`, and recycle admission honour the same gate in the editions
+   that have each command, with one refusal body. What remains is the plugin
+   moving from an explicit collect argument into host configuration, where
+   the untracked local override accepts a fixed set of keys, and the
+   deliberate decision about undeclared slots, which keep the existing rules
+   for now. A declared output inside an initialized submodule and Eden's own
+   dirty rules are the named edges of the landed partition.
+3. #3343 warm-slot-timer: the deadline slice landed in the same release, and
+   the issue stays open. A request needs a duration and a reason with no
+   default, the sweep honours the generation-bound record in both editions'
+   queues, expiry lifts the block for ordinary remove, and the report
+   rechecks every record. Eviction under pressure, warm matchmaking through
+   recycle, and the delegation a timer needs remain, and that delegation is
+   #3334 spawn-trampoline's to provide. Direct remove stays ungated by
+   warmth, and `--coordinator-authorized` is still self-asserted.
 4. #3342 remote-worktrees-home: the home, fresh clones, the host-side
    process, and a cloud profile that requests a slot. It depends on #3334
-   spawn-trampoline for authority and on #3344 for a teardown that can be
-   trusted, and it removes the cloud exemption from the strict gate.
+   spawn-trampoline for authority and on #3344 output-removal-gate for a
+   teardown that can be trusted, and it removes the cloud exemption from the
+   strict gate.
 
-Headless lanes (#3328) sit across all four. A lane with no slot has no
-outputs to declare, so this design inherits that gap rather than working
-around it.
+Headless lanes (#3328 headless-slot-box) sit across all four. A lane with no
+slot has no outputs to declare, so this design inherits that gap rather than
+working around it.
 
 ## Open questions
 
 - How long may a warm slot live by default, and who may ask for longer? A
   day feels right for a cache and wrong for a lane someone means to resume
-  after a weekend, and I'd rather measure recycle hit rates than guess.
+  after a weekend, and I'd rather measure recycle hit rates than guess. The
+  landed slice didn't answer this: it requires a duration, caps it at a week
+  as a bound, and makes requests and renewals countable, which is the
+  measurement's raw material rather than the measurement.
+- Should an undeclared slot eventually refuse teardown? The gate covers a
+  slot that declared outputs, `--none` included, and leaves every slot that
+  never opted in under the existing rules, while `outputs check` still calls
+  it not ready and a warm request refuses it. Closing that gap is a migration
+  with a date attached, not a stricter reading of the landed code, so it wants
+  a deliberate decision about the slots already standing.
 - Should a validation slot declare outputs too? Its evidence already lives
   outside it by construction, so the honest answer may be that validation
   slots are exempt by name, but that's a decision for whoever owns the

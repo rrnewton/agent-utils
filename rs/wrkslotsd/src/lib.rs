@@ -82,6 +82,7 @@ mod imagecmd;
 mod index;
 mod journal_state;
 mod journals_state;
+mod outputs;
 mod pair_state;
 mod plan;
 mod policy;

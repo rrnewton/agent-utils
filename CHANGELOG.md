@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-20 (Dec 20-26)
+
+**wrkslots**
+- wrkslots 0.21.0: finish and removal enforce a declared slot's outputs in both editions, and `wrkslots warm` keeps a finished slot past handoff on an explicit timer, so a slot's results have to reach a durable store before anything deletes it and warmth past handoff is a recorded decision with a deadline rather than clutter nobody got around to; the coordinator collects first because finish is owner-authenticated while the store plugin holds the credential, finish rehashes the receipt into a level-4 `collected_outputs` handoff field, uncollected or changed state refuses by name even under `--archive-ignored`, collection replaces the ignored tar only for exact triples while undeclared siblings and untracked outputs keep their old rules, and removal, the blockers list, the retirement and batch sweeps, `ttl-teardown`, and recycle admission all honour the same gate, though a slot that never declared anything isn't stranded by it and the plugin still comes from a collect argument rather than host configuration. A warm request needs a duration and a reason with no default, a week at most, and a slot that already is a cache entry; one blocked reason keeps it out of the queue, `retire-pending`, and the finisher until the deadline passes, when the block simply lifts and ordinary remove judges it whole, with Rust's queue reading the same record in the same words, while `warm report` rechecks every record instead of trusting it. Nothing deletes a slot unattended, evicts one under disk pressure, or matches one to a new lane, warmth doesn't gate a direct remove, submodule and Eden ignored state keep their own rules, and no real store, slot, or teardown has been touched — the evidence is disposable registries with a fixture plugin, real finish and removal in both editions included, and 0.20.0 stays another lane's (#3344 output-removal-gate; #3343 warm-slot-timer, first slice; #3334 spawn-trampoline still owns the delegation).
+
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**

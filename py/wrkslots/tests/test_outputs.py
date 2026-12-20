@@ -259,9 +259,9 @@ def test_collected_handed_off_slot_is_ready(tmp_path: Path) -> None:
     assert code == 1
     assert document["output_problems"] == []
     assert "no-handoff" in fixture.kinds(document, "remove_blockers")
-    assert document["removal_enforces_outputs"] is False
+    assert document["removal_enforces_outputs"] is True
 
-    fixture.hand_off(ignored=[report])
+    fixture.hand_off()
     code, document = fixture.check()
     assert code == 0, document
     assert document["ready_for_teardown"] is True
@@ -293,7 +293,7 @@ def test_changed_or_grown_outputs_block_readiness(tmp_path: Path) -> None:
         "outputs", "declare", "slot-a", "--output", "repo=out/report.json"
     ).returncode == 0
     assert fixture.collect().returncode == 0
-    fixture.hand_off(ignored=[report])
+    fixture.hand_off()
     assert fixture.check()[0] == 0
 
     report.write_text('{"ok": true, "more": 1}\n')
@@ -382,7 +382,7 @@ def test_an_earlier_generation_proves_nothing(tmp_path: Path) -> None:
         "outputs", "declare", "slot-a", "--output", "repo=out/report.json"
     ).returncode == 0
     assert fixture.collect().returncode == 0
-    fixture.hand_off(ignored=[report])
+    fixture.hand_off()
     assert fixture.check()[0] == 0
 
     # Recycle advances the generation and clears the handoff. The old

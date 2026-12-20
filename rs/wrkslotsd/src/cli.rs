@@ -232,7 +232,7 @@ pub(crate) enum Writers {
         #[arg(long, value_name = "NAME")]
         machine: Option<String>,
     },
-    /// Remove and archive one slot (writer; fixture registries only until cutover)
+    /// Remove and archive one slot, refusing a slot that declared outputs nobody collected or whose collected outputs changed since collection, while a collected ignored output needs no ignored flag (writer; fixture registries only until cutover)
     Remove {
         /// Active slot to remove
         slot: String,
@@ -1521,7 +1521,7 @@ pub(crate) enum Lifecycle {
         #[arg(long, value_name = "NAME")]
         machine: Option<String>,
     },
-    /// Record a slot's finish handoff in its active record (writer; fixture registries only until cutover)
+    /// Record a slot's finish handoff in its active record, refusing a slot that declared outputs nobody collected or whose collected outputs changed since, even under --archive-ignored, because finish verifies the receipt rather than collecting (writer; fixture registries only until cutover)
     Finish {
         /// Active slot whose work is finished
         slot: String,
@@ -1962,6 +1962,9 @@ const PY_ONLY: &[&str] = &[
     "init",
     "limits",
     "migrate",
+    // Declared outputs stay Python: this edition only verifies the
+    // receipt collect left, at finish, remove, recycle, and blockers.
+    "outputs",
     "recover-tail-event",
     "relocate-repository",
     "reservation-image",
@@ -1970,6 +1973,10 @@ const PY_ONLY: &[&str] = &[
     "retire-pending",
     "run",
     "sandbox",
+    "ttl-teardown",
+    // Warm requests and reports stay Python; this edition only reads
+    // the deadline in its retirement queue.
+    "warm",
     "worktrees-image",
 ];
 
