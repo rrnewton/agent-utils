@@ -523,8 +523,12 @@ def test_an_eden_stretch_spends_neither_item_clock(
         assert deadline.state == "paused"
         cli._resume_item_deadline()
         cli._end_item_deadline()
-        # Excluding Eden from the budget doesn't rewrite history:
-        # the report field keeps the wall time the item really took.
+        # Ending the deadline by hand is what this case can see, and
+        # the Eden finish never does it (#3187): a whole pure-Eden
+        # removal pins the null that leaves in the report.  Where a
+        # finish does end one, excluding Eden from the budget doesn't
+        # rewrite history, so the field keeps the wall time the item
+        # really took.
         assert deadline.seconds_before_deletion == pytest.approx(
             20.0 + 836.0 + 100.0 + 500.0 + 500.0
         )

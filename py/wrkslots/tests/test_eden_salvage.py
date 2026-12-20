@@ -1594,10 +1594,17 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "parent sizes and kinds read in batches",
         "parent filenode for every changed tracked path",
         "gone or not-mounted checkout refuses on it",
-        # The pools are Eden's only bound: the item budget that
-        # also refused a clean checkout at liveness doesn't
-        # charge Eden stretches, and Git keeps it (#3187).
-        "These pools are the only bound Eden work answers to",
+        # The pools are the only bound on Eden calls, which isn't
+        # the same as a bound on Eden work: the hashing and the
+        # teardown beside them answer to nothing now, and the
+        # guide has to say so where it says the item budget that
+        # refused a clean checkout at liveness doesn't charge Eden
+        # stretches.  Git keeps that budget, and 60 is the number
+        # before the budget scales (#3187).
+        "These pools are the only bound Eden *calls* answer to",
+        "in-process work beside them now answers to no time bound at all",
+        "hashing through the FUSE mount, the archive re-hash and the storage teardown",
+        "60 seconds before the salvage work it carries scales it, up to 600",
         "doesn't charge an Eden stretch on either of its clocks",
         "refused at the registered liveness command without ever spawning it",
         "phase names the Eden pass while it runs",
@@ -1607,12 +1614,20 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
     # The census section carries the other half of the grouped
     # refusal: the rollback is what makes its rerun advice true,
     # and a rollback that can't prove its conditions names
-    # recovery instead (#3187 gate reds).
+    # recovery instead (#3187 gate reds).  The budget section
+    # above both carries the report field's scope, which the
+    # retirement slice doesn't reach: a pure-Eden finish never
+    # ends the deadline, so the guide mustn't promise a real
+    # wall time for every removed slot.
     census = " ".join(guide.split())
     for phrase in (
         "fresh census or deadline check refuses rolls its prepared finish back",
         "doesn't meet its own journal or the batch seal",
         "refusal names `wrkslots recover` as the next step",
+        "A pure-Eden item reports null",
+        "Where the finish ends the item deadline at its first deletion",
+        "Eden stretches included, since excluding them from the budget doesn't rewrite history",
+        "bound the calls in those stretches, not the hashing beside them",
     ):
         assert phrase in census, phrase
     parser = wrkslots_cli._build_parser()

@@ -7347,6 +7347,71 @@ def _slow_first_enumeration(
     return seen
 
 
+def _slow_archive_and_finish_work(
+    monkeypatch: pytest.MonkeyPatch, cpu: list[float], wall: list[float],
+    slot_path: Path,
+) -> list[tuple[str, str]]:
+    """Spend past both item clocks in the archive and the finish (#3187).
+
+    Slowing the enumeration alone left three stretches unpinned,
+    because a wrapper can drop out silently where no test spends
+    time inside it.  Each jump here lands in in-process work that
+    only its own stretch covers: the salvage copy that reads a
+    working-copy file through the mount and hashes it into the
+    archive, which sits beside the archive read-back rather than
+    inside that proof; the removal sequence's redirection cleanup,
+    before any budgeted call in it could take the net stretch of
+    its own; and the teardown ``rmtree`` of the slot's Eden state.
+    Every jump passes the 60-second CPU budget and its 600-second
+    wall backstop on its own, so losing any one of the three
+    stretches charges both clocks past what the cases allow.  The
+    places return with the phase each one read, since a jump that
+    never ran -- a salvaged shape with no file to copy, say --
+    would otherwise pass by not happening.
+    """
+
+    slowed: list[tuple[str, str]] = []
+
+    def spend(place: str) -> None:
+        if any(name == place for name, _phase in slowed):
+            return
+        deadline = wrkslots_cli._ITEM_DEADLINE.get()
+        assert deadline is not None, place
+        slowed.append((place, deadline.phase))
+        cpu[0] += 300.0
+        wall[0] += 700.0
+
+    real_copy = wrkslots_cli._copy_eden_salvage_file
+
+    def copy(source: Path, dest: Path) -> str:
+        spend("archive copy")
+        return real_copy(source, dest)
+
+    monkeypatch.setattr(wrkslots_cli, "_copy_eden_salvage_file", copy)
+    real_cleanup = wrkslots_cli._clean_eden_derived_redirections
+
+    def cleanup(
+        path: Path,
+        redirections: Sequence[wrkslots_cli._EdenDerivedRedirection],
+    ) -> tuple[str, ...]:
+        spend("sequence cleanup")
+        return real_cleanup(path, redirections)
+
+    monkeypatch.setattr(wrkslots_cli, "_clean_eden_derived_redirections", cleanup)
+    real_rmtree = shutil.rmtree
+
+    def rmtree(*args: object, **kwargs: object) -> None:
+        # Only the teardown's own entry: the stub daemon removes the
+        # mount through the same function inside a budgeted call,
+        # and scratch proofs remove their trees beside it.
+        if args and args[0] == slot_path / ".eden-state":
+            spend("teardown rmtree")
+        real_rmtree(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    return slowed
+
+
 @pytest.mark.parametrize("salvaged", [False, True])
 def test_liveness_runs_after_an_eden_pass_past_the_item_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -7365,7 +7430,14 @@ def test_liveness_runs_after_an_eden_pass_past_the_item_budget(
     the lock-free validation that follows.  The marker the
     probe itself writes is the evidence it ran, since a removal
     that merely succeeded couldn't tell a spawned probe from a
-    skipped one.
+    skipped one.  The salvaged shape carries a real untracked
+    file, because a moved revision alone archives no file and
+    the archive copy is one of the places that spends past both
+    clocks here, beside the sequence cleanup and the teardown
+    in each shape.  A whole pure-Eden removal also settles the
+    report field, which a unit case that ends the deadline by
+    hand can't see: the Eden finish never ends it, so the item
+    reports null rather than a real wall time.
     """
 
     root = _eden_project(tmp_path)
@@ -7376,10 +7448,15 @@ def test_liveness_runs_after_an_eden_pass_past_the_item_budget(
     )
     config = wrkslots_cli._load_config(str(root), "node-a")
     _record, mount = _eden_agent_row(config, tmp_path)
-    daemon = _StubEdenSalvage(mount) if salvaged else _StubEdenRemoval(mount)
+    if salvaged:
+        (mount / "notes.txt").write_text("untracked\n")
+        daemon: _StubEdenRemoval = _StubEdenSalvage(mount, status="? notes.txt\n")
+    else:
+        daemon = _StubEdenRemoval(mount)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
     cpu, wall = _offset_item_clocks(monkeypatch)
     seen = _slow_first_enumeration(monkeypatch, cpu, wall)
+    slowed = _slow_archive_and_finish_work(monkeypatch, cpu, wall, mount.parent)
 
     assert _remove_eden_a(root) == 0
 
@@ -7387,9 +7464,21 @@ def test_liveness_runs_after_an_eden_pass_past_the_item_budget(
     assert wrkslots_cli._load_active(config).slots == ()
     assert len(seen) == 1
     # What stands against the budget is the registry, census and
-    # liveness work alone, on both clocks.
+    # liveness work alone, on both clocks.  The clocks come first,
+    # so a stretch that dropped out fails on the time it charged
+    # rather than on the phase it left standing.
     assert seen[0].cpu_elapsed() < 60.0
     assert seen[0].wall_elapsed() < 600.0
+    # And each stretch really spent its time, under its own phase:
+    # the clean shape archives nothing, so it has no copy to slow.
+    assert slowed == [
+        *([("archive copy", "Eden salvage")] if salvaged else []),
+        ("sequence cleanup", "Eden removal"),
+        ("teardown rmtree", "Eden removal"),
+    ]
+    # The report copies this field as it stands, so a pure-Eden
+    # item's ``seconds_before_deletion`` is null (#3187).
+    assert seen[0].seconds_before_deletion is None
 
 
 def test_a_locked_inline_finish_keeps_its_pools_and_the_item_budget(
@@ -7400,9 +7489,11 @@ def test_a_locked_inline_finish_keeps_its_pools_and_the_item_budget(
     Recovery and the other inline routes hold the mutation locks
     through the fresh proof and the removal sequence, so this
     finish runs with the locks held and an item deadline active.
-    The proof's in-process time spends neither item clock, while
-    its calls still charge the locked pool and the sequence
-    still draws the destructive reserve.
+    The proof's, the sequence cleanup's and the teardown's
+    in-process time spend neither item clock -- the peer unmount
+    is stubbed out here, so this case says nothing about that
+    wrapper -- while the proof's calls still charge the locked
+    pool and the sequence still draws the destructive reserve.
     """
 
     root = _eden_project(tmp_path)
@@ -7412,6 +7503,7 @@ def test_a_locked_inline_finish_keeps_its_pools_and_the_item_budget(
     monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
     cpu, wall = _offset_item_clocks(monkeypatch)
     seen = _slow_first_enumeration(monkeypatch, cpu, wall)
+    slowed = _slow_archive_and_finish_work(monkeypatch, cpu, wall, mount.parent)
     budget = wrkslots_cli._EdenRemovalBudget(slot=record.slot)
     context = wrkslots_cli._AgentRemoveBatchContext({}, item_seconds=60.0)
     token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
@@ -7433,6 +7525,11 @@ def test_a_locked_inline_finish_keeps_its_pools_and_the_item_budget(
     assert journal["removed"] == ["main"] and not mount.exists()
     assert budget.locked_seconds > 0.0 and budget.destructive_seconds > 0.0
     assert seen[0].cpu_elapsed() < 60.0 and seen[0].wall_elapsed() < 600.0
+    assert slowed == [
+        ("sequence cleanup", "Eden removal"),
+        ("teardown rmtree", "Eden removal"),
+    ]
+    assert seen[0].seconds_before_deletion is None
 
 
 def test_eden_accounting_is_a_stretch_and_the_pools_still_refuse(

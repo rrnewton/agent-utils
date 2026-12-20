@@ -24566,7 +24566,9 @@ class _ItemDeadline:
     elapsed for the ``seconds_before_deletion`` report field.  Eden
     stretches are the one exclusion (#3187): the Eden pools bound their
     external calls, so ``cpu_elapsed`` and ``wall_elapsed`` subtract the
-    time they spent, while the report field keeps the real wall time.
+    time they spent.  The report field keeps the real wall time where a
+    finish ends the deadline at all, which the Eden finish never does,
+    so a pure-Eden item reports it as null.
     """
 
     seconds: float
@@ -25416,9 +25418,12 @@ def _eden_item_stretch(phase: str) -> Iterator[None]:
     paused afterwards with only its Eden part excluded.  Eden
     stretches on a route without an item deadline (recovery,
     validate, ``--no-lock-budget``, finish and rebind) do
-    nothing here, since the pools already govern them alone,
-    and the undeclared-scan deadline keeps its own time, since
-    it bounds a walk rather than an item.
+    nothing here, since the pools already bound their calls and
+    no item clock stands there to charge the in-process work
+    beside them either.  That work answers to no time bound on
+    any route now, which an exclusion can't help being.  The
+    undeclared-scan deadline keeps its own time, since it bounds
+    a walk rather than an item.
     """
 
     deadline = _ITEM_DEADLINE.get()
