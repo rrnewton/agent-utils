@@ -266,13 +266,16 @@ def main() -> int:
 
         # Health against nothing: a red snapshot is the contract, and
         # a unix: address keeps that shape instead of becoming usage.
-        # backend-unreachable is also the proof the DACL passed, since
-        # the token is judged before anything connects.
+        # A reach code is also the proof the DACL passed, since the
+        # token is judged before anything connects. Which one depends
+        # on the machine: a runner's firewall drops a closed loopback
+        # port until the deadline rather than refusing it, and the
+        # first run said backend-timeout exactly that way.
         r, snap, codes = health("127.0.0.1:9", token)
         check("health unreachable is a snapshot", r.returncode == 3
               and snap.get("schema") == "farmd/health/v1"
               and snap.get("tray", {}).get("icon") == "down"
-              and codes == ["backend-unreachable"],
+              and codes in (["backend-unreachable"], ["backend-timeout"]),
               f"rc={r.returncode} codes={codes} {r.stderr.strip()[:160]}")
         r, snap, codes = health("unix:/run/farmd.sock", token)
         check("health unix: is red, not usage", r.returncode == 3
@@ -416,7 +419,12 @@ def main() -> int:
         check("install into an awkward tree", r.returncode == 0
               and awkward_stub.is_file(), r.stderr.strip()[:200])
         cmd = os.environ.get("COMSPEC", "cmd.exe")
-        r = subprocess.run([cmd, "/d", "/c", str(awkward_stub)],
+        # call, not the bare path: cmd strips the quotes around a
+        # lone /c argument and then splits it at the ampersand, which
+        # the first runner run demonstrated. The Startup folder runs
+        # the stub itself rather than through /c, so call is the
+        # faithful stand-in.
+        r = subprocess.run([cmd, "/d", "/c", "call", str(awkward_stub)],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=30)
         check("cmd runs the Startup stub", r.returncode == 0,
