@@ -31,11 +31,13 @@ Two safety properties, both tested in `--self-test`:
   cannot affect (#1180 Part B). **`--all --cross-all`** is the unfiltered contract the nightly
   and release paths use (`make validate-all`). Selection is a convenience for the edit-run
   loop, not a new definition of "validated".
-* **The five gate-exclusive cross differentials are disabled by default** (owner decision,
-  2026-11-10, reply 346; #1249 cross-differentials-robust tracks bringing them back without
-  wall-clock budgets): no default, `--all`, or `--cross-all` run selects them, so the
-  gate-exclusive phase is empty. `--cross-differentials` is the explicit opt-in that runs
-  them on demand, in the exclusive phase unless `AGENT_UTILS_CROSS_IN_MAIN_PHASE=1`.
+* **The five cross differentials run in the main phase** (#1249 cross-differentials-robust
+  brought each back de-timed, with load proof, after the owner disabled the real-time-sensitive
+  versions on 2026-11-10, reply 346). They carry only their component's label, so one tool's
+  cross edit doesn't buy another tool's differential; a shared input — the differential runner
+  itself, a workspace manifest, examples — plans the whole cross fragment (#3336). No step
+  carries `gate-exclusive` today. The label and `--cross-differentials` stay for a future step
+  that needs isolation, and the flags force the cross fragment into a selected plan.
 * **Real-time-sensitive steps labelled `disabled-optin` are disabled by default** (same
   owner decision; #1250 vibe-talk-timing-robust and #1252 timeline-benchmark-optin track
   bringing them back as behaviour-only checks): no default or `--all` run selects them, and
@@ -46,8 +48,8 @@ Usage:
     python3 scripts/validate.py                 # against origin/main
     python3 scripts/validate.py --base HEAD~1
     python3 scripts/validate.py --all           # the entire portable contract (cross steps path-filtered, #1190)
-    python3 scripts/validate.py --all --cross-all  # the entire contract, every cross step forced except the disabled differentials (#1249)
-    python3 scripts/validate.py --cross-differentials --all  # on demand only: also run the five disabled cross differentials (#1249)
+    python3 scripts/validate.py --all --cross-all  # the entire contract, no cross path filter
+    python3 scripts/validate.py --cross-differentials  # also plan every cross differential, and any gate-exclusive step
     python3 scripts/validate.py --include-disabled --all  # on demand only: also run steps disabled until robust (#1250, #1252)
     python3 scripts/validate.py --keep-going    # report every independent failure, not just the first
     python3 scripts/validate.py --list          # print the plan, run nothing
@@ -78,6 +80,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -521,8 +524,19 @@ _LOCK_HEADER = (
 )
 
 
+@functools.lru_cache(maxsize=4)
 def _parse_lock(text: str) -> _Lock | None:
     """A lockfile this selector understands completely, or `None`.
+
+    Memoised on the text itself (#3336), because the self-test inventory
+    asks about every repository path in turn and each of the roughly 1,200
+    crate paths expands over the same current lock. Memoising it took the
+    self-test from 9.9s to 1.5s when I measured both trees, inside a
+    hygiene step that runs on every change. A path or mtime key would be wrong for the before side
+    of a diff, and four entries cover both sides of a diff beside the
+    current lock. The result is shared, so callers must not mutate its
+    records; none does, since the sorting below happens before the value
+    escapes.
 
     `None` is the fail-closed answer, so it covers everything unproved rather
     than everything invalid: an absent TOML parser on an old Python, a key
@@ -3715,21 +3729,19 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     parser.add_argument(
         "--cross-all",
         action="store_true",
-        help="keep every gate-exclusive cross differential regardless of path selection "
-        "(#1190), except the five disabled by default (#1249 cross-differentials-robust): "
-        "with --all it is what release/nightly runs use (`make validate-all`); without --all "
-        "it adds the kept steps on top of path selection. It never selects the disabled "
-        "differentials on its own. Example: python3 scripts/validate.py --all --cross-all",
+        help="plan the whole cross fragment regardless of path selection (#1190, #3336): "
+        "with --all it drops the gate-exclusive path filter (`make validate-all`); without "
+        "--all it adds every cross step on top of path selection. The differentials run in "
+        "the main phase either way (#1249). Example: python3 scripts/validate.py --all --cross-all",
     )
     parser.add_argument(
         "--cross-differentials",
         action="store_true",
-        help="explicit opt-in: run the five gate-exclusive cross differentials on demand "
-        "(#1249 cross-differentials-robust). They are disabled by default (owner reply 346, "
-        "2026-11-10) and are selected by no default, --all, or --cross-all run. With this "
-        "flag they run in the exclusive phase, or in the main phase when "
-        "AGENT_UTILS_CROSS_IN_MAIN_PHASE=1. Example: python3 scripts/validate.py "
-        "--cross-differentials --all",
+        help="plan every cross differential, plus any step labelled gate-exclusive. No step "
+        "carries that label today (#1249 cross-differentials-robust brought the five back to "
+        "the main phase, de-timed); a future labelled step would run in the exclusive phase, "
+        "or in the main phase when AGENT_UTILS_CROSS_IN_MAIN_PHASE=1. Example: "
+        "python3 scripts/validate.py --cross-differentials",
     )
     parser.add_argument(
         "--include-disabled",
@@ -3839,6 +3851,25 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     )
     if args.groups:
         graph_chosen = explicit_group_steps(graph_steps, selected, graph_chosen)
+    # A cross-group trigger from a shared input — the differential runner
+    # itself, a workspace manifest, examples — can change every paired
+    # implementation at once, so it plans the whole cross fragment, the
+    # way an explicit cross group does (#3336). This used to force in the
+    # steps carrying `gate-exclusive`, which stopped meaning anything
+    # when the five differentials came back to the main phase with only
+    # component labels (#1249): editing cross/differential.py planned
+    # none of the steps that execute through it. One tool's own cross
+    # files aren't a shared trigger, so they still buy only that tool's
+    # component steps. The addition happens before the disabled drop
+    # below, so it can't resurrect a step that's off until it's robust.
+    cross_shared_trigger = _cross_shared_trigger(paths, selected, diffs=diffs)
+    if (
+        (cross_shared_trigger or args.cross_all or args.cross_differentials)
+        and not all_contract
+    ):
+        graph_chosen = explicit_group_steps(
+            graph_steps, frozenset({CROSS}), graph_chosen
+        )
     # Steps labelled `disabled-optin` are disabled by default in every
     # mode (owner reply 346; see DISABLED_OPTIN_LABEL): drop them (and
     # their dependents) before the gate-exclusive partition, and name
@@ -3858,21 +3889,13 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             f"[{', '.join(disabled_skipped)}]",
             flush=True,
         )
-    # The gate-exclusive steps are component-selected (see
-    # partition_gate_exclusive), so a cross-group trigger from another tool's
-    # files under cross/ does not select them. A cross-group trigger from
-    # outside cross/ — workspace manifests, shared launchers, examples — can
-    # change every paired implementation at once, so it keeps them all, as
-    # does the unclassified-path fail-safe (which selects every group). The
-    # shared differential runner (cross/differential.py, owned by
-    # repository-infrastructure in the map) is named explicitly for the same
-    # reason.
-    #
-    # Since #1190, --all path-filters these steps too: the main phase still
-    # runs the entire contract, but a gate-exclusive step whose component no
-    # changed path (against --base) selects is skipped and named below,
-    # fail-closed per cross_filter_for_all. Since #1249 the five are disabled
-    # by default in either mode; only --cross-differentials runs them.
+    # Since #1190, --all path-filters any gate-exclusive step: the main
+    # phase still runs the entire contract, but an exclusive step whose
+    # component no changed path (against --base) selects is skipped and
+    # named below, fail-closed per cross_filter_for_all. No step carries
+    # the label today — the five differentials run in the main phase
+    # (#1249) — so this filters nothing until a step needs isolation
+    # again.
     cross_components = components
     cross_filtered = False
     cross_note: str | None = None
@@ -3891,19 +3914,6 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             if filtered_components is not None:
                 cross_components = filtered_components
                 cross_filtered = True
-    cross_shared_trigger = _cross_shared_trigger(paths, selected, diffs=diffs)
-    if (
-        (cross_shared_trigger or args.cross_all or args.cross_differentials)
-        and not all_contract
-    ):
-        labelled: set[str] = set()
-        for tag, step in graph_steps.items():
-            raw_labels = step.get("labels")
-            if isinstance(raw_labels, list) and GATE_EXCLUSIVE_LABEL in {
-                label for label in raw_labels if isinstance(label, str)
-            }:
-                labelled.add(tag)
-        graph_chosen = graph_chosen | labelled
     before_partition = set(graph_chosen)
     phases = partition_gate_exclusive(
         graph_steps,
@@ -3915,7 +3925,14 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         or (all_contract and not cross_filtered),
         differentials_enabled=args.cross_differentials,
     )
-    if not args.cross_differentials:
+    if not args.cross_differentials and any(
+        isinstance(graph_steps[tag].get("labels"), list)
+        and GATE_EXCLUSIVE_LABEL in graph_steps[tag]["labels"]  # type: ignore[operator]
+        for tag in graph_chosen
+    ):
+        # Only when a labelled step really was dropped (#3336): the five
+        # differentials run in the main phase now, and a plan shouldn't
+        # call steps disabled that it's about to run.
         print(f"validate: {CROSS_DIFFERENTIALS_DISABLED_NOTE}", flush=True)
     final_chosen = set(phases[0]) | set(phases[1])
     if args.all:
