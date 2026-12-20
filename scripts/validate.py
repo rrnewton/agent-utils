@@ -21,7 +21,10 @@ Two safety properties, both tested in `--self-test`:
   validate-selection-precision): ``rs/Cargo.lock`` selects the components its changed packages
   can reach, and ``validation/components.json`` selects the components whose entries changed.
   Anything that diff cannot prove — an added or deleted file, a parse failure, a new workspace
-  member, a structural manifest change, or no diff at all — keeps the broad path rule.
+  member, a structural manifest change, or no diff at all — keeps the broad path rule. A crate's
+  own paths close over the current lock's dependents as well, because a library change earns its
+  *user* the version bump and the manifest's reverse dependencies have forgotten a real user
+  before; a lock that can't prove those dependents runs everything.
 * **`--all` is always available**. It runs the entire main-phase contract; since #1190 its
   gate-exclusive cross steps are still path-filtered (fail-closed, named in the plan), because
   at gate prices half of all heads were paying ~22 minutes for differentials their paths
@@ -641,6 +644,25 @@ def _lock_dependents(lock: _Lock) -> dict[str, set[str]]:
     return dependents
 
 
+def _components_for_crates(crates: set[str], manifest: Manifest) -> set[str] | None:
+    """The components owning `crates`, or `None` when nobody owns one.
+
+    The manifest owns `rs/<crate>/` for every workspace crate today, and
+    asking it keeps one ownership map rather than a second table here. It
+    also brings the reverse dependencies along. A crate whose directory
+    isn't its name, or that nobody owns, proves nothing; the contract test
+    over every workspace member is what catches that drift by name.
+    """
+
+    components: set[str] = set()
+    for crate in sorted(crates):
+        owners, _because = components_for_paths([f"rs/{crate}/Cargo.toml"], manifest)
+        if not owners:
+            return None
+        components |= set(owners)
+    return components
+
+
 def _lock_selection(diff: FileDiff, manifest: Manifest) -> _Precise | None:
     """What a proved `rs/Cargo.lock` diff selects, or `None` for the broad rule.
 
@@ -721,16 +743,9 @@ def _lock_selection(diff: FileDiff, manifest: Manifest) -> _Precise | None:
         if not reached & set(before.workspace):
             return None  # a package no crate reaches isn't a lock Cargo wrote
         crates |= reached & set(before.workspace)
-    components: set[str] = set()
-    for crate in sorted(crates):
-        # The manifest owns `rs/<crate>/` for every workspace crate today,
-        # and asking it keeps one ownership map rather than a second table
-        # here. It also brings the reverse dependencies along. A crate whose
-        # directory isn't its name, or that nobody owns, proves nothing.
-        owners, _because = components_for_paths([f"rs/{crate}/Cargo.toml"], manifest)
-        if not owners:
-            return None
-        components |= set(owners)
+    components = _components_for_crates(crates, manifest)
+    if components is None:
+        return None
     shown = ", ".join(sorted(changed)[:4])
     if len(changed) > 4:
         shown += f", and {len(changed) - 4} more"
@@ -847,6 +862,101 @@ def _manifest_selection(diff: FileDiff) -> _Precise | None:
     )
 
 
+def _working_tree_lock_text() -> str | None:
+    """The current lock's text, or `None` when it doesn't stand readable."""
+
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        return (REPO_ROOT / CARGO_LOCK).read_text(encoding="utf-8")
+    return None
+
+
+def _crate_source_expansion(
+    paths: list[str],
+    manifest: Manifest,
+    diffs: Mapping[str, FileDiff] | None,
+    lock_text: str | None,
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Lock-graph components for each `rs/<crate>/` path, and the unproved.
+
+    Closing a lock diff over its graph wasn't enough on its own, because
+    the crate whose users the manifest forgets never moves its own line.
+    `agent-harness` has sat at 0.1.0 since it was created and the version
+    checker doesn't know it as a tool, so a behaviour change under
+    `rs/agent-harness/` earns an *agentctl* bump — `a96fac3ef6` is that
+    shape in history, with agentctl's line the only one that moved — and
+    wrkviz, a real user of the harness, stayed out of the local gate. A
+    source-only change was exposed the same way before #3054, when the
+    broad lock rule only masked the gap whenever a bump rode along. So a
+    crate's own paths close over the current lock's dependents too, and
+    the manifest keeps saying only who owns each crate that closure
+    reaches. Today `agent-harness` is the one crate whose answer changes;
+    the contract test walks every workspace member, so the next library
+    crate can't drift the same way in silence.
+
+    `lock_text` is the current lock when the caller holds it. Without one,
+    the lock diff's after side stands in when there is a diff — in
+    production that's the working tree `changed_file_diffs` read, and a
+    deleted lock stays deleted rather than falling back to a stale file —
+    and otherwise this reads the working tree itself, since that's the
+    tree validation is about to run. It parses the lock only when a crate
+    path needs it.
+
+    Anything unproved fails closed rather than keeping the manifest's
+    answer, because that answer is precisely the one shown to be wrong.
+    The second result names the reason for each such path, and
+    `selection_for` runs everything for it, exactly as it does for an
+    unclassified path: a missing or unreadable lock, a lock this selector
+    can't parse whole or that isn't in Cargo's generated shape, a
+    workspace name a registry package shadows, a directory under `rs/`
+    that isn't a workspace crate in the current lock, and a dependent
+    crate nobody owns. A missing or misshapen lock costs the whole
+    contract, which sounds blunt until you notice the tree can't land
+    that way either — workspace clippy and the package checker both read
+    the file — while the broad lock groups wouldn't do: they carry no
+    Python component tests, and wrkviz's shards are the hole this closes.
+    `rs/bin/` is the one directory let through, since the launchers there
+    aren't crate source and their own rules already judge them.
+    """
+
+    directories: dict[str, str] = {}
+    for path in paths:
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[0] == "rs" and parts[1] not in ("", "bin") and parts[2]:
+            directories[path] = parts[1]
+    if not directories:
+        return {}, {}
+    text: str | None
+    if lock_text is not None:
+        text = lock_text
+    elif diffs is not None and CARGO_LOCK in diffs:
+        text = diffs[CARGO_LOCK].after
+    else:
+        text = _working_tree_lock_text()
+    if text is None:
+        return {}, {path: "the current lock is missing or unreadable" for path in directories}
+    lock = _parse_lock(text)
+    if lock is None or any(len(lock.records[name]) != 1 for name in lock.workspace):
+        reason = "the current lock isn't one this selector can prove whole"
+        return {}, {path: reason for path in directories}
+    dependents = _lock_dependents(lock)
+    expansion: dict[str, set[str]] = {}
+    unproved: dict[str, str] = {}
+    by_crate: dict[str, set[str] | None] = {}
+    for path, crate in directories.items():
+        if crate not in lock.workspace:
+            unproved[path] = f"rs/{crate}/ isn't a workspace crate in the current lock"
+            continue
+        if crate not in by_crate:
+            reached = _closure({crate}, dependents) & set(lock.workspace)
+            by_crate[crate] = _components_for_crates(reached, manifest)
+        components = by_crate[crate]
+        if components is None:
+            unproved[path] = f"a crate that uses {crate} has no owning component"
+        else:
+            expansion[path] = set(components)
+    return expansion, unproved
+
+
 def _proved_diffs(
     paths: list[str],
     diffs: Mapping[str, FileDiff] | None,
@@ -856,8 +966,8 @@ def _proved_diffs(
 
     A path missing from the result keeps its prefix rule whole, which is what
     every doubtful case does. Callers that hold only paths pass no diffs and
-    get the old selection unchanged, so nothing here can narrow a selection
-    nobody gave it the evidence for.
+    keep both broad rules, so nothing here can narrow a selection nobody
+    gave it the evidence for.
     """
 
     proved: dict[str, _Precise] = {}
@@ -919,23 +1029,28 @@ def cross_filter_for_all(
     *,
     manifest: Manifest | None = None,
     diffs: Mapping[str, FileDiff] | None = None,
+    lock_text: str | None = None,
 ) -> tuple[frozenset[str] | None, str]:
     """Which components' gate-exclusive steps an `--all` run keeps (#1190).
 
     Returns (components, plan note) for `partition_gate_exclusive`, where
     components `None` means keep every gate-exclusive step. The filter is
     the existing path selection, fail-closed: a path `selection_for` would
-    fail-safe on (no prefix rule and no owning component) or a shared cross
-    trigger keeps all five, because either can change every paired
-    implementation at once. A change that selects no paired tool's
-    component — a page-only edit above all — keeps none of them: on
+    fail-safe on (no prefix rule and no owning component), a shared cross
+    trigger, or any selection that came back running everything keeps all
+    five, because each can change every paired implementation at once. That
+    last one matters for a crate path whose dependents the current lock
+    couldn't prove: its groups say everything while its components still
+    name only the manifest's owners, so returning them would filter on
+    exactly the answer the selector just refused to trust. A change that
+    selects no paired tool's component — a page-only edit above all — keeps none of them: on
     2026-11-09 that was half of all gated heads, at ~22 minutes of
     whole-host serialization each (#1180 Part B).
     """
 
     active_manifest = manifest if manifest is not None else load_manifest()
     selected, _because, components, _component_because = selection_for(
-        paths, manifest=active_manifest, diffs=diffs
+        paths, manifest=active_manifest, diffs=diffs, lock_text=lock_text
     )
     unclassified = [
         path
@@ -949,6 +1064,8 @@ def cross_filter_for_all(
         return None, f"unclassified path(s) ({shown}) — keeping all gate-exclusive steps"
     if _cross_shared_trigger(paths, selected, manifest=active_manifest, diffs=diffs):
         return None, "shared cross trigger — keeping all gate-exclusive steps"
+    if selected == ALL_GROUPS:
+        return None, "selection runs everything — keeping all gate-exclusive steps"
     return components, "path-filtered by changed paths"
 
 
@@ -957,10 +1074,12 @@ def selection_for(
     *,
     manifest: Manifest | None = None,
     diffs: Mapping[str, FileDiff] | None = None,
+    lock_text: str | None = None,
 ) -> tuple[frozenset[str], dict[str, str], frozenset[str], dict[str, str]]:
     """Map changed paths onto validation groups and tool components.
 
-    A component match selects only that tool and its declared reverse dependencies. A
+    A component match selects that tool and its declared reverse dependencies,
+    and a crate's own paths add whoever the current lock says uses it. A
     separate test file with no component lane (a frozen suite) is classified to its
     named suite and selects no running group. An unrecognised path still selects
     every group and names itself as the reason.
@@ -968,12 +1087,19 @@ def selection_for(
     `diffs` carries the before and after text of the diff-routed files
     (#3054), when the caller has them. A proved diff replaces that file's
     prefix rule and its manifest ownership together, since leaving either
-    behind would put the broad selection straight back. Everything else is
-    routed by path exactly as before, and a caller with no diffs gets the old
-    answer for every path.
+    behind would put the broad selection straight back, and a caller with
+    no diffs gets the old answer for those files. Crate source is the one
+    place a path-only caller now gets more than it used to: an
+    `rs/<crate>/` path also closes over the current lock's dependents
+    (`_crate_source_expansion`, which says where `lock_text` comes from
+    and what fails closed), because the manifest's reverse dependencies
+    have already forgotten a real user once.
     """
     active_manifest = manifest if manifest is not None else load_manifest()
     proved = _proved_diffs(paths, diffs, active_manifest)
+    crate_components, crate_unproved = _crate_source_expansion(
+        paths, active_manifest, diffs, lock_text
+    )
     components, component_because = components_for_paths(
         [path for path in paths if path not in proved], active_manifest
     )
@@ -991,6 +1117,9 @@ def selection_for(
             for component in sorted(_closure(seed, _reverse_edges(active_manifest))):
                 merged.add(component)
                 component_because.setdefault(component, path)
+        for component in sorted(crate_components.get(path, set())):
+            merged.add(component)
+            component_because.setdefault(component, f"{path} (current lock graph)")
     components = frozenset(merged)
     selected: set[str] = set(ALWAYS)
     because: dict[str, str] = {group: "always" for group in ALWAYS}
@@ -1000,6 +1129,14 @@ def selection_for(
             for group in sorted(precise.groups):
                 because.setdefault(group, f"{path} ({precise.note})")
             selected |= set(precise.groups)
+            continue
+        unproved = crate_unproved.get(path)
+        if unproved is not None:
+            # The dependents of this crate are unknown, and unknown means
+            # run the lot, as it does for an unclassified path below.
+            for group in sorted(ALL_GROUPS):
+                because.setdefault(group, f"{path} ({unproved} — running everything)")
+            selected |= set(ALL_GROUPS)
             continue
         path_components, _ = components_for_paths([path], active_manifest)
         path_separate = separate_suites_for_paths([path], active_manifest)
@@ -1059,11 +1196,12 @@ def groups_for(
     *,
     manifest: Manifest | None = None,
     diffs: Mapping[str, FileDiff] | None = None,
+    lock_text: str | None = None,
 ) -> tuple[frozenset[str], dict[str, str]]:
     """Compatibility surface for tests and callers interested only in broad groups."""
 
     selected, because, _components, _component_because = selection_for(
-        paths, manifest=manifest, diffs=diffs
+        paths, manifest=manifest, diffs=diffs, lock_text=lock_text
     )
     return selected, because
 
@@ -2795,6 +2933,19 @@ def self_test() -> int:
         {"dagrun", "experiment-runner"},
     )
     expect(
+        ["rs/agent-harness/src/lib.rs"],
+        {RUST},
+        "the current lock says who uses a crate: wrkviz re-tests beside agentctl, "
+        "which the manifest's reverse dependencies never learned (#3054)",
+        {"agentctl", "agent-teams", "wrkviz"},
+    )
+    expect(
+        ["rs/agentctl/src/lib.rs"],
+        {RUST},
+        "the lock graph stays precise, so an ordinary agentctl lane doesn't pay for wrkviz",
+        {"agentctl", "agent-teams"},
+    )
+    expect(
         ["cross/differential.py"],
         {CROSS},
         "the differential harness also selects its direct environment-regression tests",
@@ -3677,7 +3828,9 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         paths = changed_paths(args.base)
         plan_paths = paths
         diffs = changed_file_diffs(args.base, paths)
-        selected, because, components, component_because = selection_for(paths, diffs=diffs)
+        selected, because, components, component_because = selection_for(
+            paths, diffs=diffs, lock_text=_working_tree_lock_text()
+        )
         report(selected, because, components, component_because, paths)
 
     all_contract = args.all or selected == ALL_GROUPS
@@ -3731,7 +3884,9 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         else:
             plan_paths = all_paths
             filtered_components, cross_note = cross_filter_for_all(
-                all_paths, diffs=changed_file_diffs(args.base, all_paths)
+                all_paths,
+                diffs=changed_file_diffs(args.base, all_paths),
+                lock_text=_working_tree_lock_text(),
             )
             if filtered_components is not None:
                 cross_components = filtered_components
