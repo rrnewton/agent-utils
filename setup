@@ -47,7 +47,7 @@ setup_py() {
   echo "==> [py] mypy strict typecheck + wire bin"
   command -v python3 >/dev/null || { echo "py: python3 not found" >&2; return 1; }
   if ! python3 -m mypy --version >/dev/null 2>&1; then
-    echo "py: mypy not installed. Install it (e.g. 'with-proxy pip install mypy')." >&2
+    echo "py: mypy not installed. Install the pinned tooling: pip install -c validation/python-tools.txt mypy pytest." >&2
     return 1
   fi
   ( cd py && python3 -m mypy . )

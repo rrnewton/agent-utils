@@ -1,0 +1,14 @@
+# The Python tooling validation runs, pinned in one place (#3248).
+# Workflows pass this as pip constraints and name only what their lane
+# needs, so the plan job doesn't buy mypy and the minimum lane doesn't
+# buy Playwright. Locally it's the readable answer to "which versions":
+#   python3 -m pip install -c validation/python-tools.txt mypy pytest
+# Bump a pin deliberately, with its new diagnostics fixed in the same
+# change; a floating mypy once reddened untouched files in CI.
+mypy==1.18.2
+playwright==1.61.0
+pytest==9.1.1
+PyYAML==6.0.3
+setuptools==83.0.0
+types-PyYAML==6.0.12.20260724
+websockets==17.0.1; python_version >= "3.11"
