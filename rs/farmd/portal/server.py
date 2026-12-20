@@ -10,7 +10,8 @@ Endpoints:
                                mint one-time worker-only token (auth required)
   GET  /downloads/install.sh   Linux interactive pairing installer (+ X-Content-Sha256)
   GET  /downloads/install.ps1  PowerShell interactive pairing installer (+ X-Content-Sha256)
-  GET  /downloads/farmd        Configured farmd binary (+ X-Content-Sha256)
+  GET  /downloads/farmd        Configured Linux farmd binary (+ X-Content-Sha256)
+  GET  /downloads/farmd.exe    Configured Windows farmd client (+ X-Content-Sha256)
   GET  /healthz                Loopback liveness probe (no secrets)
 """
 from __future__ import annotations
@@ -65,6 +66,8 @@ class PortalConfig:
     farmd_state_dir: Path
     authorized_keys_path: Path
     farmd_download_path: Optional[Path]
+    farmd_windows_download_path: Optional[Path] = None
+    dashboards_dir: Optional[Path] = None
     install_sh_path: Path = HERE / "install-worker.sh"
     install_ps1_path: Path = HERE / "install-worker.ps1"
     ui_html_path: Path = HERE / "ui.html"
@@ -316,11 +319,79 @@ class _PortalHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status, {"error": exc.message})
             return None
 
+    def _require_dashboard_auth(self) -> Optional[str]:
+        try:
+            return self.server.authenticator.authenticate_dashboard(dict(self.headers.items()))
+        except AuthError as exc:
+            LOGGER.warning("dashboard auth denied path=%s status=%d reason=%s", self.path, exc.status, exc.message)
+            self._send_json(exc.status, {"error": exc.message})
+            return None
+
+    def _serve_dashboard(self, section: str, rel_path: str) -> None:
+        dash_root = self.server.config.dashboards_dir
+        if dash_root is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboards are not configured on this server."})
+            return
+        section_root = (dash_root / section).resolve()
+        if not section_root.is_dir():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Dashboard '{section}' is not published yet."})
+            return
+        clean_rel = rel_path.lstrip("/") or "index.html"
+        if ".." in Path(clean_rel).parts:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid dashboard asset path."})
+            return
+        candidate = (section_root / clean_rel).resolve()
+        try:
+            candidate.relative_to(section_root)
+        except ValueError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Path escapes dashboard root."})
+            return
+        if not candidate.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard asset not found."})
+            return
+        content_types = {
+            ".html": "text/html; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".csv": "text/csv; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+        }
+        ctype = content_types.get(candidate.suffix.lower())
+        if ctype is None:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Unsupported dashboard asset type."})
+            return
+        data = candidate.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if path == "/healthz":
             self._send_json(HTTPStatus.OK, {"status": "ok"})
             return
+
+        for section in ("validate", "bench"):
+            if path == f"/{section}":
+                if self._require_dashboard_auth() is None:
+                    return
+                self.send_response(HTTPStatus.FOUND)
+                self._send_security_headers()
+                self.send_header("Location", f"/{section}/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            prefix = f"/{section}/"
+            if path.startswith(prefix):
+                if self._require_dashboard_auth() is None:
+                    return
+                self._serve_dashboard(section, path[len(prefix):])
+                return
 
         user_email = self._require_auth()
         if user_email is None:
@@ -328,9 +399,46 @@ class _PortalHandler(BaseHTTPRequestHandler):
 
         cfg = self.server.config
         if path == "/":
+            portal_host = urlsplit(cfg.portal_url).netloc or cfg.portal_url
+            dashboard_nav = ""
+            if cfg.dashboards_dir is not None and cfg.dashboards_dir.is_dir():
+                dashboard_nav = (
+                    '<nav class="portal-nav">'
+                    '<a href="/validate/">Test Health (/validate/)</a>'
+                    '<a href="/bench/">Benchmarks (/bench/)</a>'
+                    "</nav>"
+                )
+            windows_card = ""
+            windows_link = ""
+            if cfg.farmd_windows_download_path is not None and cfg.farmd_windows_download_path.is_file():
+                win_sha = _sha256_file(cfg.farmd_windows_download_path)
+                win_size_kib = max(1, cfg.farmd_windows_download_path.stat().st_size // 1024)
+                windows_card = (
+                    '<section class="card windows-card">'
+                    "<h2>Windows Desktop Client &amp; Tray (<code>farmd.exe</code>)</h2>"
+                    "<p class=\"hint\">Download and double-click <code>farmd.exe</code> to open the local "
+                    "installer walkthrough and launch the Windows system tray. Because this preview build is "
+                    "unsigned, Windows SmartScreen may ask you to click <strong>More info &rarr; Run anyway</strong>. "
+                    "Copy the <strong>farmd Server Key</strong> below when the installer asks for it.</p>"
+                    '<div class="downloads" style="margin-bottom:0.85rem;">'
+                    '<a class="dl-primary" href="/downloads/farmd.exe" id="dl-farmd-exe">'
+                    f"Download farmd.exe ({win_size_kib:,} KiB)</a>"
+                    "</div>"
+                    '<dl class="meta-grid" style="margin-bottom:0;">'
+                    f"<dt>Windows SHA-256</dt><dd id=\"win-sha256\">{html.escape(win_sha, quote=True)}</dd>"
+                    "</dl>"
+                    "</section>"
+                )
+                windows_link = (
+                    '<a class="dl-link" href="/downloads/farmd.exe">farmd.exe (Windows client &amp; tray)</a>'
+                )
             rendered = (
                 self.server.ui_template
                 .replace("__USER_EMAIL__", html.escape(user_email, quote=True))
+                .replace("__PORTAL_HOST__", html.escape(portal_host, quote=True))
+                .replace("__DASHBOARD_NAV__", dashboard_nav)
+                .replace("__WINDOWS_CLIENT_CARD__", windows_card)
+                .replace("__WINDOWS_DOWNLOAD_LINK__", windows_link)
                 .replace("__SSH_USER__", html.escape(cfg.ssh_user, quote=True))
                 .replace("__SSH_HOST__", html.escape(cfg.ssh_host, quote=True))
                 .replace(
@@ -350,6 +458,9 @@ class _PortalHandler(BaseHTTPRequestHandler):
             return
         if path == "/downloads/farmd":
             self._send_file(cfg.farmd_download_path, "application/octet-stream", "farmd")
+            return
+        if path == "/downloads/farmd.exe":
+            self._send_file(cfg.farmd_windows_download_path, "application/octet-stream", "farmd.exe")
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
@@ -402,6 +513,9 @@ class _PortalHandler(BaseHTTPRequestHandler):
         farmd_sha256: Optional[str] = None
         if cfg.farmd_download_path is not None and cfg.farmd_download_path.is_file():
             farmd_sha256 = _sha256_file(cfg.farmd_download_path)
+        farmd_windows_sha256: Optional[str] = None
+        if cfg.farmd_windows_download_path is not None and cfg.farmd_windows_download_path.is_file():
+            farmd_windows_sha256 = _sha256_file(cfg.farmd_windows_download_path)
 
         LOGGER.info(
             "registered worker=%s owner=%s authorized_keys=%s",
@@ -426,6 +540,8 @@ class _PortalHandler(BaseHTTPRequestHandler):
                     "install_ps1": "/downloads/install.ps1",
                     "farmd": "/downloads/farmd",
                     "farmd_sha256": farmd_sha256,
+                    "farmd_windows": "/downloads/farmd.exe" if farmd_windows_sha256 else None,
+                    "farmd_windows_sha256": farmd_windows_sha256,
                 },
                 "install_commands": build_install_commands(cfg, worker_name, farmd_sha256),
             },
@@ -446,8 +562,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--farmd-bin", required=True, help="Path to farmd binary used for token minting")
     ap.add_argument("--farmd-state-dir", required=True, help="Path to farmd server state directory")
     ap.add_argument("--authorized-keys", required=True, help="Path to farmd tunnel authorized_keys")
-    ap.add_argument("--farmd-download", default="", help="Path to farmd binary served at /downloads/farmd")
+    ap.add_argument("--farmd-download", default="", help="Path to Linux farmd binary served at /downloads/farmd")
+    ap.add_argument(
+        "--farmd-windows-download",
+        default="",
+        help="Optional path to Windows farmd.exe client served at /downloads/farmd.exe",
+    )
     ap.add_argument("--allowlist", required=True, help="Path to approved users allowlist file")
+    ap.add_argument(
+        "--dashboard-allowlist",
+        default="",
+        help="Optional path to read-only dashboard viewer allowlist file (combined with --allowlist)",
+    )
+    ap.add_argument(
+        "--dashboards-dir",
+        default="",
+        help="Optional directory containing static validate/ and bench/ dashboards",
+    )
 
     auth_group = ap.add_argument_group("Authentication (choose exactly one mode)")
     auth_group.add_argument("--cf-team-domain", default="", help="Cloudflare Access team domain (<team>.cloudflareaccess.com)")
@@ -466,6 +597,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     try:
         allowlist = Allowlist.from_file(Path(args.allowlist))
+        dashboard_allowlist = (
+            Allowlist.from_file(Path(args.dashboard_allowlist), allow_empty=True)
+            if args.dashboard_allowlist
+            else None
+        )
         proxy_secret = (
             Path(args.proxy_secret_file).read_text(encoding="utf-8").strip()
             if args.proxy_secret_file
@@ -473,6 +609,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         authenticator = PortalAuthenticator(
             allowlist=allowlist,
+            dashboard_allowlist=dashboard_allowlist,
             cf_team_domain=args.cf_team_domain or None,
             cf_audience=args.cf_audience or None,
             jwks_file=Path(args.jwks_file) if args.jwks_file else None,
@@ -490,6 +627,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             farmd_state_dir=Path(args.farmd_state_dir),
             authorized_keys_path=Path(args.authorized_keys),
             farmd_download_path=Path(args.farmd_download) if args.farmd_download else None,
+            farmd_windows_download_path=(
+                Path(args.farmd_windows_download) if args.farmd_windows_download else None
+            ),
+            dashboards_dir=Path(args.dashboards_dir) if args.dashboards_dir else None,
         )
     except (AuthConfigError, ValueError, OSError) as exc:
         print(f"farm-portal configuration error: {exc}", file=sys.stderr)

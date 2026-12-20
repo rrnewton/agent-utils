@@ -123,7 +123,7 @@ class Allowlist:
     usernames: frozenset[str]
 
     @classmethod
-    def from_file(cls, path: Path) -> "Allowlist":
+    def from_file(cls, path: Path, *, allow_empty: bool = False) -> "Allowlist":
         if not path.is_file():
             raise AuthConfigError(f"allowlist file does not exist: {path}")
         emails: set[str] = set()
@@ -136,9 +136,15 @@ class Allowlist:
                 emails.add(line)
             else:
                 usernames.add(line)
-        if not emails and not usernames:
+        if not allow_empty and not emails and not usernames:
             raise AuthConfigError(f"allowlist file is empty (fail-closed): {path}")
         return cls(emails=frozenset(emails), usernames=frozenset(usernames))
+
+    def union(self, other: "Allowlist") -> "Allowlist":
+        return Allowlist(
+            emails=self.emails | other.emails,
+            usernames=self.usernames | other.usernames,
+        )
 
     def is_allowed(self, email: str) -> bool:
         normalized = email.strip().lower()
@@ -216,6 +222,7 @@ class PortalAuthenticator:
         self,
         *,
         allowlist: Allowlist,
+        dashboard_allowlist: Optional[Allowlist] = None,
         cf_team_domain: Optional[str] = None,
         cf_audience: Optional[str] = None,
         jwks_file: Optional[Path] = None,
@@ -240,6 +247,9 @@ class PortalAuthenticator:
             raise AuthConfigError("Only one auth mode may be configured at a time.")
 
         self._allowlist = allowlist
+        self._dashboard_allowlist = (
+            allowlist.union(dashboard_allowlist) if dashboard_allowlist is not None else allowlist
+        )
         self._wall_clock = wall_clock
         self._dev_user: Optional[str] = None
         self._proxy_secret: Optional[str] = None
@@ -284,8 +294,8 @@ class PortalAuthenticator:
             return "proxy-secret"
         return "dev-user"
 
-    def authenticate(self, headers: Mapping[str, str]) -> str:
-        """Return the authenticated, allowlisted user email or raise AuthError(403)."""
+    def _verify_identity(self, headers: Mapping[str, str]) -> str:
+        """Verify request credentials and return the normalized email without checking tier allowlists."""
         ci_headers = {k.lower(): v for k, v in headers.items()}
 
         if self._dev_user is not None:
@@ -294,10 +304,21 @@ class PortalAuthenticator:
             email = self._verify_proxy_secret(ci_headers)
         else:
             email = self._verify_cf_jwt(ci_headers)
+        return email.strip().lower()
 
+    def authenticate(self, headers: Mapping[str, str]) -> str:
+        """Return the authenticated, allowlisted user email or raise AuthError(403)."""
+        email = self._verify_identity(headers)
         if not self._allowlist.is_allowed(email):
             raise AuthError(403, "Authenticated user is not on the farm portal allowlist.")
-        return email.strip().lower()
+        return email
+
+    def authenticate_dashboard(self, headers: Mapping[str, str]) -> str:
+        """Return the authenticated dashboard viewer email or raise AuthError(403)."""
+        email = self._verify_identity(headers)
+        if not self._dashboard_allowlist.is_allowed(email):
+            raise AuthError(403, "Authenticated user is not on the farm dashboard allowlist.")
+        return email
 
     def _verify_proxy_secret(self, ci_headers: Mapping[str, str]) -> str:
         assert self._proxy_secret is not None

@@ -668,3 +668,93 @@ def test_powershell_installer_static_and_parser_check() -> None:
         # Windows .exe parser check when WSL interop is unavailable.
         if not (ps_exe.endswith(".exe") and res.returncode != 0 and "Invalid argument" in res.stderr):
             assert res.returncode == 0, f"PowerShell syntax check failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: PortalEnv) -> None:
+    # Unconfigured Windows download returns 404 and hides the card.
+    tok_alice = _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")
+    st_missing, _, _ = _http_request(
+        portal_env.base_url, "/downloads/farmd.exe", headers={"Cf-Access-Jwt-Assertion": tok_alice}
+    )
+    assert st_missing == 404
+    st_home, _, home_bytes = _http_request(
+        portal_env.base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_alice}
+    )
+    assert st_home == 200
+    assert b"/downloads/farmd.exe" not in home_bytes
+
+    # Configured Windows binary + optional Tier 2 dashboard allowlist.
+    dash_allow = tmp_path / "dash-allowlist.txt"
+    dash_allow.write_text("viewer@example.com\n", encoding="utf-8")
+    dash_dir = tmp_path / "dashboards"
+    (dash_dir / "validate").mkdir(parents=True)
+    (dash_dir / "validate" / "index.html").write_text("<h1>validate ok</h1>", encoding="utf-8")
+    fake_win = tmp_path / "farmd.exe"
+    win_payload = b"MZfake-windows-farmd-client-payload"
+    fake_win.write_bytes(win_payload)
+    expected_win_sha = hashlib.sha256(win_payload).hexdigest()
+
+    priv_key, jwks_path = _make_rsa_jwks(tmp_path, kid="kid-win")
+    fixed_now = 1_500_000_000.0
+    auth = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(portal_env.allowlist_path),
+        dashboard_allowlist=portal_auth.Allowlist.from_file(dash_allow, allow_empty=True),
+        cf_team_domain=TEAM_DOMAIN,
+        cf_audience=AUDIENCE,
+        jwks_file=jwks_path,
+        wall_clock=lambda: fixed_now,
+    )
+    cfg = portal_server.PortalConfig(
+        portal_url="https://farm.example.com",
+        ssh_host="farm-server.example.com",
+        ssh_user="farmd",
+        ssh_host_fingerprint=SSH_FP,
+        ssh_known_hosts_line=f"farm-server.example.com {_make_ed25519_pubkey(42, '')}",
+        farmd_server_key=SERVER_KEY,
+        farmd_bin=portal_env.fake_farmd,
+        farmd_state_dir=portal_env.state_dir,
+        authorized_keys_path=portal_env.authz_path,
+        farmd_download_path=portal_env.fake_download,
+        farmd_windows_download_path=fake_win,
+        dashboards_dir=dash_dir,
+    )
+    httpd = portal_server.FarmPortalServer(("127.0.0.1", 0), cfg, auth)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host_raw, port_raw = httpd.server_address[:2]
+    base_url = f"http://{host_raw.decode('ascii') if isinstance(host_raw, bytes) else host_raw}:{int(port_raw)}"
+    try:
+        tok_worker = _sign_cf_jwt(priv_key, email="alice@example.com", kid="kid-win")
+        tok_viewer = _sign_cf_jwt(priv_key, email="viewer@example.com", kid="kid-win")
+
+        st, _, html_body = _http_request(base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_worker})
+        assert st == 200
+        assert b"/downloads/farmd.exe" in html_body
+        assert expected_win_sha.encode("ascii") in html_body
+        assert b"/validate/" in html_body
+
+        st, hdrs, dl_bytes = _http_request(
+            base_url, "/downloads/farmd.exe", headers={"Cf-Access-Jwt-Assertion": tok_worker}
+        )
+        assert st == 200
+        assert dl_bytes == win_payload
+        assert hdrs.get("x-content-sha256") == expected_win_sha
+        assert 'filename="farmd.exe"' in hdrs.get("content-disposition", "")
+
+        # Tier 2 viewer can read /validate/ but is denied / and /downloads/farmd.exe.
+        st_v, _, body_v = _http_request(
+            base_url, "/validate/", headers={"Cf-Access-Jwt-Assertion": tok_viewer}
+        )
+        assert st_v == 200
+        assert b"validate ok" in body_v
+        st_deny_home, _, _ = _http_request(
+            base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_viewer}
+        )
+        assert st_deny_home == 403
+        st_deny_dl, _, _ = _http_request(
+            base_url, "/downloads/farmd.exe", headers={"Cf-Access-Jwt-Assertion": tok_viewer}
+        )
+        assert st_deny_dl == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

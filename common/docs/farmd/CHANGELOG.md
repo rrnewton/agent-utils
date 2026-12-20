@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.41.0] - 2026-12-20
+
+### Added
+
+- The farmd registration portal (`rs/farmd/portal/`) now supports `--farmd-windows-download PATH` to serve `/downloads/farmd.exe` with `X-Content-Sha256` and render a prominent Windows Client download card (with SHA-256 and one-click server-key copy) on the registration page, plus optional `--dashboard-allowlist` and `--dashboards-dir` for Tier 2 static dashboards (#3105 farmd-tray-dashboard).
+
 ## [0.40.0] - 2026-12-20
 
 ### Added

@@ -6,7 +6,7 @@ Self-service worker onboarding portal and interactive CLI pairing installers for
 
 | File | Purpose |
 |---|---|
-| `server.py` | Dependency-minimal Python HTTP server (`127.0.0.1:8420`) serving the registration UI, `POST /api/register`, and `/downloads/*` with `X-Content-Sha256`. |
+| `server.py` | Dependency-minimal Python HTTP server (`127.0.0.1:8420`) serving the registration UI, `POST /api/register`, `/downloads/*` (including optional `/downloads/farmd.exe`) with `X-Content-Sha256`, and optional read-only dashboards (`/validate/`, `/bench/`). |
 | `auth.py` | Fail-closed Cloudflare Access RS256 JWT + JWKS verification (and optional shared-secret proxy mode / `--dev-user` test mode) + explicit allowlist. |
 | `validation.py` | Strict worker-name slug check, single-line OpenSSH `ssh-ed25519` wire-format validation, and atomic/idempotent `authorized_keys` writer. |
 | `ui.html` | Dark-mode registration page (no external CDN assets). |
