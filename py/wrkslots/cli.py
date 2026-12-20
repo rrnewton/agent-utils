@@ -41279,7 +41279,7 @@ def _eden_scoped_draft_nodes(
     return captured.nodes
 
 
-def _eden_salvage_draft_nodes(
+def _eden_salvage_census(
     config: Config,
     checkout: Checkout,
     *,
@@ -41287,25 +41287,57 @@ def _eden_salvage_draft_nodes(
     generation: int | None,
     runner: eden.Runner,
     slot_path: Path | None = None,
-) -> tuple[str, ...]:
-    """Own-draft census for dead-owner Eden salvage (#2824).
+) -> tuple[tuple[str, ...], tuple[_EdenCustodyEntry, ...]]:
+    """Ledger drafts and unjudged custody for Eden salvage (#3187).
 
-    Salvage preserves work a dead owner can no longer judge, so its
-    census is wider than finish accounting's ledger scoping: the
-    ledger capture (the current stack unioned in) plus every store
-    draft no slot's ledger accounts for. A stack built and abandoned
-    between captures, with the working copy back at its base, is in
-    neither the ledger nor the current stack; finish accounting
-    refuses it as unjudged, but a dead-owner removal has no judge
-    left, so salvage archives it instead of letting `eden remove`
-    destroy it. A draft a sibling slot's ledger records stays that
-    slot's, and a disowned draft stays disowned: neither is this
-    checkout's work to bundle. A recorded capture failure does not
-    refuse here either: the unfiltered candidate census covers the
-    drafts the failed capture may have missed, hidden ones included,
-    and archiving them closes the gap preservation-wise. The result
-    feeds `classify_drafts` as its own set, whose landed/open
-    reading still keeps landed drafts out; trailer-only open drafts are bundled too.
+    The census used to union the two, and a real removal showed
+    what that costs. A clean review checkout at its recorded head
+    enumerated 859 drafts in 290 disconnected components, exported
+    701 of them, then spent the whole Sapling cap writing an
+    885 MB partial patch for a landing-scoreboard merge from the
+    month before the slot existed. Siblings only mark exact nodes,
+    on purpose, so a sibling's amended versions and hidden
+    predecessors, every stack a removed slot left behind and
+    anything committed directly in the backing store all arrive
+    unrecorded, and dates and authors stay marks rather than
+    filters. No pool number fixes a census that wide.
+
+    The case the wide census protected is real, though. A stack
+    built and abandoned between captures, with the working copy
+    back at its base, sits in neither the ledger nor the stack,
+    and a dead owner can't judge it. Where the old argument broke
+    was its last step, because `eden remove` doesn't destroy that
+    stack. Removal takes the mount, the per-slot daemon and the
+    slot's state, while the backing repository is shared storage
+    outside the slot that nothing in the removal sequence names,
+    so the drafts survive exactly where they were, readable from
+    the backing or any sibling checkout. What removal destroys is
+    the context: the ledger, the slot's dates, and the fact that
+    this census saw these candidates while this slot stood.
+
+    So the two sets part here, and only the ledger is work this
+    slot provably owns. That's the capture, current stack unioned
+    in, and it's the only set that feeds `classify_drafts` -- whose
+    landed/open reading still keeps landed drafts out, with
+    trailer-only open drafts bundled -- beside the manifest, the
+    bundle and the exports, which restores finish accounting's
+    attribution rule to salvage. Every candidate no slot's ledger
+    records comes back as a custody row instead, hidden ones
+    included, for the receipt to name against the backing
+    repository. A draft a sibling's ledger records isn't custody,
+    since that slot is still its judge, and a disowned draft stays
+    disowned. A recorded capture failure doesn't refuse here
+    either: the unfiltered candidate census covers the drafts the
+    failed capture may have missed, and recording their custody
+    closes the gap context-wise while the drafts themselves stay
+    in the backing.
+
+    The durability argument holds only while the backing lives.
+    Deleting or reseeding one should refuse while custody receipts
+    name drafts in it that nobody archived or judged, and archiving
+    orphans once, deliberately and outside any locks, belongs
+    there too. This slice doesn't build that gate, and #3187 says
+    so rather than leaving the reader to assume it.
     """
 
     runner = _accounting_runner(runner)
@@ -41345,13 +41377,17 @@ def _eden_salvage_draft_nodes(
         )
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
-    own = set(captured.nodes)
-    own.update(
-        node
-        for node, _author, _when, _subject, recorded_by in candidates
-        if recorded_by is None
-    )
-    return tuple(sorted(own))
+    custody = tuple(sorted(
+        (
+            _EdenCustodyEntry(
+                node=node, author=author, date=when, subject=subject
+            )
+            for node, author, when, subject, recorded_by in candidates
+            if recorded_by is None
+        ),
+        key=lambda entry: entry.node,
+    ))
+    return captured.nodes, custody
 
 
 def _sibling_draft_nodes(
@@ -41489,6 +41525,23 @@ class _EdenParentEntry:
 
 
 @dataclasses.dataclass(frozen=True)
+class _EdenCustodyEntry:
+    """One store draft no slot's ledger records, by its census row.
+
+    The candidate query already returns every field here, so
+    custody costs no Sapling call of its own. ``date`` is the unix
+    date that query parsed, which can be zero where Sapling's
+    answer didn't parse; it's a mark for whoever judges the draft
+    later, never a filter.
+    """
+
+    node: str
+    author: str
+    date: int
+    subject: str
+
+
+@dataclasses.dataclass(frozen=True)
 class _EdenManifest:
     """One Eden checkout's salvageable state, content-addressed (#2824)."""
 
@@ -41498,6 +41551,12 @@ class _EdenManifest:
     backing_repo: str
     entries: tuple[_EdenFileEntry, ...]
     parents: tuple[_EdenParentEntry, ...]
+    # The unjudged candidates this enumeration saw (#3187), outside
+    # the manifest payload and its digest the way the parents are.
+    # None is an archive written before custody existed, which
+    # isn't the same reading as a census that saw none, and a
+    # mounted enumeration always carries a tuple.
+    unjudged_custody: tuple[_EdenCustodyEntry, ...] | None
     drafts: tuple[eden.DraftInfo, ...]
     bases: tuple[str, ...]
     bundle_nodes: tuple[str, ...]
@@ -41508,8 +41567,19 @@ class _EdenManifest:
 
     @property
     def needed(self) -> bool:
+        # Custody alone counts (#3187). The receipt is the whole
+        # point of a custody-only archive, so a clean checkout in a
+        # store holding unrecorded drafts still takes the gated
+        # path and archives that receipt, rather than removing clean
+        # and losing the context with the slot. The other side is
+        # just as real: a candidate appearing after the pre-lock
+        # census saw none makes the fresh judgement need salvage it
+        # holds no proof for, so that removal refuses and the rerun
+        # records the custody. Once a proof stands, sibling activity
+        # can't invalidate it, because custody sits outside the
+        # digest the re-check compares.
         return bool(
-            self.entries or self.drafts
+            self.entries or self.drafts or self.unjudged_custody
             or self.source_revision != self.recorded_head
         )
 
@@ -42037,11 +42107,13 @@ def _enumerate_eden_manifest_timed(
 
     Daemon and revision proof from ``eden info`` cross-checked with
     the working-copy parent; entries from ``sl status --print0
-    --copies`` plus ignored entries; own drafts from the salvage
-    census (the ledger capture plus store drafts no slot's ledger
-    accounts for) and ``classify_drafts``, whose unaccounted and open sets are
-    the salvage set. A stack built and abandoned between ledger
-    captures is salvaged, not missed, before anything is copied.
+    --copies`` plus ignored entries; own drafts from the ledger
+    capture alone and ``classify_drafts``, whose unaccounted and
+    open sets are the salvage set. Store drafts no slot's ledger
+    records ride beside them as custody (#3187), so a stack built
+    and abandoned between ledger captures is named in the receipt
+    and stays readable in the backing, rather than bundled as if
+    this slot owned it along with every other orphan in the store.
     Parent versions come from path-scoped reads of the surviving
     changed tracked paths alone, after cache and provisioned
     exclusions decide, so removal never lists the revision
@@ -42205,7 +42277,7 @@ def _enumerate_eden_manifest_timed(
         None if config.identity is None
         else f"{config.identity.name} <{config.identity.email}>"
     )
-    own_nodes = _eden_salvage_draft_nodes(
+    own_nodes, custody = _eden_salvage_census(
         config, checkout, slot=record.slot, generation=record.generation,
         runner=runner, slot_path=slot_path,
     )
@@ -42243,6 +42315,7 @@ def _enumerate_eden_manifest_timed(
         backing_repo=info.backing_repo,
         entries=tuple(entries),
         parents=parents,
+        unjudged_custody=custody,
         drafts=drafts,
         bases=bases,
         bundle_nodes=bundled,
@@ -42338,6 +42411,26 @@ def _eden_receipt_payload(
             }
             for parent in manifest.parents
         ],
+        # Outside the payload for a different reason (#3187): the
+        # digest binds what this checkout holds, while custody is a
+        # reading of the shared store at one moment, so a sibling
+        # committing during the removal mustn't invalidate the proof
+        # at the re-check. An older reader ignores the key and
+        # recomputes a digest that still matches, and the schema
+        # stays 1. The rows name the backing repository the drafts
+        # stay in, since that's where whoever judges them looks.
+        "unjudged_custody": {
+            "backing_repo": manifest.backing_repo,
+            "candidates": [
+                {
+                    "node": entry.node,
+                    "author": entry.author,
+                    "date": entry.date,
+                    "subject": entry.subject,
+                }
+                for entry in manifest.unjudged_custody or ()
+            ],
+        },
         "drafts": [
             {
                 "node": draft.node,
@@ -42438,6 +42531,63 @@ def _eden_parents_from_receipt(
             target=target if isinstance(target, str) else None,
         ))
     return tuple(parents)
+
+
+def _eden_custody_from_receipt(
+    receipt: Mapping[str, object],
+) -> tuple[_EdenCustodyEntry, ...] | None:
+    """The receipt's custody rows, or None when the key is absent.
+
+    Absence is an archive written before #3187, and it needs none
+    of the parents' discrimination: custody preserves context
+    rather than bytes, so an older archive that never recorded it
+    still proves everything it archived, while a caller holding a
+    proof compares the rows directly and a deleted key fails there.
+    A present key is judged strictly all the same. Its backing
+    repository has to be the receipt's own, because a custody list
+    pointing at another store sends whoever judges these drafts to
+    a repository that never held them, and a node named twice isn't
+    a census anybody took.
+    """
+
+    if "unjudged_custody" not in receipt:
+        return None
+    custody = _as_mapping(
+        receipt.get("unjudged_custody"), "Eden salvage receipt.unjudged_custody"
+    )
+    if custody.get("backing_repo") != receipt.get("backing_repo"):
+        raise Refusal(
+            "Eden salvage receipt custody names a different backing "
+            "repository from the receipt's own"
+        )
+    entries: list[_EdenCustodyEntry] = []
+    for item in _as_list(
+        custody.get("candidates"), "Eden salvage receipt custody.candidates"
+    ):
+        row = _as_mapping(item, "Eden salvage receipt custody candidate")
+        node = _as_str(row.get("node"), "receipt custody.node")
+        date = row.get("date")
+        if not eden._NODE_RE.fullmatch(node) or not isinstance(date, int) or (
+            isinstance(date, bool)
+        ):
+            # The census parses Sapling's unix date as it stands, so
+            # a date before 1970 or an unparsed zero is a row this
+            # code itself can write and has to read back.
+            raise Refusal(
+                f"Eden salvage receipt custody candidate {node!r} has "
+                "an unknown shape"
+            )
+        entries.append(_EdenCustodyEntry(
+            node=node,
+            author=_as_str(row.get("author"), "receipt custody.author"),
+            date=date,
+            subject=_as_str(row.get("subject"), "receipt custody.subject"),
+        ))
+    if len({entry.node for entry in entries}) != len(entries):
+        raise Refusal(
+            "Eden salvage receipt custody names a draft twice"
+        )
+    return tuple(entries)
 
 
 def _eden_parent_filenode_gap(
@@ -42550,6 +42700,7 @@ def _manifest_from_receipt(
         backing_repo=_as_str(receipt.get("backing_repo"), "receipt.backing_repo"),
         entries=tuple(entries),
         parents=parents or (),
+        unjudged_custody=_eden_custody_from_receipt(receipt),
         drafts=tuple(drafts),
         bases=tuple(
             _as_str(base, "receipt base")
@@ -42581,6 +42732,7 @@ def _verify_eden_archive_files(
     archive_dir: Path, receipt: Mapping[str, object],
     *,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
+    expected_custody: Sequence[_EdenCustodyEntry] | None = None,
 ) -> str | None:
     """Re-hash every archived file; the failed check name, or None.
 
@@ -42593,7 +42745,26 @@ def _verify_eden_archive_files(
     filenode archive expects no records, which is why the check
     runs beside the filenode discrimination rather than instead
     of it.
+
+    ``expected_custody`` binds the same way, and for the same
+    reason: the digest can't carry a store reading, so custody
+    rows edited or deleted between salvage and the re-check would
+    otherwise verify themselves. What a caller passes is the
+    proof's own snapshot, never a fresh census, because a sibling
+    committing meanwhile changes the store without changing what
+    this archive recorded. A standalone caller knows no snapshot
+    and passes none, which is also how an archive written before
+    custody existed still verifies.
     """
+
+    if expected_custody is not None:
+        if _eden_custody_from_receipt(receipt) != tuple(expected_custody):
+            return "unjudged-custody"
+    else:
+        # Judged for shape even where nobody holds the snapshot, so
+        # a malformed list refuses instead of riding through a
+        # standalone verification unread.
+        _eden_custody_from_receipt(receipt)
 
     for item in _as_list(receipt.get("files"), "Eden salvage receipt.files"):
         entry = _as_mapping(item, "Eden salvage receipt file")
@@ -42937,6 +43108,7 @@ def _verify_eden_archive(
     source: Path,
     full: bool = True,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
+    expected_custody: Sequence[_EdenCustodyEntry] | None = None,
 ) -> dict[str, object]:
     with _eden_item_stretch("Eden proof"):
         return _verify_eden_archive_timed(
@@ -42946,6 +43118,7 @@ def _verify_eden_archive(
             source=source,
             full=full,
             expected_parents=expected_parents,
+            expected_custody=expected_custody,
         )
 
 
@@ -42957,11 +43130,12 @@ def _verify_eden_archive_timed(
     source: Path,
     full: bool = True,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
+    expected_custody: Sequence[_EdenCustodyEntry] | None = None,
 ) -> dict[str, object]:
     """Read back one Eden salvage archive (#2824).
 
-    ``expected_parents`` binds the receipt's parent records to
-    records the caller holds independently, as
+    ``expected_parents`` and ``expected_custody`` bind the
+    receipt's records to ones the caller holds independently, as
     ``_verify_eden_archive_files`` describes.
 
     Every archived file is re-hashed; the bundle is unbundled into a
@@ -42996,7 +43170,8 @@ def _verify_eden_archive_timed(
         return _eden_finish_verification(verification)
 
     failed = _verify_eden_archive_files(
-        archive_dir, receipt, expected_parents=expected_parents
+        archive_dir, receipt, expected_parents=expected_parents,
+        expected_custody=expected_custody,
     )
     if failed is not None:
         verification["files"] = "failed"
@@ -43082,22 +43257,37 @@ def _verify_eden_archive_timed(
         # parent absent from the clone is pulled, and only a
         # parent neither cloned nor pullable downgrades the
         # draft to bundle-only.
-        clone = scratch_root / "patch-clone"
-        rc, _out, stderr = runner(
-            ["sl", "clone", "--noupdate", str(source), str(clone)]
-        )
-        if rc != 0:
-            return fail("patch-scratch", stderr.strip() or "sl clone failed")
-        if not _eden_clone_isolation_proven(clone, source):
-            return fail(
-                "scratch-isolation",
-                "patch-proof scratch is not store-isolated; "
-                "refusing to goto/import in a shared store",
-            )
+        #
+        # The clone runs only where something needs proving in it
+        # (#3187): a non-merge draft patch to import, or a
+        # working-copy patch to apply. It used to run
+        # unconditionally, so a custody-only archive -- a receipt
+        # and nothing else -- paid for a clone of the whole backing
+        # graph, and so did an archive of untracked files or of a
+        # merge the bundle already proved. Nothing about the proof
+        # levels changes, because the merges below still read
+        # bundle-only and an absent patch still reads none.
         draft_entries = [
             _as_mapping(item, "Eden salvage receipt draft")
             for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
         ]
+        patch_info = receipt.get("working_copy_patch")
+        clone: Path | None = None
+        if isinstance(patch_info, Mapping) or any(
+            len(draft.parents) <= 1 for draft in manifest.drafts
+        ):
+            clone = scratch_root / "patch-clone"
+            rc, _out, stderr = runner(
+                ["sl", "clone", "--noupdate", str(source), str(clone)]
+            )
+            if rc != 0:
+                return fail("patch-scratch", stderr.strip() or "sl clone failed")
+            if not _eden_clone_isolation_proven(clone, source):
+                return fail(
+                    "scratch-isolation",
+                    "patch-proof scratch is not store-isolated; "
+                    "refusing to goto/import in a shared store",
+                )
         for draft, entry in zip(manifest.drafts, draft_entries, strict=True):
             if len(draft.parents) > 1:
                 patch_results.append({
@@ -43105,6 +43295,7 @@ def _verify_eden_archive_timed(
                     "reason": "merge draft; covered by the bundle proof",
                 })
                 continue
+            assert clone is not None  # the clone runs for a non-merge draft
             parent = draft.parents[0] if draft.parents else "null"
             rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
             if rc != 0:
@@ -43132,8 +43323,8 @@ def _verify_eden_archive_timed(
                 )
             patch_results.append({"node": draft.node, "result": "import-verified"})
         verification["patches"] = patch_results
-        patch_info = receipt.get("working_copy_patch")
         if isinstance(patch_info, Mapping):
+            assert clone is not None  # the clone runs for a working-copy patch
             rc, _out, _err = runner(
                 ["sl", "-R", str(clone), "goto", manifest.source_revision]
             )
@@ -43257,9 +43448,13 @@ def _salvage_eden_checkout_timed(
     Files are copied byte for byte (symlinks by target), each
     changed tracked path's parent version is re-read from the
     pinned revision and archived under ``parent/`` (#3187, which
-    is what finally preserves a missing file), unaccounted
-    drafts are bundled against their maximal public ancestors and
-    exported per commit, and everything lands staged under
+    is what finally preserves a missing file), the ledger's
+    unaccounted drafts are bundled against their maximal public
+    ancestors and exported per commit -- merges excepted, since the
+    bundle carries those and an export would diff one against its
+    first parent -- store drafts nobody judged are named in the
+    receipt's custody list and left in the backing, and everything
+    lands staged under
     ``<archive_root>/wrkslots-salvage/<machine>/<slot>/<generation>/
     <checkout>-eden-<digest>/``, fsynced, read back, then renamed
     into place. The receipt result is ``verified`` only when every
@@ -43273,6 +43468,19 @@ def _salvage_eden_checkout_timed(
     records the failed check, staging is renamed into place)
     before refusing; no orphaned ``.staging`` with a pending
     receipt is left behind, and nothing is deleted.
+
+    Custody is the snapshot the archive was created with, and
+    reuse keeps that snapshot rather than today's census. The
+    digest doesn't carry the shared store, so a sibling committing
+    between attempts leaves the same archive standing for the same
+    checkout, and rewriting it would re-export and re-bundle this
+    slot's own work -- on a pool, possibly to a refusal -- over a
+    draft that isn't this slot's. The drafts a later census saw
+    stay in the backing exactly as the recorded ones do; only their
+    context is the older reading, which is the same trade the
+    re-check makes when it doesn't let sibling activity invalidate
+    a proof. A malformed custody list is a different thing, and it
+    takes the ordinary damaged-archive path aside.
     """
 
     if runner is None:
@@ -43296,6 +43504,7 @@ def _salvage_eden_checkout_timed(
         try:
             existing = _load_eden_receipt(final)
             recorded_parents = _eden_parents_from_receipt(existing)
+            recorded_custody = _eden_custody_from_receipt(existing)
             if (
                 existing.get("digest") == manifest.digest
                 # The digest doesn't carry parent content (#3187),
@@ -43317,7 +43526,13 @@ def _salvage_eden_checkout_timed(
                         receipt_path=final / "receipt.json",
                         digest=manifest.digest,
                         source_revision=manifest.source_revision,
-                        manifest=manifest,
+                        # The archive's own custody snapshot, so the
+                        # re-check binds the receipt to what it
+                        # recorded rather than to a store that has
+                        # moved since (#3187).
+                        manifest=dataclasses.replace(
+                            manifest, unjudged_custody=recorded_custody
+                        ),
                     )
         except _EdenRemovalBudgetRefusal:
             # A spent budget says nothing about this archive (#3187):
@@ -43433,8 +43648,19 @@ def _salvage_eden_checkout_timed(
         if failure is None and manifest.drafts:
             (staging / "patches").mkdir(mode=0o700)
             draft_nodes = tuple(draft.node for draft in manifest.drafts)
+            merges = tuple(
+                draft for draft in manifest.drafts if len(draft.parents) > 1
+            )
+            for index, draft in enumerate(manifest.drafts):
+                if len(draft.parents) > 1:
+                    _write_eden_salvage_bytes(
+                        staging / "patches" / f"{index:03d}-{draft.node}.patch",
+                        eden.merge_draft_record(draft),
+                    )
             for argv, _output in eden.salvage_commands(
-                str(mount), staging, draft_nodes=draft_nodes, bases=manifest.bases
+                str(mount), staging, draft_nodes=draft_nodes,
+                merge_nodes=tuple(draft.node for draft in merges),
+                bases=manifest.bases,
             ):
                 if "diff" in argv:
                     continue
@@ -43486,6 +43712,7 @@ def _salvage_eden_checkout_timed(
             verification = _verify_eden_archive(
                 staging, receipt, runner=runner, source=mount, full=True,
                 expected_parents=manifest.parents,
+                expected_custody=manifest.unjudged_custody,
             )
         except _EdenRemovalBudgetRefusal:
             raise
@@ -43614,10 +43841,16 @@ def _assert_eden_salvage_current_timed(
     # receipt edited between salvage and here -- the key deleted,
     # or a parent file and its hash rewritten together -- fails
     # as parent:<path> instead of verifying itself (#3187).
+    # Custody binds to the proof the same way, and deliberately
+    # not to the fresh census above: a sibling committing during
+    # the removal changes the shared store without changing this
+    # checkout, so it can't invalidate the proof, while an edited
+    # or deleted custody list still fails by name.
     mount = _stored_path(config, checkout.path, "checkout path")
     verification = _verify_eden_archive(
         proof.archive_dir, receipt, runner=runner, source=mount,
         full=full_verify, expected_parents=proof.manifest.parents,
+        expected_custody=proof.manifest.unjudged_custody,
     )
     if verification["failed_check"] is not None:
         receipt["verification"] = verification
@@ -43681,7 +43914,12 @@ def _find_eden_salvage_proof_timed(
     rather than a refusal, which is what lets recovery's pre-lock
     pass salvage the current state again -- salvage moves the
     stale archive aside on its own -- instead of finding the same
-    damaged archive under the locks and refusing forever. The
+    damaged archive under the locks and refusing forever. A
+    malformed custody list takes the same no-proof answer on that
+    route, for the same reason, while a custody list that merely
+    read the shared store at another moment is still a proof: the
+    digest doesn't carry the store, and salvage keeps the
+    archive's snapshot. The
     gone and not-mounted routes know no fresh parents, so they
     pass none and stand on the filenode discrimination and the
     full verification below.
@@ -43722,6 +43960,7 @@ def _find_eden_salvage_proof_timed(
                 # lookup exists to allow (#3187).
                 try:
                     recorded_parents = _eden_parents_from_receipt(receipt)
+                    _eden_custody_from_receipt(receipt)
                 except (Refusal, StateError):
                     continue
                 if tuple(recorded_parents or ()) != tuple(expected_parents):
@@ -90889,6 +91128,7 @@ def _finish_remove_paths_in_policy(
                         source=backing if backing.exists() else mount,
                         full=True,
                         expected_parents=proof.manifest.parents,
+                        expected_custody=proof.manifest.unjudged_custody,
                     )
                     if verification["failed_check"] is not None:
                         receipt["verification"] = verification
@@ -94117,8 +94357,9 @@ def _removal_salvage(
                     eden_evidence.append(
                         f"checkout {item.name}: eden checkout enumerated "
                         "clean and accounted before the locks (no "
-                        "uncommitted entries, no unaccounted drafts, at "
-                        "its recorded revision); no Eden salvage needed"
+                        "uncommitted entries, no unaccounted drafts, no "
+                        "unjudged custody, at its recorded revision); "
+                        "no Eden salvage needed"
                     )
                     continue
             if proof is None and _eden_not_mounted(config, record, item):
@@ -94133,13 +94374,21 @@ def _removal_salvage(
                     eden_evidence.append(
                         f"checkout {item.name}: eden checkout enumerated "
                         "clean and accounted (no uncommitted entries, no "
-                        "unaccounted drafts, at its recorded revision); "
-                        "no Eden salvage needed"
+                        "unaccounted drafts, no unjudged custody, at its "
+                        "recorded revision); no Eden salvage needed"
                     )
                     continue
                 subjects = ", ".join(
                     [entry.path for entry in manifest.entries]
                     + [draft.node for draft in manifest.drafts]
+                    # A count, never the nodes (#3187): custody is a
+                    # reading of the whole shared store, and a refusal
+                    # naming 859 drafts this slot doesn't own wouldn't
+                    # help whoever has to act on it.
+                    + ([
+                        f"{len(manifest.unjudged_custody)} unjudged "
+                        "draft(s) for custody"
+                    ] if manifest.unjudged_custody else [])
                 ) or item.path
                 if not eden_salvage_may_run:
                     raise Refusal(
@@ -94176,11 +94425,15 @@ def _removal_salvage(
                     )
                 proofs.append(proof)
                 by_name[item.name] = proof
+            custody = proof.manifest.unjudged_custody
             eden_evidence.append(
                 f"checkout {item.name}: eden salvage archive "
                 f"{proof.archive_dir} digest {proof.digest} files "
                 f"{len(proof.manifest.entries)} drafts "
                 f"{len(proof.manifest.drafts)}"
+                # An archive from before custody existed doesn't get
+                # a zero it never read.
+                + ("" if custody is None else f" unjudged-custody {len(custody)}")
             )
         evidence += tuple(eden_evidence)
     return salvage, evidence, tuple(proofs)
@@ -132422,12 +132675,18 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "dead, the heartbeat TTL expired, and registered liveness dead or an attested stop; "
             "their files (each modified, removed or missing tracked path keeping its parent "
             "version's bytes under parent/, sizes batched and content a call a path), a per-commit "
-            "patch and a draft bundle for their unaccounted and trailer-only open drafts "
+            "patch for each non-merge draft and a draft bundle for their ledger's unaccounted and trailer-only open drafts "
             "(landed drafts get no bundle, since a trailer does not prove the current node was "
-            "pushed) against those drafts' maximal public ancestors, and a working-copy patch "
+            "pushed, and a merge takes a header record naming the bundle as its carrier rather "
+            "than an export) against those drafts' maximal public ancestors, and a working-copy patch "
             "are archived with a receipt under "
             "<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/ and read back before "
-            "eden remove. Ordinary Eden removal defers that fresh proof and the removal "
+            "eden remove. Store drafts no slot's ledger records aren't this slot's work, so "
+            "they go into the receipt's unjudged_custody list against the backing repository "
+            "and stay readable there, because eden remove doesn't destroy the backing; custody "
+            "alone still takes this gated path and archives a receipt and nothing else, with no "
+            "export, bundle or clone, since the read-back clones only where a patch needs it. "
+            "Ordinary Eden removal defers that fresh proof and the removal "
             "sequence out of the registry locks, behind a finish journal and the deletion "
             "flock; recovery, proof manifests, mixed Git-and-Eden rows, dirty or down-daemon "
             "validate checkouts, direct finishes and removals without a complete reconciled "
