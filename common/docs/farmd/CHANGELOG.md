@@ -24,7 +24,19 @@ the change that earns it, with every version copy (manifests, runtime constants,
   launcher, while `token_file_mode` is null with no `token-file-mode`
   problem, the one status combination Linux never produces. Status
   proves those managed files, not Task Manager's StartupApproved
-  switch. The evidence for the Windows client is a cross-build and an import check on the farm, plus a `windows-latest` CI smoke, and no interactive shell click is proven yet.
+  switch. Case gets its due on a filesystem that folds it: a collect
+  whose artifacts collide with `job.json`, `job.log`, or each other
+  refuses before it writes, and so does an install request whose
+  directories overlap until two artifacts would be one path, where a
+  prefix that is the config directory refuses on Linux too rather
+  than locking itself out. Dropping the journal is the transaction's
+  commit point now, with backup cleanup best effort after it, and
+  recovery renames a standing binary aside instead of deleting it, so
+  neither antivirus nor a running tray leaves a half-install. Only
+  the tray's first shell refusal ends it, since a Startup stub
+  restarts nothing. The CI artifact links its C runtime statically
+  and checks its embedded guides whole, so it's the binary the
+  evidence describes. The evidence for the Windows client is a cross-build and an import check on the farm, plus a `windows-latest` CI smoke, and no interactive shell click is proven yet.
 
 ## [0.37.0] - 2026-12-19
 

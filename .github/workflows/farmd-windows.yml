@@ -3,10 +3,23 @@ name: farmd windows client
 # #3105 farmd-tray-dashboard. The ordinary gate builds the host target,
 # which is exactly how the first Windows tray stood unbuilt in the tree
 # until somebody removed it. This job builds the client on Windows,
-# runs its unit tests there, and smokes the real .exe: refusals, tray
-# state, the dashboard fixture, and the installer into a temp tree. It
-# can't click a tray icon, and the smoke says so rather than implying
-# a runner's shell is a person's desktop.
+# runs its unit tests there, and smokes the real .exe: its imports and
+# embedded guides, refusals, tray state, the dashboard fixture, a
+# token DACL both ways, and the installer into temp trees, one of them
+# with a name cmd has to quote properly and a stub the smoke actually
+# runs. It can't click a tray icon, and the smoke says so rather than
+# implying a runner's shell is a person's desktop.
+#
+# The artifact here is the one a person would download to install
+# from, so it has to be the binary the evidence describes. Two things
+# would quietly make it a different one. The default MSVC toolchain
+# links the C runtime dynamically, which would leave the .exe wanting
+# VCRUNTIME140.dll on a clean Windows install that may not have it, so
+# the job asks for +crt-static and the smoke reads the import directory
+# back. And the embedded guides are symlinks in the tree, which a
+# checkout that doesn't materialize symlinks turns into small text
+# files holding paths, so symlinks are switched on before the checkout
+# and the smoke checks the guides whole.
 
 on:
   push:
@@ -20,7 +33,11 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
+      - name: Materialize symlinks
+        run: git config --global core.symlinks true
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:

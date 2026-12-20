@@ -257,8 +257,15 @@ Run `farmd help <command>` for each command's exact options.
   `job.log`, and artifacts at their declared paths, hash-checked). On
   Windows, collect refuses a declared path this machine can't hold
   safely before it writes anything — a colon, a trailing dot or space,
-  a device name — as `output-path-unsupported:`, because `C:/elsewhere`
-  is an ordinary relative path on the farm and a drive here.
+  a device name, one of `< > " | ? *` — as `output-path-unsupported:`,
+  because `C:/elsewhere` is an ordinary relative path on the farm and
+  a drive here. The whole set is judged together, since Windows folds
+  case: `JOB.JSON` is the record collect writes itself, and
+  `Out/a.txt` beside `out/a.txt` is one file, so a collision with
+  `job.json`, `job.log`, or another artifact refuses the same way
+  rather than quietly keeping one of them. Names that differ only in
+  the spelling of a shared directory collect fine, because Windows
+  merges the directory and keeps both files.
 - `dashboard [--listen 127.0.0.1:0] [--config FILE]` serves a read-only
   loopback page from one health snapshot, behind a per-process token in the
   printed URL; `--fixture FILE` replays a saved snapshot under a banner.
@@ -1736,7 +1743,12 @@ machine that builds it). The window is a hidden top-level window
 rather than a message-only one, because a message-only window never
 sees the `TaskbarCreated` broadcast; the code retains the state and
 re-adds the icon when Explorer announces itself, and a failed modify
-gets one healing add before it fails. It asks for the legacy callback
+gets one healing add. Only the first refusal ends the tray: a tray
+that never drew anything should say so, while one whose icon has
+landed keeps its pump running through a shell that won't take the
+icon back yet and tries again on the next poll, since a Startup stub
+restarts nothing and one bad moment around an Explorer restart would
+otherwise cost the tray until the next logon. It asks for the legacy callback
 encoding on purpose. Version 4 repacks the callback and adds keyboard
 selection, which is exactly the part nobody can reason about without
 a real machine and a real keyboard, so moving there belongs with a
@@ -1746,8 +1758,11 @@ the icon first, and a callback naming another icon or a message farmd
 doesn't know opens nothing — another program can post that message,
 and while that can't be authenticated away entirely, a wrong id
 shouldn't count. The tooltip is capped at 127 UTF-16 units on a
-character boundary, the icon follows `SM_CXSMICON`, and a shell that
-refuses the first add refuses as `tray-no-shell:`.
+character boundary, the icon takes its size from `SM_CXSMICON` —
+a virtualized metric, since the process isn't DPI-aware, so the shell
+scales the icon and sharpness isn't claimed — and a shell that refuses
+the first add refuses as `tray-no-shell:`. A cursor position Windows
+won't report means no menu rather than a menu at the origin.
 
 "Open dashboard" mustn't leak the token to do its job. The tray
 starts one dashboard child with `--handoff` and tracks it: another
@@ -1779,8 +1794,10 @@ doesn't apply to the file, so neither counts, and the check doesn't
 lean on a deny to cancel an allow — effective access in full is the
 kernel's job, and a private token shouldn't need the answer. An entry
 kind the parser can't judge, or a descriptor it can't read, refuses
-by name instead of being skipped. The installer never reads the token
-at all, so this check belongs to the code that uses it.
+by name instead of being skipped. The install backend doesn't read
+the token, so this check belongs to the code that uses it — which
+includes the walkthrough's health step, since that's real health
+through the config it just wrote.
 
 What's not proven, stated plainly. No interactive Windows shell
 click is proven yet: not the icon in a real notification area, the
@@ -1829,11 +1846,30 @@ which are examples and not defaults farmd knows:
   `C:\Users\you\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`,
   the per-user Startup folder.
 
+Directories may nest — a config under the prefix is the example above —
+but they may not overlap until two artifacts would be one path, and
+that includes one artifact needing another to be a directory. Such a
+request refuses as `install-path-collision:` at validation time, so a
+plan says so too. Windows is where it's easy to ask for, because the
+launcher and the Startup stub share a name: a `units_dir` that is the
+config directory would put the stub on top of the launcher it calls,
+and spelling one of them `CONFIG` doesn't separate them on a
+filesystem that folds case. A prefix that is the config directory
+refuses the same way on both platforms, since the installer locks each
+of them and would otherwise report `install-busy` against itself. A
+short (8.3) name for a directory that doesn't exist yet can't be
+resolved without the filesystem, so that spelling of an overlap isn't
+caught.
+
 Credentials stay out of all of it. The request names a token file
-you already hold, and farmd never mints, reads, or copies one, so
-where that file lives and who can read it stay your decision — on
-Windows the client will judge its DACL when it uses it, and the
-installer won't warn you first. A Windows request or a planted
+you already hold, and the backend never mints or copies one, while
+plan, apply, and status don't read it either; `install gui` is the
+one place that does, because its health step runs real health through
+the config it just wrote and health has to authenticate. Where that
+file lives and who can read it stay your decision — on Windows the
+client will judge its DACL when it uses it, so a walkthrough that
+reaches the health step will tell you, and a headless apply won't warn
+you first. A Windows request or a planted
 `client.json` naming `backend_config` or `worker_config` refuses as
 `windows-client-only:` and a `unix:` server as
 `unix-socket-unsupported:`, at validation time, so a plan can't
@@ -1864,13 +1900,22 @@ journal before it starts, stages every new file beside its
 destination, moves what stands aside, and only then renames anything
 into place, so a failure partway restores the exact previous set and
 a journal that couldn't be rolled back stands for the next apply. A
-repeat with the same request changes nothing and says so. The
-previous binary keeps its familiar name, `farmd.prev` or
-`farmd.exe.prev`. Self-copy rides that same rename sequence on
-Windows, which matters because Windows won't write over or delete a
-running image but will rename one; read-only bits on managed backups
-clear before removal, and renames and deletes get a short bounded
-retry on a sharing violation. Turning `tray_autostart` off removes
+repeat with the same request changes nothing and says so. Dropping
+the journal is the commit point, and cleaning the backups up comes
+after it on a best-effort basis, because antivirus holding a fresh
+tree past the retry would otherwise leave a journal that recovery
+could only half honour — the new binary kept, the old config restored
+beside it. A backup that won't move or won't delete stays as a
+`.farmd-backup-*` file beside its artifact, which you may delete and a
+later apply ignores; where the cleanup can happen, the previous binary
+keeps its familiar name, `farmd.prev` or `farmd.exe.prev`. Self-copy
+rides that same rename sequence on Windows, which matters because
+Windows won't write over or delete a running image but will rename
+one, and recovery moves a standing binary aside for the same reason:
+a tray you started from the new `farmd.exe` after a crash doesn't wedge
+every later apply, though it does keep running under its new name until
+you quit it. Read-only bits on managed backups clear before removal, and
+renames and deletes get a short bounded retry on a sharing violation. Turning `tray_autostart` off removes
 the managed tray pair in the same transaction. That isn't an
 uninstall, since the binary and config stay and no uninstall command
 exists.
@@ -1895,9 +1940,18 @@ quotes and there's no escape that covers all of those. With
 autostart off no batch file is written, so an awkward path isn't a
 reason to refuse the client itself.
 
-Installing doesn't start the tray on either platform. Enabling is a
-link or a stub, and the tray arrives with the next graphical session
-or logon, or when you start the unit or run the launcher yourself.
+Installing doesn't start the tray on either platform, and it doesn't
+stop one either. Enabling is a link or a stub, and the tray arrives
+with the next graphical session or logon, or when you start the unit or
+run the launcher yourself. Upgrading is the case worth knowing about:
+a tray that's already running stays on the old binary and the old config
+until you quit it, so it goes on polling the farm the old config named
+and its next dashboard click comes from that old process, however clean
+the new files look in status. That matters more on Windows, where
+renaming a running `farmd.exe` aside succeeds silently and nothing
+tells you the icon in the notification area is the previous build. Quit
+the tray and start it again, or log on again, and the new binary and
+config take over together.
 Status is read-only, bounded, and executes nothing: it asks systemd
 nothing, so a service manager that isn't running can't hang a poll,
 and the enabled link is the fact it reports. The four autostart
@@ -1911,8 +1965,8 @@ disabled there still reads enabled here, and farmd won't fight you
 for that switch. One status combination is Windows-only and worth
 knowing before a script meets it: `token_file_mode` is null and the
 `token-file-mode` problem doesn't fire, because there's no mode to
-report and the installer never reads the token whose DACL would
-answer the real question.
+report and status never reads the token whose DACL would answer the
+real question.
 
 ## Warm caches and credit (contract, not yet wired)
 
