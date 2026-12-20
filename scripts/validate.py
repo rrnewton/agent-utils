@@ -359,6 +359,13 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/python-components.dag.yaml", frozenset({PYTHON})),
     ("validation/python-lifecycle.dag.yaml", frozenset({PYTHON})),
     ("validation/timeline.dag.yaml", frozenset({TIMELINE_BROWSER})),
+    # Two registries have a checker that judges them whole (#3247): the
+    # signal allowlist runs in always-on hygiene, and a gate test loads
+    # the real known-red list, which nothing judged before. Their
+    # component still brings the graph contract. Editions stays global,
+    # because the resolver dispatches every tool through it at runtime.
+    ("validation/known-red.toml", frozenset()),
+    ("validation/signal-targets.toml", frozenset()),
     # The rest of validation/ stays global. The repository fragment has
     # 59 dependents across five namespaces, so its own steps wouldn't
     # prove a change to it, and a new fragment must be routed on purpose.
@@ -3826,7 +3833,7 @@ def self_test() -> int:
         {"repository-infrastructure"},
     )
     expect(
-        ["validation/rust.dag.yaml", "validation/editions.json", "validation/known-red.toml"],
+        ["validation/rust.dag.yaml", "validation/editions.json"],
         set(ALL_GROUPS),
         "the graph fragments and their registries define the contract and stay global",
         {"repository-infrastructure"},
