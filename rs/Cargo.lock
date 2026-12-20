@@ -1208,6 +1208,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "runner-upgrade"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
