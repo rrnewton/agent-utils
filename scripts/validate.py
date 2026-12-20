@@ -344,12 +344,26 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/schemas/wrkslots-handoff-sidecar-v1.schema.json", frozenset()),
     ("validation/schemas/wrkviz-timeline-v3-bootstrap.schema.json", frozenset()),
     ("validation/schemas/local-ci-hub-run-v1.schema.json", frozenset()),
-    # The graph fragments, editions and the rest of validation/ define the
-    # contract itself, so they stay global. components.json is the one
-    # member whose diff can prove less: `_manifest_selection` selects the
-    # changed entries and their dependents when the caller supplies the
-    # diff (#3054), because registering one test file was selecting the
-    # complete contract. No diff, or a structural one, lands here.
+    # A routed fragment runs its own steps (#3247, see FRAGMENTS below):
+    # registering one light Rust step was planning about 410 steps, 247 of
+    # them vibe-talk. The primary group beside each fragment is what CI's
+    # compatibility lanes read, and the graph contract arrives through
+    # repository-infrastructure's ownership of validation/.
+    ("validation/rust.dag.yaml", frozenset({RUST})),
+    ("validation/cross.dag.yaml", frozenset({CROSS})),
+    ("validation/examples.dag.yaml", frozenset({CROSS})),
+    ("validation/packages.dag.yaml", frozenset({PYTHON_PACKAGES})),
+    ("validation/rust-packages.dag.yaml", frozenset({RUST_PACKAGES})),
+    ("validation/python-components.dag.yaml", frozenset({PYTHON})),
+    ("validation/python-lifecycle.dag.yaml", frozenset({PYTHON})),
+    ("validation/timeline.dag.yaml", frozenset({TIMELINE_BROWSER})),
+    # The rest of validation/ stays global. The repository fragment has
+    # 59 dependents across five namespaces, so its own steps wouldn't
+    # prove a change to it, and a new fragment must be routed on purpose.
+    # components.json is the one member whose diff can prove less:
+    # `_manifest_selection` selects the changed entries and their
+    # dependents when the caller supplies the diff (#3054). No diff, or a
+    # structural one, lands here.
     ("validation/", frozenset(GROUPS)),
     # Their own group is always-on, so naming them here only stops them reading as unclassified.
     ("scripts/check_editions.py", frozenset()),
@@ -437,6 +451,47 @@ WORKFLOW_COMPONENTS: dict[str, str] = {
     ".github/workflows/farmd-windows.yml": "farmd",
 }
 
+
+#: A routed graph fragment and the namespace its steps load under (#3247).
+#: Groups alone can't express this, because the cross differentials and two
+#: CLI smokes carry only component labels, while the groups covering the
+#: Python fragment's labels would plan 372 steps for 53 of its own. Editing
+#: a fragment therefore runs every step in it, closed over dependencies,
+#: beside its primary group. That's safe only while nothing outside a
+#: routed fragment depends on a step inside it, which the graph contract
+#: pins; the repository fragment fails that test and stays global.
+FRAGMENTS: dict[str, str] = {
+    "validation/rust.dag.yaml": "rust",
+    "validation/cross.dag.yaml": "cross",
+    "validation/examples.dag.yaml": "examples",
+    "validation/packages.dag.yaml": "packages",
+    "validation/rust-packages.dag.yaml": "rust-packages",
+    "validation/python-components.dag.yaml": "python",
+    "validation/python-lifecycle.dag.yaml": "python-lifecycle",
+    "validation/timeline.dag.yaml": "timeline",
+}
+
+
+def fragment_steps(
+    steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
+) -> set[str]:
+    """Add every step of each routed fragment the change touched."""
+
+    namespaces = {FRAGMENTS[path] for path in paths if path in FRAGMENTS}
+    if not namespaces:
+        return chosen
+    chosen = set(chosen) | {
+        tag for tag in steps
+        if any(tag.startswith(f"{namespace}.") for namespace in namespaces)
+    }
+    pending = list(chosen)
+    while pending:
+        deps = steps[pending.pop()].get("deps")
+        for dependency in deps if isinstance(deps, list) else []:
+            if isinstance(dependency, str) and dependency not in chosen:
+                chosen.add(dependency)
+                pending.append(dependency)
+    return chosen
 
 def _rule_matches(path: str, prefix: str) -> bool:
     """Match a directory prefix or an exact file rule without prefix bleed.
@@ -4148,6 +4203,8 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             )
             plan_selected = selected | {CROSS}
             plan_because = {**because, CROSS: f"forced by {flag}"}
+    if not all_contract:
+        graph_chosen = fragment_steps(graph_steps, paths, graph_chosen)
     if mode == "path":
         # After the forcing above, so the header and the steps agree.
         report(plan_selected, plan_because, components, component_because, paths)
