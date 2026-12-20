@@ -48,7 +48,7 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
                                     "measured": True,
                                     "lanes": [{"name": "lane", "failed": ["rust.a", "python.b"],
                                                "planned": ["rust.a", "python.b"],
-                                               "complete": True,
+                                               "complete": True, "verdict": "failed",
                                                "failed_steps_recorded": True}]}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
