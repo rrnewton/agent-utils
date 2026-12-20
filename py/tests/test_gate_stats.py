@@ -215,3 +215,12 @@ def test_toolchains_group_by_versions() -> None:
     assert report["gates_without_toolchain"] == 0
     assert report["toolchains"][0]["versions"] == {
         "cargo": None, "mypy": "1.18.2", "python": "3.12.0"}
+
+
+def test_local_validate_runs_join_the_report() -> None:
+    local = [{"started_utc": "2026-11-09T15:00:00Z", "duration_s": 60.0,
+              "verdict": "failed", "steps": 42, "failed_steps": ["a"]}]
+    report = gate_stats.timing(_ledger(), "2026-11-09", "2026-11-09", "h",
+                               local=local)
+    assert report["local_validate"]["runs"] == 1
+    assert report["local_validate"]["verdicts"] == {"failed": 1}
