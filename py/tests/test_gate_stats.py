@@ -195,3 +195,12 @@ def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
     assert result["damaged_journals"] == 1
     assert {x["step"] for x in result["slowest_median"]} == {"a", "z"}
     assert result["latest_ending"][0]["step"] in ("a", "z")
+
+
+def test_concurrency_counts_overlapping_payloads() -> None:
+    rows = [{"started_utc": "2026-11-09T15:00:00Z", "finished_utc": "2026-11-09T15:02:00Z"},
+            {"started_utc": "2026-11-09T15:01:00Z", "finished_utc": "2026-11-09T15:03:00Z"},
+            {"started_utc": None, "finished_utc": None}]
+    result = gate_stats._concurrency(rows)
+    assert result["intervals"] == 2 and result["peak"] == 2
+    assert result["seconds_at_depth"] == {"1": 120.0, "2": 60.0}
