@@ -28,9 +28,10 @@ pub(crate) struct MenuItem {
     pub(crate) enabled: bool,
 }
 
-/// Default inactivity threshold (5 minutes) separating active desktop use
-/// (Light) from idle desktop (Full).
-pub(crate) const DESKTOP_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
+/// Default inactivity threshold (10 minutes) separating active desktop use
+/// (Light) from idle desktop (Full). Configurable via `policy.json` (`away_after_mins`).
+pub(crate) const DESKTOP_IDLE_THRESHOLD_MS: u64 =
+    crate::policy::DEFAULT_AWAY_AFTER_MINS as u64 * 60 * 1000;
 
 /// User presence readout as observed by `farmd` for the current session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,11 +281,26 @@ fn format_idle_span(ms: u64) -> String {
     }
 }
 
-/// Derive the user-presence readout line from an observed idle duration and
-/// the current control state.
+/// Derive the user-presence readout line from an observed idle duration,
+/// current control state, and active mode policy.
+#[cfg(test)]
 pub(crate) fn user_presence_for(
     idle_ms: Option<u64>,
     control: &ControlState,
+    now_ms: u64,
+) -> UserPresence {
+    user_presence_for_policy(
+        idle_ms,
+        control,
+        &crate::policy::ModePolicy::default(),
+        now_ms,
+    )
+}
+
+pub(crate) fn user_presence_for_policy(
+    idle_ms: Option<u64>,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> UserPresence {
     let eff = control.effective(now_ms);
@@ -295,16 +311,16 @@ pub(crate) fn user_presence_for(
             label: "Desktop presence unavailable".into(),
         };
     };
-    let is_active = ms < DESKTOP_IDLE_THRESHOLD_MS;
+    let is_active = ms < policy.away_threshold_ms();
     let span = format_idle_span(ms);
     let farm_uses = match eff.mode.as_str() {
         "paused" => "farm is Paused",
-        "light" => "farm gets Light (50%)",
+        "light" => "farm gets Light",
         _ => {
             if is_active {
-                "farm gets Light (50%)"
+                "farm gets Light"
             } else {
-                "farm gets Full (100%)"
+                "farm gets Full"
             }
         }
     };
@@ -312,7 +328,7 @@ pub(crate) fn user_presence_for(
         UserPresence {
             state: "active".into(),
             idle_ms: Some(ms),
-            label: format!("You: present (input {span} ago) — {farm_uses}"),
+            label: format!("You: active, input {span} ago — {farm_uses}"),
         }
     } else {
         UserPresence {
@@ -450,7 +466,15 @@ pub(crate) fn refresh_presence_on_menu_open(items: &mut [MenuItem], idle_ms: Opt
 
 /// Probe live user presence for this session through the shared `PlatformHost`.
 pub(crate) fn probe_user_presence(control: &ControlState, now_ms: u64) -> UserPresence {
-    user_presence_for(host().idle_ms(), control, now_ms)
+    probe_user_presence_with_policy(control, &crate::policy::ModePolicy::default(), now_ms)
+}
+
+pub(crate) fn probe_user_presence_with_policy(
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> UserPresence {
+    user_presence_for_policy(host().idle_ms(), control, policy, now_ms)
 }
 
 /// Closed vocabulary of presence/control budget reason codes advertised by a
@@ -489,30 +513,52 @@ pub(crate) struct PresenceSnapshot {
     pub(crate) budget_reason: String,
     pub(crate) observed_ms: u64,
     pub(crate) source: String,
+    /// Effective mode after combining ceiling (`mode`) with live presence: `full | light | paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_mode: Option<String>,
+    /// Live mode resource policy mirrored to the WSL/Linux worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) policy: Option<crate::policy::ModePolicy>,
 }
 
 /// Derive a `PresenceSnapshot` from raw OS idle milliseconds and the user's
 /// tray control state.
+#[cfg(test)]
 pub(crate) fn presence_snapshot_for(
     idle_ms: Option<u64>,
     control: &ControlState,
     now_ms: u64,
 ) -> PresenceSnapshot {
+    presence_snapshot_for_policy(
+        idle_ms,
+        control,
+        &crate::policy::ModePolicy::default(),
+        now_ms,
+    )
+}
+
+pub(crate) fn presence_snapshot_for_policy(
+    idle_ms: Option<u64>,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> PresenceSnapshot {
     let eff = control.effective(now_ms);
-    let (state, budget_percent, budget_reason) = if eff.mode == "paused" {
-        ("paused", 0, "paused")
+    let threshold = policy.away_threshold_ms();
+    let (state, effective_mode, budget_percent, budget_reason) = if eff.mode == "paused" {
+        ("paused", "paused", 0, "paused")
     } else if eff.mode == "light" {
         let st = match idle_ms {
-            Some(ms) if ms >= DESKTOP_IDLE_THRESHOLD_MS => "idle",
+            Some(ms) if ms >= threshold => "idle",
             Some(_) => "present",
             None => "unknown",
         };
-        (st, 50, "light-mode")
+        (st, "light", 50, "light-mode")
     } else {
         match idle_ms {
-            Some(ms) if ms >= DESKTOP_IDLE_THRESHOLD_MS => ("idle", 100, "desktop-idle"),
-            Some(_) => ("present", 50, "desktop-active"),
-            None => ("unknown", 50, "presence-missing"),
+            Some(ms) if ms >= threshold => ("idle", "full", 100, "desktop-idle"),
+            Some(_) => ("present", "light", 50, "desktop-active"),
+            None => ("unknown", "light", 50, "presence-missing"),
         }
     };
     PresenceSnapshot {
@@ -526,23 +572,54 @@ pub(crate) fn presence_snapshot_for(
         budget_reason: budget_reason.into(),
         observed_ms: now_ms,
         source: "tray".into(),
+        effective_mode: Some(effective_mode.into()),
+        policy: Some(policy.clone()),
     }
 }
 
 /// Atomically publish `presence.json` in the same config directory as
 /// `control.json` so a worker (on Linux or WSL2) follows the live tray
-/// presence and Full/Light/Pause state.
+/// presence, Full/Light/Pause state, and mode resource policy. Also appends
+/// a `mode-transitions.jsonl` line whenever the effective mode switches.
 pub(crate) fn publish_presence_beside(
     control_path: &Path,
     control: &ControlState,
+    now_ms: u64,
+) -> Option<PresenceSnapshot> {
+    publish_presence_with_idle(control_path, control, host().idle_ms(), now_ms)
+}
+
+pub(crate) fn publish_presence_with_idle(
+    control_path: &Path,
+    control: &ControlState,
+    idle_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<PresenceSnapshot> {
     let dir = control_path.parent()?;
     if dir.as_os_str().is_empty() {
         return None;
     }
-    let snap = presence_snapshot_for(host().idle_ms(), control, now_ms);
+    let policy = crate::policy::ModePolicy::load_beside_control(control_path);
     let target = dir.join("presence.json");
+    let prev_mode = std::fs::read_to_string(&target)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PresenceSnapshot>(&s).ok())
+        .and_then(|prev| {
+            prev.effective_mode.or_else(|| {
+                Some(if prev.mode == "paused" {
+                    "paused".into()
+                } else if prev.mode == "light" || prev.state == "present" {
+                    "light".into()
+                } else {
+                    "full".into()
+                })
+            })
+        });
+    let snap = presence_snapshot_for_policy(idle_ms, control, &policy, now_ms);
+    let next_mode = snap
+        .effective_mode
+        .clone()
+        .unwrap_or_else(|| "light".into());
     let tmp = dir.join(format!("presence.json.tmp.{}", std::process::id()));
     if std::fs::create_dir_all(dir).is_err() {
         return Some(snap);
@@ -551,6 +628,20 @@ pub(crate) fn publish_presence_beside(
         if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
             let _ = std::fs::remove_file(&target);
             let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+    if let Some(prev) = prev_mode {
+        if prev != next_mode {
+            crate::policy::append_mode_transition(
+                control_path,
+                &crate::policy::ModeTransition {
+                    ts_ms: now_ms,
+                    from_mode: prev,
+                    to_mode: next_mode,
+                    reason: snap.budget_reason.clone(),
+                    idle_secs: snap.idle_secs,
+                },
+            );
         }
     }
     Some(snap)
@@ -571,42 +662,20 @@ pub(crate) fn sync_veto_file(veto_file: &Path, control: &ControlState, now_ms: u
     }
 }
 
-fn format_gib(bytes: u64) -> String {
-    let scale = 1024u64 * 1024 * 1024;
-    let whole = bytes / scale;
-    let tenths = (bytes % scale) * 10 / scale;
-    if tenths == 0 {
-        format!("{whole} GiB")
-    } else {
-        format!("{whole}.{tenths} GiB")
-    }
+/// Explain what `Light` caps in concrete local numbers from the active mode
+/// policy (e.g. `max 6 CPUs / 24 GB RAM / GPU frozen (4 GB max)`).
+pub(crate) fn light_limit_summary(_health: Option<&Health>) -> String {
+    light_limit_summary_for(&crate::policy::ModePolicy::default())
 }
 
-/// Explain what `Light` caps in concrete local numbers when known from the
-/// worker snapshot (e.g. `max 8 CPUs / 8 GiB GPU while you're here`).
-pub(crate) fn light_limit_summary(health: Option<&Health>) -> String {
-    if let Some(workers) = health.and_then(|h| h.workers.as_ref()) {
-        if let Some(w) = workers
-            .items
-            .iter()
-            .find(|w| !w.stale && (w.budget_reason.is_some() || w.gpu_memory_bytes.is_some()))
-        {
-            let half_cpus = (w.cpu_millicores / 2).max(1000);
-            let cpu_str = if half_cpus % 1000 == 0 {
-                format!("{} CPUs", half_cpus / 1000)
-            } else {
-                format!("{:.1} CPUs", half_cpus as f64 / 1000.0)
-            };
-            if let Some(gpu) = w.gpu_memory_bytes.filter(|&g| g > 0) {
-                return format!("max {cpu_str} / {} GPU", format_gib(gpu / 2));
-            }
-            if w.memory_bytes > 0 {
-                return format!("max {cpu_str} / {} RAM", format_gib(w.memory_bytes / 2));
-            }
-            return format!("max {cpu_str}");
-        }
-    }
-    "max 50% CPU & GPU while you're here".into()
+pub(crate) fn light_limit_summary_for(policy: &crate::policy::ModePolicy) -> String {
+    let l = &policy.light;
+    let gpu_bit = if l.gpu_compute_percent == 0 {
+        format!("GPU frozen ({} GB max)", l.gpu_memory_gb)
+    } else {
+        format!("{} GB GPU @ {}%", l.gpu_memory_gb, l.gpu_compute_percent)
+    };
+    format!("max {} CPUs / {} GB RAM / {gpu_bit}", l.cpus, l.memory_gb)
 }
 
 fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
@@ -677,6 +746,24 @@ fn build_menu(
     presence: Option<&UserPresence>,
     now_ms: u64,
 ) -> Vec<MenuItem> {
+    build_menu_with_policy(
+        health,
+        control,
+        &crate::policy::ModePolicy::default(),
+        autostart,
+        presence,
+        now_ms,
+    )
+}
+
+fn build_menu_with_policy(
+    health: Option<&Health>,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    autostart: Option<bool>,
+    presence: Option<&UserPresence>,
+    now_ms: u64,
+) -> Vec<MenuItem> {
     let eff = control.effective(now_ms);
     let check = |active: bool, label: &str| {
         if active {
@@ -685,7 +772,11 @@ fn build_menu(
             label.to_string()
         }
     };
-    let light_detail = light_limit_summary(health);
+    let light_detail = light_limit_summary_for(policy);
+    let full_detail = format!(
+        "{} CPUs / {} GB RAM",
+        policy.full.cpus, policy.full.memory_gb
+    );
     let mut menu = vec![
         disabled_item(
             "header",
@@ -696,7 +787,10 @@ fn build_menu(
     menu.push(item("open-dashboard", "Open farmd dashboard", true));
     menu.push(item(
         "mode-full",
-        &check(eff.mode == "full", "When you're away: Full (100%)"),
+        &check(
+            eff.mode == "full",
+            &format!("When you're away: Full ({full_detail})"),
+        ),
         false,
     ));
     menu.push(item(
@@ -814,13 +908,55 @@ pub(crate) fn state_with_control(
     autostart: Option<bool>,
     now_ms: u64,
 ) -> TrayState {
-    let presence = probe_user_presence(control, now_ms);
-    state_with_control_and_presence(health, control, autostart, Some(presence), now_ms)
+    state_with_control_and_policy(
+        health,
+        control,
+        &crate::policy::ModePolicy::default(),
+        autostart,
+        now_ms,
+    )
 }
 
+pub(crate) fn state_with_control_and_policy(
+    health: &Health,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    autostart: Option<bool>,
+    now_ms: u64,
+) -> TrayState {
+    let presence = probe_user_presence_with_policy(control, policy, now_ms);
+    state_with_control_policy_and_presence(
+        health,
+        control,
+        policy,
+        autostart,
+        Some(presence),
+        now_ms,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn state_with_control_and_presence(
     health: &Health,
     control: &ControlState,
+    autostart: Option<bool>,
+    presence: Option<UserPresence>,
+    now_ms: u64,
+) -> TrayState {
+    state_with_control_policy_and_presence(
+        health,
+        control,
+        &crate::policy::ModePolicy::default(),
+        autostart,
+        presence,
+        now_ms,
+    )
+}
+
+pub(crate) fn state_with_control_policy_and_presence(
+    health: &Health,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
     autostart: Option<bool>,
     presence: Option<UserPresence>,
     now_ms: u64,
@@ -845,7 +981,14 @@ pub(crate) fn state_with_control_and_presence(
         },
         color: icon_color.into(),
         tooltip: format_tooltip(health, &eff, presence.as_ref(), now_ms),
-        menu: build_menu(Some(health), &eff, autostart, presence.as_ref(), now_ms),
+        menu: build_menu_with_policy(
+            Some(health),
+            &eff,
+            policy,
+            autostart,
+            presence.as_ref(),
+            now_ms,
+        ),
         generated_ms: health.generated_ms,
         presence,
     }
@@ -1147,7 +1290,7 @@ mod tests {
         assert!(live_active
             .menu
             .iter()
-            .any(|m| m.id == "mode-full" && m.label == "✓ When you're away: Full (100%)"));
+            .any(|m| m.id == "mode-full" && m.label.starts_with("✓ When you're away: Full")));
         let light = ControlState::from_mode("light", None, busy.health.generated_ms).unwrap();
         let live_light = state_with_control_and_presence(
             &busy.health,
@@ -1258,13 +1401,13 @@ mod tests {
         let full = ControlState::default_full();
         let active = user_presence_for(Some(2_000), &full, now);
         assert_eq!(active.state, "active");
-        assert!(active.label.contains("You: present (input 2 s ago)"));
-        assert!(active.label.contains("farm gets Light (50%)"));
+        assert!(active.label.contains("You: active, input 2 s ago"));
+        assert!(active.label.contains("farm gets Light"));
 
         let idle = user_presence_for(Some(14 * 60_000), &full, now);
         assert_eq!(idle.state, "idle");
         assert!(idle.label.contains("You: away 14 min"));
-        assert!(idle.label.contains("farm gets Full (100%)"));
+        assert!(idle.label.contains("farm gets Full"));
 
         let mut paused = ControlState::default_full();
         assert!(paused.apply_action("pause-1h", now));

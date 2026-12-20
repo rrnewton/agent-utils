@@ -65,6 +65,8 @@ pub mod image_gc;
 /// Canonical hash-addressed job, profile, and result manifests.
 #[cfg(not(windows))]
 pub mod manifest;
+/// Two-layer resource policy, `.wslconfig` host layer, and live cgroup/GPU control.
+pub(crate) mod policy;
 /// A standing HTCondor pool: templates, capacity ad, host launcher.
 /// Set by the HTCondor wrapper's signal handler, checked inside
 /// setup's git waits so an eviction during a clone stops promptly.

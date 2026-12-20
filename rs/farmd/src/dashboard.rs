@@ -1526,7 +1526,10 @@ pub(crate) fn render(d: &Dashboard) -> String {
         "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
          <div class=\"brand\">{}<div><h1>{}</h1>\
          <div class=\"sub-meta\">Auto-refreshes every 5 s · Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}{}</div></div></div>\
-         <span class=\"dot {}\" aria-hidden=\"true\"></span>\
+         <div class=\"header-right\">\
+           <button type=\"button\" class=\"ctrl-btn\" data-open-settings=\"1\" title=\"Configure WSL VM limits, live farm.slice caps, GPU limits, and presence timeout\">⚙ Settings</button>\
+           <span class=\"dot {}\" aria-hidden=\"true\"></span>\
+         </div>\
          </header>",
         h.generated_ms,
         esc(&d.source),
@@ -2085,6 +2088,42 @@ pub(crate) struct DashboardControls {
     pub(crate) log_fetcher: Option<LogFetcher>,
 }
 
+fn live_wsl_totals(cache: &Cache) -> (Option<u32>, Option<u32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = cache;
+        let cpus = std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get() as u32);
+        let mem_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                Some(((kb as f64) / (1024.0 * 1024.0)).round() as u32)
+            })
+        });
+        (cpus, mem_gb)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok((json_str, _)) = cache.snapshot() {
+            if let Ok(doc) = serde_json::from_str::<Dashboard>(&json_str) {
+                if let Some(workers) = doc.health.workers {
+                    if let Some(w) = workers.items.iter().find(|w| {
+                        !w.stale && (w.budget_reason.is_some() || w.gpu_memory_bytes.is_some())
+                    }) {
+                        let cpus = Some((w.cpu_millicores / 1000) as u32).filter(|&c| c > 0);
+                        let mem_gb =
+                            Some((w.memory_bytes / (1u64 << 30)) as u32).filter(|&m| m > 0);
+                        return (cpus, mem_gb);
+                    }
+                }
+            }
+        }
+        (None, None)
+    }
+}
+
 pub(crate) fn serve_with_controls(
     provider: Provider,
     listen: &str,
@@ -2151,6 +2190,13 @@ pub(crate) fn serve_with_controls(
         let cache = Arc::new(Cache::new(provider));
         let host = bound.to_string();
         let controls = Arc::new(controls);
+        let mem_policy = Arc::new(Mutex::new(
+            controls
+                .control_path
+                .as_deref()
+                .map(crate::policy::ModePolicy::load_beside_control)
+                .unwrap_or_default(),
+        ));
         Arc::new(move |req: &Request| {
             if req.path == "/api/handoff" && req.method == "POST" {
                 if let Err(r) = guard(req, &host, &["POST"]) {
@@ -2212,6 +2258,145 @@ pub(crate) fn serve_with_controls(
                     status: 200,
                     content_type: "application/json",
                     body: serde_json::json!({"token": token}).to_string().into_bytes(),
+                    set_cookie: None,
+                };
+            }
+            if req.path == "/api/settings" && req.method == "GET" {
+                if let Err(r) = guard(req, &host, &["GET"]) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !given.is_some_and(|g| token_matches(g, &token)) {
+                    return error(401, "unauthorized");
+                }
+                let pol = match &controls.control_path {
+                    Some(path) => crate::policy::ModePolicy::load_beside_control(path),
+                    None => mem_policy.lock().unwrap().clone(),
+                };
+                let wsl = crate::policy::read_wslconfig_summary();
+                let farm_slice = crate::policy::read_farm_slice_status();
+                let (live_cpus, live_mem_gb) = live_wsl_totals(&cache);
+                let host_cpus = wsl.processors.or(live_cpus).unwrap_or(16);
+                let host_mem = wsl.memory_gb.or(live_mem_gb).unwrap_or(72);
+                let (full_rc, full_rm) =
+                    crate::policy::dev_agent_reserve(host_cpus, host_mem, &pol.full);
+                let (light_rc, light_rm) =
+                    crate::policy::dev_agent_reserve(host_cpus, host_mem, &pol.light);
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({
+                        "policy": pol,
+                        "wsl": wsl,
+                        "live_wsl": { "cpus": live_cpus, "memory_gb": live_mem_gb },
+                        "farm_slice": farm_slice,
+                        "dev_agent_reserve": {
+                            "full": { "cpus": full_rc, "memory_gb": full_rm },
+                            "light": { "cpus": light_rc, "memory_gb": light_rm },
+                        },
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    set_cookie: None,
+                };
+            }
+            if req.path == "/api/settings" && req.method == "POST" {
+                if let Err(r) = guard_body(req, &host, &["POST"], max_body) {
+                    return r;
+                }
+                let given = header(req, "authorization")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !given.is_some_and(|g| token_matches(g, &token)) {
+                    return error(401, "unauthorized");
+                }
+                #[derive(Deserialize)]
+                struct WslUpdate {
+                    processors: Option<u32>,
+                    memory_gb: Option<u32>,
+                }
+                #[derive(Deserialize)]
+                struct SettingsPost {
+                    policy: Option<crate::policy::ModePolicy>,
+                    wsl: Option<WslUpdate>,
+                }
+                let parsed: SettingsPost = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return error(400, "bad-request"),
+                };
+                let mut out_wsl = None;
+                let mut out_policy = None;
+                if let Some(wsl_req) = parsed.wsl {
+                    match crate::policy::write_wslconfig_settings(
+                        wsl_req.processors,
+                        wsl_req.memory_gb,
+                    ) {
+                        Ok(summary) => out_wsl = Some(summary),
+                        Err(e) => {
+                            return Response {
+                                status: 400,
+                                content_type: "application/json",
+                                body: serde_json::json!({"error": e}).to_string().into_bytes(),
+                                set_cookie: None,
+                            };
+                        }
+                    }
+                }
+                if let Some(mut pol) = parsed.policy {
+                    if let Err(e) = pol.validate() {
+                        return Response {
+                            status: 400,
+                            content_type: "application/json",
+                            body: serde_json::json!({"error": e}).to_string().into_bytes(),
+                            set_cookie: None,
+                        };
+                    }
+                    if let Some(path) = &controls.control_path {
+                        let ppath = crate::policy::ModePolicy::path_beside_control(path);
+                        if let Err(e) = pol.save(&ppath) {
+                            return Response {
+                                status: 500,
+                                content_type: "application/json",
+                                body: serde_json::json!({"error": e}).to_string().into_bytes(),
+                                set_cookie: None,
+                            };
+                        }
+                        let cur = controls.control.lock().unwrap().clone();
+                        let _ = crate::tray::publish_presence_beside(path, &cur, now_ms());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let cur = controls.control.lock().unwrap().effective(now_ms());
+                        let eff_mode = if cur.mode == "paused" {
+                            "paused"
+                        } else if cur.mode == "light" {
+                            "light"
+                        } else {
+                            "full"
+                        };
+                        let _ = crate::policy::apply_farm_slice_limits(
+                            eff_mode,
+                            pol.limits_for(eff_mode),
+                        );
+                    }
+                    *mem_policy.lock().unwrap() = pol.clone();
+                    out_policy = Some(pol);
+                    cache.invalidate();
+                }
+                return Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({
+                        "ok": true,
+                        "policy": out_policy,
+                        "wsl": out_wsl,
+                    })
+                    .to_string()
+                    .into_bytes(),
                     set_cookie: None,
                 };
             }

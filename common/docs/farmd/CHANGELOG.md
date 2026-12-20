@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.50.0] - 2026-12-20
+
+### Added
+
+- **Fast presence detection & transition logging**: Tray now polls OS idle input every 1.5 s (switching `presence.json` to Light within 2 s of keyboard/mouse activity), raises the default away-return timeout to 10 minutes (configurable via `away_after_mins`), and logs every effective mode transition to `mode-transitions.jsonl`.
+- **Two-layer dashboard Settings (`⚙ Settings`) & `/api/settings` API**:
+  - **Host layer (Windows → WSL VM)**: displays `.wslconfig` `processors` and `memory` alongside live WSL totals and saves edits for the next WSL restart without ever restarting WSL automatically.
+  - **Farm layer (live inside WSL — `farm.slice` & GPU)**: editable per-mode limits (`Full`: 12 CPUs / 48 GB RAM / 14 GB GPU @ 100%; `Light`: 6 CPUs / 24 GB RAM / 4 GB GPU @ 0% frozen; `Paused`: 0 / frozen) with explicit dev-agent reserve calculation, live `systemctl --user set-property farm.slice CPUQuota=... MemoryMax=...` (with direct cgroup v2 fallback), and configurable `away_after_mins` and `downshift_grace_secs` (default 60 s).
+- **GPU memory fraction, compute duty cycling & down-shift grace requeue**: Worker injects framework GPU memory-fraction environment variables (`FARMD_GPU_MEMORY_LIMIT_GB`, `FARMD_GPU_MEMORY_FRACTION`, `FARMD_PYTORCH_MEMORY_FRACTION`, `XLA_PYTHON_CLIENT_MEM_FRACTION`, `TF_FORCE_GPU_ALLOW_GROWTH`), refuses new GPU jobs when `gpu_compute_percent == 0`, freezes active job cgroups immediately on down-shift (`cgroup.freeze`, `SIGSTOP`/`SIGCONT` fallback), duty-cycles GPU compute when `0 < gpu_compute_percent < 100`, kills & requeues (`evicted`) over-limit jobs only after the grace window, and thaws immediately with nothing lost on up-shift.
+- **CLI parity**: added `farmd mode full|light|pause [1h|4h|forever]|resume` and `farmd config get [KEY]` / `farmd config set KEY VALUE` covering every presence, per-mode CPU/RAM/GPU, and `.wslconfig` setting.
+
 ## [0.49.7] - 2026-12-20
 
 ### Changed

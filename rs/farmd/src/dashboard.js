@@ -251,6 +251,10 @@ if (typeof main.addEventListener === "function") {
       }
       return;
     }
+    if (target.dataset.openSettings) {
+      openSettingsDialog();
+      return;
+    }
     if (target.dataset.logJob) {
       const jobId = target.dataset.logJob;
       const dlg = document.getElementById("log-dialog");
@@ -277,6 +281,164 @@ if (logClose && typeof logClose.addEventListener === "function") {
   logClose.addEventListener("click", () => {
     const dlg = document.getElementById("log-dialog");
     if (dlg && typeof dlg.close === "function") dlg.close();
+  });
+}
+
+let lastHostBudget = { cpus: 16, memory_gb: 72 };
+
+function updateReserveReadout() {
+  const byId = (id) => typeof document.getElementById === "function" ? document.getElementById(id) : null;
+  const hostCpus = Number((byId("set-wsl-cpus") && byId("set-wsl-cpus").value) || lastHostBudget.cpus) || lastHostBudget.cpus;
+  const hostMem = Number((byId("set-wsl-mem") && byId("set-wsl-mem").value) || lastHostBudget.memory_gb) || lastHostBudget.memory_gb;
+  const fmt = (c, m) => Math.max(0, hostCpus - c) + " CPUs / " + Math.max(0, hostMem - m) + " GB";
+  const rf = byId("res-full");
+  const rl = byId("res-light");
+  const rp = byId("res-paused");
+  if (rf) rf.textContent = fmt(Number(byId("set-full-cpus").value || 0), Number(byId("set-full-mem").value || 0));
+  if (rl) rl.textContent = fmt(Number(byId("set-light-cpus").value || 0), Number(byId("set-light-mem").value || 0));
+  if (rp) rp.textContent = hostCpus + " CPUs / " + hostMem + " GB (all)";
+}
+
+function showSettingsStatus(msg, isErr) {
+  const box = typeof document.getElementById === "function" ? document.getElementById("settings-status") : null;
+  if (!box) return;
+  box.textContent = msg;
+  box.className = isErr ? "settings-status err" : "settings-status";
+  box.hidden = false;
+}
+
+async function openSettingsDialog() {
+  const byId = (id) => typeof document.getElementById === "function" ? document.getElementById(id) : null;
+  const dlg = byId("settings-dialog");
+  const statusBox = byId("settings-status");
+  if (statusBox) statusBox.hidden = true;
+  if (dlg && typeof dlg.showModal === "function") dlg.showModal();
+  try {
+    const r = await fetch("/api/settings", {
+      headers: { Authorization: "Bearer " + token },
+      cache: "no-store",
+    });
+    if (!r.ok) throw new Error("settings returned " + r.status);
+    const data = await r.json();
+    const wsl = data.wsl || {};
+    const live = data.live_wsl || {};
+    const pol = data.policy || {};
+    const slice = data.farm_slice || {};
+    lastHostBudget = {
+      cpus: wsl.processors || live.cpus || 16,
+      memory_gb: wsl.memory_gb || live.memory_gb || 72,
+    };
+    const wslSum = byId("wsl-summary");
+    if (wslSum) {
+      const cfgText = (wsl.processors ? wsl.processors + " CPUs" : "default CPUs") + " / " +
+        (wsl.memory_gb ? wsl.memory_gb + " GB" : "default RAM");
+      const liveText = live.cpus ? (" · Live WSL now: " + live.cpus + " CPUs" + (live.memory_gb ? " / " + live.memory_gb + " GB" : "")) : "";
+      const note = (wsl.processors && live.cpus && wsl.processors !== live.cpus)
+        ? " (takes effect at next WSL restart)"
+        : "";
+      wslSum.textContent = ".wslconfig: " + cfgText + liveText + note;
+    }
+    if (byId("set-wsl-cpus")) byId("set-wsl-cpus").value = wsl.processors || live.cpus || 14;
+    if (byId("set-wsl-mem")) byId("set-wsl-mem").value = wsl.memory_gb || live.memory_gb || 72;
+    const sliceSum = byId("slice-summary");
+    if (sliceSum) {
+      sliceSum.textContent = slice.available
+        ? "Live farm.slice: CPUQuota " + (slice.cpu_quota_cpus || "unlimited") +
+          " · MemoryMax " + (slice.memory_max_gb || "unlimited")
+        : "Edits publish to the worker via presence.json and apply live to farm.slice.";
+    }
+    if (byId("set-away-mins")) byId("set-away-mins").value = pol.away_after_mins ?? 10;
+    if (byId("set-grace-secs")) byId("set-grace-secs").value = pol.downshift_grace_secs ?? 60;
+    if (pol.full) {
+      byId("set-full-cpus").value = pol.full.cpus;
+      byId("set-full-mem").value = pol.full.memory_gb;
+      byId("set-full-gpu-mem").value = pol.full.gpu_memory_gb;
+      byId("set-full-gpu-pct").value = pol.full.gpu_compute_percent;
+    }
+    if (pol.light) {
+      byId("set-light-cpus").value = pol.light.cpus;
+      byId("set-light-mem").value = pol.light.memory_gb;
+      byId("set-light-gpu-mem").value = pol.light.gpu_memory_gb;
+      byId("set-light-gpu-pct").value = pol.light.gpu_compute_percent;
+    }
+    updateReserveReadout();
+  } catch (e) {
+    showSettingsStatus("Could not load settings: " + String(e), true);
+  }
+}
+
+const settingsClose = typeof document.getElementById === "function" ? document.getElementById("settings-close") : null;
+if (settingsClose && typeof settingsClose.addEventListener === "function") {
+  settingsClose.addEventListener("click", () => {
+    const dlg = document.getElementById("settings-dialog");
+    if (dlg && typeof dlg.close === "function") dlg.close();
+  });
+}
+const settingsDlg = typeof document.getElementById === "function" ? document.getElementById("settings-dialog") : null;
+if (settingsDlg && typeof settingsDlg.addEventListener === "function") {
+  settingsDlg.addEventListener("input", updateReserveReadout);
+}
+const saveWslBtn = typeof document.getElementById === "function" ? document.getElementById("save-wsl-btn") : null;
+if (saveWslBtn && typeof saveWslBtn.addEventListener === "function") {
+  saveWslBtn.addEventListener("click", async () => {
+    const processors = Number(document.getElementById("set-wsl-cpus").value);
+    const memory_gb = Number(document.getElementById("set-wsl-mem").value);
+    saveWslBtn.disabled = true;
+    try {
+      const r = await fetch("/api/settings", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ wsl: { processors, memory_gb } }),
+      });
+      const data = await r.json();
+      if (!r.ok) showSettingsStatus(data.error || "Failed to save .wslconfig", true);
+      else showSettingsStatus("Saved .wslconfig (" + processors + " CPUs / " + memory_gb + " GB). Takes effect at next WSL restart.", false);
+    } catch (e) {
+      showSettingsStatus("Could not save .wslconfig: " + String(e), true);
+    } finally {
+      saveWslBtn.disabled = false;
+    }
+  });
+}
+const savePolBtn = typeof document.getElementById === "function" ? document.getElementById("save-policy-btn") : null;
+if (savePolBtn && typeof savePolBtn.addEventListener === "function") {
+  savePolBtn.addEventListener("click", async () => {
+    const byId = (id) => document.getElementById(id);
+    const policy = {
+      away_after_mins: Number(byId("set-away-mins").value),
+      downshift_grace_secs: Number(byId("set-grace-secs").value),
+      full: {
+        cpus: Number(byId("set-full-cpus").value),
+        memory_gb: Number(byId("set-full-mem").value),
+        gpu_memory_gb: Number(byId("set-full-gpu-mem").value),
+        gpu_compute_percent: Number(byId("set-full-gpu-pct").value),
+      },
+      light: {
+        cpus: Number(byId("set-light-cpus").value),
+        memory_gb: Number(byId("set-light-mem").value),
+        gpu_memory_gb: Number(byId("set-light-gpu-mem").value),
+        gpu_compute_percent: Number(byId("set-light-gpu-pct").value),
+      },
+    };
+    savePolBtn.disabled = true;
+    try {
+      const r = await fetch("/api/settings", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ policy }),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        showSettingsStatus(data.error || "Failed to apply policy", true);
+      } else {
+        showSettingsStatus("Applied live farm limits (Full " + policy.full.cpus + " CPUs/" + policy.full.memory_gb + " GB; Light " + policy.light.cpus + " CPUs/" + policy.light.memory_gb + " GB).", false);
+        await refresh();
+      }
+    } catch (e) {
+      showSettingsStatus("Could not apply policy: " + String(e), true);
+    } finally {
+      savePolBtn.disabled = false;
+    }
   });
 }
 

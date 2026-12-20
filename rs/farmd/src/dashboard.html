@@ -18,5 +18,72 @@
   </div>
   <pre id="log-body" class="log-body"></pre>
 </dialog>
+<dialog id="settings-dialog" class="settings-dialog">
+  <div class="log-dialog-head">
+    <strong>Resource &amp; presence settings</strong>
+    <button type="button" id="settings-close" class="ctrl-btn">Close</button>
+  </div>
+  <div id="settings-status" class="settings-status" hidden></div>
+  <section class="settings-layer">
+    <h3>1. Host layer (Windows → WSL VM)</h3>
+    <p class="settings-note" id="wsl-summary">Checking .wslconfig…</p>
+    <div class="settings-inline">
+      <label>WSL CPUs <input id="set-wsl-cpus" type="number" min="1" max="1024"></label>
+      <label>WSL RAM (GB) <input id="set-wsl-mem" type="number" min="1" max="4096"></label>
+      <button type="button" id="save-wsl-btn" class="ctrl-btn">Save for next WSL restart</button>
+    </div>
+    <p class="settings-hint">Edits <code>.wslconfig</code> only; farmd never restarts WSL automatically.</p>
+  </section>
+  <section class="settings-layer">
+    <h3>2. Farm layer (live inside WSL — <code>farm.slice</code> &amp; GPU)</h3>
+    <p class="settings-note" id="slice-summary">Live caps apply immediately when you save.</p>
+    <div class="settings-inline">
+      <label>Away timeout (min) <input id="set-away-mins" type="number" min="1" max="240"></label>
+      <label>Down-shift grace (sec) <input id="set-grace-secs" type="number" min="0" max="3600"></label>
+    </div>
+    <table class="settings-table">
+      <thead>
+        <tr>
+          <th>Mode</th>
+          <th>CPUs</th>
+          <th>RAM (GB)</th>
+          <th>GPU VRAM (GB)</th>
+          <th>GPU compute (%)</th>
+          <th>Dev-agent reserve</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Full</strong> (away)</td>
+          <td><input id="set-full-cpus" type="number" min="0" max="1024"></td>
+          <td><input id="set-full-mem" type="number" min="0" max="4096"></td>
+          <td><input id="set-full-gpu-mem" type="number" min="0" max="1024"></td>
+          <td><input id="set-full-gpu-pct" type="number" min="0" max="100"></td>
+          <td id="res-full" class="muted">—</td>
+        </tr>
+        <tr>
+          <td><strong>Light</strong> (active)</td>
+          <td><input id="set-light-cpus" type="number" min="0" max="1024"></td>
+          <td><input id="set-light-mem" type="number" min="0" max="4096"></td>
+          <td><input id="set-light-gpu-mem" type="number" min="0" max="1024"></td>
+          <td><input id="set-light-gpu-pct" type="number" min="0" max="100"></td>
+          <td id="res-light" class="muted">—</td>
+        </tr>
+        <tr>
+          <td><strong>Paused</strong></td>
+          <td class="muted">0</td>
+          <td class="muted">0</td>
+          <td class="muted">0</td>
+          <td class="muted">0% (frozen)</td>
+          <td id="res-paused" class="muted">All host resources</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="settings-hint">Down-shifting freezes over-limit jobs immediately and only kills &amp; requeues them after the grace window. GPU 0% freezes GPU jobs without killing them.</p>
+    <div class="settings-actions">
+      <button type="button" id="save-policy-btn" class="ctrl-btn active">Apply live now</button>
+    </div>
+  </section>
+</dialog>
 </body>
 </html>

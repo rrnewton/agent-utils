@@ -1393,10 +1393,7 @@ fn admit(
         .map(|g| g.bounds(cfg.slots, cfg.disk_bytes))
         .unwrap_or_else(|| {
             let (cap_cpu, cap_mem) = match &presence_budget {
-                Some(b) => (
-                    cfg.millicores().saturating_mul(b.percent) / 100,
-                    cfg.memory_bytes.saturating_mul(b.percent) / 100,
-                ),
+                Some(b) => b.cpu_and_memory_caps(cfg.millicores(), cfg.memory_bytes),
                 None => (cfg.millicores(), cfg.memory_bytes),
             };
             governor::AdmissionBounds {
@@ -1560,6 +1557,13 @@ fn admit(
         || presence_budget.as_ref().is_some_and(|b| b.vetoed)
     {
         Some("vetoed here: the local veto stands".to_string())
+    } else if is_gpu_job_request(profile, &job.spec.profile, &job.spec.requirements)
+        && presence_budget
+            .as_ref()
+            .and_then(|b| b.limits.as_ref())
+            .is_some_and(|l| l.gpu_compute_percent == 0 || l.gpu_memory_gb == 0)
+    {
+        Some("gpu-paused-in-current-mode: GPU jobs wait while desktop is active/Light".to_string())
     } else if job.spec.background() && r.exclusive {
         Some("exclusive-background-refused: background never takes a worker alone".into())
     } else if !job.spec.background() && used.primary_slots >= cfg.slots {
@@ -1822,7 +1826,39 @@ pub fn run_with_token_file(
     let mut last_update_check: Option<Instant> = None;
     let mut deferred_logged = false;
     let mut no_release_key_logged = false;
+    let mut last_applied_policy: Option<(String, Option<crate::policy::ModeLimits>)> = None;
     loop {
+        if let Some(budget) = resolve_presence_budget(&ctx.cfg, now_ms()) {
+            let key = (budget.effective_mode.to_string(), budget.limits.clone());
+            if last_applied_policy.as_ref() != Some(&key) {
+                let prev = last_applied_policy
+                    .as_ref()
+                    .map(|(m, _)| m.as_str())
+                    .unwrap_or("startup");
+                if let Some(ref limits) = budget.limits {
+                    eprintln!(
+                        "farmd worker: mode transition {prev} -> {} (reason={}, cpus={}, mem={}G, gpu={}G@{}%)",
+                        budget.effective_mode,
+                        budget.reason,
+                        limits.cpus,
+                        limits.memory_gb,
+                        limits.gpu_memory_gb,
+                        limits.gpu_compute_percent
+                    );
+                    #[cfg(target_os = "linux")]
+                    match crate::policy::apply_farm_slice_limits(budget.effective_mode, limits) {
+                        Ok(msg) => eprintln!("farmd worker: {msg}"),
+                        Err(e) => eprintln!("farmd worker: farm.slice limits not applied ({e})"),
+                    }
+                } else {
+                    eprintln!(
+                        "farmd worker: mode transition {prev} -> {} (reason={}, budget={}%)",
+                        budget.effective_mode, budget.reason, budget.percent
+                    );
+                }
+                last_applied_policy = Some(key);
+            }
+        }
         if ctx.cfg.auto_update && last_update_check.is_none_or(|t| t.elapsed() >= update_interval) {
             if ctx.cfg.release_keys.is_empty() {
                 if !no_release_key_logged {
@@ -2033,6 +2069,69 @@ pub(crate) struct ResolvedBudget {
     pub(crate) percent: u64,
     pub(crate) vetoed: bool,
     pub(crate) reason: &'static str,
+    pub(crate) effective_mode: &'static str,
+    pub(crate) policy: Option<crate::policy::ModePolicy>,
+    pub(crate) limits: Option<crate::policy::ModeLimits>,
+}
+
+impl ResolvedBudget {
+    pub(crate) fn cpu_and_memory_caps(&self, cfg_milli: u64, cfg_mem: u64) -> (u64, u64) {
+        if let Some(ref l) = self.limits {
+            (
+                u64::from(l.cpus).saturating_mul(1000).min(cfg_milli),
+                u64::from(l.memory_gb)
+                    .saturating_mul(1u64 << 30)
+                    .min(cfg_mem),
+            )
+        } else {
+            (
+                cfg_milli.saturating_mul(self.percent) / 100,
+                cfg_mem.saturating_mul(self.percent) / 100,
+            )
+        }
+    }
+
+    pub(crate) fn free_gpu_bytes(&self, total_gpu: u64) -> u64 {
+        if self.vetoed {
+            return 0;
+        }
+        if let Some(ref l) = self.limits {
+            if l.gpu_compute_percent == 0 {
+                return 0;
+            }
+            u64::from(l.gpu_memory_gb)
+                .saturating_mul(1u64 << 30)
+                .min(total_gpu)
+        } else {
+            total_gpu.saturating_mul(self.percent) / 100
+        }
+    }
+}
+
+fn is_gpu_job_request(
+    profile: Option<&Profile>,
+    profile_name: &str,
+    requirements: &[String],
+) -> bool {
+    if profile_name.to_ascii_lowercase().contains("gpu")
+        || profile_name.to_ascii_lowercase().contains("cuda")
+    {
+        return true;
+    }
+    if requirements.iter().any(|r| {
+        let lower = r.to_ascii_lowercase();
+        lower.contains("gpu") || lower.contains("cuda") || lower.contains("nvidia")
+    }) {
+        return true;
+    }
+    if let Some(p) = profile {
+        if p.executor.devices.iter().any(|d| {
+            d.path.contains("nvidia") || d.path.contains("dxg") || d.path.contains("/dev/dri")
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option<ResolvedBudget> {
@@ -2046,7 +2145,7 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
-        if meta.len() > 8192 {
+        if meta.len() > 16_384 {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -2070,47 +2169,41 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
             percent: active_pct,
             vetoed: false,
             reason: "presence-missing",
+            effective_mode: "light",
+            policy: None,
+            limits: None,
         });
     };
+    let policy = snap.policy.clone();
+    let with_mode =
+        |percent: u64, vetoed: bool, reason: &'static str, effective_mode: &'static str| {
+            let limits = policy
+                .as_ref()
+                .map(|p| p.limits_for(effective_mode).clone());
+            ResolvedBudget {
+                percent,
+                vetoed,
+                reason,
+                effective_mode,
+                policy: policy.clone(),
+                limits,
+            }
+        };
     if now_ms.saturating_sub(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
-        return Some(ResolvedBudget {
-            percent: active_pct,
-            vetoed: false,
-            reason: "presence-stale",
-        });
+        return Some(with_mode(active_pct, false, "presence-stale", "light"));
     }
     let pause_active =
         snap.mode == "paused" && snap.pause_until_ms.is_none_or(|until| until > now_ms);
     if pause_active {
-        return Some(ResolvedBudget {
-            percent: 0,
-            vetoed: true,
-            reason: "paused",
-        });
+        return Some(with_mode(0, true, "paused", "paused"));
     }
     if snap.mode == "light" {
-        return Some(ResolvedBudget {
-            percent: active_pct,
-            vetoed: false,
-            reason: "light-mode",
-        });
+        return Some(with_mode(active_pct, false, "light-mode", "light"));
     }
     match snap.state.as_str() {
-        "idle" => Some(ResolvedBudget {
-            percent: idle_pct,
-            vetoed: false,
-            reason: "desktop-idle",
-        }),
-        "present" => Some(ResolvedBudget {
-            percent: active_pct,
-            vetoed: false,
-            reason: "desktop-active",
-        }),
-        _ => Some(ResolvedBudget {
-            percent: active_pct,
-            vetoed: false,
-            reason: "presence-missing",
-        }),
+        "idle" => Some(with_mode(idle_pct, false, "desktop-idle", "full")),
+        "present" => Some(with_mode(active_pct, false, "desktop-active", "light")),
+        _ => Some(with_mode(active_pct, false, "presence-missing", "light")),
     }
 }
 
@@ -2180,10 +2273,7 @@ fn advertise_probed(
         }
         None => {
             let (cap_milli, cap_mem) = match &presence_budget {
-                Some(b) => (
-                    cfg.millicores().saturating_mul(b.percent) / 100,
-                    cfg.memory_bytes.saturating_mul(b.percent) / 100,
-                ),
+                Some(b) => b.cpu_and_memory_caps(cfg.millicores(), cfg.memory_bytes),
                 None => (cfg.millicores(), cfg.memory_bytes),
             };
             (
@@ -2198,12 +2288,14 @@ fn advertise_probed(
     };
     let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
         Some(total_gpu) => {
-            let pct = if vetoed {
+            let free = if vetoed {
                 0
+            } else if let Some(ref b) = presence_budget {
+                b.free_gpu_bytes(total_gpu)
             } else {
-                presence_budget.as_ref().map_or(100, |b| b.percent)
+                total_gpu
             };
-            (Some(total_gpu), Some(total_gpu.saturating_mul(pct) / 100))
+            (Some(total_gpu), Some(free))
         }
         None => (None, None),
     };
@@ -3895,6 +3987,16 @@ fn execute(
         .stdout(log_stdout)
         .stderr(log_file)
         .process_group(0);
+    let job_is_gpu = is_gpu_job_request(Some(profile), &job.spec.profile, &job.spec.requirements);
+    if ctx.cfg.gpu_memory_bytes.is_some() || job_is_gpu {
+        let initial_limits = resolve_presence_budget(&ctx.cfg, now_ms())
+            .and_then(|b| b.limits)
+            .unwrap_or_else(crate::policy::ModeLimits::default_full);
+        cmd.envs(crate::policy::gpu_env_vars(
+            &initial_limits,
+            ctx.cfg.gpu_memory_bytes,
+        ));
+    }
     unsafe {
         // The leader dies with the worker, and only the leader: the
         // signal is cleared by fork. A governed tree is its cgroup's,
@@ -3970,8 +4072,26 @@ fn execute(
         Instant::now() + lease.interval,
         Instant::now(),
     );
+    #[cfg(target_os = "linux")]
+    let mut freeze_handle = if !ctx.cfg.presence_files.is_empty() {
+        Some(crate::policy::JobFreezeHandle::attach(
+            &job.id,
+            pid,
+            job_cg.as_ref().map(|c| c.root.as_path()),
+        ))
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut last_policy_check = Instant::now() - Duration::from_secs(1);
+    #[cfg(target_os = "linux")]
+    let mut over_limit_since: Option<Instant> = None;
     let (mut outcome, mut reason, exit) = loop {
         if let Ok(Some(status)) = child.try_wait() {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mut fh) = freeze_handle {
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+            }
             let code = status.code().map(|c| c as i64);
             // Background members do not outlive the attempt or its
             // slot, and success needs proven custody: a container the
@@ -4033,6 +4153,10 @@ fn execute(
             };
         }
         if lease.stale.load(Ordering::SeqCst) {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mut fh) = freeze_handle {
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+            }
             // Fenced out: another attempt owns the job. Stop ours, say
             // nothing; an unproven stop still keeps the slot.
             let proof = stop_attempt(&container, &job_cg, &mut child, pid);
@@ -4045,6 +4169,10 @@ fn execute(
             return;
         }
         if lease.cancelled.load(Ordering::SeqCst) {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mut fh) = freeze_handle {
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+            }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
             if let (_, Some(note)) = settle(proof.proven) {
                 proof.text = format!("{}; {note}", proof.text);
@@ -4052,6 +4180,10 @@ fn execute(
             break ("aborted", format!("cancelled; {}", proof.text), None);
         }
         if lease.reclaimed.load(Ordering::SeqCst) {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mut fh) = freeze_handle {
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+            }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
             if let (_, Some(note)) = settle(proof.proven) {
                 proof.text = format!("{}; {note}", proof.text);
@@ -4070,11 +4202,59 @@ fn execute(
         }
         // Local timeout excludes frozen time; the server wall timeout
         // plus attempt grace still bounds a frozen lease.
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut fh) = freeze_handle {
+            if last_policy_check.elapsed() >= Duration::from_millis(200) {
+                last_policy_check = Instant::now();
+                let now = now_ms();
+                if let Some(budget) = resolve_presence_budget(&ctx.cfg, now) {
+                    if let Some(ref pol) = budget.policy {
+                        let decision = crate::policy::evaluate_job_control(
+                            budget.effective_mode,
+                            pol,
+                            job_is_gpu,
+                            job.spec.resources.millicores(),
+                            job.spec.resources.memory_bytes,
+                            0,
+                            now,
+                        );
+                        fh.set_frozen(decision.freeze);
+                        if decision.over_limit {
+                            let since = *over_limit_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(pol.downshift_grace_secs) {
+                                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                                let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
+                                if let (_, Some(note)) = settle(proof.proven) {
+                                    proof.text = format!("{}; {note}", proof.text);
+                                }
+                                break (
+                                    "evicted",
+                                    format!(
+                                        "mode-downshift-grace-expired ({}): {}",
+                                        decision.reason, proof.text
+                                    ),
+                                    None,
+                                );
+                            }
+                        } else {
+                            over_limit_since = None;
+                        }
+                    }
+                }
+            }
+            if fh.is_frozen() {
+                start += last_tick.elapsed();
+            }
+        }
         if !job.spec.background() && ctx.governor.as_ref().is_some_and(|g| g.snapshot().frozen) {
             start += last_tick.elapsed();
         }
         last_tick = Instant::now();
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mut fh) = freeze_handle {
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+            }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
             if let (_, Some(note)) = settle(proof.proven) {
                 proof.text = format!("{}; {note}", proof.text);
@@ -6331,7 +6511,7 @@ mod tests {
         assert_eq!(ad.budget_reason.as_deref(), Some("presence-missing"));
         assert!(ad.can_claim);
 
-        // Idle + Full -> 100% CPU and full 16 GiB GPU
+        // Idle + Full with default ModePolicy -> 12 CPUs and 14 GiB GPU
         let idle = tray::presence_snapshot_for(
             Some(10 * 60 * 1000),
             &tray::ControlState::default_full(),
@@ -6339,13 +6519,22 @@ mod tests {
         );
         std::fs::write(&p1, serde_json::to_vec(&idle).unwrap()).unwrap();
         let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
-        assert_eq!(ad.free_cpu_millicores, 16_000);
-        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g));
+        assert_eq!(ad.free_cpu_millicores, 12_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(14u64 << 30));
         assert_eq!(ad.budget_percent, Some(100));
         assert_eq!(ad.budget_reason.as_deref(), Some("desktop-idle"));
         assert!(ad.can_claim && !ad.vetoed);
 
-        // Fresher file p2 reports active -> 50% CPU and 8 GiB GPU
+        // Legacy presence.json without embedded policy falls back to percentage scaling (16 CPUs / 16 GiB GPU)
+        let mut legacy_idle = idle.clone();
+        legacy_idle.policy = None;
+        legacy_idle.observed_ms = now + 50;
+        std::fs::write(&p1, serde_json::to_vec(&legacy_idle).unwrap()).unwrap();
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(ad.free_cpu_millicores, 16_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g));
+
+        // Fresher file p2 reports active with default ModePolicy -> Light: 6 CPUs and 0 GPU (frozen)
         let active = tray::presence_snapshot_for(
             Some(2_000),
             &tray::ControlState::default_full(),
@@ -6353,8 +6542,8 @@ mod tests {
         );
         std::fs::write(&p2, serde_json::to_vec(&active).unwrap()).unwrap();
         let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
-        assert_eq!(ad.free_cpu_millicores, 8_000);
-        assert_eq!(ad.free_gpu_memory_bytes, Some(gpu_16g / 2));
+        assert_eq!(ad.free_cpu_millicores, 6_000);
+        assert_eq!(ad.free_gpu_memory_bytes, Some(0));
         assert_eq!(ad.budget_percent, Some(50));
         assert_eq!(ad.budget_reason.as_deref(), Some("desktop-active"));
         assert!(ad.can_claim && !ad.vetoed);

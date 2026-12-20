@@ -874,3 +874,99 @@ fn session_cookie_restores_reload_and_blocks_cross_site() {
     );
     assert_eq!(s4, 401);
 }
+
+#[test]
+fn settings_api_and_cli_mode_config_parity() {
+    let d = Dashboard::start("busy");
+    // Unauthenticated GET /api/settings refuses with 401.
+    let (s0, _, _) = d.get("/api/settings", "");
+    assert_eq!(s0, 401);
+
+    // Authenticated GET returns defaults (10 min away, 60 s grace, Full 12/48/14/100, Light 6/24/4/0).
+    let (s1, _, b1) = d.authed("/api/settings");
+    assert_eq!(s1, 200, "{b1}");
+    let v1: Value = serde_json::from_str(&b1).unwrap();
+    assert_eq!(v1["policy"]["away_after_mins"].as_u64(), Some(10));
+    assert_eq!(v1["policy"]["downshift_grace_secs"].as_u64(), Some(60));
+    assert_eq!(v1["policy"]["full"]["cpus"].as_u64(), Some(12));
+    assert_eq!(
+        v1["policy"]["light"]["gpu_compute_percent"].as_u64(),
+        Some(0)
+    );
+
+    // POST /api/settings updates policy and rejects invalid values.
+    let bad = r#"{"policy":{"away_after_mins":0,"downshift_grace_secs":60,"full":{"cpus":12,"memory_gb":48,"gpu_memory_gb":14,"gpu_compute_percent":100},"light":{"cpus":6,"memory_gb":24,"gpu_memory_gb":4,"gpu_compute_percent":0},"paused":{"cpus":0,"memory_gb":0,"gpu_memory_gb":0,"gpu_compute_percent":0}}}"#;
+    let (sb, _, _) = d.raw(&format!(
+        "POST /api/settings HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+        d.addr, d.token, bad.len()
+    ));
+    assert_eq!(sb, 400);
+
+    let good = r#"{"policy":{"away_after_mins":15,"downshift_grace_secs":90,"full":{"cpus":10,"memory_gb":40,"gpu_memory_gb":12,"gpu_compute_percent":100},"light":{"cpus":4,"memory_gb":16,"gpu_memory_gb":4,"gpu_compute_percent":25},"paused":{"cpus":0,"memory_gb":0,"gpu_memory_gb":0,"gpu_compute_percent":0}}}"#;
+    let (sg, _, bg) = d.raw(&format!(
+        "POST /api/settings HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{good}",
+        d.addr, d.token, good.len()
+    ));
+    assert_eq!(sg, 200, "{bg}");
+    let (_, _, b2) = d.authed("/api/settings");
+    let v2: Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(v2["policy"]["away_after_mins"].as_u64(), Some(15));
+    assert_eq!(
+        v2["policy"]["light"]["gpu_compute_percent"].as_u64(),
+        Some(25)
+    );
+
+    // CLI parity: `farmd config set/get` and `farmd mode light|pause 1h|full` on a temp control file.
+    let dir = std::env::temp_dir().join(format!("farmd-cli-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl = dir.join("control.json");
+    let ctrl_s = ctrl.to_str().unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .env("FARMD_SKIP_SLICE_APPLY", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    let (rc, out, err) = run_cli(&[
+        "config",
+        "set",
+        "away_after_mins",
+        "12",
+        "--control-file",
+        ctrl_s,
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["policy"]["away_after_mins"].as_u64(), Some(12));
+    let (rc, out, err) = run_cli(&["config", "get", "away_after_mins", "--control-file", ctrl_s]);
+    assert_eq!(rc, 0, "{err}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["value"].as_u64(), Some(12));
+
+    let (rc, out, err) = run_cli(&["mode", "light", "--control-file", ctrl_s]);
+    assert_eq!(rc, 0, "{err}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["control"]["mode"].as_str(), Some("light"));
+    let (rc, out, err) = run_cli(&["mode", "pause", "1h", "--control-file", ctrl_s]);
+    assert_eq!(rc, 0, "{err}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["control"]["mode"].as_str(), Some("paused"));
+    let (rc, out, err) = run_cli(&["mode", "full", "--control-file", ctrl_s]);
+    assert_eq!(rc, 0, "{err}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["control"]["mode"].as_str(), Some("full"));
+
+    let log = std::fs::read_to_string(dir.join("mode-transitions.jsonl")).unwrap_or_default();
+    assert!(!log.is_empty(), "expected mode transition log entries");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
