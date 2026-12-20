@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.39.4] - 2026-12-20
+
+### Fixed
+
+- A flipped image costs at most one attempt, and one slow store can't poison its neighbours. The image probe gives each runtime call preflight's own fifteen-second bound instead of sharing thirty, since a slow info beside a fast inspect used to read warm and then time out in the job. Reference jobs on one image now plan under a gate per probe key while setup stays parallel, so the first preflight corrects the cache and every job claimed behind it refuses attempt-free. The HTCondor sweep probes distinct stores in parallel with a date per verdict and publishes each as it lands, because a sequential sweep dated at its start could arrive stale and close the whole placement. The launcher also judges the latest verdict before custody, reclaim, or a cgroup, although a Condor refusal still spends the start; it saves the displacement and setup, and a wrapper image error closes the digest at once.
+
 ## [0.39.3] - 2026-12-20
 
 ### Fixed

@@ -44,6 +44,13 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The bound one ordinary runtime CLI call gets. Preflight and the
+/// background image probe must read the same number here: the probe
+/// stands in for preflight's `info` and `image inspect`, so a bound
+/// of its own in either direction would let it call a store warm
+/// that every job then times out on, or cold while jobs would run.
+const RUNTIME_CALL_BOUND: Duration = Duration::from_secs(15);
+
 fn host_kind() -> String {
     "host".into()
 }
@@ -1700,7 +1707,7 @@ impl Executor {
     /// (only bytes already in the pipe are taken), and thread exhaustion
     /// cannot panic a stop into an unwind.
     fn call(&self, args: &[String]) -> Result<(bool, String), String> {
-        self.call_within(args, Duration::from_secs(15))
+        self.call_within(args, RUNTIME_CALL_BOUND)
     }
     fn call_within(&self, args: &[String], bound: Duration) -> Result<(bool, String), String> {
         // Before any call, custody included: a remote daemon's
@@ -1947,7 +1954,7 @@ fn norm_arch(a: &str) -> String {
 
 impl Executor {
     fn info(&self) -> Result<RuntimeInfo, String> {
-        self.info_within(Duration::from_secs(15))
+        self.info_within(RUNTIME_CALL_BOUND)
     }
     fn info_within(&self, bound: Duration) -> Result<RuntimeInfo, String> {
         let args: Vec<String> = match self.kind.as_str() {
@@ -2006,7 +2013,7 @@ impl Executor {
         })
     }
     pub(crate) fn image_inspection(&self, info: &RuntimeInfo) -> Result<ImageInspection, String> {
-        self.image_inspection_within(info, Duration::from_secs(15))
+        self.image_inspection_within(info, RUNTIME_CALL_BOUND)
     }
     fn image_inspection_within(
         &self,
@@ -2146,34 +2153,30 @@ impl Executor {
             )
         })
     }
-    /// Probe only the pinned image, for readiness off the job path.
-    /// `info` and `image inspect` share one deadline, so a wedged
-    /// runtime costs the bound once rather than twice. Rootless
+    /// Probe only the pinned image, for readiness off the job path,
+    /// giving `info` and `image inspect` `per_call` each. The calls
+    /// don't share a deadline in either direction: a shared double
+    /// bound would pass an `info` that took nearly all of it beside
+    /// a quick inspect, advertising warm a store whose preflight
+    /// then times `info` out on the job, while a shared single
+    /// bound would call a busy host cold where each call needs most
+    /// of its own bound and every job would have run. Rootless
     /// state, controllers, and split cgroups deliberately stay in
     /// `preflight`: this answers whether the exact digest is in the
     /// store this profile will use, in preflight's own words, and a
     /// job still meets the full fresh preflight before it runs.
-    pub(crate) fn probe_image_within(&self, bound: Duration) -> Result<ImageInspection, String> {
-        let started = Instant::now();
-        let info = self.info_within(bound)?;
-        let left = bound.saturating_sub(started.elapsed());
-        if left.is_zero() {
-            return Err(format!(
-                "runtime-timeout: {} image probe used its whole bound on info",
-                self.kind
-            ));
-        }
-        self.image_inspection_within(&info, left)
+    pub(crate) fn probe_image_within(&self, per_call: Duration) -> Result<ImageInspection, String> {
+        let info = self.info_within(per_call)?;
+        self.image_inspection_within(&info, per_call)
     }
-    /// The production image probe: thirty seconds across its two
-    /// calls, which is the fifteen preflight gives `info` plus the
-    /// fifteen it gives `image inspect`. Sharing one call's bound
-    /// would make the probe stricter than the preflight it stands
-    /// in for, and a busy host whose two calls each need most of
-    /// their own bound would read cold here while every job it
-    /// turned away would have run.
+    /// The production image probe: exactly the bound preflight
+    /// gives each of these calls, read from the same constant, so a
+    /// warm verdict means both calls answered inside the time a job
+    /// would give them. A wedged store can therefore cost the bound
+    /// twice over a round, which the background thread exists to
+    /// absorb.
     pub(crate) fn probe_image(&self) -> Result<ImageInspection, String> {
-        self.probe_image_within(Duration::from_secs(30))
+        self.probe_image_within(RUNTIME_CALL_BOUND)
     }
     /// Preflight one container attempt: present, rootless, pinned image
     /// present for this architecture, the `cpuset` controller too
@@ -4334,6 +4337,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn the_image_probe_gives_each_call_preflights_bound() {
+        // The probe stands in for preflight, so its two calls get
+        // preflight's bound each and share nothing. Sharing twice
+        // the bound passed a 29-second `info` beside a quick
+        // inspect and advertised warm a store whose preflight then
+        // timed `info` out at fifteen, on the job; sharing it once
+        // would call a busy host cold where each call needs most of
+        // its own bound. The per-call bound is a parameter so this
+        // scales the same shapes down instead of waiting the real
+        // fifteen seconds out, and the margins are wide for a hot
+        // machine: a slow call sleeps well past the bound and is
+        // killed at it, while the calls that must answer keep a
+        // generous share of theirs for the spawn.
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let bin = dir.join("docker");
+        let fake = |info: &str, inspect: &str| {
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in\ninfo) sleep {info}; echo '{{\"ServerVersion\":\"0-fake\",\"Architecture\":\"x86_64\",\"DockerRootDir\":\"/fake\",\"Driver\":\"overlay2\",\"CgroupVersion\":\"2\",\"SecurityOptions\":[\"name=rootless\"]}}' ;;\nimage) sleep {inspect}; echo '[{{\"Architecture\":\"amd64\",\"Os\":\"linux\",\"Digest\":\"sha256:{}\",\"Config\":{{}},\"Size\":123,\"RepoDigests\":[\"{image}\"]}}]' ;;\nesac\n",
+                    "a".repeat(64)
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        };
+        let ex = Executor {
+            kind: "docker".into(),
+            image: Some(image.clone()),
+            binary: Some(bin.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        if let Some(e) = ex.ambient_error() {
+            // A remote endpoint in the environment refuses every
+            // call before the fake runs; the integration suite
+            // cleans that environment, a unit test can't.
+            eprintln!("SKIP image probe bound: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let per_call = Duration::from_millis(1500);
+        // `info` past its bound beside an instant inspect: twice
+        // the bound shared would have passed this pair.
+        fake("2.1", "0");
+        let e = ex.probe_image_within(per_call).unwrap_err();
+        assert_eq!(e, "runtime-timeout: docker Some(\"info\")");
+        // The same shape the other way round, so inspect doesn't
+        // inherit whatever `info` left over either.
+        fake("0", "2.1");
+        let e = ex.probe_image_within(per_call).unwrap_err();
+        assert_eq!(e, "runtime-timeout: docker Some(\"image\")");
+        // Each call most of its bound, together well past one bound:
+        // a shared single deadline would time inspect out on the
+        // remainder, and preflight would have run the job.
+        fake("0.9", "0.9");
+        let seen = ex.probe_image_within(per_call).unwrap();
+        assert_eq!(seen.configured, image);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn a_dead_runtime_speaks_the_probes_vocabulary_and_policy_doesnt() {
         // Everything the probe's own two CLI calls can return, in the
         // words those calls use. A cache that took only `image-*`
@@ -4346,7 +4419,7 @@ mod tests {
             "runtime-absent: podman binary \"/nonexistent/podman\": no such file",
             "runtime-unavailable: podman info: cannot connect",
             "runtime-timeout: podman Some(\"info\")",
-            "runtime-timeout: podman image probe used its whole bound on info",
+            "runtime-timeout: podman Some(\"image\")",
             "runtime-remote-refused: CONTAINER_HOST does not name a local unix socket",
             "runtime-endpoint-pin: containers.conf override: no space",
         ] {

@@ -3705,6 +3705,28 @@ fn image_readiness_names_cold_profiles_without_closing_the_node() {
         "{sub}"
     );
 
+    // One stale verdict beside a warm one, as the per-profile cron
+    // publishes it after a store wedges: the node keeps claiming
+    // the warm profile's work, and pool-check names the stale one
+    // instead of closing the placement the way a sweep-dated ad did.
+    let (mut fg, mut bg) = ads();
+    for a in [&mut fg, &mut bg] {
+        readiness(a, "check", "other:readiness-stale", now_secs());
+    }
+    f.set_ads(json!([fg, bg]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"][0]["ad"]["can_claim"], true, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["soak"]["concurrency"], 4, "{q}");
+    let (ok, c) = check(&f);
+    assert!(
+        !ok && c["nodes"][0]["reasons"]
+            == json!([
+                "profile-not-ready:other:readiness-stale",
+                "background-profile-not-ready:other:readiness-stale"
+            ]),
+        "{c}"
+    );
+
     // Nothing ready flips both placements hard, with the codes
     // still beside the hard names. The foreground stops claiming,
     // but the soak record stands: static fit wants one for

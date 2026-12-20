@@ -1699,8 +1699,10 @@ fn handle_rest(
                 });
             }
             if b.outcome == "refused" {
-                // Local admission ran nothing, so it consumes no
-                // attempt; keep only this newest refusal (its
+                // The worker ran nothing — admission refused it, or
+                // the image cache turned cold between the claim and
+                // plan — so it consumes no attempt; keep only this
+                // newest refusal (its
                 // generation still fences), never an unbounded history
                 // of races. A cancellation tombstone already turned a
                 // refusal into aborted above.

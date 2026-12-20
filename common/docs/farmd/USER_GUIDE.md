@@ -373,11 +373,15 @@ distinct pinned image on a background thread — at startup, then every
 minute, through the same runtime and store a job would use — and
 advertises a profile it can't prove as configured but not ready, so
 submit still queues the work while claiming, protected reservation, and
-soak reclaim all skip it and the queue explains itself. Admission reads
-the same snapshot as a second gate, which means a relayed grant refuses
-without consuming an attempt. None of this replaces preflight: an image
-deleted after the probe still fails its job as `image-absent`, and that
-error corrects the cache at once so the next job doesn't learn it again.
+soak reclaim all skip it and the queue explains itself. The probe gives
+each runtime call preflight's own bound, so it can't call an image warm
+that preflight would time out on. Admission and execute both read the
+live cache as second gates, which means a relayed grant refuses without
+consuming an attempt, and jobs on one image plan one at a time. None of
+this replaces preflight: an image deleted after the probe still fails
+its first job as `image-absent`, but that error corrects the cache
+inside the gate, so every job claimed behind it refuses attempt-free
+instead of learning the same fact again.
 Upgrade the server before workers, since a cold profile carries a field
 an older server refuses at the claim parse; rollback needs workers
 first and any persisted worker record still carrying it rewritten or

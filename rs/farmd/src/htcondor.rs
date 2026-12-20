@@ -791,8 +791,8 @@ fn not_ready_reasons(
 struct AdReadiness {
     hard: Vec<String>,
     advisory: Vec<String>,
-    /// The configured profiles a fresh sweep vouched for, or none
-    /// of them where the sweep couldn't be trusted. `None` is an
+    /// The configured profiles fresh verdicts vouched for, or none
+    /// of them where the ad's date couldn't be trusted. `None` is an
     /// ad that publishes no readiness at all, which says nothing
     /// either way and leaves the record's profiles as the tokens
     /// advertised them.
@@ -805,7 +805,16 @@ struct AdReadiness {
 /// list and its date decide, with the same window, while the
 /// unready list only explains. That's why a missing or torn
 /// explanation reads `readiness-unknown` instead of closing a node
-/// the negotiator would still match.
+/// the negotiator would still match. The cron already judged each
+/// profile on its own probe date and dated the list by its oldest
+/// ready verdict, so one stale profile arrives here in the unready
+/// list beside warm neighbours rather than closing the placement;
+/// a date outside the window beside a ready list means no cron
+/// has re-dated the ad since, which is the `stale-readiness`
+/// below, and Requirements pause on exactly the same ad. Where
+/// nothing is ready the cron dates the newest verdict it can, so a
+/// wholly cold store keeps its codes instead of collapsing into
+/// that name.
 ///
 /// Undefined is the legacy shape, and only a generated pool
 /// (`capacity_staleness_secs` present) hears about it, as advice. A
@@ -814,7 +823,7 @@ struct AdReadiness {
 /// readiness should say so before somebody wonders why cold
 /// digests keep burning attempts. A cron this build wrote always
 /// emits all three attributes, empty and zero included, so a
-/// missing readiness file arrives here as a stale sweep rather
+/// missing readiness file arrives here as a zero date rather
 /// than as the legacy shape.
 fn ad_readiness(
     ad: &Value,
@@ -1636,12 +1645,17 @@ impl HtCondorScheduler {
         //
         // The limit is stated plainly: `START` doesn't repeat
         // this, since the job ad carries no profile name for it to
-        // judge, so an old job already in the queue or a
-        // hand-edited ad can still match a cold node. The wrapper's
-        // full fresh preflight refuses that attempt by name. Image
-        // presence is liveness, not a boundary, and one-sided
-        // matching costs attempts rather than moving work onto the
-        // wrong box.
+        // judge, so an old job already in the queue, a hand-edited
+        // ad, or a legacy cron's undefined attributes can still
+        // match a cold node. The host launcher is the second gate:
+        // it reads its latest per-profile verdict before custody,
+        // reclaim, declaration, or a cgroup, and the wrapper's full
+        // fresh preflight still has the last word. Neither gate
+        // makes the retry attempt-free -- Condor counted the start
+        // before either ran -- so what they save is the background
+        // work and setup a doomed job would have displaced. Image
+        // presence is liveness, not a boundary, and it can't move
+        // work onto the wrong box.
         reqs.push(format!(
             "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
             s.profile,
@@ -4677,6 +4691,16 @@ mod tests {
         assert!(r.hard.is_empty(), "{:?}", r.hard);
         assert_eq!(r.ready, Some(vec!["check".to_string()]));
         assert_eq!(r.advisory, ["profile-not-ready:other:readiness-unknown"]);
+        // One stale verdict beside a warm one, which is how the
+        // per-profile cron publishes it: the stale profile is
+        // advice by name and the warm one still claims, where a
+        // sweep-dated ad would have closed the placement whole.
+        let r = read(&json!({"FarmReadyProfiles": "check",
+            "FarmUnreadyProfiles": "other:readiness-stale",
+            "FarmReadyObserved": now}));
+        assert!(r.hard.is_empty(), "{:?}", r.hard);
+        assert_eq!(r.ready, Some(vec!["check".to_string()]));
+        assert_eq!(r.advisory, ["profile-not-ready:other:readiness-stale"]);
         // The window's edges, spelled from the constants the cron
         // and the Requirements read, and a date that isn't one.
         // Literals here would keep passing if this reader borrowed
