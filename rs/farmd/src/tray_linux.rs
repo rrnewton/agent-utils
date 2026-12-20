@@ -118,7 +118,11 @@ impl LinuxTray {
     }
     fn await_reply(&mut self) -> Result<Message, String> {
         let want = self.serial;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
+            if std::time::Instant::now() >= end {
+                return Err("tray-bus: reply timed out".into());
+            }
             for m in self.pump()? {
                 if m.reply_serial == Some(want) {
                     if m.kind == 3 {
@@ -183,57 +187,52 @@ impl LinuxTray {
     }
     fn properties(&self) -> Vec<u8> {
         // a{sv}
-        let mut entries = Vec::new();
-        let mut e = |b: &mut Vec<u8>, k: &str, sig: &str, w: &dyn Fn(&mut Vec<u8>)| {
-            align(b, 8);
-            put_str(b, k);
-            put_sig(b, sig);
-            w(b);
-        };
-        e(&mut entries, "Category", "s", &|b| {
-            put_str(b, "SystemServices")
-        });
-        e(&mut entries, "Id", "s", &|b| put_str(b, "farmd"));
-        e(&mut entries, "Title", "s", &|b| put_str(b, "farmd"));
-        e(&mut entries, "Status", "s", &|b| {
-            put_str(
-                b,
-                if self.state.color == "red" {
-                    "NeedsAttention"
-                } else {
-                    "Active"
-                },
-            )
-        });
-        e(&mut entries, "WindowId", "i", &|b| put_i32(b, 0));
-        e(&mut entries, "IconName", "s", &|b| put_str(b, ""));
-        let rgba = crate::tray::icon_rgba(&self.state, 32);
-        let argb: Vec<u8> = rgba
-            .chunks(4)
-            .flat_map(|p| [p[3], p[0], p[1], p[2]])
-            .collect();
-        e(&mut entries, "IconPixmap", "a(iiay)", &|b| {
-            let mut inner = Vec::new();
-            align(&mut inner, 8);
-            put_i32(&mut inner, 32);
-            put_i32(&mut inner, 32);
-            put_bytes(&mut inner, &argb);
-            put_u32(b, inner.len() as u32);
-            b.extend(inner);
-        });
-        e(&mut entries, "Menu", "o", &|b| put_str(b, "/MenuBar"));
-        e(&mut entries, "ItemIsMenu", "b", &|b| put_u32(b, 0));
-        let tip = self.state.tooltip.clone();
-        e(&mut entries, "ToolTip", "(sa(iiay)ss)", &|b| {
-            align(b, 8);
-            put_str(b, "");
-            put_u32(b, 0);
-            put_str(b, &tip);
-            put_str(b, "");
-        });
         let mut body = Vec::new();
-        put_u32(&mut body, entries.len() as u32);
-        body.extend(entries);
+        put_array(&mut body, 8, |entries| {
+            let mut e = |b: &mut Vec<u8>, k: &str, sig: &str, w: &dyn Fn(&mut Vec<u8>)| {
+                align(b, 8);
+                put_str(b, k);
+                put_sig(b, sig);
+                w(b);
+            };
+            e(entries, "Category", "s", &|b| put_str(b, "SystemServices"));
+            e(entries, "Id", "s", &|b| put_str(b, "farmd"));
+            e(entries, "Title", "s", &|b| put_str(b, "farmd"));
+            e(entries, "Status", "s", &|b| {
+                put_str(
+                    b,
+                    if self.state.color == "red" {
+                        "NeedsAttention"
+                    } else {
+                        "Active"
+                    },
+                )
+            });
+            e(entries, "WindowId", "i", &|b| put_i32(b, 0));
+            e(entries, "IconName", "s", &|b| put_str(b, ""));
+            let rgba = crate::tray::icon_rgba(&self.state, 32);
+            let argb: Vec<u8> = rgba
+                .chunks(4)
+                .flat_map(|p| [p[3], p[0], p[1], p[2]])
+                .collect();
+            e(entries, "IconPixmap", "a(iiay)", &|b| {
+                put_array(b, 8, |inner| {
+                    put_i32(inner, 32);
+                    put_i32(inner, 32);
+                    put_bytes(inner, &argb);
+                });
+            });
+            e(entries, "Menu", "o", &|b| put_str(b, "/MenuBar"));
+            e(entries, "ItemIsMenu", "b", &|b| put_u32(b, 0));
+            let tip = self.state.tooltip.clone();
+            e(entries, "ToolTip", "(sa(iiay)ss)", &|b| {
+                align(b, 8);
+                put_str(b, "");
+                put_u32(b, 0);
+                put_str(b, &tip);
+                put_str(b, "");
+            });
+        });
         body
     }
     fn answer(&mut self, m: &Message) -> Result<(), String> {
@@ -259,27 +258,19 @@ impl LinuxTray {
                 align(&mut b, 8);
                 put_i32(&mut b, 0);
                 put_u32(&mut b, 0);
-                let mut kids = Vec::new();
-                for (i, item) in self.state.menu.iter().enumerate() {
-                    // v of (ia{sv}av)
-                    let mut child = Vec::new();
-                    align(&mut child, 8);
-                    put_i32(&mut child, i as i32 + 1);
-                    let mut props = Vec::new();
-                    align(&mut props, 8);
-                    put_str(&mut props, "label");
-                    put_sig(&mut props, "s");
-                    put_str(&mut props, &item.label);
-                    put_u32(&mut child, props.len() as u32);
-                    child.extend(props);
-                    put_u32(&mut child, 0);
-                    put_sig(&mut kids, "(ia{sv}av)");
-                    // variant content aligns from message start; our
-                    // child was built from an 8-aligned base below.
-                    kids.extend(child);
-                }
-                put_u32(&mut b, kids.len() as u32);
-                b.extend(kids);
+                put_array(&mut b, 1, |kids| {
+                    for (i, item) in self.state.menu.iter().enumerate() {
+                        put_sig(kids, "(ia{sv}av)");
+                        align(kids, 8);
+                        put_i32(kids, i as i32 + 1);
+                        put_array(kids, 8, |props| {
+                            put_str(props, "label");
+                            put_sig(props, "s");
+                            put_str(props, &item.label);
+                        });
+                        put_u32(kids, 0);
+                    }
+                });
                 self.reply(m, "u(ia{sv}av)", &b)
             }
             (Some("com.canonical.dbusmenu"), Some("Event")) => {
