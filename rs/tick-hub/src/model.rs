@@ -84,6 +84,10 @@ pub struct Gate {
     /// NO-SIGNAL. `None` uses the runner's default. Appended so existing positional
     /// construction is unaffected.
     pub timeout_secs: Option<i64>,
+    /// Whether stdout lines that are valid `HEALTH:`/`ACTION:`/`NOTE:`/`ERROR:`
+    /// records are relayed directly under the reminder's header. Mutually
+    /// exclusive with `capture`.
+    pub relay: bool,
 }
 
 impl Gate {
@@ -95,6 +99,7 @@ impl Gate {
             capture: false,
             parallel: false,
             timeout_secs: None,
+            relay: false,
         }
     }
 }

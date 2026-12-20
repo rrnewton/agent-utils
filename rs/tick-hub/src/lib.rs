@@ -19,7 +19,8 @@ pub use cadence::{due_reminders, is_due, load_fired_state, persist_fired_state};
 pub use cli::{render_list, run as run_cli, DEFAULT_FIRED_STATE, STATE_FILE_ENV};
 pub use emit::{
     format_action, format_clean, format_error, format_health, format_note, format_skipped,
-    format_suppressed, HEALTH_STATUS_MISSING, HEALTH_STATUS_OK, HEALTH_STATUS_STALE,
+    format_suppressed, is_valid_protocol_record, HEALTH_STATUS_MISSING, HEALTH_STATUS_OK,
+    HEALTH_STATUS_STALE,
 };
 pub use engine::{
     evaluate_health, parse_kv_lines, plan_due, render_emit, run_tick, run_tick_with_emit,

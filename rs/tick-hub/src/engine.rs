@@ -15,7 +15,7 @@ use crate::cadence::{
 use crate::emit::{
     format_action, format_clean, format_error, format_health, format_no_result, format_note,
     format_schedule, format_skipped, format_suppressed, format_tick_header, format_unevaluable,
-    HEALTH_STATUS_MISSING, HEALTH_STATUS_OK, HEALTH_STATUS_STALE,
+    is_valid_protocol_record, HEALTH_STATUS_MISSING, HEALTH_STATUS_OK, HEALTH_STATUS_STALE,
 };
 use crate::model::{Emit, EmitKind, Gate, GateWhen, HealthCheck, Reminder, TickConfig};
 use crate::protocols::{FileAgeProbe, GateRunner};
@@ -131,6 +131,8 @@ struct ReminderEvaluation<'a> {
     captured: IndexMap<String, String>,
     error: Option<String>,
     partial_records: Vec<(String, String)>,
+    relayed: Vec<String>,
+    relay_invalid: Vec<String>,
 }
 
 /// One gate execution: a verdict, or an error with any complete records it
@@ -140,6 +142,8 @@ struct GateEvaluation {
     captured: IndexMap<String, String>,
     error: Option<String>,
     partial_records: Vec<(String, String)>,
+    relayed: Vec<String>,
+    relay_invalid: Vec<String>,
 }
 
 /// A flag-suppressed reminder's records in a pending report: its header, then `SUPPRESSED:`.
@@ -176,6 +180,8 @@ fn eval_gate(gate: Option<&Gate>, runner: &dyn GateRunner) -> GateEvaluation {
             captured: IndexMap::new(),
             error: None,
             partial_records: Vec::new(),
+            relayed: Vec::new(),
+            relay_invalid: Vec::new(),
         };
     };
     let result = runner.run(
@@ -183,6 +189,22 @@ fn eval_gate(gate: Option<&Gate>, runner: &dyn GateRunner) -> GateEvaluation {
         gate.timeout_secs.and_then(|secs| u64::try_from(secs).ok()),
     );
     interpret_gate_result(gate, result)
+}
+
+fn parse_relay_stdout(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let mut relayed = Vec::new();
+    let mut invalid = Vec::new();
+    for raw_line in split_lines(stdout) {
+        if trim(raw_line).is_empty() {
+            continue;
+        }
+        if is_valid_protocol_record(raw_line) {
+            relayed.push(raw_line.to_string());
+        } else {
+            invalid.push(collapse_whitespace(raw_line));
+        }
+    }
+    (relayed, invalid)
 }
 
 fn interpret_gate_result(gate: &Gate, result: crate::protocols::GateResult) -> GateEvaluation {
@@ -200,6 +222,90 @@ fn interpret_gate_result(gate: &Gate, result: crate::protocols::GateResult) -> G
             } else {
                 Vec::new()
             },
+            relayed: Vec::new(),
+            relay_invalid: Vec::new(),
+        };
+    }
+    // Checked BEFORE `when`, so a gate that cannot determine its condition is
+    // never reinterpreted through a fire/quiet rule. Under `when: failure` a
+    // 75 would otherwise read as an ordinary failure verdict; under
+    // `when: success` it would read as a clean pass, which is the exact
+    // silence-means-healthy collapse this exists to remove.
+    if result.returncode == NO_RESULT_EXIT {
+        let captured = if gate.capture || gate.relay {
+            parse_kv_lines(&result.stdout)
+        } else {
+            IndexMap::new()
+        };
+        return GateEvaluation {
+            outcome: GateOutcome::NoResult,
+            captured,
+            error: None,
+            partial_records: Vec::new(),
+            relayed: Vec::new(),
+            relay_invalid: Vec::new(),
+        };
+    }
+    if gate.relay {
+        match gate.when {
+            GateWhen::Success if result.returncode != 0 => {
+                return GateEvaluation {
+                    outcome: GateOutcome::Quiet,
+                    captured: IndexMap::new(),
+                    error: Some(format!(
+                        "relay gate exited with status {} ({})",
+                        result.returncode,
+                        string_repr(&gate.cmd)
+                    )),
+                    partial_records: Vec::new(),
+                    relayed: Vec::new(),
+                    relay_invalid: Vec::new(),
+                };
+            }
+            GateWhen::Failure if result.returncode == 0 => {
+                return GateEvaluation {
+                    outcome: GateOutcome::Quiet,
+                    captured: IndexMap::new(),
+                    error: None,
+                    partial_records: Vec::new(),
+                    relayed: Vec::new(),
+                    relay_invalid: Vec::new(),
+                };
+            }
+            _ => {}
+        }
+        let (relayed, mut relay_invalid) = parse_relay_stdout(&result.stdout);
+        if relayed.is_empty() && relay_invalid.is_empty() {
+            if gate.when == GateWhen::Failure {
+                relay_invalid.push(format!(
+                    "exited with status {} and produced no protocol output",
+                    result.returncode
+                ));
+                return GateEvaluation {
+                    outcome: GateOutcome::Fire,
+                    captured: IndexMap::new(),
+                    error: None,
+                    partial_records: Vec::new(),
+                    relayed,
+                    relay_invalid,
+                };
+            }
+            return GateEvaluation {
+                outcome: GateOutcome::Quiet,
+                captured: IndexMap::new(),
+                error: None,
+                partial_records: Vec::new(),
+                relayed,
+                relay_invalid,
+            };
+        }
+        return GateEvaluation {
+            outcome: GateOutcome::Fire,
+            captured: IndexMap::new(),
+            error: None,
+            partial_records: Vec::new(),
+            relayed,
+            relay_invalid,
         };
     }
     let captured = if gate.capture {
@@ -207,14 +313,7 @@ fn interpret_gate_result(gate: &Gate, result: crate::protocols::GateResult) -> G
     } else {
         IndexMap::new()
     };
-    // Checked BEFORE `when`, so a gate that cannot determine its condition is
-    // never reinterpreted through a fire/quiet rule. Under `when: failure` a
-    // 75 would otherwise read as an ordinary failure verdict; under
-    // `when: success` it would read as a clean pass, which is the exact
-    // silence-means-healthy collapse this exists to remove.
-    let outcome = if result.returncode == NO_RESULT_EXIT {
-        GateOutcome::NoResult
-    } else if gate_fires(gate.when, result.returncode, &result.stdout) {
+    let outcome = if gate_fires(gate.when, result.returncode, &result.stdout) {
         GateOutcome::Fire
     } else {
         GateOutcome::Quiet
@@ -224,6 +323,8 @@ fn interpret_gate_result(gate: &Gate, result: crate::protocols::GateResult) -> G
         captured,
         error: None,
         partial_records: Vec::new(),
+        relayed: Vec::new(),
+        relay_invalid: Vec::new(),
     }
 }
 
@@ -532,6 +633,7 @@ fn execution_order(planned: &[PlannedReminder<'_>]) -> Vec<usize> {
 
 fn succeeded(evaluation: &ReminderEvaluation<'_>) -> bool {
     evaluation.error.is_none()
+        && evaluation.relay_invalid.is_empty()
         && matches!(evaluation.outcome, GateOutcome::Fire | GateOutcome::Quiet)
 }
 
@@ -738,6 +840,35 @@ fn render_evaluation(
         return Ok(0);
     }
     record_line(lines, emit, reminder_header(reminder))?;
+    if reminder.gate.as_ref().is_some_and(|gate| gate.relay) {
+        clear_render_failure_state(new_fired, &reminder.name);
+        let mut actions = 0;
+        for line in &evaluation.relayed {
+            if line.starts_with("ACTION: ") {
+                actions += 1;
+            }
+            record_line(lines, emit, line.clone())?;
+        }
+        if !evaluation.relay_invalid.is_empty() {
+            let first: String = evaluation.relay_invalid[0].chars().take(240).collect();
+            let message = if evaluation.relay_invalid.len() == 1 {
+                format!(
+                    "reminder {}: relay gate emitted non-protocol output: {first}",
+                    reminder.name
+                )
+            } else {
+                format!(
+                    "reminder {}: relay gate emitted {} non-protocol lines (first: {first})",
+                    reminder.name,
+                    evaluation.relay_invalid.len()
+                )
+            };
+            record_line(lines, emit, format_error(&message))?;
+            return Ok(actions);
+        }
+        new_fired.insert(reminder.name.clone(), now);
+        return Ok(actions);
+    }
     let line = match render_emit(&reminder.emit, &evaluation.captured) {
         Ok(line) => line,
         Err(error) => {
@@ -793,7 +924,9 @@ fn render_after_dependency_pass(
         .iter()
         .filter_map(|report| match report {
             ReminderReport::Evaluated(evaluation)
-                if evaluation.error.is_some() || evaluation.outcome == GateOutcome::NoResult =>
+                if evaluation.error.is_some()
+                    || evaluation.outcome == GateOutcome::NoResult
+                    || !evaluation.relay_invalid.is_empty() =>
             {
                 Some(evaluation.reminder.name.clone())
             }
@@ -1053,6 +1186,8 @@ fn run_tick_inner(
                     captured: evaluated.captured,
                     error: evaluated.error,
                     partial_records: evaluated.partial_records,
+                    relayed: evaluated.relayed,
+                    relay_invalid: evaluated.relay_invalid,
                 };
                 succeeded_by_name.insert(reminder.name.clone(), succeeded(&evaluation));
                 precomputed.insert(index, ReminderReport::Evaluated(evaluation));
@@ -1105,6 +1240,8 @@ fn run_tick_inner(
                                         captured: IndexMap::new(),
                                         error: Some("parallel gate worker panicked".into()),
                                         partial_records: Vec::new(),
+                                        relayed: Vec::new(),
+                                        relay_invalid: Vec::new(),
                                     });
                                     if let Some(next_index) = parallel_indexes.get(next_parallel) {
                                         let PlannedReminder::Runnable(next_reminder) =
@@ -1133,6 +1270,8 @@ fn run_tick_inner(
                                 captured: evaluated.captured,
                                 error: evaluated.error,
                                 partial_records: evaluated.partial_records,
+                                relayed: evaluated.relayed,
+                                relay_invalid: evaluated.relay_invalid,
                             })
                         }
                     }
@@ -1407,6 +1546,7 @@ mod tests {
             capture: true,
             parallel: false,
             timeout_secs: None,
+            relay: false,
         });
         let config = TickConfig {
             reminders: vec![reminder],
@@ -2765,5 +2905,205 @@ mod tests {
             plan_due(&config, &disabled, 10, &BTreeMap::new()),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn relay_gate_relays_valid_protocol_records_verbatim_and_counts_actions() {
+        let mut reminder = Reminder::new("pr_scan", Emit::note(""));
+        reminder.cadence_secs = 600;
+        let mut gate = Gate::new("scan");
+        gate.relay = true;
+        reminder.gate = Some(gate);
+        let config = TickConfig {
+            reminders: vec![reminder],
+            ..TickConfig::default()
+        };
+        let stdout = concat!(
+            "HEALTH: pr_scan ok age_secs=0 threshold_secs=600 detail=\"2 open\"\n",
+            "ACTION: pr-review pr=11 title=\"review pr 11\"\n",
+            "\n",
+            "ACTION: pr-review pr=12 title=\"review pr 12\"\n",
+            "NOTE: queue healthy\n",
+            "ERROR: rate limit low\n",
+        );
+        let runner = FakeGate {
+            outcomes: BTreeMap::from([("scan".into(), GateResult::completed(0, stdout))]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let result = run_tick(
+            &config,
+            &OpsState::default(),
+            1_000,
+            &BTreeMap::new(),
+            &runner,
+            &FakeProbe(BTreeMap::new()),
+            None,
+        );
+        assert_eq!(result.actions_emitted, 2);
+        assert_eq!(result.fired.get("pr_scan"), Some(&1_000));
+        assert_eq!(
+            result.lines,
+            vec![
+                "NOTE: ops-state enabled=true tick_frequency_min=30",
+                "[tick-hub: pr_scan · every 600s]",
+                "HEALTH: pr_scan ok age_secs=0 threshold_secs=600 detail=\"2 open\"",
+                "ACTION: pr-review pr=11 title=\"review pr 11\"",
+                "ACTION: pr-review pr=12 title=\"review pr 12\"",
+                "NOTE: queue healthy",
+                "ERROR: rate limit low",
+                "NOTE: emitted 2 instruction(s) this tick",
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_gate_collapses_non_protocol_lines_into_one_error_without_consuming_cadence() {
+        let mut reminder = Reminder::new("chatty", Emit::note(""));
+        reminder.cadence_secs = 600;
+        let mut gate = Gate::new("chatty");
+        gate.relay = true;
+        reminder.gate = Some(gate);
+        let config = TickConfig {
+            reminders: vec![reminder],
+            ..TickConfig::default()
+        };
+        let stdout = concat!(
+            "ACTION: keep-me id=1 title=\"still relayed\"\n",
+            "Traceback (most recent call last):\n",
+            "  File \"check.py\", line 1\n",
+            "ValueError: boom\n",
+        );
+        let runner = FakeGate {
+            outcomes: BTreeMap::from([("chatty".into(), GateResult::completed(0, stdout))]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let result = run_tick(
+            &config,
+            &OpsState::default(),
+            2_000,
+            &BTreeMap::new(),
+            &runner,
+            &FakeProbe(BTreeMap::new()),
+            None,
+        );
+        assert_eq!(result.actions_emitted, 1);
+        assert!(!result.fired.contains_key("chatty"));
+        let errors: Vec<_> = result
+            .lines
+            .iter()
+            .filter(|line| line.starts_with("ERROR: "))
+            .collect();
+        assert_eq!(
+            errors.len(),
+            1,
+            "all non-protocol lines collapse to one ERROR"
+        );
+        assert!(errors[0].contains("3 non-protocol lines"));
+        assert!(errors[0].contains("Traceback (most recent call last):"));
+        assert!(result
+            .lines
+            .iter()
+            .any(|line| line == "ACTION: keep-me id=1 title=\"still relayed\""));
+    }
+
+    #[test]
+    fn relay_gate_empty_stdout_is_quiet_and_nonzero_exit_under_success_is_error() {
+        let mut quiet_r = Reminder::new("quiet_check", Emit::note(""));
+        quiet_r.cadence_secs = 300;
+        let mut qgate = Gate::new("quiet");
+        qgate.relay = true;
+        quiet_r.gate = Some(qgate);
+
+        let mut crash_r = Reminder::new("crash_check", Emit::note(""));
+        crash_r.cadence_secs = 300;
+        let mut cgate = Gate::new("crash");
+        cgate.relay = true;
+        crash_r.gate = Some(cgate);
+
+        let mut nr_r = Reminder::new("nr_check", Emit::note(""));
+        nr_r.cadence_secs = 300;
+        let mut ngate = Gate::new("nr");
+        ngate.relay = true;
+        nr_r.gate = Some(ngate);
+
+        let config = TickConfig {
+            reminders: vec![quiet_r, crash_r, nr_r],
+            ..TickConfig::default()
+        };
+        let runner = FakeGate {
+            outcomes: BTreeMap::from([
+                ("quiet".into(), GateResult::completed(0, "   \n\n")),
+                ("crash".into(), GateResult::completed(2, "")),
+                (
+                    "nr".into(),
+                    GateResult::completed(NO_RESULT_EXIT, "summary=upstream offline\n"),
+                ),
+            ]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut collected = Vec::new();
+        let result = run_tick_with_emit(
+            &config,
+            &OpsState::default(),
+            3_000,
+            &BTreeMap::new(),
+            &runner,
+            &FakeProbe(BTreeMap::new()),
+            None,
+            true,
+            &mut |line| {
+                collected.push(line.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.fired.get("quiet_check"), Some(&3_000));
+        assert!(!result.fired.contains_key("crash_check"));
+        assert!(!result.fired.contains_key("nr_check"));
+        assert!(collected
+            .iter()
+            .any(|l| l == "CLEAN: quiet_check ran and found nothing to report"));
+        assert!(
+            collected
+                .iter()
+                .any(|l| l
+                    .starts_with("ERROR: reminder crash_check: relay gate exited with status 2"))
+        );
+        assert!(collected.iter().any(|l| l.contains("upstream offline")));
+    }
+
+    #[test]
+    fn relay_gate_when_always_relays_on_nonzero_exit() {
+        let mut reminder = Reminder::new("always_relay", Emit::note(""));
+        let mut gate = Gate::new("check");
+        gate.when = GateWhen::Always;
+        gate.relay = true;
+        reminder.gate = Some(gate);
+        let config = TickConfig {
+            reminders: vec![reminder],
+            ..TickConfig::default()
+        };
+        let runner = FakeGate {
+            outcomes: BTreeMap::from([(
+                "check".into(),
+                GateResult::completed(1, "ACTION: fix-it title=\"found issue\"\n"),
+            )]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let result = run_tick(
+            &config,
+            &OpsState::default(),
+            4_000,
+            &BTreeMap::new(),
+            &runner,
+            &FakeProbe(BTreeMap::new()),
+            None,
+        );
+        assert_eq!(result.actions_emitted, 1);
+        assert_eq!(result.fired.get("always_relay"), Some(&4_000));
+        assert!(result
+            .lines
+            .iter()
+            .any(|l| l == "ACTION: fix-it title=\"found issue\""));
     }
 }

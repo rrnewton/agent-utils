@@ -365,7 +365,14 @@ fn gate_from(value: Option<&Value>, where_: &str) -> Result<Option<Gate>, TickCo
     let object = as_obj(value, where_)?;
     reject_unknown(
         object,
-        &["cmd", "when", "capture", "timeout_secs", "parallel"],
+        &[
+            "cmd",
+            "when",
+            "capture",
+            "timeout_secs",
+            "parallel",
+            "relay",
+        ],
         where_,
     )?;
     let when_name = opt_str(object, "when", "success", where_)?;
@@ -390,12 +397,20 @@ fn gate_from(value: Option<&Value>, where_: &str) -> Result<Option<Gate>, TickCo
         }
         _ => None,
     };
+    let capture = opt_bool(object, "capture", false, where_)?;
+    let relay = opt_bool(object, "relay", false, where_)?;
+    if relay && capture {
+        return Err(TickConfigError(format!(
+            "{where_}: 'relay' and 'capture' cannot both be true"
+        )));
+    }
     Ok(Some(Gate {
         cmd: req_str(object, "cmd", where_)?,
         when,
-        capture: opt_bool(object, "capture", false, where_)?,
+        capture,
         parallel: opt_bool(object, "parallel", false, where_)?,
         timeout_secs,
+        relay,
     }))
 }
 
@@ -495,10 +510,16 @@ fn reminder_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigErro
         ],
         where_,
     )?;
-    let emit = object
-        .get("emit")
-        .filter(|value| !value.is_null())
-        .ok_or_else(|| TickConfigError(format!("{where_}: field 'emit' is required")))?;
+    let gate = gate_from(object.get("gate"), &format!("{where_}.gate"))?;
+    let emit = match object.get("emit").filter(|value| !value.is_null()) {
+        Some(value) => emit_from(value, &format!("{where_}.emit"))?,
+        None if gate.as_ref().is_some_and(|gate| gate.relay) => Emit::note(""),
+        None => {
+            return Err(TickConfigError(format!(
+                "{where_}: field 'emit' is required"
+            )));
+        }
+    };
     let name = req_str(object, "name", where_)?;
     if trim(&name).is_empty() {
         return Err(TickConfigError(format!(
@@ -559,10 +580,10 @@ fn reminder_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigErro
     };
     Ok(Reminder {
         name,
-        emit: emit_from(emit, &format!("{where_}.emit"))?,
+        emit,
         cadence_secs,
         requires_flags: opt_str_list(object, "requires_flags", where_)?,
-        gate: gate_from(object.get("gate"), &format!("{where_}.gate"))?,
+        gate,
         depends_on: opt_str_list(object, "depends_on", where_)?,
         cadence_offset_secs,
         cadence_window_secs,
@@ -1035,6 +1056,7 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             capture: true,
             parallel: false,
             timeout_secs: Some(*timeout),
+            relay: false,
         }),
         depends_on: Vec::new(),
         cadence_offset_secs: None,
@@ -1156,6 +1178,9 @@ fn gate_to_value(gate: Option<&Gate>) -> Value {
     }
     if gate.parallel {
         object.insert("parallel".into(), Value::Bool(true));
+    }
+    if gate.relay {
+        object.insert("relay".into(), Value::Bool(true));
     }
     Value::Object(object)
 }
@@ -1302,6 +1327,15 @@ fn validate_serializable(config: &TickConfig) -> Result<(), TickConfigError> {
         if reminder.emit.kind == EmitKind::Action && trim(&reminder.emit.skill).is_empty() {
             return Err(TickConfigError(
                 "an ACTION emit requires a non-empty skill".to_string(),
+            ));
+        }
+        if reminder
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.relay && gate.capture)
+        {
+            return Err(TickConfigError(
+                "gate 'relay' and 'capture' cannot both be true".to_string(),
             ));
         }
         if reminder.emit.fields.contains_key("<<") {
@@ -1761,5 +1795,29 @@ mod tests {
                 "expected refusal for: {doc}"
             );
         }
+    }
+
+    #[test]
+    fn relay_gate_loads_without_emit_round_trips_and_rejects_capture() {
+        let config = config_from_yaml(
+            "reminders:\n  - name: pr_scan\n    cadence_secs: 600\n    gate:\n      cmd: ./check.sh\n      relay: true\n",
+        )
+        .unwrap();
+        assert_eq!(config.reminders.len(), 1);
+        let gate = config.reminders[0].gate.as_ref().unwrap();
+        assert!(gate.relay);
+        assert!(!gate.capture);
+        assert_eq!(gate.when, GateWhen::Success);
+        let json = config_to_json(&config).unwrap();
+        assert!(json.contains("\"relay\": true"));
+        assert_eq!(config_from_json(&json).unwrap(), config);
+
+        let invalid = r#"{"reminders":[{"name":"both","gate":{"cmd":"true","capture":true,"relay":true},"emit":{"kind":"note","title":"x"}}]}"#;
+        let err = config_from_json(invalid).unwrap_err();
+        assert!(
+            err.0.contains("relay") && err.0.contains("capture"),
+            "{}",
+            err.0
+        );
     }
 }

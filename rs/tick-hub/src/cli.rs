@@ -463,9 +463,10 @@ pub fn render_list(config: &TickConfig, color: bool) -> String {
             };
             let gate = reminder.gate.as_ref().map_or_else(String::new, |gate| {
                 c.dim(&format!(
-                    " gate[{}{}]",
+                    " gate[{}{}{}]",
                     gate.when.as_str(),
-                    if gate.capture { ",capture" } else { "" }
+                    if gate.capture { ",capture" } else { "" },
+                    if gate.relay { ",relay" } else { "" },
                 ))
             });
             let flags = if reminder.requires_flags.is_empty() {
@@ -473,10 +474,14 @@ pub fn render_list(config: &TickConfig, color: bool) -> String {
             } else {
                 c.dim(&format!(" needs={}", reminder.requires_flags.join(",")))
             };
-            let target = if reminder.emit.skill.is_empty() {
-                &reminder.emit.title
+            let target = if !reminder.emit.skill.is_empty() {
+                reminder.emit.skill.as_str()
+            } else if !reminder.emit.title.is_empty() {
+                reminder.emit.title.as_str()
+            } else if reminder.gate.as_ref().is_some_and(|gate| gate.relay) {
+                "(relay)"
             } else {
-                &reminder.emit.skill
+                ""
             };
             lines.push(format!(
                 "  {}  {} {} {}{}{}",
@@ -830,7 +835,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.3.5\n"));
+        assert!(version.starts_with("tick-hub 0.4.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

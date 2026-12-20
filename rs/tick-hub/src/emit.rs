@@ -124,6 +124,26 @@ pub fn format_skipped(name: &str, detail: &str) -> String {
     format!("SKIPPED: {name} did not run; {detail}")
 }
 
+/// Return whether `line` is a single valid `HEALTH:`, `ACTION:`, `NOTE:`, or
+/// `ERROR:` protocol record suitable for direct relay from a gate.
+pub fn is_valid_protocol_record(line: &str) -> bool {
+    if line.chars().any(|ch| matches!(ch, '\n' | '\r')) {
+        return false;
+    }
+    if let Some(rest) = line.strip_prefix("HEALTH: ") {
+        let mut tokens = rest.split(is_whitespace).filter(|token| !token.is_empty());
+        return tokens.next().is_some() && tokens.next().is_some();
+    }
+    if let Some(rest) = line
+        .strip_prefix("ACTION: ")
+        .or_else(|| line.strip_prefix("NOTE: "))
+        .or_else(|| line.strip_prefix("ERROR: "))
+    {
+        return !rest.trim_matches(is_whitespace).is_empty();
+    }
+    false
+}
+
 /// Format a reminder not evaluated because one or more required flags are off.
 pub fn format_suppressed(name: &str, missing_flags: &[String]) -> String {
     let flags = if missing_flags.is_empty() {
@@ -170,5 +190,38 @@ mod tests {
             format_health("db", "missing", None, 100, "snap"),
             "HEALTH: db missing age_secs=NA threshold_secs=100 detail=\"snap\""
         );
+    }
+
+    #[test]
+    fn protocol_record_validator_accepts_only_the_four_record_kinds() {
+        assert!(is_valid_protocol_record(
+            "HEALTH: db ok age_secs=5 threshold_secs=60 detail=\"fine\""
+        ));
+        assert!(is_valid_protocol_record(
+            "ACTION: pr-monitor pr=42 title=\"ready to merge\""
+        ));
+        assert!(is_valid_protocol_record("NOTE: all quiet"));
+        assert!(is_valid_protocol_record("ERROR: backend unreachable"));
+
+        for invalid in [
+            "",
+            "   ",
+            "HEALTH:",
+            "HEALTH: only_name",
+            "ACTION:",
+            "ACTION:   ",
+            "NOTE:",
+            "ERROR: ",
+            " NOTE: indented",
+            "Traceback (most recent call last):",
+            "CLEAN: fake",
+            "NO_RESULT: fake",
+            "ACTION: a\nb",
+        ] {
+            assert!(
+                !is_valid_protocol_record(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
     }
 }

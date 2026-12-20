@@ -220,6 +220,18 @@ Configured field values and titles may fill `{key}` placeholders from both
 configured and captured fields. Only those templates are scanned: a captured
 value is literal data, copied as written even when it contains braces.
 
+With `relay: true` (mutually exclusive with `capture`), the gate command speaks
+the record protocol directly. Each non-empty standard-output line that is a
+valid `HEALTH:`, `ACTION:`, `NOTE:`, or `ERROR:` record is relayed verbatim
+under the reminder's header, and each relayed `ACTION:` increments the tick's
+instruction count. Any non-protocol stdout lines are collapsed into a single
+`ERROR:` record without consuming cadence. Empty stdout is quiet (emitting
+`CLEAN:` under `--report-pending` and consuming cadence). Under the default
+`when: success`, a non-zero exit (other than 75, which always means
+`NO_RESULT`) reports a gate error and `NO-SIGNAL` rather than reading quiet;
+set `when: always` for commands whose non-zero exit accompanies relayed
+records. A relay reminder may omit `emit:`.
+
 ```yaml
 - name: queue_depth
   gate:

@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- Gates may set `relay: true` to speak the `HEALTH:`/`ACTION:`/`NOTE:`/`ERROR:` record protocol directly on stdout. Valid records are relayed verbatim under the reminder's header, non-protocol lines collapse into one `ERROR:` without consuming cadence, and `emit:` may be omitted.
+
 ## [0.3.5] - 2026-12-20
 
 ### Fixed
