@@ -684,6 +684,7 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             for r in gates),
         "concurrency": _concurrency(gates + exclusive),
         "queue_depth": _concurrency(gates + exclusive, queued=True),
+        "flakes": _flakes(ledger, lambda ts: ts is not None and start <= ts < end),
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
@@ -839,6 +840,17 @@ def render_timing(report: dict[str, object]) -> str:
         assert isinstance(rows_ns, list)
         lines += [f"| {x['namespace']} | {x['steps']} | {x['executions']} | "
                   f"{_fmt(x['wall']['sum_s'], 's')} |" for x in rows_ns] + [""]
+    flakes = report.get("flakes")
+    if isinstance(flakes, dict):
+        lines += [f"Flake proxy: {flakes['flaky_step_instances']}/"
+                  f"{flakes['failed_step_instances']} failed step instances later "
+                  "passed a same-head rerun; rerun rows don't name steps, so "
+                  "this credits that head's earlier failures.", ""]
+        top = flakes.get("top_flaky")
+        if isinstance(top, list) and top:
+            lines += ["| Step | Failed | Later passed |", "|---|---:|---:|"]
+            lines += [f"| `{x['step']}` | {x['failed']} | {x['flaky']} |" for x in top]
+            lines.append("")
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
