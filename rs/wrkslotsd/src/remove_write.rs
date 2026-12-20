@@ -5851,12 +5851,9 @@ fn refuse_undeclared_nested_linked_worktree(
     Ok(())
 }
 
-/// Lock-free candidate validation for `remove_slot` (#1287): the fleet
-/// validation, the state-home reclaim preparation, the storage and
-/// handoff gates, the salvage gates and the process-use census all run
-/// here, before the mutation locks are taken. The locked commit only
-/// re-checks that this slot's record is unchanged (#1857).
-#[allow(clippy::too_many_arguments)]
+/// Run the configured `pre_remove_hooks` in every present checkout
+/// before any removal mutation. A hook that fails to start or exits
+/// non-zero refuses the removal, so nothing is salvaged or removed.
 fn run_pre_remove_hooks(
     cfg: &Cfg,
     config: &Value,
@@ -5960,6 +5957,12 @@ fn run_pre_remove_hooks(
     Ok(())
 }
 
+/// Lock-free candidate validation for `remove_slot` (#1287): the fleet
+/// validation, the state-home reclaim preparation, the storage and
+/// handoff gates, the salvage gates and the process-use census all run
+/// here, before the mutation locks are taken. The locked commit only
+/// re-checks that this slot's record is unchanged (#1857).
+#[allow(clippy::too_many_arguments)]
 fn prepare_remove(
     root: Option<&Path>,
     cfg: &Cfg,

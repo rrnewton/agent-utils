@@ -494,6 +494,29 @@ def test_agentctl_capability_comparison_exemption_is_scoped_to_its_operator_guid
         crate, comparison + " pip", document_name="src/embedded_userguide.md")
 
 
+def test_tick_hub_git_hooks_default_exemption_is_exact() -> None:
+    python_check = _load_script("check_python_packages")
+    rust_check = _load_script("check_rust_packages")
+    project = next(p for p in python_check.PROJECTS if p.distribution == "tick-hub")
+    other = next(p for p in python_check.PROJECTS if p.distribution == "dagrun")
+    crate = next(c for c in rust_check.CRATES if c.name == "tick-hub")
+    other_crate = next(c for c in rust_check.CRATES if c.name == "dagrun")
+    default = "hashes hooks against a ref's `source_dir` (default `scripts/git-hooks`)"
+    assert not python_check._doc_violations(project, default, document_name="USER_GUIDE.md")
+    assert not rust_check._doc_violations(
+        crate, default, document_name="src/embedded_userguide.md"
+    )
+    # The exemption is the one default value for the one tool: another
+    # scripts/ path, or the same value in another guide, still refuses.
+    leaked = default + "; see `scripts/internal`"
+    assert python_check._doc_violations(project, leaked, document_name="USER_GUIDE.md")
+    assert rust_check._doc_violations(crate, leaked, document_name="src/embedded_userguide.md")
+    assert python_check._doc_violations(other, default, document_name="USER_GUIDE.md")
+    assert rust_check._doc_violations(
+        other_crate, default, document_name="src/embedded_userguide.md"
+    )
+
+
 def test_agentctl_protocol_identity_exemption_does_not_allow_sibling_package_prose() -> None:
     rust_check = _load_script("check_rust_packages")
     agentctl = next(crate for crate in rust_check.CRATES if crate.name == "agentctl")

@@ -1393,7 +1393,11 @@ fn create_slot_inner(
             }
             let local_sha = git(
                 &repository,
-                &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")],
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{branch}^{{commit}}"),
+                ],
             )?;
             let containing = git(
                 &repository,
@@ -1420,7 +1424,11 @@ fn create_slot_inner(
             } else if git_ok(&repository, &["show-ref", "--verify", &remote_branch_ref]) {
                 git(
                     &repository,
-                    &["rev-parse", "--verify", &format!("{remote_branch_ref}^{{commit}}")],
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("{remote_branch_ref}^{{commit}}"),
+                    ],
                 )?
             } else {
                 local_sha
