@@ -415,9 +415,11 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("skills/", frozenset({DOCS})),
     ("bin/", frozenset()),
     # A tool's launcher link belongs to that tool (#1253). Most are symlinks
-    # to the resolver, and the editions hygiene plus dispatch-wiring tests
-    # that judge a link arrive through always-on hygiene and
-    # repository-infrastructure's ownership of the directory. Three files
+    # to the resolver, and dispatch-wiring, which asserts every link's
+    # target and the exact inventory, arrives through
+    # repository-infrastructure's ownership of the directory. Ownership
+    # also means a launcher edit now owes its tool a version bump, as
+    # four launchers already did. Three files
     # stay global below: the resolver every tool dispatches through, the
     # dagrun link validate itself runs, and the source fingerprint every
     # Rust snapshot trusts. A new launcher falls through to them too.
@@ -425,9 +427,13 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
         "agent-scratch", "agentctl", "cpuset-alloc", "dirsize", "herdr-agent",
         "herdr-chat", "herdr-run", "herdr-subagents", "local-ci-hub",
         "parallel-experiment-runner", "pr-landing-planner", "run-agent-prompt",
-        "tick-hub", "wrkslots", "wrkslots-soak", "wrkviz")),
-    # Python without a suffix, so the language lane has to be named.
+        "tick-hub", "wrkslots", "wrkviz")),
+    # The group turns on CI's Python 3.10 lanes, where the shadow tests
+    # load the suffix-less helper directly; mypy never scans it. The soak
+    # dispatcher carries inline Python and drives py/bin/wrkslots, so it
+    # keeps those lanes too rather than losing them to a narrowing.
     ("common/bin/wrkslots-shadow", frozenset({PYTHON})),
+    ("common/bin/wrkslots-soak", frozenset({PYTHON})),
     ("common/bin/", frozenset(GROUPS)),
     ("Makefile", frozenset(GROUPS)),
     ("setup", frozenset(GROUPS)),
