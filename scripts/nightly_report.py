@@ -226,6 +226,7 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # Partial means some planned step never ran, and nothing yet
             # says which, so that lane can't prove a fix (#3244).
             "no_result": _strings_of(records.get("no_result_steps")),
+            "not_launched": _strings_of(records.get("not_launched")),
             "complete": (bool(tags) and well and not records.get("no_result_steps")
                          and records.get("verdict") in ("pass", "failed")
                          and bool(failed_tags) == (records.get("verdict") == "failed")),
