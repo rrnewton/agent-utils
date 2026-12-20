@@ -889,7 +889,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         ("agent-watch", &["registry", "agentctl"], 900, 300),
         ("slot-orphans", &["project_root", "wrkslots"], 21600, 600),
         ("vibe-talk-ready", &["url"], 300, 30),
-        ("disk-nested-images", &["checker", "teams", "top_coordinator"], 21600, 300),
+        (
+            "disk-nested-images",
+            &["checker", "teams", "top_coordinator"],
+            21600,
+            300,
+        ),
     ];
     let Some((_, params, default_cadence, timeout)) = specs.iter().find(|(n, _, _, _)| *n == use_)
     else {
@@ -1733,7 +1738,10 @@ mod tests {
         );
         // Disk delivers as an action whose title says reporter (#3330).
         assert_eq!(config.reminders[2].emit.kind, EmitKind::Action);
-        assert!(config.reminders[2].emit.title.contains("report only, not enforcement"));
+        assert!(config.reminders[2]
+            .emit
+            .title
+            .contains("report only, not enforcement"));
         assert!(config
             .reminders
             .iter()

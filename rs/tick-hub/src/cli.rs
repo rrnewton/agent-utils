@@ -676,8 +676,11 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
     match command {
         "catalog" => {
             if !rest.is_empty() {
-                return report_parse_error(stderr, command,
-                    &format!("unrecognized arguments: {}", rest.join(" ")));
+                return report_parse_error(
+                    stderr,
+                    command,
+                    &format!("unrecognized arguments: {}", rest.join(" ")),
+                );
             }
             let _ = write!(stdout, "{CATALOG}");
             0
