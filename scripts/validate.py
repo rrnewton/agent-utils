@@ -16,7 +16,12 @@ is always reported explicitly rather than dropped in silence.
 Two safety properties, both tested in `--self-test`:
 
 * **An unrecognised path selects EVERYTHING.** Adding a new top-level directory must not silently
-  opt out of validation. Unknown means unknown, and unknown means run the lot.
+  opt out of validation. Unknown means unknown, and unknown means run the lot. Two files are
+  routed by what their diff actually says rather than by their path alone (#3054
+  validate-selection-precision): ``rs/Cargo.lock`` selects the components its changed packages
+  can reach, and ``validation/components.json`` selects the components whose entries changed.
+  Anything that diff cannot prove — an added or deleted file, a parse failure, a new workspace
+  member, a structural manifest change, or no diff at all — keeps the broad path rule.
 * **`--all` is always available**. It runs the entire main-phase contract; since #1190 its
   gate-exclusive cross steps are still path-filtered (fail-closed, named in the plan), because
   at gate prices half of all heads were paying ~22 minutes for differentials their paths
@@ -220,6 +225,12 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
         "rs/Cargo.toml",
         frozenset({RUST, RUST_WORKSPACE_TESTS, CROSS, RUST_PACKAGES}),
     ),
+    # This broad lock rule is the fallback, not the usual answer. When the
+    # caller supplies the lock's diff, `_lock_selection` selects only the
+    # components the changed packages can reach (#3054); a one-line version
+    # bump for one crate was buying every Rust test, the cross group and
+    # every Rust package. Without a diff, or with one it cannot prove, the
+    # selector keeps exactly this.
     (
         "rs/Cargo.lock",
         frozenset({RUST, RUST_WORKSPACE_TESTS, CROSS, RUST_PACKAGES}),
@@ -305,6 +316,12 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/schemas/wrkslots-handoff-sidecar-v1.schema.json", frozenset()),
     ("validation/schemas/wrkviz-timeline-v3-bootstrap.schema.json", frozenset()),
     ("validation/schemas/local-ci-hub-run-v1.schema.json", frozenset()),
+    # The graph fragments, editions and the rest of validation/ define the
+    # contract itself, so they stay global. components.json is the one
+    # member whose diff can prove less: `_manifest_selection` selects the
+    # changed entries and their dependents when the caller supplies the
+    # diff (#3054), because registering one test file was selecting the
+    # complete contract. No diff, or a structural one, lands here.
     ("validation/", frozenset(GROUPS)),
     # Their own group is always-on, so naming them here only stops them reading as unclassified.
     ("scripts/check_editions.py", frozenset()),
@@ -355,16 +372,42 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("CLAUDE.md", frozenset()),
     ("LICENSE", frozenset({PACKAGES})),
     (".gitignore", frozenset()),
-    # Workflow edits can change conditional compatibility jobs or scheduled behavior that a
-    # path-filtered self-run would otherwise skip. Exercise the complete portable graph and make
-    # every plan output true so the edited compatibility lanes run as well.
+    # A workflow nobody has routed can change any conditional compatibility job or scheduled
+    # behavior, so the catch-all exercises the complete portable graph and makes every plan
+    # output true. A new workflow is therefore global until it's routed on purpose, exactly
+    # like a new submodule. The workflows below are routed by what they actually run (#3054
+    # validate-selection-precision): a Windows farmd lane was buying vibe-talk's whole suite.
     (".github/", frozenset(GROUPS)),
-    # The one exception: the Pages workflow has no compatibility lane and no validation of its own.
+    # The authoritative repository gate and the nightly that runs everything keep the complete
+    # graph on purpose. The first consumes this selector's plan outputs to decide its own
+    # compatibility jobs, so a narrowed plan would skip the lanes the edit may have broken.
+    (".github/workflows/cross-dagrun.yml", frozenset(GROUPS)),
+    (".github/workflows/nightly-all.yml", frozenset(GROUPS)),
+    # Each farmd workflow builds and tests only farmd, on a target the portable graph can't
+    # reach (musl, Windows). RUST keeps the shared static gate, workspace clippy included,
+    # and WORKFLOW_COMPONENTS adds farmd's own tests; the workflow itself proves the target.
+    (".github/workflows/farmd-static.yml", frozenset({RUST})),
+    (".github/workflows/farmd-windows.yml", frozenset({RUST})),
+    # The focused vibe-talk workflow retains that tool's MSRV and container checks, so it
+    # owes the vibe-talk suite and nothing from the rs/ or py/ workspaces.
+    (".github/workflows/vibe-talk.yml", frozenset({VIBE_TALK})),
+    # The weekly drift report runs scripts/check_client_names.py --drift-report, and the
+    # always-on hygiene group runs that checker on every change.
+    (".github/workflows/name-drift.yml", frozenset()),
+    # The Pages workflow has no compatibility lane and no validation of its own.
     # It checks and stages site/ (minus demos/ and README.md) with scripts/check_site.py and
     # uploads the staged copy, and the hygiene group already runs that checker on every change.
-    # The component manifest still selects the infrastructure tests.
+    # The component manifest still selects the infrastructure tests for every workflow above.
     (".github/workflows/pages.yml", frozenset()),
 )
+
+#: The component a routed workflow exercises, beside the repository-infrastructure tests the
+#: manifest's `.github/` prefix already selects. Only the farmd lanes need an entry: their
+#: crate's tests carry a component label, not the shared Rust one.
+WORKFLOW_COMPONENTS: dict[str, str] = {
+    ".github/workflows/farmd-static.yml": "farmd",
+    ".github/workflows/farmd-windows.yml": "farmd",
+}
 
 
 def _rule_matches(path: str, prefix: str) -> bool:
@@ -388,21 +431,416 @@ def _longest_prefix_groups(path: str) -> frozenset[str] | None:
     return best
 
 
-def _cross_shared_trigger(paths: list[str], selected: frozenset[str]) -> bool:
+#: The two files a path can't judge on its own (#3054 validate-selection-precision).
+#: `rs/Cargo.lock` moves on every crate's version bump, and
+#: `validation/components.json` moves whenever a lane registers a test file, so
+#: routing either by path alone made the most ordinary change in the repository
+#: look like a workspace-wide one. Their diffs say exactly which crates or
+#: entries moved, and the helpers below read only that.
+CARGO_LOCK = "rs/Cargo.lock"
+COMPONENT_MANIFEST = "validation/components.json"
+DIFF_ROUTED_PATHS: frozenset[str] = frozenset({CARGO_LOCK, COMPONENT_MANIFEST})
+
+
+class FileDiff(NamedTuple):
+    """One file before and after the change; `None` is a side that doesn't stand."""
+
+    before: str | None
+    after: str | None
+
+
+class _Precise(NamedTuple):
+    """What a proved diff selects, and the words the plan gives as its reason."""
+
+    groups: frozenset[str]
+    components: frozenset[str]
+    note: str
+
+
+def _object(value: object) -> dict[str, object] | None:
+    """`value` as a string-keyed object, or `None` when it isn't one."""
+
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, object] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            return None
+        result[key] = item
+    return result
+
+
+def _strings(value: object) -> list[str] | None:
+    """`value` as a list of strings, or `None` when it isn't one."""
+
+    if not isinstance(value, list):
+        return None
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        result.append(item)
+    return result
+
+
+def _closure(seeds: set[str], edges: Mapping[str, set[str]]) -> set[str]:
+    """`seeds` plus everything reachable through `edges`."""
+
+    reached = set(seeds)
+    pending = list(seeds)
+    while pending:
+        for name in edges.get(pending.pop(), set()):
+            if name not in reached:
+                reached.add(name)
+                pending.append(name)
+    return reached
+
+
+def _reverse_edges(manifest: Manifest) -> dict[str, set[str]]:
+    return {
+        name: set(component.reverse_dependencies)
+        for name, component in manifest.components.items()
+    }
+
+
+class _Lock(NamedTuple):
+    """One parsed lockfile: its records by package name, and its path packages."""
+
+    version: object
+    records: dict[str, list[dict[str, object]]]
+    workspace: frozenset[str]
+
+
+def _parse_lock(text: str) -> _Lock | None:
+    """A lockfile this selector understands completely, or `None`.
+
+    `None` is the fail-closed answer, so it covers everything unproved rather
+    than everything invalid: an absent TOML parser on an old Python, a key
+    Cargo added in a newer format, a duplicated package identity, a checksum
+    on a path package, or a dependency naming a package the lock doesn't hold.
+    The workspace is the set of packages with no source, which is how the lock
+    itself distinguishes path packages from registry and git ones. A path
+    dependency from outside the workspace would land in that set too, and then
+    `_lock_selection` refuses it because no component owns `rs/<name>/`.
+    """
+
+    try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            import tomli as tomllib
+    except ImportError:
+        return None
+    try:
+        parsed: object = tomllib.loads(text)
+    except (ValueError, TypeError):
+        return None
+    raw = _object(parsed)
+    if raw is None or set(raw) != {"version", "package"}:
+        return None
+    packages = raw["package"]
+    if not isinstance(packages, list) or not packages:
+        return None
+    records: dict[str, list[dict[str, object]]] = {}
+    identities: set[tuple[str, str, str]] = set()
+    workspace: set[str] = set()
+    for value in packages:
+        record = _object(value)
+        if record is None or not {"name", "version"} <= set(record):
+            return None
+        if not set(record) <= {"name", "version", "source", "checksum", "dependencies"}:
+            return None
+        name, version = record["name"], record["version"]
+        if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
+            return None
+        for key in ("source", "checksum"):
+            if key in record and not isinstance(record[key], str):
+                return None
+        if "dependencies" in record and _strings(record["dependencies"]) is None:
+            return None
+        source = record.get("source")
+        identity = (name, version, source if isinstance(source, str) else "")
+        if identity in identities:
+            return None
+        identities.add(identity)
+        if "source" not in record:
+            if "checksum" in record:
+                return None
+            workspace.add(name)
+        records.setdefault(name, []).append(record)
+    for named in records.values():
+        named.sort(key=lambda record: (str(record["version"]), str(record.get("source", ""))))
+    if not workspace:
+        return None
+    for named in records.values():
+        for record in named:
+            for dependency in _strings(record.get("dependencies", [])) or []:
+                # "name", "name version", or "name version (source)".
+                if dependency.split(" ", 1)[0] not in records:
+                    return None
+    return _Lock(raw["version"], records, frozenset(workspace))
+
+
+def _lock_dependents(lock: _Lock) -> dict[str, set[str]]:
+    """Package name to the package names that depend on it, in one lock.
+
+    Names rather than identities, on purpose. Where a lock holds two versions
+    of one package, closing over the name may select a crate that only uses
+    the version nobody touched. That's the safe direction, and it's cheaper
+    than proving which identity each dependency string resolved to.
+    """
+
+    dependents: dict[str, set[str]] = {}
+    for name, named in lock.records.items():
+        for record in named:
+            for dependency in _strings(record.get("dependencies", [])) or []:
+                dependents.setdefault(dependency.split(" ", 1)[0], set()).add(name)
+    return dependents
+
+
+def _lock_selection(diff: FileDiff, manifest: Manifest) -> _Precise | None:
+    """What a proved `rs/Cargo.lock` diff selects, or `None` for the broad rule.
+
+    Two cases, because they aren't equally informative. When every changed
+    record is a workspace crate and only its version moved, the lock says the
+    dependency graph didn't move at all, so the change owes those crates'
+    components and their reverse dependencies — the same selection their
+    source would have bought. That's five of the five ranges this was written
+    for, each of them one line. Anything else — a dependency's version,
+    source, checksum, or a crate's own dependency list — closes over the
+    changed package names through both locks' dependency graphs, since a
+    crate that dropped a dependency is as affected as one that gained it,
+    and keeps the workspace crates that closure reaches.
+
+    RUST stays in both cases. That group carries workspace clippy over every
+    target and the launcher build, so a lock that no longer resolves or
+    compiles still goes red here; what goes away is every other crate's
+    tests, the cross group, and every other Rust package. A component's own
+    cross and package nodes carry its label, so they still run.
+
+    `None` covers an added or deleted lock, a lock this selector can't parse
+    whole, a changed lock format, a workspace member added, removed, or
+    shadowed by a registry package of the same name, a changed package no
+    workspace crate can reach, and a crate no component owns. `rs/Cargo.toml`
+    isn't judged here at all: edition, lints, features and profiles really
+    can change every crate, so its broad rule stands even beside a proved
+    lock.
+    """
+
+    if diff.before is None or diff.after is None:
+        return None
+    before, after = _parse_lock(diff.before), _parse_lock(diff.after)
+    if before is None or after is None or before.version != after.version:
+        return None
+    if before.workspace != after.workspace:
+        return None
+    if any(
+        len(lock.records[name]) != 1 for lock in (before, after) for name in lock.workspace
+    ):
+        return None
+    changed = {
+        name
+        for name in set(before.records) | set(after.records)
+        if before.records.get(name) != after.records.get(name)
+    }
+    if not changed:
+        return _Precise(frozenset(), frozenset(), "the lock's packages didn't change")
+
+    def without_version(record: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in record.items() if key != "version"}
+
+    version_only = changed <= before.workspace and all(
+        without_version(before.records[name][0]) == without_version(after.records[name][0])
+        for name in changed
+    )
+    if version_only:
+        crates, kind = set(changed), "version only"
+    else:
+        crates, kind = set(), "dependency change"
+        for name in changed:
+            reached: set[str] = set()
+            for lock in (before, after):
+                reached |= _closure({name}, _lock_dependents(lock))
+            if not reached & set(before.workspace):
+                return None  # a package no crate reaches isn't a lock Cargo wrote
+            crates |= reached & set(before.workspace)
+    components: set[str] = set()
+    for crate in sorted(crates):
+        # The manifest owns `rs/<crate>/` for every workspace crate today,
+        # and asking it keeps one ownership map rather than a second table
+        # here. It also brings the reverse dependencies along. A crate whose
+        # directory isn't its name, or that nobody owns, proves nothing.
+        owners, _because = components_for_paths([f"rs/{crate}/Cargo.toml"], manifest)
+        if not owners:
+            return None
+        components |= set(owners)
+    shown = ", ".join(sorted(changed)[:4])
+    if len(changed) > 4:
+        shown += f", and {len(changed) - 4} more"
+    return _Precise(
+        frozenset({RUST}),
+        frozenset(components),
+        f"lock diff ({kind}: {shown})",
+    )
+
+
+def _manifest_entries(
+    text: str,
+) -> tuple[dict[str, dict[str, list[str]]], dict[str, str]] | None:
+    """One manifest's component entries and separate files, or `None`.
+
+    This judges shape, not the inventory: `load_manifest` already refused a
+    current manifest whose prefixes don't exist, whose test files don't cover
+    the tree, or whose names aren't the expected ones, before selection
+    started. The base side gets the same shape check because comparing an
+    entry this selector couldn't read would prove nothing.
+    """
+
+    try:
+        parsed: object = json.loads(text)
+    except ValueError:
+        return None
+    raw = _object(parsed)
+    if raw is None or set(raw) != {"schema_version", "components", "separate_test_files"}:
+        return None
+    if raw["schema_version"] != 1 or isinstance(raw["schema_version"], bool):
+        return None
+    raw_components, raw_separate = _object(raw["components"]), _object(raw["separate_test_files"])
+    if raw_components is None or raw_separate is None or not raw_components:
+        return None
+    entries: dict[str, dict[str, list[str]]] = {}
+    for name, value in raw_components.items():
+        entry = _object(value)
+        if entry is None or set(entry) != {
+            "source_prefixes",
+            "reverse_dependencies",
+            "test_files",
+        }:
+            return None
+        fields: dict[str, list[str]] = {}
+        for key, item in entry.items():
+            strings = _strings(item)
+            if strings is None or len(strings) != len(set(strings)):
+                return None
+            fields[key] = strings
+        entries[name] = fields
+    separate: dict[str, str] = {}
+    for path, suite in raw_separate.items():
+        if not isinstance(suite, str) or not suite:
+            return None
+        separate[path] = suite
+    for name, fields in entries.items():
+        if not set(fields["reverse_dependencies"]) <= set(entries):
+            return None
+        if name in fields["reverse_dependencies"]:
+            return None
+    return entries, separate
+
+
+def _manifest_selection(diff: FileDiff) -> _Precise | None:
+    """What a proved `validation/components.json` diff selects, or `None`.
+
+    The changed entries and everything that depends on them, closing through
+    both sides' reverse dependencies: a dependent the edit just removed is
+    exactly the one a new-manifest closure would forget, and a test file or a
+    prefix moved between two components changes both entries, so both run.
+    No group rides along, because schema and inventory are already the
+    always-on hygiene group's — the component-manifest self-test, this
+    selector's own inventory of every repository path, and the tool-version
+    check that reads the manifest. The repository-infrastructure component
+    the path would have owned goes away for the same reason; other paths in
+    the change can still select it, and in the ranges this was written for
+    they did.
+
+    `None` keeps the whole contract for an added or deleted manifest, a side
+    that isn't the schema this selector knows, a component added or removed,
+    and any move in `separate_test_files`. That last one is deliberate
+    bluntness: a separate file belongs to a named suite rather than a
+    component, so there's no component whose tests could prove the move.
+    """
+
+    if diff.before is None or diff.after is None:
+        return None
+    before, after = _manifest_entries(diff.before), _manifest_entries(diff.after)
+    if before is None or after is None:
+        return None
+    (old_entries, old_separate), (new_entries, new_separate) = before, after
+    if set(old_entries) != set(new_entries) or old_separate != new_separate:
+        return None
+    changed = {name for name in old_entries if old_entries[name] != new_entries[name]}
+    if not changed:
+        return _Precise(frozenset(), frozenset(), "the manifest's entries didn't change")
+    edges: dict[str, set[str]] = {}
+    for entries in (old_entries, new_entries):
+        for name, fields in entries.items():
+            edges.setdefault(name, set()).update(fields["reverse_dependencies"])
+    return _Precise(
+        frozenset(),
+        frozenset(_closure(changed, edges)),
+        f"manifest diff ({', '.join(sorted(changed))})",
+    )
+
+
+def _proved_diffs(
+    paths: list[str],
+    diffs: Mapping[str, FileDiff] | None,
+    manifest: Manifest,
+) -> dict[str, _Precise]:
+    """The diff-routed paths in `paths` whose diffs proved a narrow selection.
+
+    A path missing from the result keeps its prefix rule whole, which is what
+    every doubtful case does. Callers that hold only paths pass no diffs and
+    get the old selection unchanged, so nothing here can narrow a selection
+    nobody gave it the evidence for.
+    """
+
+    proved: dict[str, _Precise] = {}
+    if diffs is None:
+        return proved
+    for path in paths:
+        diff = diffs.get(path)
+        if diff is None or path not in DIFF_ROUTED_PATHS:
+            continue
+        precise = (
+            _lock_selection(diff, manifest)
+            if path == CARGO_LOCK
+            else _manifest_selection(diff)
+        )
+        if precise is not None:
+            proved[path] = precise
+    return proved
+
+
+def _cross_shared_trigger(
+    paths: list[str],
+    selected: frozenset[str],
+    *,
+    manifest: Manifest | None = None,
+    diffs: Mapping[str, FileDiff] | None = None,
+) -> bool:
     """Whether the cross group was triggered by an input shared by every tool.
 
     A trigger from another tool's files under `cross/` selects only that
     tool's gate-exclusive steps. A trigger from outside `cross/` — workspace
     manifests, shared launchers, examples — can change every paired
-    implementation at once, as can the shared differential runner itself.
+    implementation at once, as can the shared differential runner itself. A
+    diff the selector proved narrow (#3054) isn't shared by definition: the
+    components it can reach are named, and their own cross nodes carry their
+    labels. The same file with an unproved diff still counts, since it kept
+    its broad prefix rule.
     """
 
     if CROSS not in selected:
         return False
+    proved = (
+        _proved_diffs(paths, diffs, manifest if manifest is not None else load_manifest())
+        if diffs is not None
+        else {}
+    )
     for path in paths:
         if path == "cross/differential.py":
             return True
-        if path.startswith("cross/"):
+        if path.startswith("cross/") or path in proved:
             continue
         groups = _longest_prefix_groups(path)
         if groups is not None and CROSS in groups:
@@ -411,7 +849,10 @@ def _cross_shared_trigger(paths: list[str], selected: frozenset[str]) -> bool:
 
 
 def cross_filter_for_all(
-    paths: list[str], *, manifest: Manifest | None = None
+    paths: list[str],
+    *,
+    manifest: Manifest | None = None,
+    diffs: Mapping[str, FileDiff] | None = None,
 ) -> tuple[frozenset[str] | None, str]:
     """Which components' gate-exclusive steps an `--all` run keeps (#1190).
 
@@ -428,7 +869,7 @@ def cross_filter_for_all(
 
     active_manifest = manifest if manifest is not None else load_manifest()
     selected, _because, components, _component_because = selection_for(
-        paths, manifest=active_manifest
+        paths, manifest=active_manifest, diffs=diffs
     )
     unclassified = [
         path
@@ -440,13 +881,16 @@ def cross_filter_for_all(
     if unclassified:
         shown = ", ".join(sorted(unclassified)[:3])
         return None, f"unclassified path(s) ({shown}) — keeping all gate-exclusive steps"
-    if _cross_shared_trigger(paths, selected):
+    if _cross_shared_trigger(paths, selected, manifest=active_manifest, diffs=diffs):
         return None, "shared cross trigger — keeping all gate-exclusive steps"
     return components, "path-filtered by changed paths"
 
 
 def selection_for(
-    paths: list[str], *, manifest: Manifest | None = None
+    paths: list[str],
+    *,
+    manifest: Manifest | None = None,
+    diffs: Mapping[str, FileDiff] | None = None,
 ) -> tuple[frozenset[str], dict[str, str], frozenset[str], dict[str, str]]:
     """Map changed paths onto validation groups and tool components.
 
@@ -454,12 +898,43 @@ def selection_for(
     separate test file with no component lane (a frozen suite) is classified to its
     named suite and selects no running group. An unrecognised path still selects
     every group and names itself as the reason.
+
+    `diffs` carries the before and after text of the diff-routed files
+    (#3054), when the caller has them. A proved diff replaces that file's
+    prefix rule and its manifest ownership together, since leaving either
+    behind would put the broad selection straight back. Everything else is
+    routed by path exactly as before, and a caller with no diffs gets the old
+    answer for every path.
     """
     active_manifest = manifest if manifest is not None else load_manifest()
-    components, component_because = components_for_paths(paths, active_manifest)
+    proved = _proved_diffs(paths, diffs, active_manifest)
+    components, component_because = components_for_paths(
+        [path for path in paths if path not in proved], active_manifest
+    )
+    merged = set(components)
+    for path in sorted(paths):
+        precise = proved.get(path)
+        if precise is not None:
+            for component in sorted(precise.components):
+                merged.add(component)
+                component_because.setdefault(component, f"{path} ({precise.note})")
+        elif path in WORKFLOW_COMPONENTS:
+            # The lane's own crate, with its reverse dependencies, beside the
+            # infrastructure tests the `.github/` prefix already selected.
+            seed = {WORKFLOW_COMPONENTS[path]}
+            for component in sorted(_closure(seed, _reverse_edges(active_manifest))):
+                merged.add(component)
+                component_because.setdefault(component, path)
+    components = frozenset(merged)
     selected: set[str] = set(ALWAYS)
     because: dict[str, str] = {group: "always" for group in ALWAYS}
     for path in sorted(paths):
+        precise = proved.get(path)
+        if precise is not None:
+            for group in sorted(precise.groups):
+                because.setdefault(group, f"{path} ({precise.note})")
+            selected |= set(precise.groups)
+            continue
         path_components, _ = components_for_paths([path], active_manifest)
         path_separate = separate_suites_for_paths([path], active_manifest)
         best = _longest_prefix_groups(path)
@@ -514,23 +989,68 @@ def selection_for(
 
 
 def groups_for(
-    paths: list[str], *, manifest: Manifest | None = None
+    paths: list[str],
+    *,
+    manifest: Manifest | None = None,
+    diffs: Mapping[str, FileDiff] | None = None,
 ) -> tuple[frozenset[str], dict[str, str]]:
     """Compatibility surface for tests and callers interested only in broad groups."""
 
     selected, because, _components, _component_because = selection_for(
-        paths, manifest=manifest
+        paths, manifest=manifest, diffs=diffs
     )
     return selected, because
+
+
+def _base_ref(base: str, repo_root: Path) -> str:
+    """The merge base `changed_paths` compares against, or `base` itself."""
+
+    merge_base = subprocess.run(
+        ("git", "merge-base", base, "HEAD"), cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    return merge_base.stdout.strip() if merge_base.returncode == 0 and merge_base.stdout.strip() else base
+
+
+def changed_file_diffs(
+    base: str, paths: list[str], *, repo_root: Path = REPO_ROOT
+) -> dict[str, FileDiff]:
+    """Before and after text for the diff-routed files in `paths` (#3054).
+
+    Before is the blob at the same merge base `changed_paths` used. After is
+    the working tree, because that's the tree validation is about to run:
+    a lock committed on the branch and then edited again is judged on the
+    text that stands, and one reverted in the working tree reads as no package
+    change, which is what it is. A side git or the filesystem can't produce —
+    an added or deleted file, an unknown base, text that isn't UTF-8 — is
+    `None`, and every `None` keeps the broad path rule rather than narrowing
+    on a guess. Only the two diff-routed files are read, so an ordinary change
+    doesn't touch git here at all.
+    """
+
+    wanted = [path for path in paths if path in DIFF_ROUTED_PATHS]
+    if not wanted:
+        return {}
+    ref = _base_ref(base, repo_root)
+    diffs: dict[str, FileDiff] = {}
+    for path in wanted:
+        shown = subprocess.run(
+            ("git", "show", f"{ref}:{path}"), cwd=repo_root, capture_output=True, check=False
+        )
+        before: str | None = None
+        if shown.returncode == 0:
+            with contextlib.suppress(UnicodeDecodeError):
+                before = shown.stdout.decode("utf-8")
+        after: str | None = None
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            after = (repo_root / path).read_text(encoding="utf-8")
+        diffs[path] = FileDiff(before, after)
+    return diffs
 
 
 def changed_paths(base: str, *, repo_root: Path = REPO_ROOT) -> list[str]:
     """Paths differing from `base`, including uncommitted and untracked work."""
     out: set[str] = set()
-    merge_base = subprocess.run(
-        ("git", "merge-base", base, "HEAD"), cwd=repo_root, capture_output=True, text=True, check=False
-    )
-    ref = merge_base.stdout.strip() if merge_base.returncode == 0 else base
+    ref = _base_ref(base, repo_root)
     for argv in (
         # Disable rename collapsing deliberately. A move can cross component boundaries, so the
         # source and destination must both participate in selection: a rename from a package into
@@ -2507,7 +3027,32 @@ def self_test() -> int:
     expect(
         [".github/workflows/cross-dagrun.yml"],
         set(ALL_GROUPS),
-        "a workflow edit runs the complete graph and every conditional compatibility lane",
+        "the authoritative gate consumes this plan, so its edit runs every compatibility lane",
+        {"repository-infrastructure"},
+    )
+    expect(
+        [".github/workflows/nightly-all.yml"],
+        set(ALL_GROUPS),
+        "the nightly runs everything, so editing it proves everything",
+        {"repository-infrastructure"},
+    )
+    for farmd_lane in ("farmd-static", "farmd-windows"):
+        expect(
+            [f".github/workflows/{farmd_lane}.yml"],
+            {RUST},
+            f"the {farmd_lane} lane builds only farmd and owes its tests, not vibe-talk",
+            {"farmd", "repository-infrastructure"},
+        )
+    expect(
+        [".github/workflows/vibe-talk.yml"],
+        {VIBE_TALK},
+        "the focused vibe-talk lane owes the vibe-talk suite alone",
+        {"repository-infrastructure"},
+    )
+    expect(
+        [".github/workflows/name-drift.yml"],
+        set(),
+        "the drift report runs a checker hygiene already runs",
         {"repository-infrastructure"},
     )
     expect(
@@ -2521,6 +3066,29 @@ def self_test() -> int:
         set(ALL_GROUPS),
         "the Pages exemption names one exact file and must not bleed into other workflows",
         {"repository-infrastructure"},
+    )
+    expect(
+        [".github/workflows/brand-new.yml", ".github/dependabot.yml"],
+        set(ALL_GROUPS),
+        "a workflow nobody routed, and the rest of .github/, still select EVERYTHING",
+        {"repository-infrastructure"},
+    )
+    expect(
+        ["validation/components.json"],
+        set(ALL_GROUPS),
+        "the manifest with no diff to judge keeps the complete contract",
+        {"repository-infrastructure"},
+    )
+    expect(
+        ["validation/rust.dag.yaml", "validation/editions.json", "validation/known-red.toml"],
+        set(ALL_GROUPS),
+        "the graph fragments and their registries define the contract and stay global",
+        {"repository-infrastructure"},
+    )
+    expect(
+        ["rust-toolchain.toml"],
+        set(ALL_GROUPS),
+        "a toolchain pin nobody routed is unclassified and selects EVERYTHING",
     )
     expect(
         ["site/index.html", "site/style.css", "site/.nojekyll"],
@@ -2681,6 +3249,11 @@ def self_test() -> int:
     for group in GROUPS:
         if group not in WHY:
             failures.append(f"group {group!r} has no stated reason in WHY")
+    for workflow, component in WORKFLOW_COMPONENTS.items():
+        if component not in manifest.components:
+            failures.append(f"workflow {workflow!r} names unknown component {component!r}")
+        if _longest_prefix_groups(workflow) == ALL_GROUPS:
+            failures.append(f"workflow {workflow!r} has a component but no routed rule")
 
     # Unknown paths run everything at execution time, but repository files should not remain
     # permanently unknown: that would turn the fail-safe fallback into an undocumented routing
@@ -3015,6 +3588,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     # What the selection read, for the structured plan: null when it read
     # no paths at all, which isn't the same as reading an empty change.
     plan_paths: list[str] | None = None
+    diffs: dict[str, FileDiff] = {}
     mode = "groups" if args.groups else "all" if args.all else "path"
     if args.groups and args.all:
         parser.error("--groups and --all cannot be combined")
@@ -3036,7 +3610,8 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
     else:
         paths = changed_paths(args.base)
         plan_paths = paths
-        selected, because, components, component_because = selection_for(paths)
+        diffs = changed_file_diffs(args.base, paths)
+        selected, because, components, component_because = selection_for(paths, diffs=diffs)
         report(selected, because, components, component_because, paths)
 
     all_contract = args.all or selected == ALL_GROUPS
@@ -3089,11 +3664,13 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
             cross_note = f"changed paths unavailable ({exc.code}) — keeping all"
         else:
             plan_paths = all_paths
-            filtered_components, cross_note = cross_filter_for_all(all_paths)
+            filtered_components, cross_note = cross_filter_for_all(
+                all_paths, diffs=changed_file_diffs(args.base, all_paths)
+            )
             if filtered_components is not None:
                 cross_components = filtered_components
                 cross_filtered = True
-    cross_shared_trigger = _cross_shared_trigger(paths, selected)
+    cross_shared_trigger = _cross_shared_trigger(paths, selected, diffs=diffs)
     if (
         (cross_shared_trigger or args.cross_all or args.cross_differentials)
         and not all_contract
