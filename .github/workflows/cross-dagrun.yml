@@ -31,6 +31,7 @@ jobs:
       rust: ${{ steps.select.outputs.rust }}
       contract: ${{ steps.select.outputs.contract }}
       crates: ${{ steps.select.outputs.crates }}
+      full: ${{ steps.select.outputs.full }}
     steps:
       # Every job tests the pull request's head, not GitHub's merge commit.
       # That means a pull request passing alone can still break once main's
@@ -99,14 +100,19 @@ jobs:
         id: msrv-tests
         # The check above stays workspace-wide, since it's cheap beside
         # testing and catches cross-crate breakage. Tests run for the
-        # crates the plan names; an empty scope means the whole workspace.
+        # crates the plan names, the whole workspace only for the whole
+        # contract, and none at all when no chosen step tests a crate —
+        # a rustfmt policy change shouldn't buy every Rust test twice.
         env:
           CRATES: ${{ needs.plan.outputs.crates }}
+          FULL: ${{ needs.plan.outputs.full }}
         run: |
-          if [[ -n "$CRATES" ]]; then
+          if [[ "$FULL" == "true" ]]; then
+            cargo test --locked --no-fail-fast --workspace --all-targets --manifest-path rs/Cargo.toml
+          elif [[ -n "$CRATES" ]]; then
             cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
           else
-            cargo test --locked --no-fail-fast --workspace --all-targets --manifest-path rs/Cargo.toml
+            echo "no chosen step tests a crate; the workspace check above is this lane's work"
           fi
       - name: verify registry artifacts on the declared MSRV
         # Also runs when only the test step failed, so a test failure does not hide this result.
