@@ -461,16 +461,17 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
     durations: dict[str, list[float]] = defaultdict(list)
     failed: Counter[str] = Counter()
     solo: dict[str, list[float]] = defaultdict(list)
-    runs = damaged = incomplete = eligible = 0
+    runs = damaged = incomplete = eligible = solo_runs = 0
+    present: Counter[str] = Counter()
     seen: set[str] = set()
     for row in gates:
         if not isinstance(row.get("passed_steps"), list):
             continue
-        eligible += 1
         run_id = str(row.get("run_id") or "")
         if run_id and run_id in seen:
             continue
         seen.add(run_id)
+        eligible += 1
         named: set[str] = set()
         for key in ("passed_steps", "failed_steps", "incomplete_steps"):
             raw = row.get(key)
@@ -510,13 +511,16 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
             except (OSError, EOFError, zlib.error):
                 damaged += 1
                 continue
+            if attempt and not buffered:
+                buffered = attempt
             if {x[0] for x in attempt} >= named:
                 buffered = attempt
                 break
-            if attempt:
-                incomplete += 1
         if not buffered:
             continue
+        complete = {x[0] for x in buffered} >= named
+        if not complete:
+            incomplete += 1
         runs += 1
         intervals: list[tuple[float, float, str]] = []
         for step, wall, ts, ok in buffered:
@@ -525,6 +529,10 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
                 failed[step] += 1
             if ts is not None:
                 intervals.append((ts - wall, ts, step))
+        present.update({x[0] for x in buffered})
+        if not complete or any(ts is None for _s, _w, ts, _ok in buffered):
+            continue
+        solo_runs += 1
         events = sorted({x for begin, finish, _s in intervals
                            for x in (begin, finish)})
         per_run: dict[str, float] = {}
@@ -554,7 +562,9 @@ def journal_steps(directory: Path, gates: list[Row]) -> dict[str, object]:
                             if s.split(".")[0] == name}
                      for name in {s.split(".")[0] for s in durations}}.items(),
                     key=lambda kv: -sum(sum(v) for v in kv[1].values()))],
-            "solo_time": [{"step": step, "runs": len(values), "of": runs,
+            "solo_runs": solo_runs,
+            "solo_time": [{"step": step, "runs": len(values), "of": solo_runs,
+                           "present": present[step],
                            "solo": dist(values)}
                           for step, values in sorted(
                               solo.items(), key=lambda kv: -sum(kv[1]))[:15]]}
@@ -645,7 +655,7 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         [d for r in refused if r.get("preflight") == "failed"
          and (d := duration(r)) is not None])
     return {
-        "schema": "agent-utils-gate-timing/v1",
+        "schema": "agent-utils-gate-timing/v2",
         "host": host, "first_day": first, "last_day": last,
         "timezone": "America/New_York",
         "basis": "admitted rows by queued time, refusals by started time; "
@@ -714,6 +724,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             "populations into host time",
             "historical rows without rerun or local-preflight flags "
             "count as unknown, not as either answer",
+            "aborted steps aren't in any ledger list, so a real aborted "
+            "peer can inflate solo time",
         ],
     }
 
@@ -814,7 +826,9 @@ def render_timing(report: dict[str, object]) -> str:
         lines.append("")
     journals = report.get("journals")
     if isinstance(journals, dict):
-        lines += [f"## Slowest steps ({journals['runs_with_journals']} of "
+        lines += [f"Damaged journals: {journals.get('damaged_journals')}; incomplete "
+                  f"(wall kept, solo skipped): {journals.get('incomplete_journals')}.", "",
+                  f"## Slowest steps ({journals['runs_with_journals']} of "
                   f"{journals.get('of_gates')} eligible gates kept a journal; "
                   "gate kind only, failed executions counted)",
                   "", "| Step | Executions | Wall p50 | p90 | Total |",
@@ -826,11 +840,13 @@ def render_timing(report: dict[str, object]) -> str:
         lines.append("")
     if isinstance(journals, dict) and journals.get("solo_time"):
         lines += ["## Time running alone", "",
-                  "| Step | Runs | Solo p50 | Total |", "|---|---:|---:|---:|"]
+                  "| Step | Solo runs | Present | Solo p50 | Total |",
+                  "|---|---:|---:|---:|---:|"]
         solo_rows = journals["solo_time"]
         assert isinstance(solo_rows, list)
         lines += [f"| `{x['step']}` | {x['runs']}/{x['of']} | "
-                  f"{_fmt(x['solo']['p50_s'], 's')} | {_fmt(x['solo']['sum_s'], 's')} |"
+                  f"{x.get('present')} | {_fmt(x['solo']['p50_s'], 's')} | "
+                  f"{_fmt(x['solo']['sum_s'], 's')} |"
                   for x in solo_rows]
         lines.append("")
     conc, queue = report.get("concurrency"), report.get("queue_depth")
