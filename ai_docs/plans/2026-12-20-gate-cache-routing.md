@@ -1,0 +1,47 @@
+# Gate cache routing (#3333)
+
+Status: design and fixture tests only. Gate implementation waits for the
+detector/Eden/slot-type replay or a lane from lead-449.
+
+## Evidence
+
+Nested gate trees left about 70 GB in `rs/target` and `vibe-talk/target`
+inside one slot image while `/mnt/build-out` stayed nearly empty. Exporting
+one `CARGO_TARGET_DIR` for the changelog gate then broke both issue-parse
+steps: cargo built pinned minibeads successfully, but
+`scripts/check_issue_parse.py` looked for `ext/minibeads/target/release/mb`.
+Validation also names `rs/target/validation-tests` explicitly, so an
+environment variable alone can't route the suite.
+
+## Contract
+
+Wrkslots supplies the configured build-cache base, project slug, and slot.
+Gate.py asks wrkslots rather than parsing `.wrkslots.yml`, then
+`scripts/gate_cache.py` derives
+`<base>/<slug>/<slot>/gates/<tree-hash>/`. Nested trees keep the slot
+identity but don't share targets whose manifests may disagree.
+
+| Consumer | Path | Adoption |
+|---|---|---|
+| Rust workspace | `cargo-rs` | Replace explicit `rs/target` in DAG/build helpers with the contract variable |
+| Vibe-talk | `cargo-vibe-talk` | Its build commands take `AGENT_UTILS_VIBE_TARGET_DIR` |
+| Pinned minibeads | `minibeads-<commit>` | Checker passes `--target-dir` and reads that binary |
+| Node | `node-<manifest-hash>` | Provisioner links or installs by manifest hash |
+| Private temp | `tmp` | Private-tmp helper accepts the gate root, keeping socket-length checks |
+
+No configured cache means today's checkout behavior, named in the gate
+header. A configured but unmounted or unwritable cache refuses before
+preflight; silently falling back to home would recreate the leak. Pruning
+follows these exact paths and reports host allocation separately from
+directory bytes.
+
+## Files the replay may move
+
+`scripts/gate.py`, `scripts/validate.py`, `scripts/private_tmp.py`,
+`scripts/check_issue_parse.py`, `scripts/build_stamped.py`,
+`scripts/check_rust_packages.py`, `scripts/provision-node-packages`,
+`validation/repository.dag.yaml`, `validation/rust.dag.yaml`,
+`validation/timeline.dag.yaml`, `validation/components.json`, and vibe-talk
+build commands. This branch touches none of them. Adoption should land as one
+reviewed lane with a real gate proving no `rs/target`, `vibe-talk/target`, or
+`ext/minibeads/target` appears in a clean nested tree.
