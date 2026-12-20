@@ -596,10 +596,12 @@ def test_a_failed_capture_recovers_on_its_custody_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     # A recorded capture failure doesn't refuse salvage (#3187): the
-    # candidate census is unfiltered, hidden drafts included, so it
-    # covers whatever the failed capture missed and the receipt
-    # names it, while a clean store with the same error still refuses
-    # in the handoff tail. The removal then dies after `eden remove`,
+    # census covers the unrecorded candidates, hidden drafts
+    # included, so this stack the failed capture never recorded is
+    # named in the receipt. It isn't unfiltered -- a rewrite
+    # relative of a recorded draft stays accounted, which the case
+    # below this one pins -- while a clean store with the same
+    # error still refuses in the handoff tail. The removal then dies after `eden remove`,
     # so recovery has to finish from the receipt alone -- no working
     # copy, no bundle, and still no clone of the backing.
     fixture = _Fixture(tmp_path)
@@ -654,6 +656,55 @@ def test_a_failed_capture_recovers_on_its_custody_receipt(
         fixture.env, "-R", str(fixture.backing), "log", "--hidden",
         "-r", missed, "-T", "{desc}",
     ) == "missed by the capture"
+
+
+def test_a_recorded_drafts_predecessor_is_accounted_not_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The width of the failed-capture claim (#3187 custody review).
+    # This slot's ledger records an amended draft under a recorded
+    # capture failure, and its hidden predecessor lands in neither
+    # custody nor the bundle, because the candidate census accounts
+    # for the ledger's predecessors before it lists anything.
+    # That's finish accounting's attribution rule, not a gap
+    # custody closes, so the guide mustn't promise an unfiltered
+    # census. Enumeration alone settles it: an amended draft's
+    # patch import carries a residual that predates custody, and
+    # this case isn't the place to charge or clear it.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("v1\n")
+    predecessor = fixture.commit("own v1")
+    (fixture.mount / "a.txt").write_text("v2\n")
+    fixture.sl("amend", "-m", "own v2")
+    current = fixture.sl("log", "-r", ".", "-T", "{node}")
+    assert current != predecessor
+    fixture.sl("goto", fixture.base)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        slot="eden-a", checkout=fixture.record.checkouts[0], generation=1,
+    )
+    assert ledger is not None
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        dataclasses.replace(
+            ledger, nodes=(current,),
+            last_error="Sapling accounting failed: boom",
+        ),
+    )
+
+    manifest = wrkslots_cli._enumerate_eden_manifest(
+        fixture.config, fixture.record, fixture.record.checkouts[0]
+    )
+    assert [draft.node for draft in manifest.drafts] == [current]
+    assert manifest.bundle_nodes == (current,)
+    assert manifest.unjudged_custody == ()
+    assert predecessor not in manifest.bundle_nodes
 
 
 def test_an_orphan_appearing_after_a_clean_census_refuses_then_reruns(
@@ -928,16 +979,21 @@ def test_an_owned_merge_alone_needs_no_export_or_clone(
 def test_custody_is_the_archive_snapshot_and_binds_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
-    # Custody sits outside the digest (#3187), and three readings
-    # follow from that one choice. A sibling committing after the
-    # archive stands doesn't invalidate the proof or make salvage
-    # rewrite this slot's own work, since reuse keeps the snapshot
-    # the archive was created with. An edited custody list still
-    # fails by name, because the re-check binds the receipt to the
-    # proof rather than to itself. And an archive with no key at all
-    # is an older archive, which still proves everything it
-    # archived, while a malformed list is no proof to a caller that
-    # can salvage again and a refusal to one that can't.
+    # Custody sits outside the digest (#3187), and the readings
+    # that follow have to keep their real width. A sibling
+    # committing after the archive stands doesn't invalidate the
+    # proof or make salvage rewrite this slot's own work, since
+    # reuse keeps the snapshot the archive was created with. A
+    # list edited while that proof stands in memory fails by
+    # name, because the re-check binds the receipt to the proof
+    # rather than to itself; between attempts nobody holds the
+    # snapshot, so a well-formed list is the one reuse adopts,
+    # and only the hollow shape below can't be adopted. A
+    # malformed list is no proof to a caller that can salvage
+    # again and a refusal to one that can't. An older archive
+    # with real content and no key rides the filenode recovery
+    # case, since a custody-only receipt with its key deleted
+    # isn't an older archive at all.
     fixture = _Fixture(tmp_path)
     _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
@@ -965,14 +1021,26 @@ def test_custody_is_the_archive_snapshot_and_binds_the_receipt(
     )
     assert _sl_commands(fixture, "clone") == []
 
-    older = dict(receipt)
-    del older["unjudged_custody"]
-    assert wrkslots_cli._verify_eden_archive_files(
-        proof.archive_dir, older
-    ) is None
-    rebuilt = wrkslots_cli._manifest_from_receipt(older, proof.archive_dir)
-    assert rebuilt.unjudged_custody is None
-    assert rebuilt.digest == proof.digest
+    # Between attempts, a well-formed edited list becomes the
+    # snapshot reuse adopts (#3187 custody review). Nobody can
+    # tell it from a store a sibling moved, and comparing custody
+    # against a fresh census here would let sibling activity
+    # invalidate a standing proof, so the edited subject rides
+    # through reuse and the full re-check alike.
+    _custody(receipt)[0]["subject"] = "edited between attempts"
+    proof.receipt_path.write_text(json.dumps(receipt))
+    adopted = _salvage_direct(fixture)
+    assert adopted.archive_dir == proof.archive_dir
+    assert adopted.manifest.unjudged_custody is not None
+    assert [
+        item.subject for item in adopted.manifest.unjudged_custody
+    ] == ["edited between attempts"]
+    wrkslots_cli._assert_eden_salvage_current(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        adopted, full_verify=True,
+    )
+    reused = adopted
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
 
     _custody(receipt)[0]["subject"] = "edited after salvage"
     proof.receipt_path.write_text(json.dumps(receipt))
@@ -994,6 +1062,195 @@ def test_custody_is_the_archive_snapshot_and_binds_the_receipt(
             fixture.config, fixture.record, fixture.record.checkouts[0],
             (fixture.config.control,),
         )
+
+def test_hollow_receipt_is_only_the_shape_no_version_wrote() -> None:
+    # The invariant at its exact width (#3187 custody review): each
+    # reason ``needed`` has ever had is enough on its own, so an
+    # older archive with files, drafts or a moved revision and no
+    # custody key still reads as an archive, and so does a
+    # custody-only one. Only the shape with none of the four is
+    # hollow. Custody parses first, too, since the digest lookup
+    # gets its malformed-list answer from this check and a
+    # malformed list beside real files mustn't short-circuit past it.
+    def receipt(**overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "backing_repo": "/backing",
+            "source_revision": "a" * 40,
+            "recorded_head": "a" * 40,
+            "manifest": {"files": [], "drafts": []},
+        }
+        base.update(overrides)
+        return base
+
+    custody = {"backing_repo": "/backing", "candidates": [{
+        "node": "c" * 40, "author": "Test", "date": 1, "subject": "orphan",
+    }]}
+    assert wrkslots_cli._eden_hollow_receipt(receipt())
+    assert wrkslots_cli._eden_hollow_receipt(receipt(unjudged_custody={
+        "backing_repo": "/backing", "candidates": [],
+    }))
+    for real in (
+        receipt(manifest={"files": [{}], "drafts": []}),
+        receipt(manifest={"files": [], "drafts": [{}]}),
+        receipt(source_revision="b" * 40),
+        receipt(unjudged_custody=custody),
+    ):
+        assert not wrkslots_cli._eden_hollow_receipt(real)
+    with pytest.raises(wrkslots_cli.Refusal, match="custody"):
+        wrkslots_cli._eden_hollow_receipt(receipt(
+            manifest={"files": [{}], "drafts": []},
+            unjudged_custody={"backing_repo": "/elsewhere", "candidates": []},
+        ))
+
+
+def test_a_hollow_or_malformed_custody_archive_is_repaired_by_salvage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Custody is the only thing this archive preserves (#3187
+    # custody review), so emptying or deleting its list between
+    # attempts can't leave a proof behind: the old ``needed``
+    # required entries, drafts or a moved revision, and no version
+    # wrote the shape that's left. Verification fails it by name,
+    # the manifest rebuild refuses it, and the digest lookup gives
+    # the same no-proof answer a malformed list gets -- finding it
+    # would skip the salvage that repairs it and refuse under the
+    # locks instead. The standalone lookup a gone checkout takes
+    # refuses. Salvage itself then moves each damaged archive aside
+    # and rewrites it from the current census, sibling included,
+    # which pins the malformed list's repair through salvage rather
+    # than through the lookup alone.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("first orphan\n")
+    first = fixture.commit("first orphan")
+    fixture.sl("goto", fixture.base)
+    proof = _salvage_direct(fixture)
+    (fixture.mount / "b.txt").write_text("sibling meanwhile\n")
+    second = fixture.commit("sibling meanwhile")
+    fixture.sl("goto", fixture.base)
+    current = sorted([first, second])
+
+    for label, suffix in (
+        ("emptied", ".failed"), ("deleted", ".failed-2"),
+        ("malformed", ".failed-3"),
+    ):
+        receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+        assert receipt["result"] == "verified", label
+        assert _rows(receipt, "files") == [] and _rows(receipt, "drafts") == []
+        assert receipt["source_revision"] == receipt["recorded_head"]
+        if label == "emptied":
+            _obj(receipt, "unjudged_custody")["candidates"] = []
+        elif label == "deleted":
+            del receipt["unjudged_custody"]
+        else:
+            _obj(receipt, "unjudged_custody")["backing_repo"] = "/somewhere/else"
+        proof.receipt_path.write_text(json.dumps(receipt))
+
+        if label == "malformed":
+            with pytest.raises(wrkslots_cli.Refusal, match="custody"):
+                wrkslots_cli._verify_eden_archive_files(
+                    proof.archive_dir, receipt
+                )
+            with pytest.raises(wrkslots_cli.Refusal, match="custody"):
+                wrkslots_cli._manifest_from_receipt(receipt, proof.archive_dir)
+        else:
+            assert wrkslots_cli._verify_eden_archive_files(
+                proof.archive_dir, receipt
+            ) == "hollow-archive", label
+            with pytest.raises(wrkslots_cli.Refusal, match="hollow-archive"):
+                wrkslots_cli._manifest_from_receipt(receipt, proof.archive_dir)
+        assert wrkslots_cli._find_eden_salvage_proof(
+            fixture.config, fixture.record, fixture.record.checkouts[0],
+            (fixture.config.control,), digest=proof.digest,
+            expected_parents=proof.manifest.parents,
+        ) is None, label
+        with pytest.raises(
+            wrkslots_cli.Refusal,
+            match="custody" if label == "malformed" else "hollow-archive",
+        ):
+            wrkslots_cli._find_eden_salvage_proof(
+                fixture.config, fixture.record, fixture.record.checkouts[0],
+                (fixture.config.control,),
+            )
+
+        repaired = _salvage_direct(fixture)
+        assert repaired.archive_dir == proof.archive_dir, label
+        assert repaired.manifest.unjudged_custody is not None
+        assert [
+            item.node for item in repaired.manifest.unjudged_custody
+        ] == current, label
+        aside = proof.archive_dir.with_name(proof.archive_dir.name + suffix)
+        assert (aside / "receipt.json").is_file(), label
+        assert [
+            _text(item, "node")
+            for item in _custody(wrkslots_cli._load_eden_receipt(proof.archive_dir))
+        ] == current, label
+        proof = repaired
+    wrkslots_cli._assert_eden_salvage_current(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        proof, full_verify=True,
+    )
+    assert _sl_commands(fixture, "clone") == []
+
+
+def test_a_gone_checkout_refuses_on_a_hollow_custody_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The other route (#3187 custody review): a removal dies after
+    # `eden remove` with custody as its whole archive, and somebody
+    # empties the list before recovery. No working copy stands to
+    # census again, so recovery refuses on the hollow archive and
+    # keeps its journal rather than finishing on a receipt that
+    # preserves nothing. Restoring the receipt lets the same
+    # journal finish, which is what shows the hollow shape was the
+    # refusal's whole cause.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("orphan\n")
+    orphan = fixture.commit("orphan")
+    fixture.sl("goto", fixture.base)
+    real_update = wrkslots_cli._finish_state_update
+    interrupted = False
+
+    def interrupt_once(*a: object, **k: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise wrkslots_cli.Refusal("simulated interruption after eden remove")
+        return real_update(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_state_update", interrupt_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert not fixture.mount.exists()
+    receipt_path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _custody(receipt)] == [orphan]
+    intact = receipt_path.read_text()
+    _obj(receipt, "unjudged_custody")["candidates"] = []
+    receipt_path.write_text(json.dumps(receipt))
+
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="hollow-archive"):
+        recover.handler(recover)
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+
+    receipt_path.write_text(intact)
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    assert _sl_commands(fixture, "clone") == []
 
 
 def test_corrupted_bundle_refuses_and_keeps_everything(
@@ -2011,6 +2268,23 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         # promised the receipt would leave an operator free to
         # delete the repository the drafts still live in.
         "Only the ledger is work this slot provably owns",
+        # The widths a cold review caught running wider than the
+        # code: the ledger feeds the bundle without being its whole
+        # contents, the census accounts for rewrite relatives
+        # rather than listing them, and a custody list binds only
+        # while a proof stands, with the hollow shape the one thing
+        # reuse won't adopt.
+        "only the ledger feeds draft classification, the bundle and the exports",
+        "intermediate draft ancestors down to the public bases",
+        "in the bundle and in custody at once",
+        "census covers the unrecorded candidates",
+        "rewrite relatives of recorded drafts stay accounted",
+        "hidden predecessor is in neither custody nor the bundle",
+        "edited or deleted while a proof stands in memory fails the re-check by name",
+        "well-formed list edited between attempts is the snapshot reuse adopts",
+        "hollow archive",
+        "salvage rewrites it from the current census",
+        "no working copy stands to census again",
         "unjudged_custody",
         "eden remove` doesn't destroy those drafts",
         "859 drafts for a review slot at its recorded head",
@@ -2442,6 +2716,12 @@ def test_filenode_archive_still_recovers(
     archive = receipt_path.parent
     shutil.rmtree(archive / "parent")
     del receipt["parent_files"]
+    # No custody key either (#3187): an archive with real files
+    # proves everything it archived without one, which is the
+    # shape an older archive actually had. A custody-only receipt
+    # with its key deleted is hollow instead, and its own case
+    # refuses on it.
+    del receipt["unjudged_custody"]
     assert {
         _text(row, "path"): row["status"] for row in _rows(receipt, "files")
     } == {"a.txt": "M", "b.txt": "R", "c.txt": "!"}
