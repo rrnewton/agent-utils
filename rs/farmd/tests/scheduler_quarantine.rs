@@ -85,6 +85,9 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         "accept-cache",
         // GUI installer backend: provisioning, never a job verb.
         "install",
+        // Stops the tray and removes the local install: provisioning's
+        // other half, and it never reaches a scheduler either.
+        "uninstall",
     ];
     // #3105 farmd-tray-dashboard: local read surfaces over one health
     // snapshot. The dashboard serves a read-only loopback page and
