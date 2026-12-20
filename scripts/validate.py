@@ -1559,7 +1559,7 @@ def _read_failed_steps(path: Path) -> list[dict[str, object]] | None:
     """
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     with contextlib.suppress(OSError):
         path.write_text("", encoding="utf-8")
@@ -2218,6 +2218,7 @@ def run(
     gate_exclusive_phases: tuple[list[str], list[str]] | None = None,
     pytest_root: Path | None = None,
     failed_out: list[list[dict[str, object]] | None] | None = None,
+    no_result_out: list[str] | None = None,
 ) -> int:
     """Execute one flattened dagrun graph for the selected contract.
 
@@ -2425,6 +2426,8 @@ def run(
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
             failed_out.append(_read_failed_steps(failed_path))
+    if no_result_out is not None:
+        no_result_out.extend(no_result_steps)
     if no_result_steps and result == 0:
         # A runner that reports NO_RESULT steps must never leave validate
         # reading OK over unmeasured steps, even if it exited 0 (#2207).
@@ -2988,6 +2991,7 @@ def _write_evidence_records(
     timing_missing: list[str],
     failed: list[dict[str, object]] | None = None,
     failed_reported: bool = False,
+    no_result: list[str] | None = None,
 ) -> None:
     """Close the handover: what the records show, and exactly which files.
 
@@ -3001,6 +3005,9 @@ def _write_evidence_records(
         "dag_exit_code": dag_exit_code,
         "failed_steps": sorted(str(x["tag"]) for x in failed or []) if failed_reported else None,
         "failed": failed if failed_reported else None,
+        # A failure beats incompleteness for the exit code, so without
+        # this a mixed lane hides its unmeasured steps (#3244).
+        "no_result_steps": sorted(no_result or []),
         "cross_coverage": {
             "expected_nodes": expected_cross,
             "missing_nodes": coverage.missing,
@@ -4485,6 +4492,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         pytest_root = stack.enter_context(
             pytest_temp_root() if run_root is None else contextlib.nullcontext(run_root))
         failed_steps: list[list[dict[str, object]] | None] = []
+        no_result_steps: list[str] = []
         code = run(
             selected,
             components,
@@ -4496,6 +4504,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             gate_exclusive_phases=phases,
             pytest_root=pytest_root,
             failed_out=failed_steps,
+            no_result_out=no_result_steps,
         )
         coverage_state = cross_coverage_report(coverage_dir, expected)
         timing_lines, timing_problems, timing_missing = case_timing_report(
@@ -4519,6 +4528,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                     timing_missing=timing_missing,
                     failed=[x for phase in failed_steps for x in phase or []],
                     failed_reported=bool(failed_steps) and all(x is not None for x in failed_steps),
+                    no_result=no_result_steps,
                 )
             except OSError as error:
                 print(f"validate: cannot close the evidence handover: {error}",
