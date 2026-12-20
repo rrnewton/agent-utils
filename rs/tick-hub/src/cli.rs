@@ -137,6 +137,7 @@ with the strict-disk-usage skill.
   status-file-stall  15m      manifest and/or glob (required) threshold_secs=7200 [terminal_regex] [exempt_cmd] [skill]
   git-submodule-pin  30m      repo, submodule (required) ref=HEAD [skill]
   git-pack-count     hourly   glob and/or repos (required) warn_packs=50 error_packs=150 [skill]
+  symlink-dir-sync   hourly   source_dir, target_dir (required) [ignore] severity=action [skill]
   bridge-health      5m       registry, bridge_state, agentctl=agentctl
   agent-watch        15m      registry, agentctl=agentctl
   slot-orphans       6h       project_root, wrkslots=wrkslots
@@ -157,6 +158,7 @@ checks:
   - {use: status-file-stall, manifest: ~/work/team/ops/lanes.json, threshold_secs: 7200}
   - {use: git-submodule-pin, repo: ~/work/team, submodule: tools}
   - {use: git-pack-count, glob: "~/work/team/ci-runner/*/_work/*/*", warn_packs: 50, error_packs: 150}
+  - {use: symlink-dir-sync, source_dir: ~/work/team/repo/.claude/skills, target_dir: ~/work/team/.claude/skills}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
   - {use: slot-orphans, project_root: ~/work/team}
@@ -1048,7 +1050,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.15.0\n"));
+        assert!(version.starts_with("tick-hub 0.16.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

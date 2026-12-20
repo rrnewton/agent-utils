@@ -1459,6 +1459,60 @@ elif worst > warn_packs:
 raise SystemExit(0)
 "##;
 
+const CATALOG_SYMLINK_DIR_SYNC: &str = r##"
+import json, os, sys
+name, src_dir, dst_dir, ignore_json, severity, skill = sys.argv[1:7]
+src_dir = os.path.expanduser(src_dir)
+dst_dir = os.path.expanduser(dst_dir)
+ignored = set(json.loads(ignore_json))
+if not os.path.isdir(src_dir):
+    print(f"summary=could-not-check: source_dir is not a directory: {src_dir}")
+    raise SystemExit(75)
+if os.path.islink(dst_dir) or not os.path.isdir(dst_dir):
+    print(f"summary=could-not-check: target_dir is not a real directory: {dst_dir}")
+    raise SystemExit(75)
+try:
+    src_entries = sorted(os.listdir(src_dir))
+    dst_entries = sorted(os.listdir(dst_dir))
+except OSError as error:
+    print(f"summary=could-not-check: {error}")
+    raise SystemExit(75)
+missing = []
+for entry in src_entries:
+    if entry in ignored:
+        continue
+    dest = os.path.join(dst_dir, entry)
+    if not os.path.exists(dest) and not os.path.islink(dest):
+        missing.append(entry)
+dangling = []
+for entry in dst_entries:
+    if entry in ignored:
+        continue
+    dest = os.path.join(dst_dir, entry)
+    if os.path.islink(dest) and not os.path.exists(dest):
+        dangling.append(entry)
+safe_dst = dst_dir.replace("\\", "\\\\").replace('"', '\\"')
+if missing or dangling:
+    parts = []
+    if missing:
+        parts.append("missing=[" + ", ".join(missing) + "]")
+    if dangling:
+        parts.append("dangling=[" + ", ".join(dangling) + "]")
+    summary = " ".join(parts)
+    safe_summary = summary.replace("\\", "\\\\").replace('"', '\\"')
+    print(f'HEALTH: {name} stale age_secs=0 threshold_secs=0 detail="{safe_summary} in {safe_dst}"')
+    if severity == "note":
+        print(f"NOTE: {name}: {summary} in {dst_dir}")
+    else:
+        print(
+            f"ACTION: {skill} missing={len(missing)} dangling={len(dangling)} "
+            f'title="{safe_summary} in {safe_dst}"'
+        )
+else:
+    print(f'HEALTH: {name} ok age_secs=0 threshold_secs=0 detail="0 missing, 0 dangling in {safe_dst}"')
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1585,6 +1639,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
         (
             "git-pack-count",
             &["glob", "repos", "warn_packs", "error_packs", "skill"],
+            3600,
+            30,
+        ),
+        (
+            "symlink-dir-sync",
+            &["source_dir", "target_dir", "ignore", "severity", "skill"],
             3600,
             30,
         ),
@@ -2058,6 +2118,40 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         repos_json,
                         warn_packs.to_string(),
                         error_packs.to_string(),
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
+        "symlink-dir-sync" => {
+            let source_dir = catalog_str(object, "source_dir", where_, "")?;
+            let target_dir = catalog_str(object, "target_dir", where_, "")?;
+            let ignore = opt_str_list(object, "ignore", where_)?;
+            let severity = catalog_str(object, "severity", where_, "action")?;
+            if severity != "action" && severity != "note" {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'severity' must be 'action' or 'note', got {severity:?}"
+                )));
+            }
+            let skill = catalog_str(object, "skill", where_, "symlink-dir-sync")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            let ignore_json = serde_json::to_string(&ignore).unwrap();
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_SYMLINK_DIR_SYNC,
+                    &[
+                        name.clone(),
+                        source_dir,
+                        target_dir,
+                        ignore_json,
+                        severity,
                         skill,
                     ],
                 ),
@@ -3879,6 +3973,97 @@ mod tests {
         for bad in [
             r#"{"checks":[{"use":"git-pack-count"}]}"#,
             r#"{"checks":[{"use":"git-pack-count","glob":"/tmp/*","warn_packs":50,"error_packs":50}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlink_dir_sync_detects_ok_missing_dangling_and_note_severity() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-symlink-sync-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("skill-a")).unwrap();
+        std::fs::create_dir_all(src.join("skill-b")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        symlink(src.join("skill-a"), dst.join("skill-a")).unwrap();
+        symlink(src.join("skill-b"), dst.join("skill-b")).unwrap();
+
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let src_str = src.to_string_lossy();
+        let dst_str = dst.to_string_lossy();
+
+        // 1. All synced -> ok, 0 actions
+        let ok = run_case(&format!(
+            "checks:\n  - {{use: symlink-dir-sync, source_dir: \"{src_str}\", target_dir: \"{dst_str}\"}}\n"
+        ));
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: symlink-dir-sync ok ")));
+
+        // 2. Add missing entry in src and dangling symlink in dst -> action severity
+        std::fs::create_dir_all(src.join("skill-c")).unwrap();
+        symlink(root.join("gone"), dst.join("stale-link")).unwrap();
+        let drift = run_case(&format!(
+            "checks:\n  - {{use: symlink-dir-sync, source_dir: \"{src_str}\", target_dir: \"{dst_str}\"}}\n"
+        ));
+        assert_eq!(drift.actions_emitted, 1);
+        assert!(drift
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: symlink-dir-sync missing=1 dangling=1 ")));
+
+        // 3. Note severity emits NOTE instead of ACTION
+        let note_only = run_case(&format!(
+            "checks:\n  - {{use: symlink-dir-sync, source_dir: \"{src_str}\", target_dir: \"{dst_str}\", severity: note}}\n"
+        ));
+        assert_eq!(note_only.actions_emitted, 0);
+        assert!(note_only
+            .lines
+            .iter()
+            .any(|l| l
+                .starts_with("NOTE: symlink-dir-sync: missing=[skill-c] dangling=[stale-link]")));
+
+        // 4. Missing source_dir -> NO_RESULT
+        let missing_dir = run_case(&format!(
+            "checks:\n  - {{use: symlink-dir-sync, source_dir: \"/no-such-dir-xyz\", target_dir: \"{dst_str}\"}}\n"
+        ));
+        assert!(missing_dir
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: symlink-dir-sync ")));
+
+        for bad in [
+            r#"{"checks":[{"use":"symlink-dir-sync","source_dir":"/tmp"}]}"#,
+            r#"{"checks":[{"use":"symlink-dir-sync","source_dir":"/tmp","target_dir":"/tmp","severity":"fatal"}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }

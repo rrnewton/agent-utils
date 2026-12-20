@@ -157,7 +157,9 @@ and relaying `ACTION: lane-stalled` for quiet non-terminal files past
 `HEAD` matches its superproject gitlink at `ref` (default `HEAD`).
 `git-pack-count` counts `.git/objects/pack/*.pack` files across configured
 `repos` and/or `glob` paths, relaying `NOTE:` above `warn_packs` and `ERROR:` +
-`ACTION: git-pack-count` above `error_packs`. `bridge-health` treats only the documented down and degraded exits
+`ACTION: git-pack-count` above `error_packs`. `symlink-dir-sync` checks that
+every entry in `source_dir` appears in `target_dir` and flags dangling symlinks
+as `ACTION:` (or `NOTE:` with `severity: note`). `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.

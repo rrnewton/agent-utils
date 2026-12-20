@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.16.0] - 2026-12-20
+
+### Added
+
+- Catalog check `symlink-dir-sync` checks that every entry in `source_dir` exists in `target_dir` and flags dangling symlinks in `target_dir`, relaying `HEALTH:` and `ACTION: symlink-dir-sync` (or `NOTE:` with `severity: note`).
+
 ## [0.15.0] - 2026-12-20
 
 ### Added
