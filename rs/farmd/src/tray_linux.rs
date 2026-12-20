@@ -514,4 +514,29 @@ mod tests {
         );
         assert!(body.windows(7).any(|w| w == b"ToolTip"));
     }
+
+    #[test]
+    fn sixty_fifth_buffered_message_is_not_stranded() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut incoming = Vec::new();
+        for n in 1..=65u32 {
+            incoming.extend([b'l', 4, 0, 1]);
+            incoming.extend(0u32.to_le_bytes());
+            incoming.extend(n.to_le_bytes());
+            incoming.extend(0u32.to_le_bytes());
+        }
+        let mut tray = LinuxTray {
+            stream: a,
+            serial: 0,
+            incoming,
+            state: crate::tray::unavailable("x", 1),
+            action: None,
+            name: "x".into(),
+        };
+        assert_eq!(tray.pump().unwrap().len(), 64);
+        let rest = tray.pump().unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].serial, 65);
+    }
 }

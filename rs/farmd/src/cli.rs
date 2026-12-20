@@ -1534,6 +1534,9 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
 /// Open the dashboard afresh (clicks within five seconds coalesce).
 /// page, then hand the system opener a private redirect file. The
 /// token never rides argv, where any local user could read it.
+fn dashboard_coalesces(live: bool, age: Duration) -> bool {
+    live && age < Duration::from_secs(5)
+}
 fn open_dashboard(args: &[String]) {
     static OPEN: std::sync::Mutex<Option<(std::process::Child, Instant)>> =
         std::sync::Mutex::new(None);
@@ -1541,7 +1544,7 @@ fn open_dashboard(args: &[String]) {
         let mut held = OPEN.lock().unwrap();
         if let Some((child, at)) = held.as_mut() {
             if child.try_wait().is_ok_and(|s| s.is_none()) {
-                if at.elapsed() < Duration::from_secs(5) {
+                if dashboard_coalesces(true, at.elapsed()) {
                     return;
                 }
                 let _ = child.kill();
@@ -1607,4 +1610,15 @@ fn open_dashboard(args: &[String]) {
         }
     }
     *OPEN.lock().unwrap() = Some((child, Instant::now()));
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+    #[test]
+    fn a_later_click_reopens_rather_than_coalescing_forever() {
+        assert!(dashboard_coalesces(true, Duration::from_secs(1)));
+        assert!(!dashboard_coalesces(true, Duration::from_secs(61)));
+        assert!(!dashboard_coalesces(false, Duration::from_secs(1)));
+    }
 }
