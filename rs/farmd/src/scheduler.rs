@@ -432,7 +432,8 @@ mod tests {
             vec!["job.JSON/x"],
             vec!["out/ok.txt", "JOB.log"],
         ] {
-            let err = windows_collect_refusal(&paths).expect(&format!("{paths:?}"));
+            let err = windows_collect_refusal(&paths)
+                .unwrap_or_else(|| panic!("{paths:?} should refuse"));
             assert!(err.starts_with("output-path-unsupported:"), "{err}");
             assert!(
                 err.contains("job."),
@@ -451,7 +452,8 @@ mod tests {
             vec!["ſ.txt", "S.txt"],
             vec!["a/b/c", "A/B"],
         ] {
-            let err = windows_collect_refusal(&paths).expect(&format!("{paths:?}"));
+            let err = windows_collect_refusal(&paths)
+                .unwrap_or_else(|| panic!("{paths:?} should refuse"));
             assert!(err.starts_with("output-path-unsupported:"), "{err}");
             assert!(err.contains(paths[0]) && err.contains(paths[1]), "{err}");
         }
