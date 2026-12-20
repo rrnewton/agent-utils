@@ -19,11 +19,20 @@ name: farmd windows client
 # back. And the embedded guides are symlinks in the tree, which a
 # checkout that doesn't materialize symlinks turns into small text
 # files holding paths, so symlinks are switched on before the checkout
-# and the smoke checks the guides whole.
+# and the smoke checks the guides whole. Those two guides are named
+# in the trigger paths in their own right, since a change to a
+# symlink's target doesn't touch rs/farmd/** and the job that proves
+# the embedded text would otherwise sit the change out.
 
 on:
   push:
-    paths: [rs/farmd/**, rs/Cargo.toml, rs/Cargo.lock, .github/workflows/farmd-windows.yml]
+    paths:
+      - rs/farmd/**
+      - rs/Cargo.toml
+      - rs/Cargo.lock
+      - common/docs/farmd/QUICKSTART.md
+      - common/docs/farmd/USER_GUIDE.md
+      - .github/workflows/farmd-windows.yml
   workflow_dispatch:
 
 permissions:
