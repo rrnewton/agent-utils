@@ -119,11 +119,24 @@ current governed, cache, or HTCondor code, a named tier, a watcher, or
 an upgrade and rejoin; a per-job table that sums, an upgrade, and a
 re-run come before any stronger claim.
 
-Health and the bundle cache are landed code with narrower evidence.
-`farmd health` (0.3.0) prints one read-only `farmd/health/v1` snapshot
-for either backend, exit 0 ok, 2 degraded, 3 unavailable, 1 usage;
-that is test evidence only — no tray application exists and no
-live-pool poll is recorded. The opt-in bundle cache (0.5.0,
+Health, the tray, and the bundle cache are landed code with narrower
+evidence. `farmd health` (0.3.0) prints one read-only
+`farmd/health/v1` snapshot for either backend, exit 0 ok, 2 degraded,
+3 unavailable, 1 usage, and that's still test evidence only, with no
+live-pool poll recorded. The dashboard, the Linux and Windows trays,
+and the transactional installer now sit on top of it (#3105
+farmd-tray-dashboard, through 0.38.0), which doesn't strengthen the
+snapshot underneath: fixtures, a fake session bus, raw HTTP, and the
+pure parts of the Windows shell running in the ordinary suite are the
+shape of that evidence, and no interactive Windows shell click is
+proven yet — not the menu, keyboard selection, an Explorer restart,
+display scaling, a console flash at logon, or a non-ASCII profile
+path. Windows is the client only, over numeric loopback TCP and so an
+SSH forward in practice, with a worker, a server, HTCondor, worker
+configs, and Unix sockets refusing by name; tokens there are judged
+by DACL, autostart is a launcher and a Startup stub in a folder the
+caller supplies, and status can't see Task Manager's StartupApproved
+switch. The opt-in bundle cache (0.5.0,
 `bundle_cache_bytes` default 0) rehashes on every hit, single-flights
 fetches, and evicts under quota, with unit and acceptance tests
 including a no-fetch hit; no wall-clock A/B was measured, the
@@ -153,7 +166,8 @@ ungoverned-container disk quota, IO/GPU caps, vacate-after-freeze; metrics and a
 audit log, a secrets channel, fair-share shares and quotas beyond class
 credits, flooding quotas beyond connection pools, and wired quorum, a
 checker, or attestation for results (the manifest decisions are not
-wired into scheduling); macOS and Windows, high availability, and NAT
+wired into scheduling); macOS, a Windows worker, server, or HTCondor
+backend and a proven interactive Windows shell, high availability, and NAT
 endpoints or discovery for the reference transport. Operations as they
 exist are in OPERATIONS.md; the detailed rules, limits, and non-claims
 are in USER_GUIDE.md, and `farmd help <command>` has the exact options

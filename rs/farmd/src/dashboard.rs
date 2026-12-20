@@ -13,13 +13,17 @@
 //! before the snapshot is touched, so an unauthenticated caller
 //! can't make farmd poll its backend.
 
+#[cfg(not(windows))]
 use crate::doctor_storage::{storage_snapshot, storage_timeout};
 use crate::health::Health;
+#[cfg(not(windows))]
+use crate::shared::StorageSnapshot;
 use crate::shared::WorkerConfig;
-use crate::shared::{StorageFinding, StorageSnapshot, StorageTier};
+use crate::shared::{StorageFinding, StorageTier};
 use crate::*;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(windows))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +46,7 @@ const CONNECTION_CAP: usize = 16;
 /// backend that spends its whole bound timing out mustn't also
 /// spend the time this machine's own panels need, since those
 /// panels are most of the point while it's down.
+#[cfg(not(windows))]
 const STORAGE_DEADLINE: Duration = Duration::from_secs(2);
 /// How much unread input a close will drain, and for how long, so
 /// a refusal isn't lost to the reset a close with unread bytes sends.
@@ -164,6 +169,7 @@ pub(crate) fn storage_not_configured() -> LocalStorage {
     }
 }
 
+#[cfg(not(windows))]
 fn storage_status(snap: &StorageSnapshot, timed_out: bool) -> &'static str {
     if timed_out {
         return "timeout";
@@ -192,6 +198,7 @@ fn storage_status(snap: &StorageSnapshot, timed_out: bool) -> &'static str {
     }
 }
 
+#[cfg(not(windows))]
 fn local_storage(snap: StorageSnapshot, timed_out: bool) -> LocalStorage {
     let status = storage_status(&snap, timed_out).to_string();
     LocalStorage {
@@ -222,6 +229,7 @@ fn local_storage(snap: StorageSnapshot, timed_out: bool) -> LocalStorage {
 /// because its tiers were read across however long the mount hung
 /// and there's no moment the result was true; the snapshot that
 /// finds it starts a fresh one instead.
+#[cfg(not(windows))]
 pub(crate) struct StorageProber {
     cfg: WorkerConfig,
     deadline: Duration,
@@ -229,6 +237,7 @@ pub(crate) struct StorageProber {
     pending: Mutex<Option<Receiver<StorageSnapshot>>>,
 }
 
+#[cfg(not(windows))]
 impl StorageProber {
     pub(crate) fn new(cfg: WorkerConfig) -> StorageProber {
         StorageProber {
@@ -327,6 +336,19 @@ pub(crate) fn build(
             cpu_time_reason: Some("backend-unavailable".into()),
         },
     };
+    // Device grants live in the executor a Windows config type
+    // doesn't hold, and the client refuses a worker config before
+    // parsing one anyway. Unknown, then, rather than a zero that
+    // would read as a count.
+    #[cfg(not(windows))]
+    let kvm_profiles = cfg.map(|c| {
+        c.profiles
+            .values()
+            .filter(|p| p.executor.devices.iter().any(|d| d.path == "/dev/kvm"))
+            .count() as u64
+    });
+    #[cfg(windows)]
+    let kvm_profiles = None;
     Dashboard {
         schema: DASHBOARD_SCHEMA.into(),
         source: "live".into(),
@@ -350,12 +372,7 @@ pub(crate) fn build(
         virtual_machines: VirtualMachines {
             status: "unavailable".into(),
             reason: Some("no-vm-records".into()),
-            kvm_profiles: cfg.map(|c| {
-                c.profiles
-                    .values()
-                    .filter(|p| p.executor.devices.iter().any(|d| d.path == "/dev/kvm"))
-                    .count() as u64
-            }),
+            kvm_profiles,
             installed: None,
             running: None,
         },
@@ -794,15 +811,57 @@ fn health_panel(h: &Health) -> String {
     )
 }
 
+// What a panel says when there's no local worker behind it. On
+// Linux that's a missing option and the page names it; on Windows
+// there's no worker to configure, so the same advice would send
+// the reader after a program this build refuses to be. A saved
+// snapshot can still carry a Linux worker's panels to either
+// platform, which is why the Windows wording talks about the
+// snapshot rather than only about this machine.
+#[cfg(not(windows))]
+const NO_LOCAL_CAPS: &str = "<p class=\"muted\">No worker config was named, so this page doesn't \
+     know what this machine gives. Start the dashboard with \
+     <code>--config worker.json</code> for its caps and storage.</p>";
+#[cfg(windows)]
+const NO_LOCAL_CAPS: &str = "<p class=\"muted\">This snapshot carries no worker config, and \
+     there's no Windows worker to read one from. The caps and storage a Linux \
+     worker would show here aren't this machine's to give, so the workers \
+     panel below is where the farm's capacity lives.</p>";
+#[cfg(not(windows))]
+const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No worker config was named, so this \
+     machine's tiers and filesystems aren't shown.</div>";
+#[cfg(windows)]
+const NO_LOCAL_TIERS: &str = "<div class=\"gap muted\">No local worker tiers ride in this \
+     snapshot. A Windows client runs no worker, so it has no attempts, \
+     bundles, or image store of its own to show.</div>";
+#[cfg(not(windows))]
+const STORAGE_NOTE: &str = "<p class=\"muted\">One <code>statvfs</code> per tier, as \
+     <code>doctor</code> reads them and with doctor's findings beside the sum: \
+     nothing walks a tier to price present bytes, paths and profile names stay \
+     in <code>doctor</code>, and the image store is unbounded because farmd \
+     never pulls or prunes.</p></section>";
+#[cfg(windows)]
+const STORAGE_NOTE: &str = "<p class=\"muted\">Local tiers in a saved snapshot were read on \
+     the Linux worker that produced it, one <code>statvfs</code> per tier, with \
+     paths and profile names left in that machine's <code>doctor</code>. A live \
+     Windows client probes no local tiers, and the image store stays unbounded \
+     because farmd never pulls or prunes.</p></section>";
+#[cfg(not(windows))]
+const VM_NOTE: &str = "A profile may receive <code>/dev/kvm</code>, and after \
+     that the guest is the profile program's business, so farmd records no \
+     install, image, or boot. The KVM profile count above is the real \
+     configured fact.";
+#[cfg(windows)]
+const VM_NOTE: &str = "A Linux worker profile may receive <code>/dev/kvm</code>, and \
+     after that the guest is the profile program's business, so farmd records \
+     no install, image, or boot. This client runs no worker, so a local KVM \
+     count here can only have come with a saved snapshot.";
+
 fn caps_panel(d: &Dashboard) -> String {
     let h = &d.health;
     let mut out = String::from("<section><h2>This machine: caps</h2>");
     match &d.local_capacity {
-        None => out.push_str(
-            "<p class=\"muted\">No worker config was named, so this page doesn't \
-             know what this machine gives. Start the dashboard with \
-             <code>--config worker.json</code> for its caps and storage.</p>",
-        ),
+        None => out.push_str(NO_LOCAL_CAPS),
         Some(c) => {
             out.push_str(&rows(&[
                 ("slots", c.slots.to_string()),
@@ -1034,10 +1093,7 @@ fn storage_panel(d: &Dashboard) -> String {
         }
     }
     if d.local_storage.tiers.is_empty() {
-        out.push_str(
-            "<div class=\"gap muted\">No worker config was named, so this \
-             machine's tiers and filesystems aren't shown.</div>",
-        );
+        out.push_str(NO_LOCAL_TIERS);
     } else {
         out.push_str(&format!(
             "<div class=\"gap\">This machine's tiers <span class=\"muted\">({})</span></div>",
@@ -1139,13 +1195,7 @@ fn storage_panel(d: &Dashboard) -> String {
         }
         out.push_str("</div>");
     }
-    out.push_str(
-        "<p class=\"muted\">One <code>statvfs</code> per tier, as \
-         <code>doctor</code> reads them and with doctor's findings beside the sum: \
-         nothing walks a tier to price present bytes, paths and profile names stay \
-         in <code>doctor</code>, and the image store is unbounded because farmd \
-         never pulls or prunes.</p></section>",
-    );
+    out.push_str(STORAGE_NOTE);
     out
 }
 
@@ -1190,10 +1240,7 @@ fn vm_panel(d: &Dashboard) -> String {
     format!(
         "<section><h2>Virtual machines</h2>{}\
          <div class=\"gap\"><strong>VM installs: unavailable</strong> \
-         (<code>{}</code>). A profile may receive <code>/dev/kvm</code>, and after \
-         that the guest is the profile program's business, so farmd records no \
-         install, image, or boot. The KVM profile count above is the real \
-         configured fact.</div></section>",
+         (<code>{}</code>). {VM_NOTE}</div></section>",
         rows(&[
             (
                 "local KVM profiles",
@@ -1593,9 +1640,7 @@ fn close_gracefully(stream: &mut DeadlineStream) {
 /// old tab's disconnected banner is what tells the truth.
 pub(crate) fn mint_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("dashboard-token: /dev/urandom: {e}"))?;
+    random_bytes(&mut bytes).map_err(|e| format!("dashboard-token: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1846,6 +1891,27 @@ mod tests {
         assert_eq!(built.donated.terminal_jobs, None);
         assert_eq!(built.local_storage.status, "not-configured");
         assert_eq!(built.virtual_machines.kvm_profiles, None);
+    }
+
+    #[test]
+    fn the_no_worker_panels_advise_only_where_a_worker_exists() {
+        let page = render(&build(
+            fixture_doc("busy").health,
+            None,
+            storage_not_configured(),
+        ));
+        #[cfg(not(windows))]
+        assert!(page.contains("--config worker.json"), "{page}");
+        #[cfg(windows)]
+        {
+            // There's no worker to configure here, so the page
+            // mustn't send the reader after one, and the KVM count
+            // it hasn't got isn't called a configured fact.
+            assert!(!page.contains("--config worker.json"), "{page}");
+            assert!(page.contains("there's no Windows worker"), "{page}");
+            assert!(!page.contains("real configured fact"), "{page}");
+            assert!(!page.contains("paths and profile names stay"), "{page}");
+        }
     }
 
     #[test]
@@ -2237,6 +2303,10 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 0, "an unfinished head polled");
     }
     /// One config through the real loader in a scratch directory.
+    /// The loader and the prober are the worker's, so the tests
+    /// that need a real config don't run on a client-only build;
+    /// the fixtures above still render every panel there.
+    #[cfg(not(windows))]
     fn scratch_config(name: &str, governed: bool) -> (PathBuf, WorkerConfig) {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -2276,6 +2346,7 @@ mod tests {
         (dir, cfg)
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_healthy_build_is_asserted_against_built_output() {
         // The fixture assertions above check numbers somebody typed.
@@ -2322,6 +2393,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_sum_never_appears_without_its_finding_or_caveats() {
         let (dir, cfg) = scratch_config("finding", true);
@@ -2378,6 +2450,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_hung_storage_probe_times_out_once_and_is_never_reused_stale() {
         let (dir, cfg) = scratch_config("hung", true);

@@ -2,6 +2,9 @@
 //! backend) and the upload boundary (untrusted never writes the CAS, one
 //! quarantined arrival, verified before promotion).
 
+// Not on Windows: the quarantine and manifest halves aren't built for the client.
+#![cfg(not(windows))]
+
 use farmd::manifest::OutputDecl;
 use farmd::quarantine::*;
 use farmd::scheduler::{Scheduler, CLIENT_VERBS};

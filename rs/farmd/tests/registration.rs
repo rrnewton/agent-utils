@@ -3,6 +3,9 @@
 //! keypairs whose private halves were deleted, so the parser is pinned
 //! to OpenSSH rather than to itself.
 
+// Not on Windows: registration is farm provisioning the client doesn't carry.
+#![cfg(not(windows))]
+
 use farmd::registration::*;
 
 const KEY_A: &str =

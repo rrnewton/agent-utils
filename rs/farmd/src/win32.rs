@@ -1,0 +1,626 @@
+//! The few Win32 calls the Windows client needs, declared in tree
+//! (#3105 farmd-tray-dashboard). `kind = "raw-dylib"` means no
+//! import library has to exist on the machine that builds this, and
+//! no dependency joins the crate for six functions.
+//!
+//! Only the calls themselves are `cfg(windows)`. Judging a token
+//! file's security descriptor is pure byte parsing, so the Linux
+//! suite runs that judgement against synthetic descriptors rather
+//! than leaving the one security decision here to a machine the
+//! tests don't have.
+
+use std::path::Path;
+#[cfg(windows)]
+use std::{ffi::c_void, ffi::OsStr};
+
+/// A NUL-terminated UTF-16 string, the shape every call below wants.
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The same for a path, without going through UTF-8: a Windows path
+/// may hold code units no `str` can carry, and a token file is
+/// exactly where losing the path would matter.
+#[cfg(windows)]
+pub(crate) fn wide_os(s: &OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+#[cfg(windows)]
+#[link(name = "shell32", kind = "raw-dylib")]
+unsafe extern "system" {
+    // The real return is an HINSTANCE, a pointer-sized handle whose
+    // value is only ever compared against 32. Declaring it `isize`
+    // keeps that comparison honest without inventing a handle type.
+    fn ShellExecuteW(
+        window: *mut c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> isize;
+}
+#[cfg(windows)]
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn FreeConsole() -> i32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+#[cfg(windows)]
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetNamedSecurityInfoW(
+        name: *const u16,
+        object_type: u32,
+        info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn GetSecurityDescriptorLength(descriptor: *mut c_void) -> u32;
+}
+
+/// Fill `bytes` from the system generator, the `/dev/urandom` of
+/// this platform. A failure refuses rather than falling back to
+/// anything weaker, since both callers mint a secret.
+#[cfg(windows)]
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> Result<(), String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| "random-unavailable: more random bytes than one call can make".to_string())?;
+    // SAFETY: a null algorithm with the system-preferred flag is
+    // the documented spelling, and the buffer is `len` bytes of a
+    // live slice that nothing else touches during the call.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "random-unavailable: BCryptGenRandom failed with NTSTATUS {:#010x}",
+            status as u32
+        ))
+    }
+}
+
+/// Open a page in the reader's browser. Only an http or https URL
+/// gets through, because `ShellExecuteW` will happily run a program
+/// it's handed instead, and the URL isn't in any refusal here: the
+/// ones this client opens carry a single-use handoff code.
+#[cfg(windows)]
+pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    const SW_SHOWNORMAL: i32 = 1;
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains('\0') {
+        return Err("open-url-refused: only an http or https URL opens in a browser".into());
+    }
+    let (operation, file) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and live across the
+    // call; the null window, parameters, and directory are all
+    // documented as acceptable.
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Above 32 is success, and anything at or below it is the error
+    // code itself rather than a handle.
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "open-url-failed: ShellExecuteW returned {code}, so no browser took the page"
+        ))
+    }
+}
+
+/// Give the console back. A tray started from a `.cmd` would
+/// otherwise keep a console window for as long as it lives, and
+/// having no console to free is exactly as good, so the result
+/// isn't worth a refusal.
+#[cfg(windows)]
+pub(crate) fn detach_console() {
+    // SAFETY: no arguments, and the call only detaches this process.
+    let _ = unsafe { FreeConsole() };
+}
+
+/// The Windows answer to a mode-600 token file: fetch the file's
+/// security descriptor and judge its DACL. A descriptor that can't
+/// be read refuses by name, because a token whose privacy is
+/// unknown isn't a private token.
+#[cfg(windows)]
+pub(crate) fn token_file_private(path: &Path) -> Result<(), String> {
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    let unreadable = |why: String| format!("token-file-unreadable: {}: {why}", path.display());
+    let name = wide_os(path.as_os_str());
+    if name[..name.len() - 1].contains(&0) {
+        return Err(unreadable("the path holds a NUL".into()));
+    }
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the name is NUL-terminated and lives across the call.
+    // Owner and DACL are asked for and left inside the descriptor
+    // rather than taken as separate pointers, so the pure parser
+    // below judges the same bytes a test can build.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(unreadable(format!(
+            "GetNamedSecurityInfoW failed with Windows error {code}, so who can \
+             read the token isn't known"
+        )));
+    }
+    if descriptor.is_null() {
+        return Err(unreadable(
+            "GetNamedSecurityInfoW answered no security descriptor".into(),
+        ));
+    }
+    // The descriptor's own header doesn't carry a length, and its
+    // offsets are only worth trusting inside one, so the length
+    // comes from advapi32 too. The bytes are copied out and the
+    // allocation freed before anything parses them.
+    // SAFETY: the descriptor is the live allocation the call above
+    // returned, and it's freed exactly once on every path below.
+    let len = unsafe { GetSecurityDescriptorLength(descriptor) };
+    let bytes = usize::try_from(len)
+        .ok()
+        .filter(|n| *n <= 1024 * 1024)
+        .map(|n| {
+            // SAFETY: `n` is the length advapi32 reports for this
+            // allocation, capped above against a nonsense answer.
+            unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), n) }.to_vec()
+        });
+    unsafe { LocalFree(descriptor) };
+    let Some(bytes) = bytes else {
+        return Err(unreadable(format!(
+            "the security descriptor claims {len} bytes, which no file's does"
+        )));
+    };
+    check_descriptor(&bytes, path)
+}
+
+/// One security identifier. The revision isn't kept: only revision
+/// 1 exists, and the parser refuses anything else rather than
+/// carrying a number it can't judge.
+#[derive(PartialEq, Eq)]
+struct Sid {
+    authority: u64,
+    sub: Vec<u32>,
+}
+
+impl Sid {
+    /// The `S-1-...` spelling Windows itself shows, so a refusal
+    /// names a principal the reader can find in the file's
+    /// properties.
+    fn name(&self) -> String {
+        let mut out = format!("S-1-{}", self.authority);
+        for n in &self.sub {
+            out.push_str(&format!("-{n}"));
+        }
+        out
+    }
+}
+
+fn bytes_at(bytes: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    bytes.get(at..at.checked_add(len)?)
+}
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes_at(bytes, at, 2)?.try_into().ok()?))
+}
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes_at(bytes, at, 4)?.try_into().ok()?))
+}
+
+/// A SID at the front of `bytes`, which the caller has already cut
+/// to the container the SID has to fit inside.
+fn parse_sid(bytes: &[u8]) -> Option<Sid> {
+    let count = usize::from(*bytes.get(1)?);
+    // Fifteen sub-authorities is the format's own ceiling.
+    if *bytes.first()? != 1 || count > 15 {
+        return None;
+    }
+    let bytes = bytes_at(bytes, 0, 8 + 4 * count)?;
+    Some(Sid {
+        // The identifier authority is the one big-endian field here.
+        authority: bytes[2..8]
+            .iter()
+            .fold(0u64, |n, b| n * 256 + u64::from(*b)),
+        sub: (0..count)
+            .map(|i| u32_at(bytes, 8 + 4 * i))
+            .collect::<Option<Vec<u32>>>()?,
+    })
+}
+
+/// Principals that stand for whoever shows up rather than a person:
+/// Everyone, Creator Owner and Group, batch, interactive, service,
+/// anonymous, authenticated users, local accounts (with and without
+/// administrators), and the built-in Users and Guests. As an ACE
+/// they'd refuse anyway for not being trusted; as the owner they're
+/// the hole, because an owner may always rewrite the DACL.
+fn broad(sid: &Sid) -> bool {
+    matches!(
+        (sid.authority, sid.sub.as_slice()),
+        (1, [0])
+            | (3, [0] | [1])
+            | (
+                5,
+                [3] | [4] | [6] | [7] | [11] | [113] | [114] | [32, 545] | [32, 546]
+            )
+    )
+}
+
+/// Judge one self-relative security descriptor: a DACL has to be
+/// there, and no allow ACE beyond the owner, SYSTEM, and the
+/// built-in Administrators may carry a way to read the token.
+/// SYSTEM and Administrators already own the machine, so refusing
+/// them would only teach people to strip the ACL Windows gives
+/// every file in a profile. Owner Rights counts as the owner,
+/// because that's who it names.
+///
+/// A deny ACE grants nothing, and an inherit-only ACE doesn't
+/// apply to the file itself, so neither counts. The check doesn't
+/// lean on a deny to cancel an allow, either: working out the
+/// effective access in full is the kernel's job, and a private
+/// token shouldn't need the answer.
+fn check_descriptor(bytes: &[u8], path: &Path) -> Result<(), String> {
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    const ACCESS_ALLOWED: u8 = 0;
+    const ACCESS_DENIED: u8 = 1;
+    const INHERIT_ONLY: u8 = 0x08;
+    // Ways to read the token, or to get there. `FILE_READ_DATA` is
+    // the read itself, and it already covers `FILE_ALL_ACCESS` and
+    // `FILE_GENERIC_READ`, which aren't bits of their own but
+    // bundles holding it. The generic bits are usually mapped to
+    // specific ones before a DACL is stored, so they're checked
+    // anyway rather than assumed away. `WRITE_DAC` and
+    // `WRITE_OWNER` belong here too, since either one lets its
+    // holder grant itself the read it wasn't given.
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const READ_ISH: u32 =
+        FILE_READ_DATA | WRITE_DAC | WRITE_OWNER | MAXIMUM_ALLOWED | GENERIC_ALL | GENERIC_READ;
+    let unreadable = |why: &str| format!("token-file-unreadable: {}: {why}", path.display());
+    let permissions = |why: String| format!("token-file-permissions: {} {why}", path.display());
+    // Revision, a spare byte, control, then owner, group, SACL, and
+    // DACL as offsets from the front. Without the self-relative bit
+    // those last four are pointers into another process's memory.
+    let malformed = || {
+        unreadable("the security descriptor doesn't parse, so who can read the token isn't known")
+    };
+    if bytes.len() < 20 || bytes[0] != 1 {
+        return Err(malformed());
+    }
+    let control = u16_at(bytes, 2).ok_or_else(malformed)?;
+    if control & SE_SELF_RELATIVE == 0 {
+        return Err(unreadable(
+            "the security descriptor isn't self-relative, so its owner and DACL \
+             can't be read from it",
+        ));
+    }
+    let owner_at =
+        usize::try_from(u32_at(bytes, 4).ok_or_else(malformed)?).map_err(|_| malformed())?;
+    let owner = bytes
+        .get(owner_at..)
+        .filter(|_| owner_at >= 20)
+        .and_then(parse_sid)
+        .ok_or_else(malformed)?;
+    if broad(&owner) {
+        return Err(permissions(format!(
+            "is owned by {}, and an owner may always rewrite the DACL; \
+             give the token back to your own account",
+            owner.name()
+        )));
+    }
+    let dacl_at =
+        usize::try_from(u32_at(bytes, 16).ok_or_else(malformed)?).map_err(|_| malformed())?;
+    if control & SE_DACL_PRESENT == 0 || dacl_at == 0 {
+        return Err(permissions(
+            "has no DACL, which Windows reads as everyone may do everything; \
+             set permissions that name only you"
+                .into(),
+        ));
+    }
+    if dacl_at < 20 {
+        return Err(malformed());
+    }
+    // The ACL: revision, a spare byte, its whole size, and how many
+    // ACEs it holds. Everything below stays inside that size.
+    let acl_len = dacl_at
+        .checked_add(2)
+        .and_then(|at| u16_at(bytes, at))
+        .map(usize::from)
+        .ok_or_else(malformed)?;
+    let acl = bytes_at(bytes, dacl_at, acl_len)
+        .filter(|a| a.len() >= 8 && matches!(a[0], 2..=4))
+        .ok_or_else(malformed)?;
+    let mut at = 8;
+    for _ in 0..u16_at(acl, 4).ok_or_else(malformed)? {
+        let (kind, flags) = (
+            *acl.get(at).ok_or_else(malformed)?,
+            *acl.get(at + 1).ok_or_else(malformed)?,
+        );
+        let len = usize::from(u16_at(acl, at + 2).ok_or_else(malformed)?);
+        let ace = bytes_at(acl, at, len)
+            .filter(|a| a.len() >= 8)
+            .ok_or_else(malformed)?;
+        at += len;
+        // Object, callback, and conditional ACEs can grant a read
+        // this parser would have to guess at, so an ACE kind it
+        // doesn't know is a refusal rather than a skip.
+        if !matches!(kind, ACCESS_ALLOWED | ACCESS_DENIED) {
+            return Err(permissions(format!(
+                "carries an ACE of type {kind}, which this client can't judge; \
+                 simplify the file's permissions to plain allow and deny entries"
+            )));
+        }
+        let mask = u32_at(ace, 4).ok_or_else(malformed)?;
+        let sid = parse_sid(&ace[8..]).ok_or_else(malformed)?;
+        let trusted = sid == owner
+            || matches!(
+                (sid.authority, sid.sub.as_slice()),
+                (5, [18]) | (5, [32, 544]) | (3, [4])
+            );
+        if kind == ACCESS_ALLOWED && flags & INHERIT_ONLY == 0 && mask & READ_ISH != 0 && !trusted {
+            return Err(permissions(format!(
+                "grants {} a way to read it (access mask {mask:#010x}); only the \
+                 owner, SYSTEM, and Administrators may read a token, so remove \
+                 that entry from the file's permissions",
+                sid.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The masks Windows actually stores, bundles included, beside
+    // the generic bits it usually maps away first.
+    const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// Synchronize, read the permissions, read the attributes:
+    /// everything a neighbour may learn without the token.
+    const READ_LESS: u32 = 0x0010_0000 | 0x0002_0000 | 0x0000_0080;
+    const ALLOWED: u8 = 0;
+    const DENIED: u8 = 1;
+
+    fn sid(authority: u64, sub: &[u32]) -> Vec<u8> {
+        let mut out = vec![1, u8::try_from(sub.len()).unwrap()];
+        out.extend_from_slice(&authority.to_be_bytes()[2..]);
+        for n in sub {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out
+    }
+    fn everyone() -> Vec<u8> {
+        sid(1, &[0])
+    }
+    fn me() -> Vec<u8> {
+        sid(5, &[21, 1, 2, 3, 1001])
+    }
+    fn ace(kind: u8, flags: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, flags];
+        out.extend_from_slice(&u16::try_from(8 + sid.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&mask.to_le_bytes());
+        out.extend_from_slice(sid);
+        out
+    }
+    fn allow(mask: u32, sid: &[u8]) -> Vec<u8> {
+        ace(ALLOWED, 0, mask, sid)
+    }
+
+    /// One self-relative descriptor: a twenty-byte header, the
+    /// owner, and a DACL when one is named. `None` keeps the
+    /// present bit with a zero offset, which is the null DACL.
+    fn descriptor(owner: &[u8], dacl: Option<&[Vec<u8>]>) -> Vec<u8> {
+        let mut out = vec![0u8; 20];
+        out[0] = 1;
+        out[2..4].copy_from_slice(&(0x8000u16 | 0x0004).to_le_bytes());
+        out[4..8].copy_from_slice(&20u32.to_le_bytes());
+        out.extend_from_slice(owner);
+        if let Some(aces) = dacl {
+            let at = u32::try_from(out.len()).unwrap();
+            out[16..20].copy_from_slice(&at.to_le_bytes());
+            let len = 8 + aces.iter().map(Vec::len).sum::<usize>();
+            out.extend_from_slice(&[2, 0]);
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+            out.extend_from_slice(&u16::try_from(aces.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            for ace in aces {
+                out.extend_from_slice(ace);
+            }
+        }
+        out
+    }
+    fn check(bytes: &[u8]) -> Result<(), String> {
+        check_descriptor(bytes, Path::new("admin.token"))
+    }
+
+    #[test]
+    fn a_profile_token_passes_and_a_shared_one_refuses() {
+        // What Windows gives a file in a profile: the owner,
+        // SYSTEM, and Administrators, each with everything.
+        let profile = descriptor(
+            &me(),
+            Some(&[
+                allow(FILE_ALL_ACCESS, &me()),
+                allow(FILE_ALL_ACCESS, &sid(5, &[18])),
+                allow(FILE_ALL_ACCESS, &sid(5, &[32, 544])),
+            ]),
+        );
+        assert_eq!(check(&profile), Ok(()));
+        assert_eq!(
+            check(&descriptor(&me(), Some(&[allow(FILE_ALL_ACCESS, &me())]))),
+            Ok(()),
+            "the owner alone"
+        );
+        assert_eq!(
+            check(&descriptor(&me(), Some(&[]))),
+            Ok(()),
+            "an empty DACL grants nobody anything"
+        );
+        assert_eq!(
+            check(&descriptor(
+                &me(),
+                Some(&[allow(FILE_ALL_ACCESS, &sid(3, &[4]))])
+            )),
+            Ok(()),
+            "Owner Rights names the owner"
+        );
+        // One neighbour with a read is the whole failure, and the
+        // refusal names the SID the reader will find in properties.
+        let shared = descriptor(
+            &me(),
+            Some(&[
+                allow(FILE_ALL_ACCESS, &me()),
+                allow(FILE_GENERIC_READ, &everyone()),
+            ]),
+        );
+        let err = check(&shared).unwrap_err();
+        assert!(
+            err.starts_with("token-file-permissions: admin.token"),
+            "{err}"
+        );
+        assert!(err.contains("S-1-1-0"), "{err}");
+        // Another ordinary account is no better than Everyone.
+        let other = sid(5, &[21, 1, 2, 3, 1002]);
+        assert!(check(&descriptor(
+            &me(),
+            Some(&[allow(FILE_GENERIC_READ, &other)])
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn every_way_to_a_read_counts_and_nothing_short_of_it_does() {
+        // The bundles, the generic bits a stored DACL usually
+        // hasn't got, and the two rights that let a holder grant
+        // itself the read. Each one alone has to refuse.
+        for mask in [
+            FILE_GENERIC_READ,
+            FILE_ALL_ACCESS,
+            GENERIC_READ,
+            GENERIC_ALL,
+            0x0000_0001, // FILE_READ_DATA by itself
+            0x0004_0000, // WRITE_DAC
+            0x0008_0000, // WRITE_OWNER
+            0x0200_0000, // MAXIMUM_ALLOWED
+        ] {
+            let d = descriptor(&me(), Some(&[allow(mask, &everyone())]));
+            assert!(check(&d).is_err(), "mask {mask:#010x} passed");
+        }
+        // A neighbour who may look at the file but not into it is
+        // ordinary, and a deny grants nothing however wide it is.
+        let harmless = descriptor(
+            &me(),
+            Some(&[
+                ace(DENIED, 0, FILE_ALL_ACCESS, &everyone()),
+                allow(READ_LESS, &everyone()),
+                allow(FILE_ALL_ACCESS, &me()),
+            ]),
+        );
+        assert_eq!(check(&harmless), Ok(()));
+        // Inherit-only entries wait for children a file hasn't got,
+        // so one doesn't reach the token itself.
+        let inherited = descriptor(
+            &me(),
+            Some(&[ace(ALLOWED, 0x08, FILE_ALL_ACCESS, &everyone())]),
+        );
+        assert_eq!(check(&inherited), Ok(()));
+        // A deny beside an allow doesn't cancel it here: the
+        // kernel works out effective access, and this check asks
+        // the simpler question a token should answer plainly.
+        let argued = descriptor(
+            &me(),
+            Some(&[
+                ace(DENIED, 0, FILE_ALL_ACCESS, &everyone()),
+                allow(FILE_GENERIC_READ, &everyone()),
+            ]),
+        );
+        assert!(check(&argued).is_err());
+    }
+
+    #[test]
+    fn no_dacl_a_broad_owner_and_nonsense_all_refuse_by_name() {
+        // The null DACL, both spellings: it's the most permissive
+        // state Windows has, and it reads like an absence.
+        let null = descriptor(&me(), None);
+        let err = check(&null).unwrap_err();
+        assert!(err.starts_with("token-file-permissions:"), "{err}");
+        assert!(err.contains("no DACL"), "{err}");
+        let mut absent = null.clone();
+        absent[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert!(check(&absent).unwrap_err().contains("no DACL"));
+        // Everyone as the owner would make the trusted ACE beside
+        // it look private, and an owner can rewrite the DACL anyway.
+        for owner in [everyone(), sid(5, &[32, 545]), sid(5, &[11])] {
+            let err =
+                check(&descriptor(&owner, Some(&[allow(FILE_ALL_ACCESS, &owner)]))).unwrap_err();
+            assert!(err.contains("is owned by S-1-"), "{err}");
+        }
+        // An ACE kind the parser can't judge refuses rather than
+        // being skipped, since a conditional allow is still an allow.
+        let exotic = descriptor(&me(), Some(&[ace(9, 0, FILE_GENERIC_READ, &me())]));
+        assert!(check(&exotic).unwrap_err().contains("ACE of type 9"));
+        // Truncation and lying lengths are unreadable, not private.
+        let whole = descriptor(&me(), Some(&[allow(FILE_ALL_ACCESS, &me())]));
+        for cut in [0, 10, 20, whole.len() - 1] {
+            let err = check(&whole[..cut]).unwrap_err();
+            assert!(err.starts_with("token-file-unreadable:"), "{cut}: {err}");
+        }
+        let mut lying = whole.clone();
+        let acl = 20 + me().len();
+        lying[acl + 10..acl + 12].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert!(check(&lying)
+            .unwrap_err()
+            .starts_with("token-file-unreadable:"));
+        let mut absolute = whole;
+        absolute[2..4].copy_from_slice(&0x0004u16.to_le_bytes());
+        assert!(check(&absolute)
+            .unwrap_err()
+            .contains("isn't self-relative"));
+        assert_eq!(wide("aé"), vec![0x61, 0xe9, 0]);
+    }
+}

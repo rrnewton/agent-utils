@@ -4,6 +4,9 @@
 //! fake-Docker CLI contract (Docker is unproven live), and doctor.
 //! Skips by name where Podman or a C compiler is absent.
 
+// Not on Windows: per-job containers and doctor are worker machinery, refused on Windows.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
