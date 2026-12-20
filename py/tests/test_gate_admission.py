@@ -1612,6 +1612,84 @@ def test_the_command_base_is_parsed_in_both_spellings() -> None:
             gate._command_base(command)
 
 
+def test_a_commit_or_range_records_its_own_base(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3242: a gated range used to record origin/main, because only
+    --base counted as explicit. The refresh beside the tree has to keep
+    the change's base too, and an unresolvable change keeps its name."""
+    gate = _gate_module()
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "root")
+    c0 = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "branch", "feature")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "main move")
+    c1 = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "feature")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "feature one")
+    c2 = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "commit", "-q", "--allow-empty", "-m", "feature two")
+    c3 = _git(root, "rev-parse", "HEAD").strip()
+    script = str(gate._repo_root() / "scripts" / "validate.py")
+    monkeypatch.chdir(root)
+    for args, want in (
+            (["commit", c3], c2), (["commit", c0], c0),
+            (["range", f"{c1}..{c3}"], c1), (["range", f"{c1}...{c3}"], c0)):
+        command = [PY, script, *args, "--keep-going"]
+        facts = gate._validate_facts(command, None)
+        assert facts["effective_base"] == want, (args, facts)
+        assert facts["effective_base_ref_sha"] == want
+        refreshed = gate._measure_effective_base(facts, root, None, c3, command)
+        assert refreshed["effective_base"] == want
+        assert refreshed["effective_base_ref_sha"] == want
+    for args in (["commit", "no-such-ref"], ["range", "main..no-such-ref"],
+                 ["range", "main"], ["range", "a..b..c"]):
+        facts = gate._validate_facts([PY, script, *args], None)
+        assert facts["effective_base"] == " ".join(args), facts
+        assert facts["effective_base_ref_sha"] is None
+    # An explicit --base and the plain default keep their old meanings.
+    assert gate._effective_base([PY, script, "--base", "main"], "main", root) == ("main", c1)
+    assert gate._change_base([PY, script, "adv", "commit", c3], root) is None
+
+
+def test_a_json_plan_runs_straight_through_the_gate(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """#3242: --json is a plan. It needs no local pass, queue or evidence
+    directory, and gate chatter mustn't land in its JSON."""
+    gate = _gate_module()
+    script = str(gate._repo_root() / "scripts" / "validate.py")
+    command = [PY, script, "commit", "HEAD", "--json"]
+    assert not gate._is_full_gate(command)
+    assert gate._validate_facts(command, None) == {}
+    assert gate._evidence_dir_for(command, "r1") == (command, None, {})
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        print(json.dumps({"mode": "commit"}))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    assert gate.run_admitted(argparse.Namespace(), command) == 0
+    assert calls == [command]
+    assert json.loads(capsys.readouterr().out) == {"mode": "commit"}
+    # A fake validate.py of the same name is an ordinary gated command.
+    fake = tmp_path / "validate.py"
+    fake.write_text("", encoding="utf-8")
+    assert not gate._is_json_plan([PY, str(fake), "--json"])
+    # The drop-in spelling reaches validate.py in the same order.
+    seen: list[list[str]] = []
+    def capture(_args: object, cmd: list[str]) -> int:
+        seen.append(list(cmd))
+        return 0
+
+    monkeypatch.setattr(gate, "run_admitted", capture)
+    assert gate.main(["commit", "HEAD", "--json"]) == 0
+    assert seen[0][1] == script and seen[0][2:] == ["commit", "HEAD", "--json"]
+
+
 def test_the_preflight_judges_the_commands_base_not_the_ambient_one(tmp_path: Path) -> None:
     """#86 scrub-client-names, #2308: the name checkers in the preflight read
     $VALIDATE_BASE, which validate.py sets for its own children but nobody
