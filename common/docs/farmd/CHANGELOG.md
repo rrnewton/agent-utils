@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.2] - 2026-12-20
+
+### Fixed
+
+- The pytest/Sapling runner judges the machine identity's shape, not
+  just its presence (#3188 farmd-pytest-sapling-image). It accepted
+  any non-empty bytes, so a placeholder baked into a future image
+  would have run under a name every worker shares, which is the
+  failure the grant exists to avoid. It now mirrors farmd's probe —
+  32 lowercase hex digits and an optional newline, read bounded —
+  and refuses anything else by name at 82 without reporting what it
+  read. A baked id that already has the systemd shape still looks
+  like the host's file from inside the container, so keeping
+  synthetic ids out of images stays with the recipe. The recorded
+  bake predates this runner; the terms need a fresh bake, its
+  digest, and a real disposable job before the image judges
+  anything again.
+
 ## [0.37.1] - 2026-12-20
 
 ### Fixed

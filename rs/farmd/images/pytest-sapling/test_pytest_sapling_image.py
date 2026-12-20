@@ -283,8 +283,34 @@ class RunnerTest(unittest.TestCase):
             (root / "empty").write_text("")
             refusal = pytest_focused.machine_id_refusal(root / "empty") or ""
             self.assertIn("host_machine_id", refusal)
-            (root / "id").write_text("0123456789abcdef0123456789abcdef\n")
-            self.assertIsNone(pytest_focused.machine_id_refusal(root / "id"))
+            identity = "0123456789abcdef0123456789abcdef"
+            for name, body in (("id", identity + "\n"), ("bare", identity)):
+                (root / name).write_text(body)
+                self.assertIsNone(pytest_focused.machine_id_refusal(root / name), name)
+            # Non-empty isn't an identity. The runner mirrors farmd's
+            # probe, so a shared placeholder baked into a future image
+            # refuses at 82 instead of naming every worker the same
+            # host, and no refusal carries what it read.
+            for name, body in (
+                ("placeholder", "synthetic-shared-id\n"),
+                ("blank", "  \n"),
+                ("short", "abc\n"),
+                ("upper", identity.upper() + "\n"),
+                ("junk", identity + " extra\n"),
+                ("two", identity + "\n" + identity + "\n"),
+                ("crlf", identity + "\r\n"),
+                ("long", "a" * 200),
+            ):
+                (root / name).write_text(body)
+                refusal = pytest_focused.machine_id_refusal(root / name) or ""
+                self.assertIn("32 lowercase hex", refusal, name)
+                self.assertIn("host_machine_id", refusal, name)
+                self.assertNotIn(identity, refusal, name)
+                self.assertNotIn("synthetic-shared-id", refusal, name)
+            self.assertIn(
+                "at least 65 bytes",
+                pytest_focused.machine_id_refusal(root / "long") or "",
+            )
         env = pytest_focused.environment(pathlib.Path("/work"))
         self.assertEqual(env["SL_REPO_IDENTITY"], "hg")
         self.assertEqual(env["TESTTMP"], "/work/testtmp")

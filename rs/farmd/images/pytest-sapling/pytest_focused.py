@@ -16,8 +16,8 @@ the profile didn't give it.
 The runner's whole job past that is refusing to manufacture evidence.
 A suite that skips itself because `sl` is missing looks exactly like
 a green run in a result file that only carries an exit code, so a
-missing binary, an empty machine identity, an empty JUnit, any skip
-at all, and a record the runner can't read each refuse by name as
+missing binary, a machine identity that isn't 32 lowercase hex
+digits, an empty JUnit, any skip at all, and a record the runner can't read each refuse by name as
 unevaluated. Counts land in `out/result.txt` beside the toolchain on
 every run whose record reads at all, whether it passed or not.
 """
@@ -222,15 +222,39 @@ def checkout_target(target: str) -> str:
 
 
 def machine_id_refusal(path: pathlib.Path) -> str | None:
-    """Whether the container got a host identity, without reporting it."""
+    """Whether the container got a host identity, without reporting it.
+
+    The shape is farmd's own probe, mirrored: 32 lowercase hex digits
+    and an optional newline, nothing else. Non-empty isn't enough,
+    because a placeholder like `synthetic-shared-id` baked into a
+    future image would otherwise run under a name every worker
+    shares, which is the failure the grant exists to avoid. The
+    mirror has a limit worth naming, though: a baked id that already
+    has the systemd shape looks exactly like the host's file from
+    inside the container, so this catches placeholders and malformed
+    bytes, while keeping synthetic ids out of images stays with the
+    recipe and whoever bakes it.
+    """
     try:
-        value = path.read_bytes()
+        with path.open("rb") as handle:
+            # Bounded, on the probe's treatment: 33 bytes is a whole
+            # identity, and anything much larger isn't one.
+            value = handle.read(65)
     except OSError as exc:
         return f"REFUSED unevaluated: {path} can't be read ({exc})"
-    if not value.strip():
+    if not value:
         return (
             f"REFUSED unevaluated: {path} is empty; the profile didn't name "
             'the executor\'s "host_machine_id": true, or the image baked no mountpoint'
+        )
+    digits = value.removesuffix(b"\n")
+    if len(digits) != 32 or any(c not in b"0123456789abcdef" for c in digits):
+        held = "at least 65 bytes" if len(value) == 65 else f"{len(value)} bytes"
+        return (
+            f"REFUSED unevaluated: {path} holds {held}, want 32 lowercase hex "
+            "digits and an optional newline (the value isn't reported); a "
+            "placeholder baked into the image isn't a host identity, so the "
+            'profile needs the executor\'s "host_machine_id": true'
         )
     return None
 

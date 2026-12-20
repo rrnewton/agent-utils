@@ -1007,8 +1007,11 @@ grow one at job time. Doctor starts no container, so its line says
 the host file probed clean and what the job may do with it, without
 claiming in-container use. The pinned pytest and Sapling image beside
 the crate, in `rs/farmd/images/pytest-sapling/`, is the worked
-example: its runner refuses an empty identity by name, so a profile
-that forgot the grant doesn't fail somewhere inside a fixture.
+example: its runner refuses an identity that isn't 32 lowercase
+hex digits by name, mirroring farmd's probe, so a profile that
+forgot the grant doesn't fail somewhere inside a fixture and a
+placeholder baked into an image doesn't name every worker the same
+host.
 
 An ungoverned host attempt on the reference worker has the same
 successor shape, because a parent-death signal is not custody: it
