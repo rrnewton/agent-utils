@@ -2065,6 +2065,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 }
             };
             let mut tray_launched = false;
+            #[cfg_attr(windows, allow(unused_mut))]
             let mut systemd_started: Vec<String> = Vec::new();
             #[cfg(not(windows))]
             if o.flag("worker") {
