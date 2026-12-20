@@ -1993,7 +1993,8 @@ def test_commit_json_is_clean_and_uses_that_trees_inputs(
     assert plan["change"]["target"]
     assert plan["changed_paths"]
     assert plan["phases"]["main"]
-    assert set(plan["needs"]) == {"rust", "python", "browser", "components"}
+    assert set(plan["needs"]) == {"rs_workspace", "browser", "components"}
+    assert plan["mode"] == "commit" and plan["base"] != "origin/main"
     assert all("labels" in step for step in plan["graph"].values())
     assert "with that tree's manifest" in captured.err
 
@@ -2004,6 +2005,23 @@ def test_running_a_tree_that_is_not_checked_out_refuses(
     validate = _validate_module()
     assert validate.main(["commit", "HEAD~1"]) == 2
     assert "refusing to run a tree" in capsys.readouterr().err
+
+
+def test_a_commit_plan_never_reads_todays_manifest(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3242 review: the cross trigger loaded today's manifest, so a dirty
+    tree with a broken components.json crashed the verb meant for it, and
+    a lock proved narrow today could suppress another tree's trigger."""
+    validate = _validate_module()
+
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a commit plan read today's manifest")
+
+    monkeypatch.setattr(validate, "load_manifest", refuse)
+    monkeypatch.setattr(validate, "changed_paths", refuse)
+    assert validate.main(["commit", "HEAD", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["change"]["target"]
 
 
 def test_the_old_spellings_still_parse_as_aliases() -> None:
