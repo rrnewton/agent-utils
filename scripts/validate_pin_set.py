@@ -19,13 +19,14 @@ import hashlib
 import re
 from collections.abc import Mapping
 
-SCHEMA = "agent-utils-validate-pin-set/v1"
+SCHEMA = "agent-utils-validate-pin-set/v2"
 _FILES = (
     ("rs-cargo-lock", "rs/Cargo.lock"),
     ("vibe-talk-cargo-lock", "vibe-talk/Cargo.lock"),
     ("timeline-package", "py/tests/js/browser/package.json"),
     ("contract-package", "vibe-talk/contract/package.json"),
     ("contract-lock", "vibe-talk/contract/package-lock.json"),
+    ("python-tools", "validation/python-tools.txt"),
 )
 _NODE_SCRIPT = "scripts/provision-node22"
 _REVISION = re.compile(r"[1-9][0-9]{0,9}")
