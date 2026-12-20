@@ -74,3 +74,17 @@ def test_a_pull_request_names_its_own_range() -> None:
     assert "npm install --no-package-lock" in workflow
     assert "validate.py $VALIDATE_ARGS --keep-going" in workflow
     assert "--base $PULL_BASE" not in workflow
+
+
+def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1253: narrowing rustfmt to its fmt steps removed the only
+    cargo-test step from its plan, and an empty scope used to read as
+    full, so CI would have tested every crate on the MSRV."""
+    for path in ("rustfmt.toml", "scripts/check_no_any.py", "cross/differential.py"):
+        decision = _decide([path], monkeypatch)
+        assert decision["crates"] == "" and decision["full"] == "false", (path, decision)
+    assert _decide(["scripts/validate.py"], monkeypatch)["full"] == "true"
+    workflow = (Path(__file__).resolve().parents[2]
+                / ".github" / "workflows" / "cross-dagrun.yml").read_text()
+    assert "full: ${{ steps.select.outputs.full }}" in workflow
+    assert 'if [[ "$FULL" == "true" ]]' in workflow

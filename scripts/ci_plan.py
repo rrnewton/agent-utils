@@ -38,7 +38,11 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
     run_groups = {str(g["name"]) for g in (raw_groups if isinstance(raw_groups, list) else [])
                   if isinstance(g, dict) and g.get("state") == "run"}
     crates = {p for tag in steps for p in _strings(_object(graph.get(tag)).get("packages"))}
-    full = bool(plan.get("all_contract")) or not crates
+    # Only the whole contract is full. A plan naming no crates used to
+    # read the same way, so narrowing rustfmt to its two fmt steps bought
+    # a whole-workspace MSRV test run in CI — the opposite of the point.
+    # No crates means no MSRV tests; the workspace check still runs.
+    full = bool(plan.get("all_contract"))
     return {
         "browser": str(bool(needs.get("browser"))).lower(),
         "rust": str(bool(needs.get("rs_workspace"))).lower(),
