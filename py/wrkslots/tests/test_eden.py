@@ -2643,10 +2643,13 @@ def test_removal_argv_never_lists_the_revision(
         return (argv[0], " ".join(rest[:2]) if rest[:1] == ["redirect"] else rest[0])
 
     commands = {subcommand(argv) for argv in daemon.calls}
+    # No clone either (#3187): this stub's diff is empty and it holds
+    # no drafts, so the read-back has no patch to import and doesn't
+    # clone the backing graph to prove nothing in it.
     assert commands == {
         ("eden", "du"), ("eden", "info"), ("eden", "list"),
         ("eden", "redirect list"), ("eden", "remove"),
-        ("eden", "stop"), ("sl", "cat"), ("sl", "clone"),
+        ("eden", "stop"), ("sl", "cat"),
         ("sl", "diff"), ("sl", "files"), ("sl", "log"),
         ("sl", "status"), ("systemctl", "disable"),
         ("systemctl", "is-active"), ("systemctl", "stop"),
