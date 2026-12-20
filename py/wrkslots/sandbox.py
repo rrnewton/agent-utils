@@ -590,6 +590,7 @@ class SlotView:
     #: writable so Sapling works; a host backing stays masked.
     eden_backing_writable: bool = False
     eden_cache: Path | None = None
+    eden_problem: str | None = None
     #: Other slots' ``.eden-state`` directories, masked in the view.
     eden_hidden: tuple[Path, ...] = ()
     #: Absolute path at which the Eden checkout is also bound inside the
@@ -1392,6 +1393,8 @@ def build_spec(
     (:func:`_mask_git_config`); the default ``inherit`` leaves the spec as it was.
     """
 
+    if view.eden_problem is not None and slot_writable:
+        raise SandboxError(view.eden_problem)
     _check_home(home)
     user = os.environ.get("USER") or home.name
     aliases = path_aliases(home)

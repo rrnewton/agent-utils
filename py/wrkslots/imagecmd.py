@@ -2577,29 +2577,29 @@ def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | 
     return held
 
 
-def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None]:
+def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None, str | None]:
     """One answer from the lexical mount, refusing a bad configured store."""
     from wrkslots import cli, worktreesimage
     settings = config.worktrees_image
     if backing is None or settings is None or not settings.eden_backing_repos:
-        return False, None
+        return False, None, None
     mount = settings.mount_point(config.control, config.worktrees)
     root = worktreesimage.eden_backing_root(mount)
     cache = worktreesimage.hgcache_path(mount)
     entry = next((e for e in settings.eden_backing_repos
                   if backing == root / e.path or backing.resolve() == (root / e.path).resolve()), None)
     if entry is None:
-        return False, cache
+        return False, cache, None
     lexical = root / entry.path
     if not cache.exists() and not cache.is_symlink():
         cache.mkdir()  # seeding never made it; a real directory is the repair
     for path, what in ((mount, "image mount"), (root, "Eden backing root"),
                        (lexical, "Eden backing"), (cache, "Eden cache")):
         if path.is_symlink() or not path.is_dir() or path.resolve() != path:
-            raise _refuse(f"{what} {path} is missing or linked; seed or repair the in-image backing first")
+            return False, cache, f"{what} {path} is missing or linked; seed or repair the in-image backing first"
     cli._ensure_no_symlink_components(mount, lexical, "Eden backing")
     cli._ensure_no_symlink_components(mount, cache, "Eden cache")
-    return True, cache
+    return True, cache, None
 
 def slot_view(
     config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False
@@ -2654,7 +2654,7 @@ def slot_view(
         cli._assert_kache_mode(config, slot)
         (build_cache_root / "cargo").mkdir(parents=True, exist_ok=True)
         kache_store = cli._active_kache_store(config)
-    backing_writable, eden_cache = _writable_eden(config, eden_backing)
+    backing_writable, eden_cache, eden_problem = _writable_eden(config, eden_backing)
     return sandbox.SlotView(
         slot=slot,
         slot_type=slot_type,
@@ -2681,6 +2681,7 @@ def slot_view(
         eden_backing=eden_backing,
         eden_backing_writable=backing_writable,
         eden_cache=eden_cache,
+        eden_problem=eden_problem,
         eden_hidden=_other_eden_state_dirs(config, slot_path) if eden_checkout is not None else (),
     )
 
@@ -3162,7 +3163,7 @@ def _shell_launch(config: object, record: object, isolation: str, alias: str | N
             eden_checkout=checkout,
             eden_backing=(b := cli._eden_backing_repository(eden[0].repository) if eden else None),
             eden_backing_writable=(w := _writable_eden(config, b))[0],  # type: ignore[arg-type]
-            eden_cache=w[1],
+            eden_cache=w[1], eden_problem=w[2],
             eden_hidden=_other_eden_state_dirs(config, slot_path) if eden else (),  # type: ignore[arg-type]
             checkout_alias=Path(alias),
         )

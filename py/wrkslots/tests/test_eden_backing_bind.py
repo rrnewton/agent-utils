@@ -40,3 +40,26 @@ def test_alias_cannot_overlap_backing_or_cache(tmp_path: Path, rel: str) -> None
     with pytest.raises(sandbox.SandboxError, match="must not overlap"):
         sandbox.checkout_alias_bind(view.slot_path, view.eden_checkout, target,
             "userns", [], view.eden_backing, view.eden_cache)
+
+def test_writable_eden_direct(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from wrkslots import imagecmd, worktreesimage
+    mount = tmp_path/"image"
+    (mount/".eden-backing/repo").mkdir(parents=True)
+    settings = worktreesimage.WorktreesImageSettings(
+        relative_path="image.img", size_bytes=1, mount_at="worktrees_dir",
+        eden_backing_repos=(worktreesimage.EdenBacking("repo", "repo"),))
+    config = cast(Any, SimpleNamespace(worktrees_image=settings,
+        control=tmp_path/"control", worktrees=mount))
+    backing = mount/".eden-backing/repo"
+    # Missing cache is created, normal store writable.
+    assert imagecmd._writable_eden(config, backing) == (True, mount/".hgcache", None)
+    assert (mount/".hgcache").is_dir()
+    # Host backing keeps the cache for the alias guard.
+    assert imagecmd._writable_eden(config, tmp_path/"host") == (False, mount/".hgcache", None)
+    # Linked cache refuses by name.
+    (mount/".hgcache").rmdir(); (tmp_path/"elsewhere").mkdir()
+    (mount/".hgcache").symlink_to(tmp_path/"elsewhere")
+    ok, _cache, problem = imagecmd._writable_eden(config, backing)
+    assert not ok and problem is not None and "Eden cache" in problem
