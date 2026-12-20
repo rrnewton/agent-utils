@@ -29,7 +29,7 @@ def test_the_real_tree_hashes_deterministically() -> None:
     assert isinstance(records, list)
     assert [item["name"] for item in records] == [
         "rs-cargo-lock", "vibe-talk-cargo-lock", "timeline-package",
-        "contract-package", "contract-lock", "node",
+        "contract-package", "contract-lock", "python-tools", "node",
         "chromium-npm", "chromium-python"]
 
 
@@ -65,7 +65,7 @@ def test_missing_and_ambiguous_pins_refuse() -> None:
             _hash(chromium_npm=revision)
 
 
-GOLDEN = {'schema': 'agent-utils-validate-pin-set/v1', 'pin_set_sha256': 'fa4ab1f17412fe512e18013ab2e9076c14b7e9988e57da427f8c42e7b7c64a6e', 'pins': [{'name': 'rs-cargo-lock', 'sha256': '87d58e41981bb3837a10567b5c8fcb218e30a0b07b42e90889fb9e044c650d4e'}, {'name': 'vibe-talk-cargo-lock', 'sha256': 'd9c594aebae6c2cd2803bd0eb436afa69c993c25737772663558cc895961ce64'}, {'name': 'timeline-package', 'sha256': 'f48b67e5d7a6c997785ce6d6d946b59338233f39949e1924a6b01309dcac585b'}, {'name': 'contract-package', 'sha256': '078d8703442d5de37ce99661588bb9b3ed0abfc76152a5d1408a9b34cf4db5a5'}, {'name': 'contract-lock', 'sha256': '74561504b80cadbb21beb217cfa8cb01dbbb544a4880482c2fa95311ce685550'}, {'name': 'node', 'sha256': '2cdf0903a2d4e8f6a5b74d01d3f59b34782f1ddf0b8c6252ffb2d0e571271f02'}, {'name': 'chromium-npm', 'sha256': '542cacae1d41132ac9e10320dc19210336f60ee3b2d5bb64838eff7556132823'}, {'name': 'chromium-python', 'sha256': '15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43'}]}
+GOLDEN = {'schema': 'agent-utils-validate-pin-set/v2', 'pin_set_sha256': 'dae0b33083ef8f0bf827b44443a7cc96eb10f2cb406969063adfc26cf910caa9', 'pins': [{'name': 'rs-cargo-lock', 'sha256': '87d58e41981bb3837a10567b5c8fcb218e30a0b07b42e90889fb9e044c650d4e'}, {'name': 'vibe-talk-cargo-lock', 'sha256': 'd9c594aebae6c2cd2803bd0eb436afa69c993c25737772663558cc895961ce64'}, {'name': 'timeline-package', 'sha256': 'f48b67e5d7a6c997785ce6d6d946b59338233f39949e1924a6b01309dcac585b'}, {'name': 'contract-package', 'sha256': '078d8703442d5de37ce99661588bb9b3ed0abfc76152a5d1408a9b34cf4db5a5'}, {'name': 'contract-lock', 'sha256': '74561504b80cadbb21beb217cfa8cb01dbbb544a4880482c2fa95311ce685550'}, {'name': 'python-tools', 'sha256': '49a065a7edd62f7488a7b8bc98a4d7a0fcfcebfab1a5750251421123266c8503'}, {'name': 'node', 'sha256': '2cdf0903a2d4e8f6a5b74d01d3f59b34782f1ddf0b8c6252ffb2d0e571271f02'}, {'name': 'chromium-npm', 'sha256': '542cacae1d41132ac9e10320dc19210336f60ee3b2d5bb64838eff7556132823'}, {'name': 'chromium-python', 'sha256': '15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43'}]}
 
 
 def _synthetic() -> dict[str, bytes]:
@@ -75,6 +75,7 @@ def _synthetic() -> dict[str, bytes]:
         "py/tests/js/browser/package.json": b'{"@playwright/test":"1.61.0"}\n',
         "vibe-talk/contract/package.json": b'{"contract":true}\n',
         "vibe-talk/contract/package-lock.json": b'{"lock":1}\n',
+        "validation/python-tools.txt": b"mypy==1.18.2\n",
         "scripts/provision-node22": (
             b"#!/bin/sh\nNODE_VERSION=22.1.2\n"
             b"SHA256_LINUX_X64=" + b"a" * 64 + b"\n"

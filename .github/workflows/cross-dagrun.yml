@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: install the canonical DAG loader dependency
-        run: python -m pip install pyyaml
+        run: python -m pip install -c validation/python-tools.txt pyyaml
       - name: classify the change with the repository selector
         id: select
         env:
@@ -111,7 +111,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: install Python fixture dependencies
-        run: python -m pip install pytest
+        run: python -m pip install -c validation/python-tools.txt pytest
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
@@ -155,7 +155,7 @@ jobs:
         # Mypy is pinned to the version gates run today (#3241): a floating install took a
         # release that reports errors in untouched files. Nothing pins the local side
         # yet, so the two can still drift; one pin file for both is the follow-up. Bump it deliberately, with its new diagnostics fixed.
-        run: python -m pip install --upgrade 'setuptools>=77' 'mypy==1.18.2' 'playwright==1.61.0' pytest pyyaml types-PyYAML 'websockets>=12'
+        run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
       # vibe-talk's generated wire contract is checked for staleness and voice.js is type-checked
       # against it, both with the generator's pinned, lockfile-installed tools (Ajv, TypeScript).
       - name: install the vibe-talk contract tools
@@ -215,7 +215,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: install minimum-runtime test tooling
-        run: python -m pip install --upgrade 'setuptools>=77' pytest pyyaml
+        run: python -m pip install --upgrade -c validation/python-tools.txt setuptools pytest pyyaml
       - name: parse every Python module on the declared minimum
         run: python -m compileall -q py
       - name: dependency-free startup contract
@@ -257,7 +257,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: install minimum-runtime test tooling
-        run: python -m pip install --upgrade 'setuptools>=77' pytest pyyaml
+        run: python -m pip install --upgrade -c validation/python-tools.txt setuptools pytest pyyaml
       - name: tests on declared minimum Python, shard ${{ matrix.shard }} of 20
         working-directory: py
         timeout-minutes: 22
