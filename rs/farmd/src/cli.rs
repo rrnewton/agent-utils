@@ -881,9 +881,9 @@ fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opt
 
 /// `farmd dashboard`: the loopback page, served until it's stopped.
 fn dashboard_cli(rest: &[String]) -> Result<(), String> {
-    let o = dashboard_opts(rest, &["listen"], &[])?;
+    let o = dashboard_opts(rest, &["listen"], &["handoff"])?;
     let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
-    dashboard::serve(dashboard_provider(&o)?, &listen)
+    dashboard::serve(dashboard_provider(&o)?, &listen, o.flag("handoff"))
 }
 
 /// `farmd tray`: the typed state with `--once`, JSON lines with
@@ -1208,16 +1208,17 @@ fn install_gui(
                             let mut s = session.lock().unwrap();
                             match applied {
                                 Err(e) => {
-                                    s.phase = if e.contains("journal stands") {
+                                    s.phase = if e.1 {
                                         "recovery-owed".into()
                                     } else {
                                         "rolled-back".into()
                                     };
                                     s.error = dashboard::SNAPSHOT_FAILED.into();
-                                    eprintln!("farmd install: {e}");
+                                    eprintln!("farmd install: {}", e.message);
+                                    let label = s.phase.clone();
                                     for step in &mut s.steps {
                                         if step.state == "waiting" {
-                                            step.state = "rolled-back".into();
+                                            step.state = label.clone();
                                         }
                                     }
                                 }
@@ -1534,6 +1535,14 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
 /// page, then hand the system opener a private redirect file. The
 /// token never rides argv, where any local user could read it.
 fn open_dashboard(args: &[String]) {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
     // Each click spawns the page and hands the opener its single-use
     // code URL; the bearer token never leaves the dashboard process
     // except to the browser that exchanged the code.
@@ -1542,6 +1551,7 @@ fn open_dashboard(args: &[String]) {
     };
     let Ok(mut child) = std::process::Command::new(exe)
         .arg("dashboard")
+        .arg("--handoff")
         .args(args)
         .stdout(std::process::Stdio::piped())
         .spawn()

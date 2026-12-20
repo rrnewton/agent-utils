@@ -191,7 +191,7 @@ pub(crate) use crate::dashboard::POLL_FLOOR;
 #[cfg(test)]
 pub(crate) fn run_loop(
     adapter: &mut dyn Adapter,
-    mut poll: impl FnMut() -> Result<(TrayState, bool), String>,
+    poll: impl FnMut() -> Result<(TrayState, bool), String>,
     polls: Option<usize>,
 ) -> Result<(), String> {
     run_loop_opening(adapter, poll, polls, &mut || {})

@@ -1645,7 +1645,7 @@ pub(crate) fn loopback(listen: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
+pub(crate) fn serve(provider: Provider, listen: &str, handoff: bool) -> Result<(), String> {
     let addr = loopback(listen)?;
     let source = provider.source();
     let token = mint_token()?;
@@ -1657,7 +1657,11 @@ pub(crate) fn serve(provider: Provider, listen: &str) -> Result<(), String> {
         println!(
             "{}",
             serde_json::json!({
-                "dashboard": format!("http://{bound}/#code={}", code.lock().unwrap().as_ref().unwrap().0),
+                "dashboard": if handoff {
+                    format!("http://{bound}/#code={}", code.lock().unwrap().as_ref().unwrap().0)
+                } else {
+                    format!("http://{bound}/#token={token}")
+                },
                 "source": source,
             })
         );

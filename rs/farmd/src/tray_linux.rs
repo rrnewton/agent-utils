@@ -154,11 +154,11 @@ impl LinuxTray {
         }
         let mut out = Vec::new();
         let mut count = 0;
-        while let Some((m, n)) = parse(&self.incoming)? {
+        while count < 64 {
+            let Some((m, n)) = parse(&self.incoming)? else {
+                break;
+            };
             count += 1;
-            if count > 64 {
-                return Err("tray-bus: message flood".into());
-            }
             self.incoming.drain(..n);
             if m.kind == 1 {
                 self.answer(&m)?;
@@ -171,7 +171,7 @@ impl LinuxTray {
     fn reply(&mut self, to: &Message, sig: &str, body: &[u8]) -> Result<(), String> {
         self.serial += 1;
         let mut fields = Vec::new();
-        let mut field = |f: &mut Vec<u8>, c: u8, s: &str, w: &dyn Fn(&mut Vec<u8>)| {
+        let field = |f: &mut Vec<u8>, c: u8, s: &str, w: &dyn Fn(&mut Vec<u8>)| {
             align(f, 8);
             f.push(c);
             put_sig(f, s);
@@ -199,7 +199,7 @@ impl LinuxTray {
         // a{sv}
         let mut body = Vec::new();
         put_array(&mut body, 8, |entries| {
-            let mut e = |b: &mut Vec<u8>, k: &str, sig: &str, w: &dyn Fn(&mut Vec<u8>)| {
+            let e = |b: &mut Vec<u8>, k: &str, sig: &str, w: &dyn Fn(&mut Vec<u8>)| {
                 align(b, 8);
                 put_str(b, k);
                 put_sig(b, sig);
@@ -340,9 +340,7 @@ impl LinuxTray {
             match self.pump() {
                 Ok(_) => {}
                 Err(e) if e.contains("closed") => return Some("quit-tray".into()),
-                Err(_) => {
-                    self.incoming.clear();
-                }
+                Err(_) => return Some("quit-tray".into()),
             }
         }
     }
@@ -353,7 +351,7 @@ impl Adapter for LinuxTray {
         for signal in ["NewIcon", "NewToolTip", "NewStatus"] {
             self.serial += 1;
             let mut fields = Vec::new();
-            let mut f = |b: &mut Vec<u8>, c: u8, s: &str, w: &dyn Fn(&mut Vec<u8>)| {
+            let f = |b: &mut Vec<u8>, c: u8, s: &str, w: &dyn Fn(&mut Vec<u8>)| {
                 align(b, 8);
                 b.push(c);
                 put_sig(b, s);
