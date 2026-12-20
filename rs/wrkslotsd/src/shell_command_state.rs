@@ -336,6 +336,13 @@ fn shell_launch(
             },
             checkout_alias: Some(PathBuf::from(alias)),
         };
+        if view.eden_backing_writable {
+            for path in view.eden_backing.iter().chain(view.eden_cache.iter()) {
+                if path.is_symlink() || !path.is_dir() {
+                    return Err(format!("Eden store {} is missing or linked; seed or repair the in-image backing first", path.display()));
+                }
+            }
+        }
         bound = crate::sandbox_state::preflight_checkout_alias(
             &view, settings, home, mountinfo, "inherit",
         )?;

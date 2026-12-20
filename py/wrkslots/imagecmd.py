@@ -1349,14 +1349,23 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
                 f"active Eden slots already name {final}: {', '.join(in_use)}; "
                 "seeding under a live checkout is refused"
             )
+        # Re-read under the lock, validate before mutating.
+        if final.exists():
+            raise _refuse(f"eden backing already seeded at {final}; refusing to overwrite")
+        for path, what in ((mount_point, "image mount"), (root, "Eden backing root")):
+            if path.is_symlink():
+                raise _refuse(f"{what} {path} is linked; repair it before seeding")
+        if cachepath.is_symlink() or (cachepath.exists() and not cachepath.is_dir()):
+            raise _refuse(f"Eden cache {cachepath} is linked or not a directory; remove the link, then seed again")
         try:
             worktreesimage.ensure_eden_backing_root(mount_point)
             if args.clean_staging:
-                for leftover in leftovers:
-                    shutil.rmtree(root / leftover)
-            if cachepath.is_symlink() or (cachepath.exists() and not cachepath.is_dir()):
-                raise _refuse(f"Eden cache {cachepath} is linked or not a directory; refusing to seed through it")
+                for entry in sorted(root.iterdir()):
+                    if entry.name.startswith(staging_prefix):
+                        shutil.rmtree(entry)
             cachepath.mkdir(exist_ok=True)
+            if cachepath.is_symlink() or cachepath.resolve() != cachepath:
+                raise _refuse(f"Eden cache {cachepath} is linked; remove the link, then seed again")
             staging = root / staging_name
             eden.seed_backing_repo(cli._eden_runner, source, staging, cachepath)
             os.rename(staging, final)
