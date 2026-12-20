@@ -5181,7 +5181,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                            base_ref=base_ref, spool_facts=spool_facts,
                            checkout=preflight_root,
                            defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
-                           memory_waiting=memory_ever, memory_wait_s=memory_wait_s)
+                           memory_waiting=memory_ever, memory_wait_s=memory_wait_s, waits_measured=True)
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
         preflight = "passed"
@@ -5209,7 +5209,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
                        local_preflight="missing", payload_started=False, base_ref=base_ref, spool_facts=spool_facts,
                        defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
-                       memory_waiting=memory_ever, memory_wait_s=memory_wait_s)
+                       memory_waiting=memory_ever, memory_wait_s=memory_wait_s, waits_measured=True)
         return PREFLIGHT_EXIT
     _toolchain()  # before queueing, so no slot waits on a hanging rustc
     run_id, _ = adm.enqueue(
@@ -5483,7 +5483,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        # has. An abort before the spawn leaves proc None,
                        # and so does a spawn that raised.
                        payload_started=proc is not None, evidence_dir=evidence_dir, spool_facts=spool_facts,
-                       checkout=admitted_root)
+                       checkout=admitted_root, waits_measured=True)
         # Logs and evidence prune only now: the receipt above had to read
         # this run's journal and records before retention could take them.
         prune_gate_logs()
@@ -6026,7 +6026,7 @@ def _toolchain() -> dict[str, str | None]:
 
     A mypy red can't be attributed without knowing which mypy ran, and
     cold or warm can't be answered from target bytes alone. Best effort
-    throughout: a missing tool records null though a hanging rustc can add seconds after the slot is released.
+    throughout: a missing tool records null measured at enqueue, so a hanging rustc delays only this caller and an upgrade during the wait isn't credited.
     The Python here is gate.py's own interpreter, which is also the one
     it hands validate.py in the drop-in spelling.
     """
@@ -6097,6 +6097,7 @@ def _record_ledger(
     evidence_dir: Path | None = None,
     spool_facts: dict[str, object] | None = None,
     checkout: Path | None = None,
+    waits_measured: bool = False,
 ) -> None:
     """Append one durable ledger line for the finished run (#827). Best effort:
     a ledger failure must never change the gate's own result. `queued_utc` and
@@ -6190,7 +6191,7 @@ def _record_ledger(
             "priority_reason": priority_reason,
             "defer_waiting": defer_waiting or [],
             "defer_wait_s": round(defer_wait_s, 2),
-            "waits_measured": True,
+            "waits_measured": waits_measured,
             "memory_waiting": memory_waiting,
             "memory_wait_s": round(memory_wait_s, 2),
             "memory_class": memory_class,
