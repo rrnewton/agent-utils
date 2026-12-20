@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.38.9] - 2026-12-20
+
+### Fixed
+
+- Collect won't write through an 8.3 alias. A component shaped like a short name refuses before anything is written, a directory included, since `JOB~1.JSO` may already answer for the `job.json` collect wrote first and which file won `~1` depends on the volume and on what the directory held first; only the shape refuses, so an ordinary tilde collects fine, and installer directories aren't judged this way. The Windows job now triggers on the two embedded guides themselves, whose symlink targets sit outside `rs/farmd/` (#3105 farmd-tray-dashboard).
+
 ## [0.38.8] - 2026-12-20
 
 ### Fixed
