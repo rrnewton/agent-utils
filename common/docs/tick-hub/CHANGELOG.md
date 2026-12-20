@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.0] - 2026-12-20
+
+### Added
+
+- Catalog check `status-file-stall` monitors status files from a JSON `manifest` and/or `glob` against `threshold_secs` (default 7200s), skipping terminal lines (`terminal_regex`) and busy-elsewhere lanes (`exempt_cmd`), and relaying `HEALTH:`, `NOTE:`, and `ACTION: lane-stalled`.
+
 ## [0.12.0] - 2026-12-20
 
 ### Added

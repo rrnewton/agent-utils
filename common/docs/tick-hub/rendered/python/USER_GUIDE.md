@@ -111,7 +111,11 @@ plus optional `dot_prefixes`, emitting `ACTION: home-litter` on unexpected
 entries. `systemd-timer-health` checks matching systemd user timers under
 `unit_dir` (default `~/.config/systemd/user`) for active state, recent
 successful service runs within `max_age_secs`, and existing `ExecStart=`
-binaries. `bridge-health` treats only the documented down and degraded exits
+binaries. `status-file-stall` monitors status files from a JSON `manifest`
+and/or `glob`, skipping files whose last non-empty line matches
+`terminal_regex` or whose optional `exempt_cmd` exits zero (busy elsewhere),
+and relaying `ACTION: lane-stalled` for quiet non-terminal files past
+`threshold_secs`. `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.

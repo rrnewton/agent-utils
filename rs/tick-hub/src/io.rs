@@ -1251,6 +1251,102 @@ if problems:
 raise SystemExit(0)
 "##;
 
+const CATALOG_STATUS_FILE_STALL: &str = r##"
+import glob, json, os, re, subprocess, sys, time
+name, manifest_path, glob_pat, threshold_secs, terminal_pat, exempt_cmd, skill = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]),
+    sys.argv[5], sys.argv[6], sys.argv[7],
+)
+try:
+    terminal_re = re.compile(terminal_pat)
+except re.error as error:
+    print(f"summary=could-not-check: invalid terminal_regex: {error}")
+    raise SystemExit(75)
+entries = []
+if manifest_path:
+    try:
+        with open(os.path.expanduser(manifest_path), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, list):
+            raise ValueError("manifest must be a JSON list")
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise ValueError(f"manifest[{idx}] must be an object with string 'path'")
+            path = os.path.expanduser(item["path"])
+            label = item.get("label") or item.get("pr") or os.path.basename(path)
+            slot = item.get("slot") or ""
+            entries.append((str(label), path, str(slot)))
+    except Exception as error:
+        print(f"summary=could-not-check: cannot read manifest {manifest_path}: {error}")
+        raise SystemExit(75)
+if glob_pat:
+    seen = {e[1] for e in entries}
+    for path in sorted(glob.glob(os.path.expanduser(glob_pat))):
+        if path not in seen:
+            entries.append((os.path.basename(path), path, ""))
+            seen.add(path)
+now = int(time.time())
+threshold_min = max(1, threshold_secs // 60)
+stalled = fresh = terminal = missing = exempt = 0
+for label, path, slot in entries:
+    try:
+        st = os.stat(path)
+    except OSError:
+        missing += 1
+        print(f"NOTE: {name}: status file for {label} is missing: {path}")
+        continue
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096))
+            tail = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        tail = []
+    last = next((ln.strip() for ln in reversed(tail) if ln.strip()), "")
+    if terminal_re.search(last):
+        terminal += 1
+        continue
+    age = max(0, now - int(st.st_mtime))
+    if age <= threshold_secs:
+        fresh += 1
+        continue
+    if exempt_cmd:
+        env = dict(os.environ)
+        env["TICK_HUB_STALL_LABEL"] = label
+        env["TICK_HUB_STALL_PATH"] = path
+        env["TICK_HUB_STALL_SLOT"] = slot
+        try:
+            chk = subprocess.run(
+                ["bash", "-c", exempt_cmd],
+                capture_output=True, text=True, errors="replace",
+                env=env, timeout=15,
+            )
+            if chk.returncode == 0:
+                exempt += 1
+                note = " ".join((chk.stdout or "").split())[:160] or "busy elsewhere"
+                print(f"NOTE: {name}: {label} quiet {age // 60}min but exempt: {note}")
+                continue
+        except Exception:
+            pass
+    stalled += 1
+    safe_label = label.replace("\\", "\\\\").replace('"', "'")
+    safe_snippet = " ".join(last.replace("\\", "\\\\").replace('"', "'").split())[:160]
+    safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
+    print(
+        f'ACTION: {skill} label="{safe_label}" path="{safe_path}" age_min={age // 60} '
+        f'threshold_min={threshold_min} title="Status file for {safe_label} quiet {age // 60}min '
+        f'without terminal line: {safe_snippet}"'
+    )
+status = "stale" if stalled else "ok"
+detail = (
+    f"watched={len(entries)} stalled={stalled} fresh={fresh} "
+    f"terminal={terminal} missing={missing} exempt={exempt}"
+)
+print(f'HEALTH: {name} {status} age_secs=0 threshold_secs={threshold_secs} detail="{detail}"')
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1354,6 +1450,19 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             ],
             1800,
             30,
+        ),
+        (
+            "status-file-stall",
+            &[
+                "manifest",
+                "glob",
+                "threshold_secs",
+                "terminal_regex",
+                "exempt_cmd",
+                "skill",
+            ],
+            900,
+            60,
         ),
         (
             "bridge-health",
@@ -1687,6 +1796,63 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         if require_present { "1" } else { "0" }.into(),
                         if check_exec { "1" } else { "0" }.into(),
                         systemctl,
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
+        "status-file-stall" => {
+            let manifest = if object.get("manifest").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "manifest", where_, "")?
+            } else {
+                String::new()
+            };
+            let glob_pat = if object.get("glob").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "glob", where_, "")?
+            } else {
+                String::new()
+            };
+            if manifest.is_empty() && glob_pat.is_empty() {
+                return Err(TickConfigError(format!(
+                    "{where_}: status-file-stall requires 'manifest' and/or 'glob'"
+                )));
+            }
+            let threshold_secs = opt_int(object, "threshold_secs", 7200, where_)?;
+            if threshold_secs <= 0 {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'threshold_secs' must be positive"
+                )));
+            }
+            let terminal_regex = catalog_str(
+                object,
+                "terminal_regex",
+                where_,
+                "VALIDATE_EXIT=0|^(?:DONE[0-9]*|LANDED)\\b",
+            )?;
+            let exempt_cmd = if object.get("exempt_cmd").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "exempt_cmd", where_, "")?
+            } else {
+                String::new()
+            };
+            let skill = catalog_str(object, "skill", where_, "lane-stalled")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_STATUS_FILE_STALL,
+                    &[
+                        name.clone(),
+                        manifest,
+                        glob_pat,
+                        threshold_secs.to_string(),
+                        terminal_regex,
+                        exempt_cmd,
                         skill,
                     ],
                 ),
@@ -3197,6 +3363,110 @@ mod tests {
             r#"{"checks":[{"use":"systemd-timer-health"}]}"#,
             r#"{"checks":[{"use":"systemd-timer-health","unit_glob":"../bad.timer"}]}"#,
             r#"{"checks":[{"use":"systemd-timer-health","unit_glob":"a.timer","max_age_secs":0}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_file_stall_tracks_fresh_terminal_stalled_and_exempt_lanes() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-status-stall-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let fresh = root.join("fresh.status");
+        let done = root.join("done.status");
+        let stalled = root.join("stalled.status");
+        let queued = root.join("queued.status");
+        std::fs::write(&fresh, "working on step 1\n").unwrap();
+        std::fs::write(&done, "DONE\n").unwrap();
+        std::fs::write(&stalled, "stuck waiting\n").unwrap();
+        std::fs::write(&queued, "waiting for validate queue\n").unwrap();
+
+        // Backdate done, stalled, queued mtimes to 2020
+        for p in [&done, &stalled, &queued] {
+            let st = Command::new("touch")
+                .args(["-d", "2020-01-01T00:00:00Z"])
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let manifest = root.join("lanes.json");
+        let manifest_body = serde_json::json!([
+            {"label": "fresh-lane", "path": fresh.to_string_lossy(), "slot": "s1"},
+            {"label": "done-lane", "path": done.to_string_lossy(), "slot": "s2"},
+            {"label": "stalled-lane", "path": stalled.to_string_lossy(), "slot": "s3"},
+            {"label": "queued-lane", "path": queued.to_string_lossy(), "slot": "s4"},
+            {"label": "missing-lane", "path": root.join("missing.status").to_string_lossy(), "slot": "s5"}
+        ]);
+        std::fs::write(&manifest, manifest_body.to_string()).unwrap();
+
+        let cfg = format!(
+            "checks:\n  - use: status-file-stall\n    manifest: \"{}\"\n    threshold_secs: 3600\n    exempt_cmd: '[ \"$TICK_HUB_STALL_SLOT\" = \"s4\" ] && echo queued-position-1'\n",
+            manifest.to_string_lossy()
+        );
+        let config = config_from_yaml(&cfg).unwrap();
+        let result = run_tick(
+            &config,
+            &OpsState::default(),
+            1_000,
+            &BTreeMap::new(),
+            &SubprocessGateRunner::new(15),
+            &GlobFileAgeProbe,
+            None,
+        );
+        assert_eq!(result.actions_emitted, 1, "{:?}", result.lines);
+        assert!(result
+            .lines
+            .iter()
+            .any(|l| l.starts_with("ACTION: lane-stalled label=\"stalled-lane\"")));
+        assert!(result
+            .lines
+            .iter()
+            .any(|l| l.contains("queued-lane") && l.contains("exempt: queued-position-1")));
+        assert!(result.lines.iter().any(|l| {
+            l.starts_with("HEALTH: status-file-stall stale ")
+                && l.contains("watched=5 stalled=1 fresh=1 terminal=1 missing=1 exempt=1")
+        }));
+
+        // Missing manifest -> NO_RESULT
+        let bad_cfg = config_from_yaml(
+            "checks:\n  - {use: status-file-stall, manifest: \"/no-such-manifest-xyz.json\"}\n",
+        )
+        .unwrap();
+        let bad_res = run_tick(
+            &bad_cfg,
+            &OpsState::default(),
+            1_000,
+            &BTreeMap::new(),
+            &SubprocessGateRunner::new(15),
+            &GlobFileAgeProbe,
+            None,
+        );
+        assert!(bad_res
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: status-file-stall ")));
+
+        for bad in [
+            r#"{"checks":[{"use":"status-file-stall"}]}"#,
+            r#"{"checks":[{"use":"status-file-stall","glob":"/tmp/*.s","threshold_secs":0}]}"#,
         ] {
             assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
         }
