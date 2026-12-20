@@ -16,6 +16,10 @@ async function call(path, method) {
   return r.json();
 }
 function draw(state) {
+  // The binary says what it's installing, since only it knows which
+  // platform it was built for. Drawing the line here from a guess
+  // about the browser would be wrong on a forwarded page.
+  document.getElementById("scope").textContent = state.scope || "";
   document.getElementById("summary").textContent =
     state.phase === "planned" ? "Here's what will change. Nothing has yet." :
     state.phase === "running" ? "Installing…" :

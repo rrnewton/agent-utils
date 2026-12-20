@@ -6,7 +6,8 @@
 //! `queue`, `cancel`, `wait`, `collect` — and nothing else. The
 //! hand-rolled pull-worker farm is allowed to exist only behind it, as the
 //! dumb reference backend ([`ReferenceScheduler`], a client of the
-//! loopback-or-unix queue server), and an HTCondor backend must answer the same
+//! loopback queue server, Unix sockets where those exist), and an
+//! HTCondor backend must answer the same
 //! six verbs with the same records, states, and named refusals. A caller
 //! (the CLI included) may not learn which backend it has from the verbs,
 //! flags, or JSON it gets back; a capability only one backend has is
@@ -94,7 +95,7 @@ pub trait Scheduler {
 }
 
 /// The dumb reference backend: a client of the hand-rolled loopback queue
-/// server in [`crate::server`]. Dumb on purpose — one locked file-per-record
+/// server in `crate::server`, where that module is built. Dumb on purpose — one locked file-per-record
 /// queue, pull workers, fenced leases, no wide area, no matchmaking beyond
 /// fit and fairness. Its job is to be the executable specification the
 /// HTCondor backend is diffed against and the fallback that runs with no
@@ -109,7 +110,7 @@ pub struct ReferenceScheduler {
 
 impl ReferenceScheduler {
     /// A client of the queue server at `addr`, pinning `server_key` and
-    /// authenticating with `token` (read from a mode-600 file by the CLI;
+    /// authenticating with `token` (read from a private file by the CLI;
     /// tokens never ride argv).
     pub fn new(addr: String, token: String, server_key: String) -> Self {
         Self {
@@ -262,6 +263,12 @@ impl Scheduler for ReferenceScheduler {
                 job.id
             ));
         }
+        #[cfg(windows)]
+        for a in &job.artifacts {
+            if let Some(why) = windows_output_refusal(&a.path) {
+                return Err(why);
+            }
+        }
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::write(
             out.join("job.json"),
@@ -290,5 +297,66 @@ impl Scheduler for ReferenceScheduler {
             json!({"job": job_id, "state": job.state, "out": out.display().to_string(),
                   "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
         )
+    }
+}
+
+/// Why a declared output can't be written on Windows, when it
+/// can't. `safe_output` was written against Unix paths, where a
+/// colon is an ordinary character, so it happily passes
+/// `C:/elsewhere` — and joining that onto the output directory
+/// there doesn't nest it, it replaces the directory altogether. A
+/// trailing dot or space is stripped by Windows, which turns
+/// `job.json.` into the record collect just wrote, and a device
+/// name like `NUL` would swallow an artifact while the summary
+/// still called the collect a success. The wire keeps its Unix
+/// vocabulary; this client refuses the names it can't honour,
+/// before it writes anything.
+#[cfg(any(windows, test))]
+fn windows_output_refusal(path: &str) -> Option<String> {
+    for part in path.split('/') {
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && matches!(&stem.as_bytes()[..3], b"COM" | b"LPT")
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if part.contains(':') || part.ends_with(['.', ' ']) || device {
+            return Some(format!(
+                "output-path-unsupported: {path:?} isn't a name Windows can \
+                 hold inside the output directory; collect this job on Linux, \
+                 or declare the output under another name"
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_output_refusal;
+
+    #[test]
+    fn a_windows_collect_cant_be_sent_outside_its_directory() {
+        for path in [
+            "C:/elsewhere/token",
+            "C:token",
+            "out/note.txt:stream",
+            "job.json.",
+            "job.log ",
+            "NUL",
+            "out/con.txt",
+            "COM1",
+            "lpt9.log",
+        ] {
+            let err = windows_output_refusal(path).expect(path);
+            assert!(err.starts_with("output-path-unsupported:"), "{err}");
+        }
+        for path in [
+            "out/result.json",
+            "build/COM10",
+            "notes/nulled.txt",
+            "a.b/c",
+        ] {
+            assert_eq!(windows_output_refusal(path), None, "{path}");
+        }
     }
 }

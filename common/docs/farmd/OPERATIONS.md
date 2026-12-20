@@ -8,9 +8,15 @@ stands up an HTCondor pool. "Standing" names the intent, not evidence:
 read the next paragraph before following any of it.
 
 Manual on purpose. No command moves credentials, edits `authorized_keys`,
-pulls images, or installs and starts units (governor recovery only stops
-its own dead scope), until this runbook has run as written and a
-ledger/uninstall design exists. One bounded second-machine trial has
+pulls images, or installs and starts server, worker, or tunnel units
+(governor recovery only stops its own dead scope), until this runbook
+has run as written and a ledger/uninstall design exists. The one
+exception is narrow and client-side: `farmd install` self-copies the
+binary and writes `client.json` and tray autostart — a user unit and
+its link on Linux, a launcher and Startup stub on Windows — and it
+starts nothing, moves no credential, and enrolls nobody. This runbook
+is the Linux farm, since Windows gets the client only (#3105
+farmd-tray-dashboard). One bounded second-machine trial has
 run (farmd 0.2.0, 4/4 jobs over an existing interactive SSH master,
 with the departures in OSS_HANDOFF.md); nothing here has run on a
 fleet, and that trial is not this runbook proven. A remote passive
@@ -27,7 +33,12 @@ forwarded into an own mode-700 directory on the worker. Other local users
 can neither squat nor connect, and no loopback signing oracle is exposed.
 TCP loopback plus `ssh -L` is only for effectively single-user boxes: the
 nonce proof is not channel binding, and a squatter who can reach the
-origin can relay it (USER_GUIDE). Forced-command stdio and mTLS remain
+origin can relay it (USER_GUIDE). A Windows client has only that second
+choice, since it speaks numeric loopback TCP and refuses `unix:`
+outright, so the single-user condition isn't advice it can trade away
+— a forwarded port on a shared Windows machine puts the token where
+the guide says loopback puts it. There's no TLS and the client doesn't
+add one. Forced-command stdio and mTLS remain
 later designs, not flags. Discovery stays absent: a fixed SSH host alias,
 the pinned farmd key, and the SSH host key are the enrollment record.
 
@@ -431,18 +442,36 @@ restoring it, including a revocation, so re-revoke before removing any
 veto. Uninstall is drain, revoke, disable and remove the units, and
 remove config, token, state, image store, and the SSH credential by
 hand; there is no uninstall command and no ledger to check that list
-against, so the enrollment record is the list.
+against, so the enrollment record is the list. Turning the
+installer's `tray_autostart` off removes only the managed tray pair,
+which isn't an uninstall of anything else.
 
 ## The health poll, and a named watcher
 
 `farmd health` prints one bounded, read-only `farmd/health/v1` JSON
 snapshot: exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all
 three, and 1 for usage only, on stderr with no JSON. It is test-proven,
-not live-pool-proven; no tray application, daemon, or alerting ships,
-so a standing farm's poll is operator machinery around one command, and
-a poll nobody reads is not monitoring. Name the watcher in the
+not live-pool-proven. A tray ships on Linux and Windows, and it's a
+view for the person at that machine rather than monitoring: no daemon
+or alerting ships, nothing pages anybody, and a red icon on a laptop
+that's closed reports to nobody. A standing farm's poll therefore
+stays operator machinery around one command, and a poll nobody reads
+is not monitoring. Name the watcher in the
 enrollment record — the person or roster a degraded farm is reported to
 — before the first timer is enabled.
+
+The tray and `tray --stream` keep the poll contract themselves, with
+the dashboard single-flighting its tabs behind the same floor, so
+they're not a reason to write a second poller at a tighter cadence.
+Installing one doesn't start it, and status proves managed files
+rather than a running tray — on Windows it can't even see Task
+Manager's StartupApproved switch, while on Linux vanilla GNOME has
+no watcher without an AppIndicator extension. No interactive Windows
+shell click is proven yet, either, so don't write a Windows tray into
+an enrollment record as somebody's warning path. A tray also carries
+whatever token its client config names, which is the credential
+question below in a new place: a submitter's tray needs no admin
+token.
 
 The contract the poll must keep (USER_GUIDE, Health and tray polling):
 no oftener than every 5 s, never overlapping, back off on

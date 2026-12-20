@@ -2,6 +2,9 @@
 //! verdict, no mutation on either backend, scope, leakage canaries,
 //! deadlines, and the local governor while the server is down.
 
+// Not on Windows: real reference and HTCondor backends with a local governor; the unit tests keep the client's snapshot.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};

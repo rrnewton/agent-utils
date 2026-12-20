@@ -8,6 +8,9 @@
 //! acceptance also shows the two hash implementations agree byte for
 //! byte, non-UTF-8 names and symlink targets included.
 
+// Not on Windows: `accept-cache` and the custody it proves are the Linux worker's.
+#![cfg(not(windows))]
+
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;

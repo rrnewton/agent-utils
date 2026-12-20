@@ -1,10 +1,14 @@
 # farmd tray and dashboard
 
-Design and first slice for #3105 farmd-tray-dashboard, under #3008
+Design and living plan for #3105 farmd-tray-dashboard, under #3008
 job-farm-prototype. [galaxy-preview] Written 2026-12-15 while a gate
 was running; [galaxy_preview_int] the gate-free proof pass below has
-since compiled, tested and screenshotted the slice. Nothing here has
-run against a live farm or a real tray adapter.
+since compiled, tested and screenshotted the slice. Updated
+2026-12-20 (ET): the dashboard, both tray adapters, the handoff, the
+installer, and the Windows client have all landed in code, through
+farmd 0.38.0. Nothing here has run against a live farm, and no
+interactive Windows shell click is proven yet — the paragraphs below
+keep landed and proven as different words on purpose.
 
 The owner asked for a tray that goes red when the farm is broken, an
 "Open dashboard" entry on Linux and Windows, and a localhost page
@@ -159,7 +163,9 @@ lockfile change, and an async question for very little. Numeric
 loopback only, refused by name otherwise, and port 0 by default so a
 tray needs no port policy and a squatter can't predict the address.
 
-The token is 256 bits from `/dev/urandom`, minted per process and
+The token is 256 bits from the operating system's generator
+(`/dev/urandom`, or `BCryptGenRandom` on Windows, behind the one
+`random_bytes` both secret sites share), minted per process and
 never written to disk. It travels in the URL fragment, which a
 browser doesn't send, so it stays out of any request line and any
 log; the embedded script reads the fragment and sends an
@@ -198,8 +204,10 @@ Details that matter more than they look:
   threads either.
 - The printed URL is a credential. Interactively that's fine, but a
   unit that logs stdout would put it in the journal, so the guide
-  says not to run this slice under one. The tray keeps the token in
-  process and prints nothing.
+  says not to run this slice under one. (As built, the tray spawns
+  the dashboard with `--handoff` and reads a single-use code from
+  its piped stdout, so no token reaches a log or another program's
+  argv; see the handoff below.)
 
 ### One poll, however many tabs
 
@@ -275,10 +283,16 @@ colour. StatusNotifierItem wants pixmaps and Windows wants an icon
 handle, and a generated circle avoids shipping binary assets for
 four colours.
 
-`farmd tray --once` prints that state as JSON from one snapshot, and
-without `--once` the command refuses by name. I'd rather have a
-command that says the adapter doesn't exist than one that starts,
-draws nothing, and gets reported as done.
+`farmd tray --once` prints that state as JSON from one snapshot,
+`--stream` polls it as JSON lines with the floor and backoff inside
+farmd, and a bare `tray` now runs the platform adapter. The first
+slice refused by name instead, because a command that says the
+adapter doesn't exist beats one that starts, draws nothing, and gets
+reported as done; a platform with neither adapter, a Linux box with
+no watcher, and a Windows shell that refuses the icon still refuse
+that way. Actions happen at click time while the floor governs
+fetches, so Refresh — or a spoofed activation — can't drive health
+requests faster than the dashboard may.
 
 ### Linux: StatusNotifierItem, and a dependency decision
 
@@ -289,20 +303,25 @@ AppIndicator extension, which the guide must say rather than letting
 a donor conclude farmd is broken. The old XEmbed tray isn't worth
 carrying.
 
-The workspace has no D-Bus crate today, so this is a real decision
-and not a detail. Hand-rolling D-Bus means SASL authentication,
-marshalling, and two interfaces with properties and signals, which is
-a protocol implementation we'd then own — farmd hand-rolls its own
-wire, but that wire is small because we chose it. The alternative is
-a pure-Rust StatusNotifierItem crate or a general D-Bus crate, and
-either needs the usual audit before it lands: MSRV against the
-workspace's 1.85, licence, offline lockfile, and how much async
-runtime rides along for a tray that wakes every five seconds. I
-haven't audited a candidate, so this plan doesn't name a version.
+The workspace had no D-Bus crate, so this was a real decision and
+not a detail, and it landed hand-rolled: a bounded D-Bus wire in
+`tray_dbus.rs` and the adapter in `tray_linux.rs`, spoken directly
+over the session bus socket, with no libdbus, no GTK, and no new
+dependency. We own that protocol implementation now, which is the
+cost the plan named; the return is that a headless box loads nothing
+and this one verb refuses by name (`tray-no-session-bus:`,
+`tray-no-watcher:`) while the server and worker run untouched. Only
+an exact menu "clicked" event counts, replies match by serial, and
+the pump drains in bounded batches so a flood can't strand its 65th
+message behind a wake that may not come.
 
-Whichever way that goes, the adapter runs in the dashboard's process.
-That gives it the cached snapshot directly, so a tray and three tabs
-still poll once, and it means "Open dashboard" has the token at hand.
+One thing didn't land as written, and it's worth saying plainly. The
+adapter doesn't run in the dashboard's process. The tray polls on its
+own contract and spawns one tracked dashboard child when somebody
+clicks, so a tray and three tabs aren't one cache — the tabs still
+share the dashboard's, and the tray's floor bounds the rest. That
+kept the tray a small process that holds no token, at the price of
+one more poller than the plan wanted.
 
 ### "Open dashboard" mustn't leak the token
 
@@ -312,44 +331,111 @@ is world-readable on Linux. Putting the bearer token in
 for as long as that process lives, which undoes the point of having
 one.
 
-The tray slice therefore adds a handoff: the server mints a
-single-use code that lives a minute, the tray opens the page with
-that code in the fragment, and the script exchanges it once for the
+The handoff landed as designed: the dashboard mints a single-use
+code that lives sixty seconds, the tray opens the page with that
+code in the fragment, and the script exchanges it once for the
 bearer token over the same loopback connection. A code someone reads
 out of argv is worth one race against the browser that's already
-starting, and nothing after that. The CLI slice doesn't need this,
-because it prints the URL to the operator's own terminal.
+starting, and nothing after that. Only the tray asks for one
+(`--handoff`); a dashboard you start yourself still prints the token
+URL to a terminal you own. Clicks within five seconds coalesce into
+the tracked child and a later click replaces it afresh, because
+coalescing forever would leave the tray pointing at a tab somebody
+closed. The installer walkthrough reuses the same server, guards,
+and handoff.
 
-### Windows is a port before it's a tray
+### The installer, which the plan didn't have
 
-This is the part worth being blunt about. Farmd doesn't compile on
-Windows at all: `std::os::unix` runs through the crate, the governor
-is cgroup v2, the wire offers a Unix socket, tokens are mode 600, and
-`install.sh` refuses anything but Linux. A `cfg(windows)` tray stub
-in this tree would be code nobody could build, let alone test, and it
-would look like progress while proving nothing.
+`farmd install plan|apply|status|gui` landed beside the Linux tray
+(0.37.0) and carries Windows in 0.38.0. One typed request whose paths
+the caller supplies — farmd generates no home layout and expands
+neither `~` nor `%LOCALAPPDATA%` — self-copies the binary, writes
+`client.json`, and manages tray autostart transactionally, with a
+journal, rollback, recovery, and a repeat that changes nothing.
+Credentials stay out, status executes nothing, and the page's six
+steps end in real health through the config just written, so "done"
+means the farm answered. Installing doesn't start the tray on either
+platform.
 
-Two honest routes exist, and the choice is the owner's:
+### Windows was a port, and the port landed
 
-1. **Split a client core.** The health and dashboard models, the
-   wire client over TCP, and the dashboard server are portable in
-   principle; `/dev/urandom`, the Unix socket, the worker, the
-   governor, and doctor's `statvfs` aren't. A Windows farmd would be
-   a client and a tray, not a worker, and the crate would need its
-   Unix halves behind `cfg` with a Windows build in CI to keep them
-   honest.
-2. **A thin tray over a local dashboard.** If the donor machine is
-   Windows with farmd inside a VM or WSL, the tray only needs HTTP to
-   a forwarded loopback dashboard, plus the token. That's much less
-   code, and it moves the hard question to how the token crosses.
+This section used to say Windows was a port before it was a tray,
+and that was true when I wrote it: `std::os::unix` ran through the
+crate and a `cfg(windows)` stub would have looked like progress
+while proving nothing. Farmd 0.38.0 took the first of the two routes
+the plan offered, in the shape that keeps one crate and one binary.
+The server, worker, governor, HTCondor, and the rest of the Linux
+machinery simply aren't built there, the wire client dials numeric
+loopback TCP alone, and the dashboard and health models came across
+with their local sections exactly `not-configured` rather than
+filled from a fake config. It isn't the thin tray over a VM's
+dashboard, so no token has to cross a boundary we didn't design.
 
-The tray itself, once something compiles, is `Shell_NotifyIconW`
-with a message-only window, `TrackPopupMenu` for the menu,
-`ShellExecuteW` to open the page, and handling for Explorer
-restarting (`TaskbarCreated`), which otherwise loses the icon until
-the process restarts. Raw FFI or `windows-sys` is another dependency
-decision. None of it is proven here, and none of it can be from this
-machine.
+Scope is the client and only the client: the job verbs, health,
+dashboard, tray, install, and the embedded guides, reaching a farm
+through an SSH forward in practice and adding no TLS. Everything
+else refuses as `windows-client-only:`, HTCondor and worker configs
+included wherever they're named, and `unix:` servers refuse as
+`unix-socket-unsupported:` — the prefix is load-bearing, since health
+maps it to a red tray. Those refusals aren't politeness. A client
+that silently ignored a worker config would show local panels for a
+machine that runs no worker, which is worse than saying no.
+
+The dependency decision went the same way Linux's did. The GUI
+choice named `windows-sys`, this plan left raw FFI open, and the code
+declares its few Win32 calls in the tree with `kind = "raw-dylib"`,
+because the farm builds offline and no import library then has to
+exist; `libc` isn't built for that target at all. A token file is
+judged by its DACL — no null DACL, no broad owner, no read-ish allow
+beyond the owner, SYSTEM, and Administrators — and that judgement is
+pure byte parsing, so the Linux suite runs the one security decision
+here against synthetic descriptors instead of leaving it to a
+machine the tests don't have.
+
+Two corrections to what this plan sketched. The window is a hidden
+top-level window behind a registered class, not message-only,
+because a message-only window never sees the `TaskbarCreated`
+broadcast and the icon would stay gone after Explorer restarts. And
+the adapter asks for the legacy callback encoding on purpose: a left
+button-up opens the dashboard, a right button-up shows the menu, and
+version 4's keyboard selection waits for a run that can prove it.
+The procedure only records, the pump does the shell work under a
+deadline that sent messages can't slip, and only the deadline reads
+as a poll that's due.
+
+Autostart is two ordinary files — a launcher beside `client.json`
+and a Startup stub in the folder the caller supplies — which is what
+keeps the journal, rollback, recovery, and all four autostart states
+true under the same v1 schemas. A Run key wouldn't be in the
+transaction at all. The one schema combination Linux never produces
+is written down in the guide: `token_file_mode` is null and no
+`token-file-mode` problem fires. Status proves exact bytes, not Task
+Manager's StartupApproved switch, and the docs say farmd won't fight
+the reader for that switch.
+
+**Evidence, and what's still owed.** The evidence for the Windows client is a cross-build and an import check on the farm, plus a `windows-latest` CI smoke, and no interactive shell click is proven yet.
+The pure parts run everywhere, which is real evidence about
+truncation, classification, layouts, and DACLs and no evidence at
+all about a notification area. A real Windows desktop still owes:
+
+- the icon, tooltip, left click, right-click menu, and quit in an
+  actual shell, beside a dashboard the click opened;
+- keyboard selection, which is also the gate on moving to notify
+  version 4;
+- an Explorer restart, to see `TaskbarCreated` bring the icon back
+  rather than trusting the pump's reasoning;
+- display scaling at more than one DPI, and a scaling change while
+  the tray lives;
+- logon through the Startup stub, including whether a console
+  flashes before `--detach-console` takes it away, and what Task
+  Manager's switch does to a setup status calls enabled;
+- a non-ASCII profile path end to end — batch bytes, token DACL,
+  dashboard child — since `chcp 65001` is a claim about cmd, not a
+  measurement of one.
+
+Until then the guides, the changelog, and this plan shouldn't call
+any of it proven, and a green CI smoke shouldn't be dressed as a
+click.
 
 ## Emulation, tests, and screenshots
 
@@ -386,16 +472,25 @@ for clipped elements. I opened the final eight pictures — three
 fixtures and the disconnected page, each at desktop and narrow
 widths — and they read cleanly, with the stale banner naming the
 snapshot's age and the storage finding beside the bounded sum. A full
-validation gate and a live farm remain owed.
+validation gate and a live farm remain owed. Later slices added their
+own tests in the same spirit — a fake session bus that registers the
+Linux tray, installer rollback and recovery, the walkthrough in a
+real browser against a disposable server, and the Windows pure
+parts — and none of them is a live farm or a real desktop either.
 
 ## Slice order
 
-1. This slice: the model, the server, the page, the tray state, the
+1. Landed: the model, the server, the page, the tray state, the
    fixtures, and the tests. Farmd 0.14.0.
-2. Proof: done for fixtures, as above; a live farm is still owed.
-3. The handoff code and the Linux adapter, with the dependency audit
-   recorded in the commit that adds it.
-4. The CPU-time ledger, which is the panel donors will actually ask
+2. Proof: done for fixtures, as above; a live farm is still owed, and
+   health hasn't become live-pool-proven by acquiring a tray.
+3. Landed: the handoff code and the hand-rolled Linux adapter, the
+   installer and its walkthrough beside them, through 0.37.0. There's
+   no dependency audit to record because no dependency arrived.
+4. Landed in code, not proven on a desktop: the Windows client by the
+   client-core route — tray, installer, DACL tokens, named refusals —
+   in 0.38.0. The real-machine list above is what remains of it, and
+   keyboard selection decides notify version 4.
+5. The CPU-time ledger, which is the panel donors will actually ask
    about, then GPU and VM records if the hardware and the executor
    story justify them.
-5. Windows, by whichever route the owner picks.
