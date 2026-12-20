@@ -828,6 +828,75 @@ mod tests {
     }
 
     #[test]
+    fn bus_init_identity_refusal() {
+        if std::env::var_os("BUS_INIT_TEST").is_some() {
+            let fd = std::env::var("BUS_INIT_FD").unwrap();
+            let args: Vec<String> = [
+                "--cancellation-grace-seconds",
+                "7",
+                "--env-fd",
+                &fd,
+                "--prefix-env",
+                "CARGO_BUILD_JOBS",
+                "--",
+                "/bin/true",
+            ]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+            std::process::exit(run_pid_namespace_init(&args));
+        }
+        let channel = StepEnvChannel::new().unwrap();
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--kill-child",
+            "--propagation",
+            "slave",
+            "--",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pid_namespace::tests::bus_init_identity_refusal",
+            "--nocapture",
+        ])
+        .env("BUS_INIT_TEST", "1")
+        .env("BUS_INIT_FD", channel.read_fd().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        channel.inherit(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        // A path sentinel: a disabled identity gate falls through to path.
+        channel.deliver(
+            encode_step_env(&[
+                (
+                    OsString::from("DAGRUN_BUS_MASK_RUNTIME"),
+                    OsString::from("/run//user"),
+                ),
+                (OsString::from("DAGRUN_BUS_JOB_UID"), OsString::from("1")),
+                (
+                    OsString::from("DAGRUN_BUS_JOB_GID"),
+                    OsString::from("4294967295"),
+                ),
+            ])
+            .unwrap(),
+        );
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bus-masking-identity"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
     fn wrapper_argv_and_quoting_are_exact() {
         assert_eq!(
             wrapper().argv("echo hi", 7, false),
