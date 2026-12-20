@@ -45,6 +45,250 @@ use std::time::{Duration, Instant};
 /// client verb cannot appear on one side only.
 pub const CLIENT_VERBS: [&str; 6] = ["submit", "status", "queue", "cancel", "wait", "collect"];
 
+/// Thresholds for queue-starvation grading (`#423 farmd-queue-starvation-health`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueueHealthPolicy {
+    /// Runway hours below which the queue grades `WARN` (default 4.0).
+    pub warn_hours: f64,
+    /// Runway hours below which the queue grades `ALERT` (default 1.0).
+    pub alert_hours: f64,
+    /// Fallback per-job estimated duration in seconds when estimating slot-hours (default 600).
+    pub default_job_secs: u64,
+    /// Worker freshness bound in milliseconds (default 60_000).
+    pub stale_worker_ms: u64,
+}
+
+impl Default for QueueHealthPolicy {
+    fn default() -> Self {
+        Self {
+            warn_hours: 4.0,
+            alert_hours: 1.0,
+            default_job_secs: 600,
+            stale_worker_ms: 60_000,
+        }
+    }
+}
+
+/// Queue-starvation snapshot returned by `farmd status --queue-health`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueueHealth {
+    /// Schema identifier (`farmd/queue-health/v1`).
+    pub schema: String,
+    /// Generation timestamp in epoch milliseconds.
+    pub generated_ms: u64,
+    /// `OK | WARN | ALERT`.
+    pub grade: String,
+    /// Machine-readable reason codes explaining the grade.
+    pub reasons: Vec<String>,
+    /// Queued jobs immediately eligible to run.
+    pub queued_runnable: u64,
+    /// Dependency-graph jobs waiting on unfinished parents (excluded from runway).
+    pub queued_waiting: u64,
+    /// Dependency-graph jobs blocked by a failed parent (excluded from runway).
+    pub queued_blocked: u64,
+    /// Currently running jobs.
+    pub running_jobs: u64,
+    /// Estimated slot-hours of runnable queued work.
+    pub queued_slot_hours: f64,
+    /// Estimated hours of queued runway across online claimable slots.
+    pub runway_hours: f64,
+    /// Fresh (non-stale) workers.
+    pub online_workers: u64,
+    /// Fresh workers able to claim work (`can_claim && !vetoed`).
+    pub claimable_workers: u64,
+    /// Total slots across online claimable workers.
+    pub online_slots: u64,
+    /// Busy slots across online workers.
+    pub busy_slots: u64,
+    /// Idle slots on online claimable workers.
+    pub idle_slots: u64,
+    /// Total CPU cores across online workers.
+    pub online_capacity_cpus: f64,
+    /// Free CPU cores across online claimable workers.
+    pub free_capacity_cpus: f64,
+    /// Configured `WARN` runway threshold (hours).
+    pub warn_hours: f64,
+    /// Configured `ALERT` runway threshold (hours).
+    pub alert_hours: f64,
+    /// Recommended additional slot-hours to submit to reach `warn_hours` of runway.
+    pub recommended_submit_slot_hours: f64,
+    /// Plain-language action for the coordinator or operator.
+    pub action: String,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Evaluate queue-starvation health from any `Scheduler::queue()` JSON snapshot.
+///
+/// Works uniformly across HTCondor and reference backends, counting `waiting`
+/// and `blocked` dependency-graph jobs separately from runnable `queued` work
+/// so a queue holding only blocked work still raises `ALERT`.
+pub fn evaluate_queue_health(
+    queue: &Value,
+    policy: &QueueHealthPolicy,
+    now_ms: u64,
+) -> QueueHealth {
+    let mut online_workers = 0u64;
+    let mut claimable_workers = 0u64;
+    let mut online_slots = 0u64;
+    let mut busy_slots = 0u64;
+    let mut idle_slots = 0u64;
+    let mut online_cpu_milli = 0u64;
+    let mut free_cpu_milli = 0u64;
+
+    if let Some(workers) = queue["workers"].as_array() {
+        for w in workers {
+            let last_seen = w["last_seen_ms"].as_u64().unwrap_or(0);
+            let fresh = last_seen > 0 && now_ms.saturating_sub(last_seen) <= policy.stale_worker_ms;
+            if !fresh {
+                continue;
+            }
+            online_workers += 1;
+            let ad = &w["ad"];
+            let slots = ad["slots"].as_u64().unwrap_or(0);
+            let running = ad["running"].as_u64().unwrap_or(0).min(slots);
+            let vetoed = ad["vetoed"].as_bool().unwrap_or(false);
+            let can_claim = ad["can_claim"].as_bool().unwrap_or(false);
+            let total_milli = ad["cpu_millicores"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| ad["cpus"].as_u64().unwrap_or(0).saturating_mul(1000));
+            let free_milli = ad["free_cpu_millicores"]
+                .as_u64()
+                .filter(|n| *n > 0 || ad["cpu_millicores"].as_u64().is_some_and(|t| t > 0))
+                .unwrap_or_else(|| ad["free_cpus"].as_u64().unwrap_or(0).saturating_mul(1000));
+            online_cpu_milli = online_cpu_milli.saturating_add(total_milli);
+            busy_slots = busy_slots.saturating_add(running);
+            if !vetoed && (can_claim || running > 0) {
+                online_slots = online_slots.saturating_add(slots);
+            }
+            if can_claim && !vetoed {
+                claimable_workers += 1;
+                free_cpu_milli = free_cpu_milli.saturating_add(free_milli);
+                if free_milli > 0 {
+                    idle_slots = idle_slots.saturating_add(slots.saturating_sub(running));
+                }
+            }
+        }
+    }
+
+    let mut queued_runnable = 0u64;
+    let mut queued_waiting = 0u64;
+    let mut queued_blocked = 0u64;
+    let mut running_jobs = 0u64;
+    let mut queued_slot_secs = 0.0f64;
+
+    if let Some(jobs) = queue["jobs"].as_array() {
+        for entry in jobs {
+            let job = if entry.get("job").is_some() {
+                &entry["job"]
+            } else {
+                entry
+            };
+            match job["state"].as_str().unwrap_or("") {
+                "queued" => {
+                    queued_runnable += 1;
+                    let timeout_secs = job["spec"]["timeout_secs"].as_u64().unwrap_or(0);
+                    let est_secs = job["spec"]["estimated_secs"]
+                        .as_u64()
+                        .filter(|s| *s > 0)
+                        .unwrap_or(
+                            if timeout_secs > 0 && timeout_secs < policy.default_job_secs {
+                                timeout_secs
+                            } else {
+                                policy.default_job_secs
+                            },
+                        );
+                    queued_slot_secs += est_secs as f64;
+                }
+                "waiting" => queued_waiting += 1,
+                "blocked" => queued_blocked += 1,
+                "running" => running_jobs += 1,
+                _ => {}
+            }
+        }
+    }
+
+    let queued_slot_hours = queued_slot_secs / 3600.0;
+    let effective_slots = online_slots.max(1) as f64;
+    let runway_hours = queued_slot_hours / effective_slots;
+
+    let mut reasons = Vec::new();
+    if online_workers == 0 {
+        reasons.push("no-online-workers".into());
+    }
+    if idle_slots > 0 && queued_runnable == 0 {
+        reasons.push("online-worker-idle".into());
+    }
+    if queued_waiting > 0 && queued_runnable == 0 {
+        reasons.push("only-waiting-jobs".into());
+    }
+    if queued_blocked > 0 && queued_runnable == 0 {
+        reasons.push("only-blocked-jobs".into());
+    }
+
+    let grade = if runway_hours < policy.alert_hours || (idle_slots > 0 && queued_runnable == 0) {
+        if runway_hours < policy.alert_hours {
+            reasons.push("queued-below-alert-threshold".into());
+        }
+        "ALERT"
+    } else if runway_hours < policy.warn_hours {
+        reasons.push("queued-below-warn-threshold".into());
+        "WARN"
+    } else {
+        "OK"
+    };
+
+    let target_slot_hours = policy.warn_hours * effective_slots;
+    let recommended = (target_slot_hours - queued_slot_hours).max(0.0);
+    let action = match grade {
+        "ALERT" => format!(
+            "ALERT: {idle_slots} idle slot(s), {:.2} runnable slot-hours queued ({:.2} h runway); submit at least {:.2} slot-hours of work.",
+            round2(queued_slot_hours),
+            round2(runway_hours),
+            round2(recommended),
+        ),
+        "WARN" => format!(
+            "WARN: {:.2} runnable slot-hours queued ({:.2} h runway < {:.2} h target); submit {:.2} slot-hours of work.",
+            round2(queued_slot_hours),
+            round2(runway_hours),
+            round2(policy.warn_hours),
+            round2(recommended),
+        ),
+        _ => format!(
+            "OK: {:.2} runnable slot-hours queued (~{:.2} h runway across {online_slots} online slot(s)).",
+            round2(queued_slot_hours),
+            round2(runway_hours),
+        ),
+    };
+
+    QueueHealth {
+        schema: "farmd/queue-health/v1".into(),
+        generated_ms: now_ms,
+        grade: grade.into(),
+        reasons,
+        queued_runnable,
+        queued_waiting,
+        queued_blocked,
+        running_jobs,
+        queued_slot_hours: round2(queued_slot_hours),
+        runway_hours: round2(runway_hours),
+        online_workers,
+        claimable_workers,
+        online_slots,
+        busy_slots,
+        idle_slots,
+        online_capacity_cpus: round2(online_cpu_milli as f64 / 1000.0),
+        free_capacity_cpus: round2(free_cpu_milli as f64 / 1000.0),
+        warn_hours: policy.warn_hours,
+        alert_hours: policy.alert_hours,
+        recommended_submit_slot_hours: round2(recommended),
+        action,
+    }
+}
+
 /// One scheduler backend, as the farmd client CLI sees it.
 ///
 /// Job ids, states (`queued|running|succeeded|failed|could_not_run|
@@ -586,5 +830,81 @@ mod tests {
             assert_eq!(windows_output_refusal(path), None, "{path}");
             assert_eq!(windows_collect_refusal(&[path]), None, "{path}");
         }
+    }
+
+    #[test]
+    fn queue_health_grades_ok_warn_alert_and_excludes_blocked_work() {
+        use super::{evaluate_queue_health, QueueHealthPolicy};
+        use serde_json::json;
+        let now = 1_797_800_000_000u64;
+        let policy = QueueHealthPolicy {
+            warn_hours: 4.0,
+            alert_hours: 1.0,
+            default_job_secs: 3600, // 1 slot-hour per job for exact arithmetic
+            stale_worker_ms: 60_000,
+        };
+        let busy_worker = json!({
+            "id": "w1",
+            "last_seen_ms": now - 5_000,
+            "ad": {
+                "slots": 2, "running": 2, "vetoed": false, "can_claim": true,
+                "cpus": 2, "free_cpus": 0, "cpu_millicores": 2000, "free_cpu_millicores": 0
+            }
+        });
+        let idle_worker = json!({
+            "id": "w2",
+            "last_seen_ms": now - 3_000,
+            "ad": {
+                "slots": 4, "running": 0, "vetoed": false, "can_claim": true,
+                "cpus": 4, "free_cpus": 4, "cpu_millicores": 4000, "free_cpu_millicores": 4000
+            }
+        });
+        let mk_job = |state: &str| {
+            json!({
+                "job": {"state": state, "spec": {"timeout_secs": 3600}}
+            })
+        };
+
+        // 1. Drained queue with idle online worker -> ALERT
+        let empty = json!({"jobs": [], "workers": [idle_worker]});
+        let qh = evaluate_queue_health(&empty, &policy, now);
+        assert_eq!(qh.grade, "ALERT");
+        assert_eq!(qh.idle_slots, 4);
+        assert_eq!(qh.queued_slot_hours, 0.0);
+        assert_eq!(qh.recommended_submit_slot_hours, 16.0);
+        assert!(qh.reasons.iter().any(|r| r == "online-worker-idle"));
+
+        // 2. Only waiting & blocked DAG jobs -> still ALERT (not counted as runnable)
+        let only_blocked = json!({
+            "jobs": [mk_job("waiting"), mk_job("waiting"), mk_job("blocked")],
+            "workers": [idle_worker]
+        });
+        let qh = evaluate_queue_health(&only_blocked, &policy, now);
+        assert_eq!(qh.grade, "ALERT");
+        assert_eq!(qh.queued_runnable, 0);
+        assert_eq!(qh.queued_waiting, 2);
+        assert_eq!(qh.queued_blocked, 1);
+        assert_eq!(qh.queued_slot_hours, 0.0);
+
+        // 3. 2 busy slots + 4 queued slot-hours = 2.0 h runway -> WARN (< 4h, >= 1h)
+        let warn_q = json!({
+            "jobs": [mk_job("running"), mk_job("running"), mk_job("queued"), mk_job("queued"), mk_job("queued"), mk_job("queued")],
+            "workers": [busy_worker]
+        });
+        let qh = evaluate_queue_health(&warn_q, &policy, now);
+        assert_eq!(qh.grade, "WARN");
+        assert_eq!(qh.runway_hours, 2.0);
+        assert_eq!(qh.recommended_submit_slot_hours, 4.0);
+
+        // 4. 2 busy slots + 10 queued slot-hours = 5.0 h runway -> OK (>= 4h)
+        let mut ok_jobs = vec![mk_job("running"), mk_job("running")];
+        for _ in 0..10 {
+            ok_jobs.push(mk_job("queued"));
+        }
+        let ok_q = json!({"jobs": ok_jobs, "workers": [busy_worker]});
+        let qh = evaluate_queue_health(&ok_q, &policy, now);
+        assert_eq!(qh.grade, "OK");
+        assert_eq!(qh.runway_hours, 5.0);
+        assert_eq!(qh.recommended_submit_slot_hours, 0.0);
     }
 }

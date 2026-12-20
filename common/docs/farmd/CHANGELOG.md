@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.48.0] - 2026-12-20
+
+### Added
+
+- Queue-starvation health check (`farmd status --queue-health`, `farmd/queue-health/v1`) across both HTCondor and reference backends (`#423 farmd-queue-starvation-health`):
+  - Reports `grade` (`OK | WARN | ALERT`), `queued_runnable`, `queued_waiting`, `queued_blocked`, `running_jobs`, `queued_slot_hours`, `runway_hours`, `online_workers`, `claimable_workers`, `idle_slots`, `online_capacity_cpus`, `free_capacity_cpus`, `recommended_submit_slot_hours`, and a plain-language `action` sentence.
+  - Excludes dependency-graph `waiting` and `blocked` jobs from runnable slot-hours so a farm holding only blocked work still raises `ALERT`.
+
 ## [0.47.0] - 2026-12-20
 
 ### Added
