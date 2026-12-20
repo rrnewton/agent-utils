@@ -1725,8 +1725,16 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(
         &rest[1..],
         &["request", "listen", "code-file"],
-        &["yes", "no-open", "uninstall", "launch-tray"],
+        &[
+            "yes",
+            "no-open",
+            "uninstall",
+            "launch-tray",
+            "keep-code-file",
+        ],
     )?;
+    let code_file_path = o.get("code-file").map(PathBuf::from);
+    let keep_code_file = o.flag("keep-code-file");
     let initial_code = match o.get("code-file") {
         Some(path) => Some(read_connection_code_file(path)?),
         None => None,
@@ -1766,6 +1774,8 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         return install_gui(
             request,
             initial_code,
+            code_file_path,
+            keep_code_file,
             self_bytes,
             o.get("listen").unwrap_or("127.0.0.1:0"),
             !o.flag("no-open"),
@@ -1783,6 +1793,11 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 https_wire::redeem_pairing_code(&code, Duration::from_secs(15))?;
             if let Some(tf) = request.client.token_file.as_deref() {
                 write_private_token_file(Path::new(tf), &tok)?;
+            }
+            if !keep_code_file {
+                if let Some(ref cf) = code_file_path {
+                    let _ = std::fs::remove_file(cf);
+                }
             }
             let report = install::run("apply", &request, &self_bytes)?;
             #[cfg(windows)]
@@ -2537,9 +2552,12 @@ fn spawn_installed_tray(request: &install::Request) -> Result<std::process::Chil
 /// it opens in `setup` phase with editable defaults so a user who
 /// double-clicked `farmd.exe` can preview, install, and launch the
 /// tray without hand-authoring a JSON file first.
+#[allow(clippy::too_many_arguments)]
 fn install_gui(
     initial_request: Option<install::Request>,
     initial_code: Option<https_wire::ConnectionCode>,
+    initial_code_file: Option<PathBuf>,
+    keep_code_file: bool,
     self_bytes: Vec<u8>,
     listen: &str,
     open: bool,
@@ -2647,6 +2665,8 @@ fn install_gui(
         Arc::new(Mutex::new(initial_code.clone()));
     let pending_code: Arc<Mutex<Option<https_wire::ConnectionCode>>> =
         Arc::new(Mutex::new(initial_code));
+    let pending_code_file: Arc<Mutex<Option<PathBuf>>> =
+        Arc::new(Mutex::new(initial_code_file.clone()));
     let launched_tray: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let last_activity = Arc::new(AtomicU64::new(now_ms()));
     let session = Arc::new(Mutex::new(Session {
@@ -2826,14 +2846,20 @@ fn install_gui(
                             .and_then(|o| o.remove("connection_code"))
                             .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
                             .filter(|t| !t.is_empty());
-                        let parsed_code = match pasted_code_str {
+                        let pasted_code_file = raw_val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("connection_code_file"))
+                            .and_then(|v| v.as_str().map(|t| t.trim().to_string()))
+                            .filter(|t| !t.is_empty());
+                        let (parsed_code, resolved_code_file) = match pasted_code_str {
                             Some(ref raw) => match https_wire::parse_connection_code(raw) {
-                                Ok(c) => Some(c),
+                                Ok(c) => (Some(c), None),
                                 Err(msg) => {
                                     *active_request.lock().unwrap() = None;
                                     *pending_token.lock().unwrap() = None;
                                     *pending_known_hosts.lock().unwrap() = None;
                                     *pending_code.lock().unwrap() = None;
+                                    *pending_code_file.lock().unwrap() = None;
                                     s.steps = make_steps(None);
                                     s.report = None;
                                     s.phase = "setup".into();
@@ -2844,7 +2870,30 @@ fn install_gui(
                                     );
                                 }
                             },
-                            None => preloaded_code.lock().unwrap().clone(),
+                            None => match pasted_code_file {
+                                Some(ref path) => match read_connection_code_file(path) {
+                                    Ok(c) => (Some(c), Some(PathBuf::from(path))),
+                                    Err(msg) => {
+                                        *active_request.lock().unwrap() = None;
+                                        *pending_token.lock().unwrap() = None;
+                                        *pending_known_hosts.lock().unwrap() = None;
+                                        *pending_code.lock().unwrap() = None;
+                                        *pending_code_file.lock().unwrap() = None;
+                                        s.steps = make_steps(None);
+                                        s.report = None;
+                                        s.phase = "setup".into();
+                                        s.error = msg;
+                                        return page(
+                                            "application/json",
+                                            &serde_json::to_string(&*s).unwrap(),
+                                        );
+                                    }
+                                },
+                                None => (
+                                    preloaded_code.lock().unwrap().clone(),
+                                    initial_code_file.clone(),
+                                ),
+                            },
                         };
                         match serde_json::from_value::<install::Request>(raw_val)
                             .map_err(|e| format!("bad-install-request: {e}"))
@@ -2874,6 +2923,7 @@ fn install_gui(
                                 *pending_token.lock().unwrap() = pasted_token;
                                 *pending_known_hosts.lock().unwrap() = pasted_kh;
                                 *pending_code.lock().unwrap() = parsed_code;
+                                *pending_code_file.lock().unwrap() = resolved_code_file;
                                 s.steps = make_steps(Some(&plan));
                                 s.report = Some(plan);
                                 s.phase = "planned".into();
@@ -3071,6 +3121,7 @@ fn install_gui(
                         let token_to_write = pending_token.lock().unwrap().take();
                         let kh_to_write = pending_known_hosts.lock().unwrap().take();
                         let code_to_redeem = pending_code.lock().unwrap().take();
+                        let code_file_to_delete = pending_code_file.lock().unwrap().take();
                         s.phase = "running".into();
                         drop(s);
                         let (session, self_bytes) = (session.clone(), self_bytes.clone());
@@ -3092,6 +3143,10 @@ fn install_gui(
                                                 redeem_err = Some(format!(
                                                     "Could not save credential file: {e}"
                                                 ));
+                                            } else if !keep_code_file {
+                                                if let Some(ref cf) = code_file_to_delete {
+                                                    let _ = std::fs::remove_file(cf);
+                                                }
                                             }
                                         }
                                     }

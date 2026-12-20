@@ -1836,31 +1836,21 @@ the token, so this check belongs to the code that uses it — which
 includes the walkthrough's health step, since that's real health
 through the config it just wrote.
 
-What's not proven, stated plainly. No interactive Windows shell
-click is proven yet: not the icon in a real notification area, the
-menu, keyboard selection, an Explorer restart, display scaling at
-more than one DPI, a console flash at logon, or a non-ASCII profile
-path. The pure parts — tooltip truncation, icon bits, callback
-classification, menu ids, FFI layouts, batch bytes, and DACL
-judgement over synthetic descriptors — run in the ordinary suite on
-any platform, and that isn't a click however good the tests are.
-Health likewise stays test-proven rather than live-pool-proven, and
-nothing here is a claim about a standing farm.
-
 ## The installer
 
-`farmd install plan|apply|status|gui --request FILE|-` (#3105
-farmd-tray-dashboard) installs this binary, the client config, and
-tray autostart from one typed request (`farmd/install-request/v1`
-in, `farmd/install/v1` out, `farmd/client/v1` written). The schemas,
-the four file artifacts in their order, and the six walkthrough
-steps are the same on both platforms, because a second rollback and
-recovery implementation would only drift; what differs is what the
-tray pair is and what a mode means. `install.sh` stays the Linux
-from-checkout path. The installer self-copies the binary you ran it
-from and downloads nothing, so a Windows install starts from a
-Windows binary you already have, and it installs a client — there's
-no Windows worker or server for it to install.
+`farmd install plan|apply|status|gui [--code-file FILE] [--keep-code-file] [--request FILE|-] [--launch-tray]` (#3105
+farmd-tray-dashboard) installs or upgrades this binary, the client config,
+tray autostart, and (on Windows) a per-user Apps & Features uninstall entry.
+Double-clicking `farmd.exe` opens the local browser wizard: paste a one-time
+`farmd1_` connection code from your farm portal (or pass `--code-file FILE`
+for unattended or secret-free pairing; the file is deleted after a successful
+redeem unless `--keep-code-file` is set), preview the plan, and click Install.
+The installer stops any running older tray, redeems the pairing code over
+HTTPS with pinned Ed25519 server-key verification for a private long-lived
+credential, verifies a live round trip before reporting installed, and exits
+cleanly on Finish / Close installer or idle timeout. Use `farmd uninstall` or
+`farmd install gui --uninstall` to remove an installation. `install.sh` stays
+the Linux from-checkout path.
 
 A request names `prefix`, `config_dir`, `units_dir`,
 `tray_autostart`, and a `client` holding either `server`,

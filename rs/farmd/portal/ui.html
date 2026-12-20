@@ -328,7 +328,7 @@
 
     <section class="card step-card primary-step">
       <h2>Step 1. Download &amp; Install <code>farmd</code></h2>
-      <p class="hint">Download the binary for your platform and run its install flow first. If you are also enrolling a worker or setting up an SSH tunnel, generate your <code>ssh-ed25519</code> public key here and paste it into Step 2 below.</p>
+      <p class="hint">Download the binary for your platform from this signed-in browser session (unauthenticated scripts receive the sign-in page) and run its install flow first. If you are enrolling a Linux worker or setting up an advanced SSH tunnel, generate your <code>ssh-ed25519</code> public key here and paste it into Step 2 below.</p>
 
       <div class="platform-grid">
         <div class="platform-box win-box">
@@ -365,7 +365,7 @@
                 <code id="coord-server-key">__FARMD_SERVER_KEY__</code>
                 <button type="button" class="secondary" id="copy-coord-key-btn">Copy</button>
               </div>
-              <div class="coord-explain">Ed25519 public key that <code>farmd</code> verifies before sending your token. Copy and paste this into the Windows installer in Step 1; the Linux and PowerShell pairing commands fill it in automatically.</div>
+              <div class="coord-explain">Ed25519 public key that <code>farmd</code> verifies before sending your token. Connection codes generated in Step 2 include this automatically; only needed manually for advanced setups.</div>
             </dd>
           </div>
           <div class="coord-item">

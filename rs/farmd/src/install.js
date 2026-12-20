@@ -22,6 +22,7 @@ const tokenFix = document.getElementById("token-fix");
 const retryTokenInput = document.getElementById("f-retry-token");
 let formSeeded = false;
 let closed = false;
+let lastState = null;
 
 async function call(path, method, payload) {
   const headers = {"Authorization": "Bearer " + token};
@@ -83,8 +84,8 @@ function summaryFor(state) {
   switch (state.phase) {
     case "setup":
       return state.code_from_file
-        ? "Connection code loaded from file. Click Preview plan to continue. No files have been changed yet."
-        : "Paste your connection code below and click Preview plan. No files have been changed yet.";
+        ? "Connection code loaded from file. Click Install to continue. No files have been changed yet."
+        : "Paste your connection code below and click Install. No files have been changed yet.";
     case "planned":
       return "Review the files below, then click Install. No files have been changed yet.";
     case "running":
@@ -107,6 +108,7 @@ function summaryFor(state) {
 }
 function draw(state) {
   if (closed) return;
+  lastState = state;
   const titleText = headingFor(state);
   heading.textContent = titleText;
   document.title = titleText;
@@ -172,7 +174,8 @@ function draw(state) {
   const isUninstalled = state.phase === "uninstalled";
   const finished = isDone || isFailed || isUninstallConfirm || isUninstalled;
   button.hidden = finished;
-  button.disabled = state.phase !== "planned";
+  button.disabled = !(state.phase === "planned" || state.phase === "setup");
+  button.textContent = state.existing_version ? "Upgrade farmd" : "Install farmd";
   if (tokenFix) tokenFix.hidden = !isFailed;
   recheck.hidden = !isFailed;
   recheck.disabled = false;
@@ -266,8 +269,7 @@ if (copyPubBtn) {
   });
 }
 
-setupForm.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
+async function submitPlan() {
   outcome.textContent = "";
   const connCode = (connBox?.value || "").trim();
   const sshTarget = (document.getElementById("f-ssh-target")?.value || "").trim();
@@ -301,16 +303,35 @@ setupForm.addEventListener("submit", async (ev) => {
   if (connCode) payload.connection_code = connCode;
   if (rawToken) payload.token = rawToken;
   if (sshKnownHosts) payload.ssh_known_hosts = sshKnownHosts;
+  const state = await call("/api/plan", "POST", payload);
+  draw(state);
+  return state;
+}
+
+setupForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
   try {
-    const state = await call("/api/plan", "POST", payload);
-    draw(state);
+    await submitPlan();
   } catch (e) {
     outcome.textContent = "Could not build install plan: " + e.message;
   }
 });
 button.addEventListener("click", async () => {
   button.disabled = true;
-  await call("/api/apply", "POST");
+  try {
+    if (lastState && lastState.phase === "setup") {
+      const planned = await submitPlan();
+      if (planned.phase !== "planned") {
+        button.disabled = false;
+        return;
+      }
+    }
+    await call("/api/apply", "POST");
+  } catch (e) {
+    button.disabled = false;
+    outcome.textContent = "Could not start install: " + e.message;
+    return;
+  }
   const timer = setInterval(async () => {
     try {
       const state = await refresh();

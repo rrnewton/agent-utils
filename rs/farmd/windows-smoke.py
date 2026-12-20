@@ -234,9 +234,9 @@ def main() -> int:
     # what tell a guide from a path.
     for command, name, first, least, said in (
             ("quickstart", "QUICKSTART.md", "# farmd quickstart", 10_000,
-             "interactive Windows shell"),
+             "farmd1_"),
             ("userguide", "USER_GUIDE.md", "# farmd user guide", 50_000,
-             "No interactive Windows shell")):
+             "farmd1_")):
         r = run(farmd, command)
         source = pathlib.Path(__file__).resolve().parents[2] / "common" / "docs" / "farmd" / name
         check(f"embedded {command} is the whole guide",

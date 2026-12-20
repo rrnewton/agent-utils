@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.44.4] - 2026-12-20
+
+### Changed
+
+- Auto-delete the `--code-file` (or GUI `/api/plan` `connection_code_file`) after a successful pairing-code redeem unless `--keep-code-file` is passed, made `Install farmd` / `Upgrade farmd` the single primary one-click button in the browser installer (demoting `Preview plan` to secondary), noted on the portal's Step 1 download card that downloads require a signed-in browser session, updated `windows-smoke.py` guide sentinels, and refreshed the installer section of `USER_GUIDE.md` (#3105 farmd-tray-dashboard).
+
 ## [0.44.3] - 2026-12-20
 
 ### Changed
