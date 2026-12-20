@@ -188,12 +188,16 @@ def _write_failed_file(result: RunResult) -> None:
     path = os.environ.get(FAILED_FILE_ENV)
     if not path:
         return
-    body = json.dumps([
-        {"tag": o.tag, "reason": o.reason, "returncode": o.returncode,
-         "timed_out": o.timed_out, "cpu_timed_out": o.cpu_timed_out,
-         "oomed": o.oomed, "duration_s": o.duration_s}
-        for o in result.outcomes if not o.ok and not o.aborted and not o.no_result
-    ], indent=2, sort_keys=True) + "\n"
+    body = json.dumps({
+        "failed": [
+            {"tag": o.tag, "reason": o.reason, "returncode": o.returncode,
+             "timed_out": o.timed_out, "cpu_timed_out": o.cpu_timed_out,
+             "oomed": o.oomed, "duration_s": o.duration_s}
+            for o in result.outcomes if not o.ok and not o.aborted and not o.no_result],
+        # What never ran, so a lane can't look complete beside it (#3244).
+        "not_launched": sorted({*result.not_launched, *result.skipped}),
+        "aborted": sorted(o.tag for o in result.outcomes if o.aborted),
+    }, indent=2, sort_keys=True) + chr(10)
     try:
         Path(path).write_text(body, encoding="utf-8")
     except OSError as exc:
