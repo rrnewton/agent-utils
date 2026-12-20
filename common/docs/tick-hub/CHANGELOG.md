@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.10.0] - 2026-12-20
+
+### Added
+
+- Catalog check `home-litter` scans top-level entries in `home` (default `~`) against an `allowlist` file and/or inline `allowed` names plus optional `dot_prefixes`, relaying `HEALTH:` and `ACTION: home-litter` and exiting 75 (`NO_RESULT`) on unreadable paths.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

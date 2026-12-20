@@ -1067,6 +1067,55 @@ if triggered:
 raise SystemExit(0)
 "#;
 
+const CATALOG_HOME_LITTER: &str = r##"
+import json, os, sys
+name, home_arg, allowlist_path, allowed_json, dot_prefixes_json, skill = sys.argv[1:7]
+home_dir = os.path.expanduser(home_arg)
+allowed = set(json.loads(allowed_json))
+dot_prefixes = list(json.loads(dot_prefixes_json))
+if allowlist_path:
+    try:
+        with open(allowlist_path, encoding="utf-8") as fh:
+            for line in fh:
+                entry = line.split('#', 1)[0].strip()
+                if entry:
+                    allowed.add(entry)
+    except OSError as error:
+        print(f"summary=could-not-check: could not read allowlist {allowlist_path}: {error}")
+        raise SystemExit(75)
+try:
+    entries = sorted(os.listdir(home_dir))
+except OSError as error:
+    print(f"summary=could-not-check: could not list {home_dir}: {error}")
+    raise SystemExit(75)
+unexpected = []
+for entry in entries:
+    if entry.startswith("."):
+        if any(entry.startswith(prefix) for prefix in dot_prefixes) and entry not in allowed:
+            unexpected.append(entry)
+        continue
+    if entry not in allowed:
+        unexpected.append(entry)
+safe_home = home_dir.replace("\\", "\\\\").replace('"', '\\"')
+if unexpected:
+    preview = ", ".join(unexpected[:12])
+    if len(unexpected) > 12:
+        preview += f", ... (+{len(unexpected) - 12} more)"
+    safe_preview = preview.replace("\\", "\\\\").replace('"', '\\"')
+    detail = f"{len(unexpected)} unexpected top-level entries in {safe_home}: {safe_preview}"
+    print(f'HEALTH: {name} stale age_secs=0 threshold_secs=0 detail="{detail}"')
+    print(
+        f'ACTION: {skill} count={len(unexpected)} entries="{safe_preview}" '
+        f'title="{len(unexpected)} unexpected top-level entries in {safe_home}"'
+    )
+else:
+    print(
+        f'HEALTH: {name} ok age_secs=0 threshold_secs=0 '
+        f'detail="0 unexpected top-level entries in {safe_home}"'
+    )
+raise SystemExit(0)
+"##;
+
 fn catalog_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1144,6 +1193,12 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
             ],
             3600,
             60,
+        ),
+        (
+            "home-litter",
+            &["home", "allowlist", "allowed", "dot_prefixes", "skill"],
+            604800,
+            30,
         ),
         (
             "bridge-health",
@@ -1340,6 +1395,52 @@ fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> 
                         max_behind.to_string(),
                         max_ahead.to_string(),
                         max_lag_hours.to_string(),
+                        skill,
+                    ],
+                ),
+                String::new(),
+            )
+        }
+        "home-litter" => {
+            let home = catalog_str(object, "home", where_, "~")?;
+            let allowlist = if object.get("allowlist").is_some_and(|v| !v.is_null()) {
+                catalog_str(object, "allowlist", where_, "")?
+            } else {
+                String::new()
+            };
+            let allowed = opt_str_list(object, "allowed", where_)?;
+            if allowlist.is_empty() && allowed.is_empty() {
+                return Err(TickConfigError(format!(
+                    "{where_}: home-litter requires 'allowlist' and/or a non-empty 'allowed' list"
+                )));
+            }
+            let dot_prefixes = opt_str_list(object, "dot_prefixes", where_)?;
+            for prefix in &dot_prefixes {
+                if !prefix.starts_with('.') || prefix.len() < 2 {
+                    return Err(TickConfigError(format!(
+                        "{where_}: dot_prefixes entry {prefix:?} must start with '.' and have at least 2 characters"
+                    )));
+                }
+            }
+            let skill = catalog_str(object, "skill", where_, "home-litter")?;
+            if skill.chars().any(is_whitespace) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'skill' must not contain whitespace"
+                )));
+            }
+            let allowed_json = serde_json::to_string(&allowed).unwrap();
+            let dot_prefixes_json = serde_json::to_string(&dot_prefixes).unwrap();
+            relay = true;
+            emit_skill = skill.clone();
+            (
+                catalog_cmd(
+                    CATALOG_HOME_LITTER,
+                    &[
+                        name.clone(),
+                        home,
+                        allowlist,
+                        allowed_json,
+                        dot_prefixes_json,
                         skill,
                     ],
                 ),
@@ -2539,5 +2640,88 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn home_litter_scans_visible_and_flagged_dotfiles_against_allowlist() {
+        use crate::engine::run_tick;
+        use crate::probes::{GlobFileAgeProbe, SubprocessGateRunner};
+        use crate::state::OpsState;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tick-hub-home-litter-{}-{nonce}",
+            std::process::id()
+        ));
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let allowlist = root.join("allowlist.txt");
+        std::fs::write(&allowlist, "# comment\nwork\nDesktop # inline\n").unwrap();
+        std::fs::create_dir_all(fake_home.join("work")).unwrap();
+        std::fs::write(fake_home.join(".bashrc"), "# ok dotfile\n").unwrap();
+
+        let home_str = fake_home.to_string_lossy();
+        let allow_str = allowlist.to_string_lossy();
+        let run_case = |yaml: &str| {
+            let config = config_from_yaml(yaml).unwrap();
+            run_tick(
+                &config,
+                &OpsState::default(),
+                1_000,
+                &BTreeMap::new(),
+                &SubprocessGateRunner::new(15),
+                &GlobFileAgeProbe,
+                None,
+            )
+        };
+        let cfg = format!(
+            "checks:\n  - use: home-litter\n    home: \"{home_str}\"\n    allowlist: \"{allow_str}\"\n    allowed: [bin]\n    dot_prefixes: [\".ops-\"]\n"
+        );
+
+        // 1. Clean -> ok, 0 actions
+        let ok = run_case(&cfg);
+        assert_eq!(ok.actions_emitted, 0);
+        assert!(ok
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: home-litter ok ")));
+
+        // 2. Add unexpected visible file and matching dotfile -> stale + ACTION count=2
+        std::fs::write(fake_home.join("stray.tmp"), "x").unwrap();
+        std::fs::write(fake_home.join(".ops-leak"), "y").unwrap();
+        let dirty = run_case(&cfg);
+        assert_eq!(dirty.actions_emitted, 1);
+        assert!(dirty
+            .lines
+            .iter()
+            .any(|l| l.starts_with("HEALTH: home-litter stale ")));
+        assert!(dirty.lines.iter().any(|l| {
+            l.starts_with("ACTION: home-litter count=2 ")
+                && l.contains("stray.tmp")
+                && l.contains(".ops-leak")
+        }));
+
+        // 3. Missing allowlist file -> NO_RESULT (exit 75)
+        let missing = run_case(&format!(
+            "checks:\n  - {{use: home-litter, home: \"{home_str}\", allowlist: \"/no-such-allowlist-xyz\"}}\n"
+        ));
+        assert!(missing
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NO_RESULT: home-litter ")));
+
+        // 4. Invalid config refused
+        for bad in [
+            r#"{"checks":[{"use":"home-litter"}]}"#,
+            r#"{"checks":[{"use":"home-litter","allowed":["work"],"dot_prefixes":["nodot"]}]}"#,
+        ] {
+            assert!(config_from_json(bad).is_err(), "expected refusal: {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

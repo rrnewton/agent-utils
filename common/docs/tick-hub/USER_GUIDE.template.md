@@ -56,6 +56,7 @@ checks:
   - {use: eden-checkouts, max: 5}
   - {use: git-hooks-drift, repo: ~/work/team, ref: origin/main, hooks: [pre-push, pre-commit]}
   - {use: git-ref-sync, repo: ~/work/team, local_ref: main, remote_ref: origin/main, fetch: true}
+  - {use: home-litter, allowlist: ~/.config/home-allowlist.txt, allowed: [work, Desktop]}
   - {use: bridge-health, registry: ~/work/team/.agentctl, bridge_state: ~/.local/state/bridge}
   - {use: agent-watch, registry: ~/work/team/.agentctl}
   - {use: slot-orphans, project_root: ~/work/team}
@@ -77,7 +78,10 @@ start one. `git-hooks-drift` hashes installed git hooks against a ref's
 when any hook is missing or modified and `NO_RESULT` when baselines cannot be
 read. `git-ref-sync` compares `local_ref` against `remote_ref` (optionally
 fetching first), reporting ahead/behind commit counts, divergence, and optional
-`max_lag_hours` promotion staleness. `bridge-health` treats only the documented down and degraded exits
+`max_lag_hours` promotion staleness. `home-litter` scans top-level entries in
+`home` (default `~`) against an `allowlist` file and/or inline `allowed` names
+plus optional `dot_prefixes`, emitting `ACTION: home-litter` on unexpected
+entries. `bridge-health` treats only the documented down and degraded exits
 as verdicts, while `agent-watch` and `slot-orphans` surface any failing pass,
 could-not-check included. `vibe-talk-ready` wants `/readyz`, never `/healthz`,
 because healthz is process liveness and passes while views answer 503.
