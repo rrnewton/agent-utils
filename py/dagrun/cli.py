@@ -155,7 +155,9 @@ CGROUP_SETUP_ENVIRONMENT_ERROR = (
 #: never reported" stay distinct. Mirrors the other edition.
 NO_RESULT_FILE_ENV = "DAGRUN_NO_RESULT_FILE"
 #: The failed steps as JSON, for a consumer that routes reds (#3244).
-#: Aborted and no-result steps aren't failures, so they stay out.
+#: The object also names what never launched, aborted steps and runtime
+#: skips with their reasons; no-result steps keep their own file. Mirrors
+#: the other edition.
 FAILED_FILE_ENV = "DAGRUN_FAILED_FILE"
 
 
@@ -183,12 +185,10 @@ def _write_no_result_file(result: RunResult) -> None:
     except OSError as exc:
         print(f"{PROG}: cannot write no-result file {path}: {exc}", file=sys.stderr)
 
-def _write_failed_file(result: RunResult) -> None:
-    """Write failed steps with their reasons to ``$DAGRUN_FAILED_FILE``."""
-    path = os.environ.get(FAILED_FILE_ENV)
-    if not path:
-        return
-    body = json.dumps({
+
+def _failed_file_body(result: RunResult) -> str:
+    """The failed-step report as JSON text; both editions write this shape."""
+    return json.dumps({
         "failed": [
             {"tag": o.tag, "reason": o.reason, "returncode": o.returncode,
              "timed_out": o.timed_out, "cpu_timed_out": o.cpu_timed_out,
@@ -199,8 +199,15 @@ def _write_failed_file(result: RunResult) -> None:
         "aborted": sorted(o.tag for o in result.outcomes if o.aborted),
         "runtime_skips": [{"tag": t, "reason": r} for t, r in result.runtime_skips],
     }, indent=2, sort_keys=True) + chr(10)
+
+
+def _write_failed_file(result: RunResult) -> None:
+    """Write failed steps with their reasons to ``$DAGRUN_FAILED_FILE``."""
+    path = os.environ.get(FAILED_FILE_ENV)
+    if not path:
+        return
     try:
-        Path(path).write_text(body, encoding="utf-8")
+        Path(path).write_text(_failed_file_body(result), encoding="utf-8")
     except OSError as exc:
         print(f"{PROG}: cannot write failed file {path}: {exc}", file=sys.stderr)
 

@@ -1564,18 +1564,34 @@ def _read_failed_steps(path: Path) -> list[dict[str, object]] | None:
     with contextlib.suppress(OSError):
         path.write_text("", encoding="utf-8")
     if isinstance(raw, dict):
+        # A malformed report is unreported, never partly trusted: a
+        # tagless runtime skip once read as the step "None" (#3244).
         if not all(isinstance(raw.get(k), list)
                    for k in ("failed", "not_launched", "aborted")):
             return None
-        failed = raw.get("failed")
-        tags = [x for x in failed if isinstance(x, dict)] if isinstance(failed, list) else []
+        if "runtime_skips" in raw and not isinstance(raw.get("runtime_skips"), list):
+            return None
+        failed = raw["failed"]
+        skips = raw.get("runtime_skips") or []
+        assert isinstance(failed, list) and isinstance(skips, list)
+        if not all(isinstance(x, dict) and isinstance(x.get("tag"), str) and x["tag"]
+                   for x in failed):
+            return None
+        if not all(isinstance(x, dict) and isinstance(x.get("tag"), str) and x["tag"]
+                   and isinstance(x.get("reason"), str) for x in skips):
+            return None
         unrun: list[str] = []
-        for key in ("not_launched", "aborted", "runtime_skips"):
-            value = raw.get(key)
-            if isinstance(value, list):
-                unrun.extend(x if isinstance(x, str) else str(x.get("tag"))
-                             for x in value if isinstance(x, (str, dict)))
-        return tags + ([{"tag": "", "not_launched": sorted(set(unrun))}] if unrun else [])
+        for key in ("not_launched", "aborted"):
+            value = raw[key]
+            assert isinstance(value, list)
+            if not all(isinstance(x, str) and x for x in value):
+                return None
+            unrun.extend(value)
+        unrun.extend(str(x["tag"]) for x in skips)
+        tags = [x for x in failed if isinstance(x, dict)]
+        return tags + ([{"tag": "", "not_launched": sorted(set(unrun)),
+                         "runtime_skips": [x for x in skips if isinstance(x, dict)]}]
+                       if unrun else [])
     if not isinstance(raw, list):
         return None
     return [x for x in raw if isinstance(x, dict) and isinstance(x.get("tag"), str)]
@@ -2405,7 +2421,9 @@ def run(
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
             failed_out.append(_read_failed_steps(failed_path))
+    exclusive_ran = False
     if exclusive_tags and (result == 0 or keep_going):
+        exclusive_ran = True
         # gate.py releases this run's own admission slot before queueing
         # (the parent is blocked here), then these steps run under the one
         # exclusive admission: no other gate's steps share the host while
@@ -2439,7 +2457,10 @@ def run(
         no_result_steps.extend(_read_no_result_steps(no_result_path))
         if failed_out is not None:
             failed_out.append(_read_failed_steps(failed_path))
-    if exclusive_tags and result != 0 and not keep_going and failed_out is not None:
+    if exclusive_tags and not exclusive_ran and failed_out is not None:
+        # Only a phase that never started strands its steps. One that ran
+        # and failed already reported what failed and what that stranded,
+        # and naming the whole phase again put the red in both lists.
         failed_out.append([{"tag": "", "not_launched": sorted(exclusive_tags)}])
     if no_result_out is not None:
         no_result_out.extend(no_result_steps)
@@ -3029,6 +3050,14 @@ def _write_evidence_records(
             x for entry in failed or []
             for x in (entry["not_launched"] if isinstance(entry.get("not_launched"), list) else [])  # type: ignore[attr-defined]
             if isinstance(x, str)}),
+        # The reasons, not only the tags they stranded (#3244).
+        "runtime_skips": [
+            {"tag": tag, "reason": reason} for tag, reason in sorted({
+                (str(x["tag"]), str(x["reason"])) for entry in failed or []
+                for x in (entry["runtime_skips"]  # type: ignore[attr-defined]
+                          if isinstance(entry.get("runtime_skips"), list) else [])
+                if isinstance(x, dict) and isinstance(x.get("tag"), str)
+                and isinstance(x.get("reason"), str)})],
         "cross_coverage": {
             "expected_nodes": expected_cross,
             "missing_nodes": coverage.missing,
@@ -4532,9 +4561,22 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             timing_dir, expected_timing
         )
 
+        stranded = sorted({
+            x for phase in failed_steps for entry in phase or []
+            for x in (entry["not_launched"]  # type: ignore[attr-defined]
+                      if isinstance(entry.get("not_launched"), list) else [])
+            if isinstance(x, str)})
+        skip_reasons: dict[str, list[str]] = {}
+        for phase in failed_steps:
+            for entry in phase or []:
+                raw_skips = entry.get("runtime_skips")
+                for skip in raw_skips if isinstance(raw_skips, list) else []:
+                    if isinstance(skip, dict):
+                        skip_reasons.setdefault(str(skip.get("tag")), []).append(
+                            str(skip.get("reason")))
+
         def finish(final_code: int, verdict: str) -> int:
-            if verdict == "pass" and any(
-                    x.get("not_launched") for phase in failed_steps for x in phase or []):
+            if verdict == "pass" and stranded:
                 verdict = "partial"
             if evidence is None:
                 return final_code
@@ -4599,14 +4641,28 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         or coverage_state.unreadable
         or coverage_state.missing
         or timing_missing
+        or stranded
     ):
-        # Every selected node passed, but a cross node that declared itself partial passes with
-        # checks that never ran. Say so here, where "OK" would otherwise be the last word.
-        unconfirmed = coverage_state.unreadable or coverage_state.missing or timing_missing
-        state = "PARTIAL or could not be confirmed" if unconfirmed else "PARTIAL"
-        print(f"\nvalidate: cross-language coverage was {state}:")
-        for line in coverage_state.lines:
-            print(line)
+        # Nothing failed, but a cross node that declared itself partial passes
+        # with checks that never ran, and a runtime skip strands its
+        # dependents while dagrun still exits 0. Say so here, where "OK"
+        # would otherwise be the last word and gate would ledger a pass.
+        if (coverage_state.skipped or coverage_state.unreadable
+                or coverage_state.missing or timing_missing):
+            unconfirmed = coverage_state.unreadable or coverage_state.missing or timing_missing
+            state = "PARTIAL or could not be confirmed" if unconfirmed else "PARTIAL"
+            print(f"\nvalidate: cross-language coverage was {state}:")
+            for line in coverage_state.lines:
+                print(line)
+        stranded_lines = [
+            f"  {tag}: never ran"
+            + (f" (runtime-skip: {'; '.join(sorted(set(skip_reasons[tag])))})"
+               if skip_reasons.get(tag) else "")
+            for tag in stranded]
+        if stranded_lines:
+            print("\nvalidate: selected steps that never ran:")
+            for line in stranded_lines:
+                print(line)
         reasons: list[str] = []
         if coverage_state.skipped:
             reasons.append(
@@ -4625,10 +4681,18 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                 f"{len(timing_missing)} selected timing gate(s) left no primary "
                 "timing record"
             )
-        verdict = f"validate: PARTIAL - every selected node passed, but {'; '.join(reasons)}"
-        announce_partial(verdict, coverage_state.lines, os.environ)
+        if stranded:
+            reasons.append(
+                f"{len(stranded)} selected step(s) never ran ({', '.join(stranded)})")
+        verdict = ("validate: PARTIAL - nothing failed, but " if stranded
+                   else "validate: PARTIAL - every selected node passed, but ")
+        verdict += "; ".join(reasons)
+        announce_partial(
+            verdict, [*coverage_state.lines, *stranded_lines], os.environ)
         print(f"\n{verdict}")
-        if not args.groups:
+        if not args.groups and not stranded:
+            # A tree whose selected steps didn't all run hasn't passed
+            # locally, whatever the exit code says.
             record_local_validate_pass()
         return finish(0, "partial")
     print("\nvalidate: OK")

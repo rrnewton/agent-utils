@@ -5,6 +5,10 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.3] - 2026-12-20
+
+- Dagrun CLI records work in this commit.
+
 ## [0.24.2] - 2026-12-20
 
 - Dagrun CLI records work in this commit.
@@ -17,7 +21,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Added
 
-- `$DAGRUN_FAILED_FILE` receives the failed steps as JSON, with reasons, in both editions (#3244). Aborted and no-result steps stay out, so a consumer can route reds from records rather than scraping a transcript.
+- `$DAGRUN_FAILED_FILE` receives the failed steps as JSON, with reasons, in both editions (#3244). Its object also names what never launched, aborted steps and runtime skips with their reasons, while no-result steps keep their own file, so a consumer can route reds from records rather than scraping a transcript.
 
 ## [0.23.0] - 2026-12-18
 
