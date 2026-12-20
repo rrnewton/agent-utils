@@ -124,7 +124,11 @@ impl LinuxTray {
                 return Err("tray-bus: reply timed out".into());
             }
             for m in self.pump()? {
-                if m.reply_serial == Some(want) {
+                if m.reply_serial == Some(want)
+                    && m.sender
+                        .as_deref()
+                        .is_none_or(|s| s == "org.freedesktop.DBus")
+                {
                     if m.kind == 3 {
                         return Err("tray-bus: call refused".into());
                     }
@@ -138,7 +142,12 @@ impl LinuxTray {
         let mut buf = [0u8; 8192];
         match self.stream.read(&mut buf) {
             Ok(0) => return Err("tray-bus: closed".into()),
-            Ok(n) => self.incoming.extend(&buf[..n]),
+            Ok(n) => {
+                if self.incoming.len() + n > 1 << 20 {
+                    return Err("tray-bus: oversize".into());
+                }
+                self.incoming.extend(&buf[..n])
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -148,7 +157,12 @@ impl LinuxTray {
             Err(e) => return Err(format!("tray-bus: {e}")),
         }
         let mut out = Vec::new();
+        let mut count = 0;
         while let Some((m, n)) = parse(&self.incoming)? {
+            count += 1;
+            if count > 64 {
+                return Err("tray-bus: message flood".into());
+            }
             self.incoming.drain(..n);
             if m.kind == 1 {
                 self.answer(&m)?;
@@ -228,7 +242,7 @@ impl LinuxTray {
             e(entries, "ToolTip", "(sa(iiay)ss)", &|b| {
                 align(b, 8);
                 put_str(b, "");
-                put_u32(b, 0);
+                put_array(b, 8, |_| {});
                 put_str(b, &tip);
                 put_str(b, "");
             });
@@ -257,7 +271,7 @@ impl LinuxTray {
                 put_u32(&mut b, 1);
                 align(&mut b, 8);
                 put_i32(&mut b, 0);
-                put_u32(&mut b, 0);
+                put_array(&mut b, 8, |_| {});
                 put_array(&mut b, 1, |kids| {
                     for (i, item) in self.state.menu.iter().enumerate() {
                         put_sig(kids, "(ia{sv}av)");
@@ -414,5 +428,22 @@ mod tests {
             None => unsafe { std::env::remove_var("DBUS_SESSION_BUS_ADDRESS") },
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn properties_wire_parses_whole() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let _ = b;
+        let tray = LinuxTray {
+            stream: a,
+            serial: 0,
+            incoming: Vec::new(),
+            state: crate::tray::unavailable("x", 1),
+            action: None,
+            name: "x".into(),
+        };
+        let body = tray.properties();
+        let mut r = Reader { b: &body, at: 0 };
+        r.skip("a{sv}").unwrap();
+        assert_eq!(r.at, body.len());
     }
 }

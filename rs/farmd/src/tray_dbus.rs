@@ -80,9 +80,9 @@ pub(crate) struct Message {
     pub body: Vec<u8>,
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) at: usize,
 }
 impl Reader<'_> {
     fn align(&mut self, n: usize) {
@@ -112,7 +112,7 @@ impl Reader<'_> {
         String::from_utf8(s.to_vec()).map_err(|_| "dbus-utf8".to_string())
     }
     /// Skip one complete value of `sig`, bounded by the buffer.
-    fn skip(&mut self, sig: &str) -> Result<(), String> {
+    pub(crate) fn skip(&mut self, sig: &str) -> Result<(), String> {
         let (n, _) = self.skip_one(sig)?;
         if n != sig.len() {
             return Err("dbus-signature".into());
@@ -155,6 +155,12 @@ impl Reader<'_> {
             }
             'a' => {
                 let len = self.u32()? as usize;
+                self.align(match sig.as_bytes().get(1) {
+                    Some(b'(' | b'{' | b'x' | b't' | b'd') => 8,
+                    Some(b'n' | b'q') => 2,
+                    Some(b'y' | b'g' | b'v') => 1,
+                    _ => 4,
+                });
                 let end = self.at + len;
                 let (used, _) = (1, ());
                 let inner = &sig[1..];
