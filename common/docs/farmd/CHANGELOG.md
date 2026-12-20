@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.8] - 2026-12-19
+
+### Fixed
+
+- Empty arrays carry element padding, incoming and message counts stay bounded, tray replies must come from the bus, and the dashboard token never rides argv (#3105 farmd-tray-dashboard).
+
 ## [0.37.7] - 2026-12-19
 
 ### Fixed
