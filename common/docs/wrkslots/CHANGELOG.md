@@ -114,10 +114,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   finish never ends the item deadline, and the field holds the
   real wall time only where a finish -- the Git finish, a mixed
   row's included -- ends one at its first deletion. No removal
-  behaviour changed. The whole clean and salvaged regressions
-  now spend past both item clocks in the archive copy, the
-  removal sequence's cleanup and the teardown as well as the
-  enumeration, so none of those stretches can drop out silently,
+  behaviour changed. The salvaged regression now spends past
+  both item clocks in the archive copy, and the whole clean and
+  salvaged regressions each spend past both in the removal
+  sequence's cleanup and the teardown as well as the
+  enumeration -- a clean checkout archives nothing, so it has
+  no copy -- and none of those stretches can drop out silently,
   and the stack still hasn't regated, landed or touched a real
   daemon.
 
