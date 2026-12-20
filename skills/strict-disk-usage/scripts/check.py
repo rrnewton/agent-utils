@@ -71,7 +71,7 @@ def config_text(root: Path) -> str:
 
 def find(text: str, key: str) -> str | None:
     for line in text.splitlines():
-        match = re.match(rf"{key}:\s*([^\s#]+)\s*$", line)
+        match = re.match(rf"{key}\s*[:=]\s*([^\s#,}}]+)\s*$", line)
         if match:
             return match.group(1).strip(chr(34)+chr(39))
     return None
@@ -100,8 +100,9 @@ def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
         return {"team": name, "status": "not started",
                 "gaps": ["no .wrkslots.yml"], "checks": checks}
     text = config_text(root)
-    section_match = re.search(r"(?m)^worktrees_image:\s*\n((?:[ \t]+[^\n]*\n?)*)", text)
-    section = "\n".join(line.strip() for line in section_match.group(1).splitlines()) if section_match else ""
+    section_match = re.search(r"(?m)^worktrees_image:\s*(?:\{([^}]*)\}|\n((?:[ \t]+[^\n]*\n?)*))", text)
+    raw_section = (section_match.group(1) or section_match.group(2) or "") if section_match else ""
+    section = "\n".join(part.strip() for part in re.split(r"[\n,]", raw_section))
     image = find(section, "path") if section else None
     machines = re.search(r"machines[^\]]*\[([^\]]*)\]", section)
     host = socket.gethostname().split(".")[0]
@@ -302,9 +303,8 @@ def main() -> int:
         report["eden_checkouts"] = "unknown"
     elif pgrep.returncode == 0:
         try:
-            report["eden_checkouts"] = len(subprocess.run(
-                ["eden", "list"], capture_output=True, text=True, timeout=30, check=False
-            ).stdout.splitlines())
+            run = subprocess.run(["eden", "list"], capture_output=True, text=True, timeout=30, check=False)
+            report["eden_checkouts"] = len(run.stdout.splitlines()) if run.returncode == 0 else "unknown"
         except (OSError, subprocess.TimeoutExpired):
             report["eden_checkouts"] = "unknown"
     else:
@@ -348,26 +348,51 @@ def main() -> int:
     if isinstance(report["eden_checkouts"], int) and report["eden_checkouts"] > 5:
         host_gaps.append(f"{report['eden_checkouts']} Eden checkouts on this host")
     exempt_name, _, exempt_cwd = args.top_coordinator.partition("=")
-    exempt_cwd = os.path.expanduser(exempt_cwd).rstrip("/")
-    registered = False
-    for root in roots.values():
-        record = Path(root) / ".agentctl/agents" / exempt_name / "agent.json"
-        try:
-            registered = json.loads(record.read_text(encoding="utf-8")).get("name") == exempt_name
-        except (OSError, ValueError):
-            pass
-    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"]
-    if exempt_name and exempt_cwd and registered:
-        matching = [r for r in outside if str(r["cwd"]).rstrip("/") == exempt_cwd]
-        if matching:
-            outside.remove(matching[0])
+    exempt_cwd = os.path.realpath(os.path.expanduser(exempt_cwd)) if exempt_cwd else ""
+    exempt_pid = 0
+    if exempt_name and "/" not in exempt_name and ".." not in exempt_name:
+        for root in roots.values():
+            try:
+                designation = json.loads((Path(root) / ".agentctl/coordinator.json").read_text(encoding="utf-8"))
+                record = json.loads((Path(root) / ".agentctl/agents" / exempt_name / "agent.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(designation, dict) or not isinstance(record, dict):
+                continue
+            if designation.get("name") != exempt_name or record.get("name") != exempt_name:
+                continue
+            if os.path.realpath(str(record.get("cwd", ""))) != exempt_cwd:
+                continue
+            identity = record.get("custom_process_identity")
+            if isinstance(identity, dict) and isinstance(identity.get("pid"), int):
+                exempt_pid = identity["pid"]
+            break
+    def proved_coordinator(row: dict[str, object]) -> bool:
+        if not exempt_pid or os.path.realpath(str(row["cwd"])) != exempt_cwd:
+            return False
+        pid = int(row["pid"])  # type: ignore[arg-type]
+        for _ in range(12):
+            if pid == exempt_pid:
+                return True
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                pid = int(stat_text.rsplit(") ", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                return False
+            if pid <= 1:
+                return False
+        return False
+    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"
+               and not proved_coordinator(r)]
     farmd = store["farmd"]
     if isinstance(farmd, dict) and farmd.get("images_in_home") and not on_image(str(farmd.get("state")), mnt):
         host_gaps.append(f"farmd images in home: {farmd['images_in_home']}")
-    opened = [r for r in fleet if r["team"] != "unattributed" and r["open_outside_designated"]]
+    opened = [r for r in fleet if r["team"] != "unattributed" and r["open_outside_designated"] and not proved_coordinator(r)]
     if opened:
         host_gaps.append(f"{len(opened)} team agents hold files outside designated areas (inferred)")
-    failed_units = [n for n, v in service.items() if "error" in v]
+    farmd_units = farmd if isinstance(farmd, dict) else {}
+    failed_units = [n for n, v in service.items() if "error" in v] + [
+        n for n in ("worker", "tunnel") if isinstance(farmd_units.get(n), dict) and "error" in farmd_units[n]]
     if failed_units:
         host_gaps.append(f"systemctl couldn't check: {', '.join(failed_units[:6])}")
     if report["eden_checkouts"] == "unknown":
