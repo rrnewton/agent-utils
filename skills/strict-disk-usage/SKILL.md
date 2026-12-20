@@ -30,7 +30,7 @@ host mounts, Eden count, agents working outside slots, and an I/O sample.
 - Target directories, buck-out, and the shared kache store live together in a
   build cache image with reflinks. Podman gets its own image, farmd gets limited
   state for inputs and outputs, and job work stays in its governed image.
-- Critical dev servers don't host fbsource or Eden. That work runs on AgentCloud
+- Critical dev servers don't host large monorepo or Eden checkouts. That work runs elsewhere
   or another devserver.
 - Services are persistent units ordered after storage mounts. Transient units
   vanish at reboot while unwanted persistent ones return, so boot behaviour gets
