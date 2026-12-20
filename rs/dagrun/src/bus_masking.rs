@@ -45,7 +45,9 @@ fn unescape(field: &[u8]) -> Vec<u8> {
     }
     out
 }
-fn mounts() -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+/// (root, point, fstype), as bytes.
+type Mount = (Vec<u8>, Vec<u8>, Vec<u8>);
+fn mounts() -> Result<Vec<Mount>, String> {
     let raw =
         std::fs::read("/proc/self/mountinfo").map_err(|_| "bus-masking-mountinfo".to_string())?;
     let mut out = Vec::new();
