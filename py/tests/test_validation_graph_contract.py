@@ -2148,7 +2148,7 @@ def test_a_policy_path_names_the_steps_that_invoke_it(
                 assert done.returncode == 0, (cmd, done.stdout, done.stderr)
                 # Dry runs execute recursive-make lines with the shell
                 # around them; today's Makefiles pass -n themselves and
-                # use no $(shell), so this stays a read in practice.
+                # barely use $(shell), so this stays a read in practice.
                 if re.search(direct, done.stdout):
                     return True
         return False
