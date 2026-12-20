@@ -834,7 +834,7 @@ def _policy(
             discovered = discovered_slot_project(slot_dir)
             if discovered is not None:
                 project, explicit, healed_slot_project = slot_dir, False, discovered
-        slot_command, held_slot, isolation, cwd, eden_checkout = _slot_shell_command(record.slot, isolation=record.slot_isolation,
+        slot_command, held_slot, isolation, cwd, eden_checkout, _slot_type = _slot_shell_command(record.slot, isolation=record.slot_isolation,
             project=project, explicit_project=explicit, registry=manager.registry,
             checkout_alias=record.slot_checkout_alias)
         # Root first (#3195 agentctl-eden-slot-launch review): an old
@@ -868,7 +868,7 @@ def _policy(
                 "; its mount is missing or dead, so restore the mount and retry")
         if isolation == "root":
             executable = manager.client._harness_executable(record.harness)
-            relay_command, _held, relay_isolation, relay_cwd, _eden = _slot_shell_command(record.slot, isolation=isolation,
+            relay_command, _held, relay_isolation, relay_cwd, _eden, _relay_type = _slot_shell_command(record.slot, isolation=isolation,
                 project=project, explicit_project=explicit, command=(executable, *arguments),
                 registry=manager.registry)
             if str(Path(relay_cwd).resolve()) != record.cwd or relay_isolation != isolation:

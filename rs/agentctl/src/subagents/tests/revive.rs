@@ -4587,7 +4587,7 @@ fn an_eden_muse_alias_replays_on_revive_twice() {
         assert_eq!(
             commands.last().unwrap().1,
             format!(
-                "exec wrkslots run s1 --cwd {} --isolation userns --checkout-alias {}",
+                "exec wrkslots run s1 --slot-type agent --cwd {} --isolation userns --checkout-alias {}",
                 eden.alias.display(),
                 eden.alias.display()
             )
@@ -4730,6 +4730,47 @@ fn revive_refuses_a_dead_eden_mount_behind_an_empty_alias() {
         if mount == "missing" {
             fs::write(&eden.mount, "not a mount\n").unwrap();
         }
+    }
+    assert_eq!(manager.load("worker").unwrap().token, old.token);
+    assert_eq!(
+        fixture.client.tab_cwds.lock().unwrap().len(),
+        1,
+        "only the original start made a tab"
+    );
+    assert_eq!(fixture.client.slot_commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_record_naming_a_validate_slot_refuses_its_relaunch_by_name() {
+    // #3132 slot-type-launch: revive asks shell-command again, so a
+    // record an older pairing or a hand wrote meets the same named
+    // refusal a start does. The plan and the real revive agree, and
+    // the record stands for a coordinator rather than being moved.
+    let fixture = Fixture::new();
+    let eden = EdenSlot::new(&fixture, "cgroup");
+    let old = dead_eden_muse(&fixture, &eden, "cgroup", false);
+    eden.make_validate();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(eden.script.clone());
+    let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    // The real revive carries the same refusal as its error.
+    let reasons = [
+        plan["reason"].as_str().unwrap_or_default().to_owned(),
+        manager
+            .revive("worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string(),
+    ];
+    for reason in &reasons {
+        assert!(
+            reason.contains("is a validate slot, and agentctl binds lanes to agent slots only")
+                && reason.contains(&format!(
+                    "wrkslots run s1 --slot-type validate --cwd {} -- COMMAND",
+                    eden.mount.display()
+                )),
+            "{reason}"
+        );
     }
     assert_eq!(manager.load("worker").unwrap().token, old.token);
     assert_eq!(

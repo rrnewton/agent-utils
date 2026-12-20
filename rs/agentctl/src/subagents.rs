@@ -8905,6 +8905,10 @@ pub struct SlotShell {
     /// An Eden slot's mount, kept beside the landing directory because
     /// an alias can stand empty while the checkout behind it is gone.
     pub eden_checkout: Option<PathBuf>,
+    /// The slot type the slot manager carried (#3132); `None` for a
+    /// coordinator box, which is no slot at all. Only `agent` can
+    /// stand here, since a validate slot refuses in the call.
+    pub slot_type: Option<String>,
 }
 
 /// Canonicalise a directory wrkslots named, refusing one that isn't
@@ -9008,6 +9012,39 @@ pub const RELAY_HARNESSES: [&str; 3] = ["claude", "codex", "muse"];
 /// Both relayed harnesses show this hint only while a turn is running.
 const RELAY_WORKING_MARKER: &str = "esc to interrupt";
 
+/// Slot types wrkslots holds.
+pub(crate) const SLOT_TYPES: [&str; 2] = ["agent", "validate"];
+
+/// Why agentctl won't bind a lane to a validate slot, and what to do
+/// (#3132).
+///
+/// The lifecycle decides this rather than the launch, which is the
+/// easy half: wrkslots can box a validate checkout perfectly well.
+/// A lane bound to one couldn't finish, though. Validate slots
+/// can't carry an agent handoff, so the `slot-blockers` judgement
+/// a plain stop asks for reports `no-handoff` for good; removal
+/// skips salvage because the checkout is a throwaway run checkout;
+/// `release` refuses the type; and `recycle` is agent-only by
+/// its own words, since a validation row exists to be removed.
+/// Supporting the bind would mean redefining what a validate slot
+/// is, so agentctl refuses by name and points at the two routes
+/// that stand. Both editions say this verbatim.
+pub(crate) fn validate_slot_refusal(slot: &str, checkout: Option<&Path>) -> String {
+    let mut run = format!("wrkslots run {slot} --slot-type validate");
+    if let Some(checkout) = checkout {
+        run.push_str(&format!(" --cwd {}", checkout.display()));
+    }
+    format!(
+        "slot '{slot}' is a validate slot, and agentctl binds lanes to agent slots only \
+         (#3132 slot-type-launch): a validate slot can't carry the handoff a plain stop \
+         requires, wrkslots doesn't salvage its work, and recycle refuses it, so a lane \
+         bound to one couldn't finish its own lifecycle. For a lane, create a fresh agent \
+         slot (wrkslots create NEW --slot-type agent ...) and start it with --slot NEW; an \
+         Eden lane needs cgroup isolation for Sapling work. To run a command in this \
+         checkout instead, use {run} -- COMMAND"
+    )
+}
+
 /// Why a registry `launch_env` cannot start a harness behind a root slot relay: the relay runs
 /// the boxed harness line directly, with no interactive shell to take the environment line.
 const LAUNCH_ENV_RELAY_REFUSAL: &str = "profile config launch_env does not apply under root slot isolation; use userns or cgroup isolation, or remove launch_env";
@@ -9084,12 +9121,15 @@ fn wrkslots_slot_blockers_skew(code: Option<i32>, stderr: &str) -> bool {
 
 /// Ask the slot manager for the exec-only command line that boxes a pane shell.
 ///
-/// Returns the command line, the slot directory (the agent's working directory), and the
-/// effective isolation. Runs `wrkslots [--project-root DIR] shell-command SLOT
-/// [--isolation MODE] --format json [-- COMMAND...]` in `project`, bounded at 60 seconds; a
-/// `command` replaces the interactive shell in the line. For a coordinator box it runs
-/// `shell-command --box --name NAME --cwd DIR [--writable SCOPE]` instead, and the returned
-/// directory is the box's working directory.
+/// Returns the command line, the slot directory, the effective isolation, where the
+/// pane lands, and the slot type the manager carried. Runs `wrkslots [--project-root DIR]
+/// shell-command SLOT [--isolation MODE] --format json [-- COMMAND...]` in `project`,
+/// bounded at 60 seconds; a `command` replaces the interactive shell in the line.
+/// Agentctl names no type in the call, because the record is the one place that knows
+/// it, and a validate slot refuses here, before any record, tab or pane, on every
+/// route that asks. For a coordinator box it runs `shell-command --box --name NAME
+/// --cwd DIR [--writable SCOPE]` instead, and the returned directory is the box's
+/// working directory.
 pub fn slot_shell_command(
     launch: &SlotLaunch,
     project: &Path,
@@ -9291,12 +9331,44 @@ pub fn slot_shell_command(
             "an alias was asked for and no Eden checkout came back",
         ));
     }
+    // The landing check above runs first, so a manager predating
+    // #3195 still meets that refusal rather than this one. A manager
+    // that names a landing directory but no type is the #3195-era
+    // pairing: its omitted --slot-type defaulted to agent and a
+    // mismatch refused, so a reply that stands proves an agent slot,
+    // and requiring the field would break a pairing that works.
+    // What the reply does carry has to be a type wrkslots holds, and
+    // a coordinator box carries none, since it is no slot at all.
+    let slot_type = if launch.project_box {
+        if object.contains_key("slot_type") {
+            return Err(invalid("a coordinator box carries a slot type"));
+        }
+        None
+    } else {
+        let held = match object.get("slot_type") {
+            None => "agent",
+            Some(value) => value
+                .as_str()
+                .filter(|held| SLOT_TYPES.contains(held))
+                .ok_or_else(|| invalid(&format!("unknown slot type {value}")))?,
+        };
+        if held == "validate" {
+            // The run route names the checkout itself, never an
+            // alias: an alias exists only inside the box that binds it.
+            return Err(fail(validate_slot_refusal(
+                slot,
+                Some(eden_checkout.as_deref().unwrap_or(&cwd)),
+            )));
+        }
+        Some(held.to_owned())
+    };
     Ok(SlotShell {
         line: line.to_owned(),
         slot_path: PathBuf::from(slot_path),
         isolation: effective.to_owned(),
         cwd,
         eden_checkout,
+        slot_type,
     })
 }
 
@@ -29317,14 +29389,44 @@ pub(crate) mod tests {
     /// `shell-command --format json` (or fails, when told to).
     fn fake_wrkslots(root: &Path, slot_path: &Path, behaviour: &str) -> PathBuf {
         let script = root.join(format!("fake-wrkslots-{behaviour}"));
+        // A slot reply carries the record's type and a coordinator
+        // box carries none (#3132), so the fake answers by what it
+        // was asked, as wrkslots does.
+        let slot_reply = |extra: &str| {
+            format!(
+                "case \" $* \" in *\" --box \"*) \
+                 printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\"{extra}}}\\n' ;; \
+                 *) printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \
+                 \"slot_type\": \"agent\", \"cwd\": \"{0}\"{extra}}}\\n' ;; esac",
+                slot_path.display()
+            )
+        };
         let body = match behaviour {
-            "ok" => format!(
+            "ok" => slot_reply(""),
+            "fail" => "echo 'unknown slot s9' >&2; exit 3".to_owned(),
+            "root" => slot_reply(", \"isolation\": \"root\""),
+            "validate" => format!(
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \
+                 \"slot_type\": \"validate\", \"cwd\": \"{0}\", \"isolation\": \"cgroup\"}}\\n'",
+                slot_path.display()
+            ),
+            "no-type" => format!(
                 "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\"}}\\n'",
                 slot_path.display()
             ),
-            "fail" => "echo 'unknown slot s9' >&2; exit 3".to_owned(),
-            "root" => format!(
-                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \"cwd\": \"{0}\", \"isolation\": \"root\"}}\\n'",
+            "unknown-type" => format!(
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \
+                 \"slot_type\": \"bogus\", \"cwd\": \"{0}\"}}\\n'",
+                slot_path.display()
+            ),
+            "old-validate" => format!(
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \
+                 \"slot_type\": \"validate\"}}\\n'",
+                slot_path.display()
+            ),
+            "box-type" => format!(
+                "printf '{{\"command\": \"exec boxed-shell\", \"slot_path\": \"{0}\", \
+                 \"slot_type\": \"agent\"}}\\n'",
                 slot_path.display()
             ),
             _ => "echo 'not json'".to_owned(),
@@ -29345,7 +29447,8 @@ done
 if [ -n "$owner_call" ]; then
   printf '%s\n' "$*" >> '@CALLS@'
   if [ "$owner_call" = status ]; then
-    printf '{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent", "purpose": "the slot purpose"}]}\n' "$slot"
+    slot_type=agent; [ -e '@VALIDATE@' ] && slot_type=validate
+    printf '{"active": [{"slot": "%s", "generation": 3, "agent": "slot-agent", "slot_type": "%s", "purpose": "the slot purpose"}]}\n' "$slot" "$slot_type"
     exit 0
   fi
   if [ -e '@ONCE@' ]; then rm '@ONCE@'; echo 'REFUSED: owner generation not yet visible' >&2; exit 3; fi
@@ -29356,6 +29459,10 @@ fi
 "#
         .replace("@CALLS@", &owner_calls.display().to_string())
         .replace("@ONCE@", &refuse_once.display().to_string())
+        .replace(
+            "@VALIDATE@",
+            &root.join("status-validate").display().to_string(),
+        )
         .replace("@REFUSE@", &refuse.display().to_string());
         write_executable(
             &script,
@@ -29410,6 +29517,7 @@ fi
         pub(super) script: PathBuf,
         calls: PathBuf,
         alias_root: PathBuf,
+        validate_marker: PathBuf,
     }
 
     impl Drop for EdenSlot {
@@ -29446,6 +29554,7 @@ fi
                 canonical(&alias),
             );
             let calls = fixture.root.join("eden-wrkslots-calls");
+            let validate_marker = fixture.root.join("eden-validate");
             let bin = fixture.root.join("bin");
             fs::create_dir_all(&bin).unwrap();
             let script = bin.join("wrkslots");
@@ -29465,9 +29574,11 @@ while [ $# -gt 0 ]; do
 done
 cwd='@MOUNT@'; alias_json=null; extra=
 if [ -n "$alias" ]; then cwd=$alias; alias_json="\"$alias\""; extra=" --checkout-alias $alias"; fi
-printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":"@SLOT@","cwd":"%s","isolation":"%s","checkout":{"kind":"eden","path":"@MOUNT@"},"checkout_alias":%s}\n' "$cwd" "$mode" "$extra" "$cwd" "$mode" "$alias_json"
+slot_type=agent; [ -e '@VALIDATE@' ] && slot_type=validate
+printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%s","slot_path":"@SLOT@","slot_type":"%s","cwd":"%s","isolation":"%s","checkout":{"kind":"eden","path":"@MOUNT@"},"checkout_alias":%s}\n' "$slot_type" "$cwd" "$mode" "$extra" "$slot_type" "$cwd" "$mode" "$alias_json"
 "#
             .replace("@CALLS@", &calls.display().to_string())
+            .replace("@VALIDATE@", &validate_marker.display().to_string())
             .replace("@DEFAULT@", configured_isolation)
             .replace("@MOUNT@", &mount.display().to_string())
             .replace("@SLOT@", &slot_path.display().to_string());
@@ -29480,7 +29591,13 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
                 script,
                 calls,
                 alias_root,
+                validate_marker,
             }
+        }
+
+        /// The record now says this slot is a validate slot (#3132).
+        pub(super) fn make_validate(&self) {
+            fs::write(&self.validate_marker, "").unwrap();
         }
 
         pub(super) fn launch(
@@ -29744,7 +29861,7 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
                 [(
                     pane.clone(),
                     format!(
-                        "exec wrkslots run s1 --cwd {} --isolation {mode}{alias_arg}",
+                        "exec wrkslots run s1 --slot-type agent --cwd {} --isolation {mode}{alias_arg}",
                         landing.display()
                     )
                 )],
@@ -29926,6 +30043,160 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
         }
     }
 
+    /// #3132 slot-type-launch: wrkslots infers and carries the type,
+    /// so agentctl can say what the old mismatch couldn't -- the
+    /// lifecycle won't let a bound lane finish, and here are the two
+    /// routes that stand. Git and Eden refuse alike, an alias or a
+    /// write-sandbox launch doesn't change it, and the validate
+    /// refusal wins over root, since a fresh agent slot is the
+    /// answer either way. Nothing is created and no owner moves.
+    #[test]
+    fn a_validate_slot_refuses_a_lane_by_name_with_the_supported_routes() {
+        for (mode, alias, write_sandbox) in [
+            ("cgroup", false, false),
+            ("userns", true, false),
+            ("root", false, false),
+            ("cgroup", false, true),
+        ] {
+            let fixture = Fixture::new();
+            let eden = EdenSlot::new(&fixture, "cgroup");
+            eden.make_validate();
+            let landing = if alias { &eden.alias } else { &eden.mount };
+            let error = start_in_eden_slot(
+                &fixture,
+                &eden,
+                "worker",
+                "muse",
+                eden.launch(Some(mode), alias, write_sandbox),
+                landing,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "slot 's1' is a validate slot, and agentctl binds lanes to agent slots only \
+                     (#3132 slot-type-launch): a validate slot can't carry the handoff a plain stop \
+                     requires, wrkslots doesn't salvage its work, and recycle refuses it, so a lane \
+                     bound to one couldn't finish its own lifecycle. For a lane, create a fresh agent \
+                     slot (wrkslots create NEW --slot-type agent ...) and start it with --slot NEW; an \
+                     Eden lane needs cgroup isolation for Sapling work. To run a command in this \
+                     checkout instead, use wrkslots run s1 --slot-type validate --cwd {} -- COMMAND",
+                    eden.mount.display()
+                ),
+                "{mode} alias={alias} write_sandbox={write_sandbox}"
+            );
+            assert!(fixture.manager().load("worker").is_err(), "{mode}");
+            assert!(fixture.client.tab_cwds.lock().unwrap().is_empty(), "{mode}");
+            assert!(
+                fixture.client.slot_commands.lock().unwrap().is_empty(),
+                "{mode}"
+            );
+            assert_eq!(
+                eden.shell_calls().len(),
+                1,
+                "{mode}: no coerced second call"
+            );
+            assert!(
+                !eden.shell_calls()[0].contains("--slot-type"),
+                "agentctl leaves the type to the record: {}",
+                eden.shell_calls()[0]
+            );
+            assert!(
+                eden.calls()
+                    .iter()
+                    .all(|call| !call.contains("transfer-owner")),
+                "{mode}: {:?}",
+                eden.calls()
+            );
+        }
+        // A validate Git slot refuses in the same words, with the slot
+        // directory as the run route's checkout.
+        let fixture = Fixture::new();
+        let slot_path = fixture.root.join("worktrees/validate/s9");
+        fs::create_dir_all(&slot_path).unwrap();
+        let executable = fake_wrkslots(&fixture.root, &slot_path, "validate");
+        let error = fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    slot: Some(SlotLaunch {
+                        slot: "s9".to_owned(),
+                        isolation: Some("cgroup".to_owned()),
+                        executable: Some(executable),
+                        ..SlotLaunch::default()
+                    }),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "slot 's9' is a validate slot, and agentctl binds lanes to agent slots only"
+            ) && error.to_string().contains(&format!(
+                "wrkslots run s9 --slot-type validate --cwd {} -- COMMAND",
+                slot_path.display()
+            )),
+            "{error}"
+        );
+        assert!(fixture.manager().load("worker").is_err());
+        assert!(owner_calls(&fixture, "validate").is_empty());
+    }
+
+    /// #3132 at the one call every route makes: a #3195-era manager
+    /// that names a landing directory but no type still launches an
+    /// agent slot, a manager with no landing directory meets the
+    /// #3195 refusal first whatever it claims, and a type wrkslots
+    /// doesn't hold -- or any type on a coordinator box -- is a bad
+    /// reply rather than a launch.
+    #[test]
+    fn slot_shell_command_judges_the_carried_type_without_weakening_3195() {
+        let fixture = Fixture::new();
+        let slot_path = fixture.root.join("slots/s2");
+        fs::create_dir_all(&slot_path).unwrap();
+        let call = |behaviour: &str, project_box: bool| {
+            slot_shell_command(
+                &SlotLaunch {
+                    slot: "s2".to_owned(),
+                    project_box,
+                    executable: Some(fake_wrkslots(&fixture.root, &slot_path, behaviour)),
+                    ..SlotLaunch::default()
+                },
+                &fixture.root,
+                &[],
+            )
+        };
+        assert_eq!(
+            call("ok", false).unwrap().slot_type.as_deref(),
+            Some("agent")
+        );
+        assert_eq!(
+            call("no-type", false).unwrap().slot_type.as_deref(),
+            Some("agent"),
+            "the #3195-era pairing keeps working"
+        );
+        assert_eq!(
+            call("ok", true).unwrap().slot_type,
+            None,
+            "a box is no slot"
+        );
+        for (behaviour, project_box, needle) in [
+            ("unknown-type", false, "unknown slot type \"bogus\""),
+            (
+                "old-validate",
+                false,
+                "named no landing directory; that slot manager predates #3195",
+            ),
+            ("box-type", true, "a coordinator box carries a slot type"),
+        ] {
+            let error = call(behaviour, project_box).unwrap_err();
+            assert!(error.to_string().contains(needle), "{behaviour}: {error}");
+        }
+    }
+
     /// #3195: a real coerced write-sandbox launch. The project says
     /// root and the caller named no isolation, so a harness with no
     /// root relay asks again under userns and works at the mount —
@@ -29974,7 +30245,7 @@ printf '{"command":"exec wrkslots run s1 --cwd %s --isolation %s%s","slot_path":
             [(
                 pane,
                 format!(
-                    "exec wrkslots run s1 --cwd {} --isolation userns",
+                    "exec wrkslots run s1 --slot-type agent --cwd {} --isolation userns",
                     eden.mount.display()
                 )
             )]

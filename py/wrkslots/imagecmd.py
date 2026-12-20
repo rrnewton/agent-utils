@@ -504,7 +504,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         formatter_class=formatter,
     )
     run.add_argument("slot", help="registered slot name")
-    run.add_argument("--slot-type", choices=("agent", "validate"), default="agent", help="slot type (default: agent)")
+    run.add_argument("--slot-type", choices=("agent", "validate"), default=None, help="slot type; slot names are unique, so the record supplies it when omitted, and a type the record doesn't hold refuses (default: the record's)")
     _view_arguments(run)
     run.add_argument("--cwd", metavar="PATH", help="working directory (default: the slot directory)")
     run.add_argument(
@@ -769,7 +769,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         formatter_class=formatter,
     )
     shell_command.add_argument("slot", nargs="?", help="registered slot name (omitted with --box)")
-    shell_command.add_argument("--slot-type", choices=("agent", "validate"), default="agent", help="slot type (default: agent)")
+    shell_command.add_argument("--slot-type", choices=("agent", "validate"), default=None, help="slot type; slot names are unique, so the record supplies it when omitted, and a type the record doesn't hold refuses (default: the record's)")
     shell_command.add_argument(
         "--box",
         action="store_true",
@@ -809,7 +809,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         "--format",
         choices=("text", "json"),
         default="text",
-        help="text prints the command line; json for a slot prints {command, slot_path, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd, where slot_path is the box's working directory (default: text)",
+        help="text prints the command line; json for a slot prints {command, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory (default: text)",
     )
     shell_command.add_argument(
         "command",
@@ -2557,11 +2557,30 @@ def _isolated_common_directory(repository: Path) -> Path:
     return common
 
 
+def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | None) -> str:
+    """The record's slot type, refusing a different one the caller named (#3132).
+
+    Active slot names are unique across types, so a caller that doesn't
+    name a type doesn't leave a guess behind: the one record the name
+    finds supplies it. Defaulting to ``agent`` instead refused every
+    validate slot a launcher asked about without the option, which is
+    every launcher, and the refusal read as the slot's fault. An
+    explicit type still has to match, so a caller that means one type
+    can't quietly get the other.
+    """
+
+    held = record.slot_type
+    if requested is not None and held != requested:
+        raise _refuse(f"slot {slot!r} is a {held} slot, not {requested}")
+    return held
+
+
 def slot_view(
-    config: "cli.Config", slot: str, slot_type: str, *, isolated_git: bool = False
+    config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False
 ) -> sandbox.SlotView:
     """Describe a registered slot for the sandbox, whatever its representation.
 
+    A ``slot_type`` of ``None`` takes the record's own type.
     ``isolated_git`` (the isolated Git configuration policy) finds the Git
     common directories with :func:`_isolated_common_directory` instead of the
     ordinary lookup.
@@ -2571,8 +2590,7 @@ def slot_view(
 
     state = cli._load_active(config)
     record = cli._find_record(state, slot)
-    if record.slot_type != slot_type:
-        raise _refuse(f"slot {slot!r} is a {record.slot_type} slot, not {slot_type}")
+    slot_type = _resolved_slot_type(record, slot, slot_type)
     _assert_one_eden_checkout(record)
     slot_path = cli._record_slot_directory(config, record)
     try:
@@ -2852,8 +2870,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         expect_masks: str | None = getattr(args, "expect_masks", None)
         closed_set = bool(getattr(args, "closed_set", False))
         # Before --place-only too: a placement printed for an
-        # unmounted reservation slot invites an external launch.
-        _assert_reservation_launch(config, args.slot, args.slot_type)
+        # unmounted reservation slot invites an external launch. The
+        # view carries the type the record supplied (#3132), so an
+        # omitted --slot-type judges the slot that stands.
+        _assert_reservation_launch(config, args.slot, view.slot_type)
         if getattr(args, "place_only", False):
             for option, given in (
                 ("--in-scope", in_scope is not None),
@@ -3135,6 +3155,8 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
     command = list(args.command)
     if args.box and getattr(args, "checkout_alias", None) is not None:
         raise _refuse("shell-command --checkout-alias applies to a slot's box, not --box")
+    if args.box and args.slot_type is not None:
+        raise _refuse("shell-command --slot-type applies to a slot's box, not --box")
     if args.box:
         if args.slot is not None:
             # With --box there is no SLOT: argparse hands the first word after -- to it.
@@ -3156,11 +3178,12 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             raise _refuse("shell-command needs a SLOT, or --box for a coordinator box")
         state = cli._load_active(config)
         record = cli._find_record(state, args.slot)
-        if record.slot_type != args.slot_type:
-            raise _refuse(
-                f"slot {args.slot!r} is a {record.slot_type} slot, not {args.slot_type}"
-            )
-        _assert_reservation_launch(config, args.slot, args.slot_type)
+        # The record supplies the type a launcher didn't name (#3132);
+        # the reply and the printed run line then carry it explicitly,
+        # so what a launcher may bind is its judgement to make from
+        # evidence rather than from a mismatch it never asked for.
+        slot_type = _resolved_slot_type(record, args.slot, args.slot_type)
+        _assert_reservation_launch(config, args.slot, slot_type)
         shell_isolation = args.isolation or config.sandbox_settings.isolation
         slot_path, eden_checkout, slot_cwd = _shell_launch(
             config, record, shell_isolation, getattr(args, "checkout_alias", None)
@@ -3190,7 +3213,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         if args.writable is not None:
             argv += ["--writable", args.writable]
     else:
-        argv += ["run", args.slot, "--slot-type", args.slot_type, "--cwd", str(slot_cwd)]
+        argv += ["run", args.slot, "--slot-type", slot_type, "--cwd", str(slot_cwd)]
     if getattr(args, "checkout_alias", None) is not None:
         argv += ["--checkout-alias", args.checkout_alias]
     if args.isolation is not None:
@@ -3208,7 +3231,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             # slot_path is where the pane lands: the box's working directory.
             payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
         else:
-            payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation, "cwd": str(slot_cwd)}
+            payload = {"command": line, "slot_path": str(slot_path), "slot_type": slot_type, "isolation": isolation, "cwd": str(slot_cwd)}
             if eden_checkout is not None:
                 payload["checkout"] = {"kind": "eden", "path": str(eden_checkout)}
                 payload["checkout_alias"] = getattr(args, "checkout_alias", None)
