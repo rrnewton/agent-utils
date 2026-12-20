@@ -425,6 +425,7 @@
         "scripts/live_scope_drill.py",
         "scripts/memory_floor.py",
         "scripts/model_smoke.py",
+        "scripts/nightly_partition.py",
         "scripts/nightly_report.py",
         "scripts/orphan_custody.py",
         "scripts/pid_namespace_init.py",
