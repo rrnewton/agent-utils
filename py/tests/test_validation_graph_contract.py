@@ -1913,6 +1913,15 @@ def test_a_shared_cross_input_plans_every_differential_through_it(
     listed = capsys.readouterr().out
     assert "STEP  cross.herdr-run.differential" in listed
     assert "STEP  cross.agentctl.differential-0" not in listed
+    # The bare flags force the same fragment into a selected plan, and the
+    # plan must say so rather than calling cross skipped (#3336 review).
+    monkeypatch.setattr(validate, "changed_paths", lambda _base: ["README.md"])
+    for flag in ("--cross-all", "--cross-differentials"):
+        assert validate.main(["--base", "pinned", flag, "--list"]) == 0
+        listed = capsys.readouterr().out
+        for tag in differentials + ("cross.check.mypy",):
+            assert f"STEP  {tag}" in listed, (flag, tag)
+        assert f"cross forced by {flag}" in listed, flag
 
 
 def test_the_keep_going_flag_reaches_the_graph_run(
@@ -2090,6 +2099,7 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
     — including a push that changed only issue files. Mypy floated the
     same way: the hosted install took a release that reports errors in
     untouched files where the version lanes gate with is clean."""
+    pins: dict[str, set[str]] = {}
     for name, job_name in (("cross-dagrun.yml", "validate"),
                            ("nightly-all.yml", "contract")):
         job = _job(_workflow(name), job_name)
@@ -2101,6 +2111,9 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
             assert isinstance(options, dict) and options.get("submodules") is True, name
         installs = [run for run in _runs(job) if "pip install" in run and "mypy" in run]
         assert installs and all("'mypy==" in run for run in installs), name
+        pins[name] = {run.split("'mypy==")[1].split("'")[0] for run in installs}
+    # Sameness is the point: a one-sided bump must fail here.
+    assert len(set().union(*pins.values())) == 1, pins
 
 
 def test_the_farmd_target_lanes_see_pull_requests() -> None:
