@@ -354,6 +354,7 @@ impl Fixture {
             .env("FAKE_INPUTS", &self.inputs)
             .env_remove("AGENTCTL_AGENT")
             .env_remove("HERDR_WORKSPACE_ID")
+            .env("AGENTCTL_WRKSLOTS_BIN", self.bin.join("wrkslots"))
             .output()
             .expect("run agentctl")
     }
@@ -947,4 +948,121 @@ fn console_launcher_waits_for_its_intermediate_to_exit() {
         "the console started while the intermediate (pid {harness}) was its parent:\n{}",
         console.screen_lines().join("\n")
     );
+}
+
+/// #3328 headless-slot-box: the console still attaches to a lane whose
+/// harness sits in a wrkslots box, because the wrapper and its control
+/// socket never entered one. The fake slot manager execs what follows
+/// `--` in the slot, so the typed line reaching the harness proves the
+/// whole chain rather than the asking.
+#[test]
+fn console_attaches_to_a_slotted_headless_lane() {
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    let project = fixture.root.join("project");
+    let slot = project.join("worktrees/slots/lane1");
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
+    let calls = fixture.root.join("wrkslots.log");
+    let wrkslots = fixture.bin.join("wrkslots");
+    fs::write(
+        &wrkslots,
+        format!(
+            r#"#!/bin/sh
+echo "$@" >> {calls:?}
+cmd=; cwd=; prev=
+for a in "$@"; do
+  case "$prev" in --cwd) cwd=$a ;; esac
+  case "$a" in shell-command|status|transfer-owner|run|slot-blockers|remove) [ -z "$cmd" ] && cmd=$a ;; esac
+  prev=$a
+done
+case "$cmd" in
+  shell-command) python3 -c '
+import json, shlex, sys
+script, slot, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+def value(flag, default=None):
+    return argv[argv.index(flag) + 1] if flag in argv else default
+head = argv[:argv.index("--")] if "--" in argv else argv
+command = argv[argv.index("--") + 1:] if "--" in argv else ["/bin/bash", "-i"]
+rendered = ["/bin/sh", script, "--project-root", value("--project-root"), "run", "lane1",
+            "--slot-type", "agent", "--cwd", slot]
+for flag in ("--checkout-alias", "--isolation"):
+    if flag in head: rendered += [flag, head[head.index(flag) + 1]]
+if "--require-in-place" in head: rendered.append("--require-in-place")
+for at, word in enumerate(head):
+    if word == "--read-write": rendered += [word, head[at + 1]]
+rendered += ["--", *command]
+print(json.dumps({{"command": "exec " + shlex.join(rendered), "argv": rendered,
+                   "slot_path": slot, "slot_type": "agent", "cwd": slot,
+                   "isolation": value("--isolation", "cgroup")}}))
+' "$0" "{slot}" "$@" ;;
+  status) printf '{{"active":[{{"slot":"lane1","generation":3,"agent":"lane1"}}]}}\n' ;;
+  transfer-owner) echo transferred ;;
+  slot-blockers) printf '{{"slot":"lane1","generation":3,"removable":true,"blockers":[]}}\n' ;;
+  remove) echo removed ;;
+  run)
+    while [ "$1" != "--" ]; do shift; done; shift
+    cd "$cwd" || exit 3
+    WRKSLOTS_SLOT=lane1 WRKSLOTS_SANDBOX=cgroup exec "$@"
+    ;;
+  *) echo unknown >&2; exit 3 ;;
+esac
+"#,
+            calls = calls.display().to_string(),
+            slot = slot.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrkslots, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = fixture.agentctl(&[
+        "start",
+        "worker",
+        "--mode",
+        "headless",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--detached",
+        "--cwd",
+        &project.display().to_string(),
+        "--slot",
+        "lane1",
+        "--slot-project",
+        &project.display().to_string(),
+    ]);
+    assert!(
+        started.status.success(),
+        "slotted start failed: {} {}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    fixture.wait_for("control socket", || {
+        fixture.registry.join("agents/worker/control.sock").exists()
+    });
+    let status = fixture.agentctl(&["status", "worker"]);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["slot"], "lane1", "{status}");
+    assert_eq!(status["cwd"], slot.display().to_string(), "{status}");
+
+    let mut console = launch_console(&fixture, "worker", Launch::Orphan);
+    console.wait_for_screen("banner on screen", "agentctl console worker");
+    console.type_line(b"boxed hello\r");
+    fixture.wait_for("harness input", || fixture.texts().len() == 1);
+    assert_eq!(fixture.texts(), ["boxed hello"]);
+    console.wait_for_screen("assistant text on screen", "echo: boxed hello");
+    // The harness really went through the box, and it owns the slot.
+    fixture.wait_for("owner bind", || {
+        fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .contains("transfer-owner")
+    });
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("run lane1"), "{log}");
+    console.type_line(b"/quit\r");
+    fixture.wait_for("console exit", || !console.alive());
 }

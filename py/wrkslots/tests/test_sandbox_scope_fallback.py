@@ -1,10 +1,13 @@
-"""`wrkslots run`'s systemd-run fallback hands the boxed command over unexpanded (#2316).
+"""`wrkslots run`'s systemd-run fallback, and the refusal that replaces it.
 
 When the user manager's D-Bus API cannot place the process in a scope, `run` execs
 ``systemd-run --scope -- COMMAND``. Newer systemd-run expands ``${NAME}``, a whole-word ``$NAME``
 and ``$$`` in that command from the caller's environment, so the fallback passes
 ``--expand-environment=no`` where systemd-run accepts it, and keeps its old argv, with one note,
-where it does not (systemd before 254, whose scopes never expanded).
+where it does not (systemd before 254, whose scopes never expanded). A caller that pinned
+the process ID it spawned asks for ``--require-in-place`` instead (#3328): the same failed
+placement refuses by name at spawn, execing nothing, because the fallback's monitor would
+have changed that ID however recently an earlier proof found D-Bus up.
 """
 
 from __future__ import annotations
@@ -32,12 +35,17 @@ class _Exec(Exception):
 
 
 def _fallback_argv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, supported: bool | None
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    supported: bool | None,
+    *,
+    placed: bool = False,
+    require_in_place: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
-    """The argv and environment `run` would exec on the fallback path, for a cgroup box."""
+    """The argv and environment `run` would exec, for a cgroup box."""
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sandbox, "place_in_scope", lambda unit, slice_unit: False)
+    monkeypatch.setattr(sandbox, "place_in_scope", lambda unit, slice_unit: placed)
     monkeypatch.setattr(sandbox, "apply_slice_limits", lambda view, limits, **kwargs: [])
     monkeypatch.setattr(sandbox, "_NO_EXPAND_SUPPORTED", supported)
 
@@ -56,7 +64,9 @@ def _fallback_argv(
     )
     settings = sandbox.settings_from_obj({"isolation": "cgroup"})
     with pytest.raises(_Exec) as raised:
-        sandbox.run(view, settings, ["printf", "%s\\n", *PAYLOAD])
+        sandbox.run(
+            view, settings, ["printf", "%s\\n", *PAYLOAD], require_in_place=require_in_place
+        )
     return raised.value.argv, raised.value.env
 
 
@@ -147,3 +157,28 @@ def test_live_fallback_delivers_dollar_text_byte_for_byte(
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines() == PAYLOAD, proc.stderr
+
+
+def test_require_in_place_refuses_a_failed_placement_and_execs_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#3328: placement failing or timing out at spawn is the case an earlier D-Bus proof
+    can't see, so it refuses here by name. The fake exec would have raised _Exec, which
+    means reaching SandboxError is itself the proof nothing ran."""
+
+    with pytest.raises(sandbox.SandboxError) as raised:
+        _fallback_argv(monkeypatch, tmp_path, True, require_in_place=True)
+    message = str(raised.value)
+    assert message.startswith("--require-in-place: "), message
+    assert "slot-2316" in message or "slot\\x2d2316" in message, message
+    assert "won't fall back to `systemd-run --scope`" in message, message
+    assert "busctl --user" in message, message
+
+
+def test_require_in_place_execs_the_command_itself_when_placement_lands(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    argv, _env = _fallback_argv(
+        monkeypatch, tmp_path, True, placed=True, require_in_place=True
+    )
+    assert argv == ["printf", "%s\\n", *PAYLOAD]
