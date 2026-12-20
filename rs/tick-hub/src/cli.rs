@@ -115,7 +115,7 @@ reads as NO_RESULT, never healthy. The wrappers ship inside tick-hub
 itself. Only disk-nested-images needs a path, because its checker lives
 with the strict-disk-usage skill.
 
-  btrfs-metadata     hourly   mount=/data warn_pct=75
+  btrfs-metadata     hourly   mount (required) warn_pct=75
   eden-checkouts     hourly   max=5, counted from the mount table
   bridge-health      5m       registry, bridge_state, agentctl=agentctl
   agent-watch        15m      registry, agentctl=agentctl
@@ -138,8 +138,7 @@ checks:
 
 Any entry may override name or cadence_secs. Unknown names, unknown
 parameters, and bad thresholds refuse by name. The disk check reports
-gaps as a note because deleted cgroup scopes vanish between samples and
-direct writes include loop writeback.
+gaps without enforcing; top_coordinator_cwd names the one temporary exception.
 "#;
 
 fn quickstart(c: Palette) -> String {

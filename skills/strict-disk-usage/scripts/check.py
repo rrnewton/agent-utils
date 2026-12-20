@@ -61,10 +61,11 @@ def config_text(root: Path) -> str:
         if path.exists():
             # Comments aren't configuration. A commented build_cache_root
             # once counted as configured, which is false health.
-            text += "\n".join(
-                line for line in path.read_text(errors="ignore").splitlines()
-                if not line.lstrip().startswith("#")
-            ) + "\n"
+            for line in path.read_text(errors="ignore").splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                # An inline comment isn't a value, and a quoted # stays.
+                text += re.sub(r'\s+#(?![^"]*")', " #", line).split(" #", 1)[0] + "\n"
     return text
 
 
@@ -84,6 +85,8 @@ def unit(name: str) -> dict[str, object]:
          "-p", "LoadState,ActiveState,UnitFileState,FragmentPath"],
         capture_output=True, text=True, check=False,
     )
+    if run.returncode:
+        return {"error": f"systemctl exited {run.returncode}", "persistent": False}
     values: dict[str, object] = {k: v for k, v in (
         line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)}
     fragment = str(values.get("FragmentPath", ""))
@@ -284,6 +287,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--team", action="append", default=[])
     parser.add_argument("--io", type=int, default=0)
+    parser.add_argument("--top-coordinator-cwd", default="")
     args = parser.parse_args()
     mnt = mounts()
     store = stores(mnt)
@@ -337,7 +341,20 @@ def main() -> int:
         host_gaps.append(f"transient services won't survive reboot: {', '.join(transient[:6])}")
     if isinstance(report["eden_checkouts"], int) and report["eden_checkouts"] > 5:
         host_gaps.append(f"{report['eden_checkouts']} Eden checkouts on this host")
-    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"]
+    exempt = os.path.expanduser(args.top_coordinator_cwd)
+    outside = [r for r in fleet if not r["cwd_in_slot"] and r["team"] != "unattributed"
+               and not (exempt and r["cwd"] == exempt)]
+    farmd = store["farmd"]
+    if isinstance(farmd, dict) and farmd.get("images_in_home"):
+        host_gaps.append(f"farmd images in home: {farmd['images_in_home']}")
+    opened = [r for r in outside if r["open_outside_designated"]]
+    if opened:
+        host_gaps.append(f"{len(opened)} team agents hold files outside designated areas (inferred)")
+    failed_units = [n for n, v in service.items() if "error" in v]
+    if failed_units:
+        host_gaps.append(f"systemctl couldn't check: {', '.join(failed_units[:6])}")
+    if report["eden_checkouts"] == "unknown":
+        host_gaps.append("Eden couldn't be checked")
     if outside:
         host_gaps.append(f"{len(outside)} team agents aren't working in slots")
     report["gaps"] = host_gaps

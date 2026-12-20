@@ -14,7 +14,7 @@ reminders:
 # Common health checks ship with tick-hub; run `tick-hub catalog` for the
 # full list with parameters. Uncomment what's true for this host and fill
 # the paths. Could-not-check reads as NO_RESULT, never healthy, and the
-# disk check reports gaps as a note rather than alarming (#3330).
+# disk check reports gaps without enforcing (#3330).
 checks:
   - {use: btrfs-metadata, mount: /data}
   - {use: eden-checkouts, max: 5}
