@@ -32,9 +32,13 @@ jobs:
       contract: ${{ steps.select.outputs.contract }}
       crates: ${{ steps.select.outputs.crates }}
     steps:
+      # Every job tests the pull request's head, not GitHub's merge commit.
+      # That means a pull request passing alone can still break once main's
+      # newer commits join it; the nightly is where that gets caught.
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -75,6 +79,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       # Several Rust interoperability tests execute the real Python recovery fixtures.  They
       # import pytest even though this job's primary toolchain is Rust, so install that explicit
       # test dependency instead of depending on the runner image's ambient Python packages.
@@ -122,9 +128,8 @@ jobs:
           # Selection compares the checked-out commit with the event's real base. A depth-one
           # checkout cannot answer that question and must not silently become a full run.
           fetch-depth: 0
-          # The pull request's head, not GitHub's merge commit: running a
-          # range needs its target checked out cleanly (#3242). Empty on
-          # other events, where checkout keeps its default.
+          # Running a range needs its target checked out cleanly (#3242), and
+          # the browser install mustn't dirty it first.
           ref: ${{ github.event.pull_request.head.sha }}
           # Hygiene builds the pinned issue reader from ext/minibeads, and a hosted
           # runner has no sibling clone to recover it from (#3241). Without this,
@@ -155,7 +160,7 @@ jobs:
         if: needs.plan.outputs.browser == 'true'
         working-directory: py/tests/js/browser
         run: |
-          npm install --no-audit --no-fund
+          npm install --no-package-lock --no-audit --no-fund
           npx playwright install --with-deps chromium
       - name: run the selected flattened validation graph
         env:
@@ -199,6 +204,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.10'
@@ -239,6 +246,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.10'
