@@ -60,6 +60,7 @@
         "rs/claude-stream-session/",
         "rs/term-backend/",
         "scripts/headless-muse-drill.py",
+        "scripts/headless-slot-drill.py",
         "skills/agentctl/",
         "skills/herdr-agent/",
         "validation/schemas/quarantine-sidecar.schema.json",

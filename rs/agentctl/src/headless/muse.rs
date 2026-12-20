@@ -1453,6 +1453,7 @@ pub fn run_exec_relay(
     muse_bin: &str,
     model: Option<&str>,
     provider: Option<&str>,
+    disable_sandbox: bool,
 ) -> i32 {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
@@ -1554,6 +1555,11 @@ pub fn run_exec_relay(
                 }
                 if let Some(provider) = provider {
                     command.args(["--provider", provider]);
+                }
+                if disable_sandbox {
+                    // Inside a slot box or a mask namespace the runtime
+                    // runs directly and the box is the sandbox (#3328).
+                    command.args(["--disable-sandbox", "--trust-workspace"]);
                 }
                 command.arg(&text);
                 std::os::unix::process::CommandExt::process_group(&mut command, 0);
