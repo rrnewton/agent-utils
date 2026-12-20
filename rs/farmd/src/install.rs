@@ -296,7 +296,11 @@ fn actions(items: &[Artifact]) -> Vec<Action> {
 /// renames on one filesystem; backups keep the previous set until
 /// the last rename lands. `fail_at` is the test seam that proves a
 /// failure in the middle leaves no partial install.
-fn commit(items: &[Artifact], fail_at: Option<usize>) -> Result<(), String> {
+fn commit(
+    items: &[Artifact],
+    fail_at: Option<usize>,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<(), String> {
     let changed: Vec<&Artifact> = items.iter().filter(|a| !same(a)).collect();
     let stamp = format!("{}-{}", std::process::id(), now_ms());
     let mut staged: Vec<Option<PathBuf>> = Vec::new();
@@ -373,6 +377,7 @@ fn commit(items: &[Artifact], fail_at: Option<usize>) -> Result<(), String> {
                     .map_err(|e| format!("install commit {}: {e}", a.path.display()))?;
             }
             landed = i + 1;
+            progress(a.kind);
         }
         Ok(())
     })();
@@ -484,12 +489,24 @@ pub(crate) fn status(request: &Request, self_bytes: &[u8]) -> Status {
 }
 
 pub(crate) fn run(mode: &str, request: &Request, self_bytes: &[u8]) -> Result<Report, String> {
+    run_progress(mode, request, self_bytes, &|_| {})
+}
+
+/// Apply with a word per landed artifact, which is what the
+/// walkthrough page draws live. The CLI passes a silent callback,
+/// since its report already carries the whole story.
+pub(crate) fn run_progress(
+    mode: &str,
+    request: &Request,
+    self_bytes: &[u8],
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Report, String> {
     validate(request)?;
     let items = artifacts(request, self_bytes)?;
     let planned = actions(&items);
     let changed = planned.iter().any(|a| a.action != "unchanged");
     if mode == "apply" {
-        commit(&items, None)?;
+        commit(&items, None, progress)?;
     } else if mode != "plan" && mode != "status" {
         return Err("usage: farmd install plan|apply|status --request FILE|-".into());
     }
@@ -584,7 +601,7 @@ mod tests {
         let items = artifacts(&changed, b"new-binary").unwrap();
         // Fail at every commit position; the old set must stand whole.
         for at in 0..4 {
-            assert!(commit(&items, Some(at)).is_err(), "position {at}");
+            assert!(commit(&items, Some(at), &|_| {}).is_err(), "position {at}");
             assert_eq!(
                 std::fs::read(r.prefix.join("bin/farmd")).unwrap(),
                 b"old-binary",

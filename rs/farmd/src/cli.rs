@@ -87,7 +87,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued, the\n  health probe, this machine's caps, workers, backend buckets and local\n  filesystem tiers, and the panels farmd can't fill yet, named (no GPU model,\n  no VM records, no CPU-time ledger; terminal counts are the retention\n  window's, never a lifetime total). Rust renders it from farmd/dashboard/v1,\n  which wraps one farmd/health/v1 snapshot whole; --config adds this machine's\n  configured capacity, governor caps, and doctor's storage tiers without paths,\n  with doctor's worst-case findings and caveats beside the sum and any relative\n  config path named, since the worker resolves it against its own directory.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000 (default\n  2000); the local storage probes then get their own two-second deadline on a\n  thread the snapshot can stop waiting for, and tiers a hung mount kept say\n  timeout rather than wedging the page. One probe runs at a time.\n  The server owns the poll contract, so any number of tabs fetch the backend\n  at most once every 5 s, backing off to 60 s while it's busy or failing; the\n  floor spaces fetch starts, timed after the cache lock rather than on a\n  request's arrival. A tab that stops hearing from farmd keeps its last\n  snapshot under a disconnected banner giving the age in words, and a live\n  snapshot past fifteen seconds says it's stale, hung fetch included.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment the\n  browser doesn't send (the page strips it from the address bar and the current\n  history entry once read), and the data endpoints refuse without it, because\n  loopback isn't a boundary on a shared machine. Don't run this under a unit\n  that logs stdout. A restart mints a new token and, on port 0, listens\n  elsewhere, so an old tab shows its disconnected banner; config edits need a\n  restart (the token file is re-read every poll). Another local user gets no\n  data, though they can deny the page by holding its connection slots with\n  trickled heads — the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and collections\n  and strings past what a snapshot can carry refuse) under a banner saying it\n  isn't live, and takes no config, backend, or --timeout-ms options beside it.\n  No job rows: counts only, and farmd queue is the job view. It serves until\n  stopped; exit 1 is usage or a refused listen. Example:\n    farmd dashboard --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
         "tray" => "farmd tray --once [--timeout-ms 2000] [--config WORKER.json]\n           (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once --fixture SNAPSHOT.json\n  Prints the typed farmd/tray/v1 state one snapshot draws: the icon word, a\n  colour (red when the backend doesn't answer, amber degraded, green busy,\n  grey idle), health's own summary as the tooltip, and a menu whose default\n  entry is Open dashboard, beside Refresh and Quit tray. Ids only, never a URL\n  or a token, and nothing in the menu mutates the farm.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000);\n  --config adds this machine's local governor to that snapshot, as health has\n  it, and no storage tier is probed for a tray state that shows none. --fixture\n  replays a saved dashboard snapshot instead and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red included\n  — the colour is the verdict, and a script reads it from the JSON; exit 1 is\n  usage, or the bare-tray refusal below. Example:\n    farmd tray --once --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  Without --once it refuses as tray-platform-unimplemented, because neither\n  adapter exists yet: Linux wants a StatusNotifierItem dependency decision,\n  and Windows wants a client-core port first, since this crate is Unix\n  throughout and doesn't compile there. See farmd userguide, Dashboard and tray.\n",
-        "install" => "farmd install plan|apply|status --request FILE|-\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out): self-copy, client.json, and the tray user\n  unit with its enabled link. Apply is transactional -- a failure\n  partway restores the exact previous set -- and a repeat with the\n  same request changes nothing. Status is read-only and bounded: it\n  executes nothing and asks systemd nothing, and it names tray\n  autostart state. Credentials stay out: the request names a token\n  file the operator already holds, and farmd never mints, reads, or\n  copies one. install.sh stays the from-checkout path.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a\n  mixture. health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON\n  line per real health poll, five-second floor and backoff included.\n",
+        "install" => "farmd install plan|apply|status|gui --request FILE|- [--listen 127.0.0.1:0] [--yes] [--no-open]\n  gui opens the embedded loopback walkthrough in the system browser\n  with a single-use code, then draws copy, config, unit, real health,\n  and the finished setup live from these same verbs; --yes applies\n  headlessly instead.\n  The GUI installer's typed backend (farmd/install-request/v1 in,\n  farmd/install/v1 out): self-copy, client.json, and the tray user\n  unit with its enabled link. Apply is transactional -- a failure\n  partway restores the exact previous set -- and a repeat with the\n  same request changes nothing. Status is read-only and bounded: it\n  executes nothing and asks systemd nothing, and it names tray\n  autostart state. Credentials stay out: the request names a token\n  file the operator already holds, and farmd never mints, reads, or\n  copies one. install.sh stays the from-checkout path.\n  Request: {schema, prefix, config_dir, units_dir, tray_autostart,\n  client {server, server_key, token_file, backend_config,\n  worker_config}} with absolute paths and one backend, never a\n  mixture. health, dashboard, and tray read the written config with\n  --client-config FILE; tray --stream [--polls N] prints one JSON\n  line per real health poll, five-second floor and backoff included.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\n  A pinned envelope's whole manifest claim is re-derived from\n  the one config load just before the plan; a mismatch is a typed\n  giveback and spawns nothing. No submit path pins one yet.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. Podman work only.\n  A pinned manifest claim is judged before anything is displaced,\n  though the wrapper's own check stays the authority.\n  A slow thread also publishes capacity/manifests.json: one\n  hermetic claim or its reason per profile, bound to the config\n  bytes it judged.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the launcher's manifest claims\n  (FarmManifests, empty where the fact is missing or doesn't\n  judge whole). Nothing matches on a claim yet.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
@@ -928,10 +928,10 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
 /// either direction.
 fn install_cli(rest: &[String]) -> Result<(), String> {
     let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
-    if !matches!(mode, "plan" | "apply" | "status") {
-        return Err("usage: farmd install plan|apply|status --request FILE|-".into());
+    if !matches!(mode, "plan" | "apply" | "status" | "gui") {
+        return Err("usage: farmd install plan|apply|status|gui --request FILE|- [--yes]".into());
     }
-    let o = parse_opts(&rest[1..], &["request"], &[])?;
+    let o = parse_opts(&rest[1..], &["request", "listen"], &["yes", "no-open"])?;
     let source = o.req("request")?;
     let mut bytes = Vec::new();
     if source == "-" {
@@ -950,6 +950,15 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("install: own binary: {e}"))?;
     let self_bytes =
         std::fs::read(&exe).map_err(|e| format!("install: own binary {}: {e}", exe.display()))?;
+    if mode == "gui" && !o.flag("yes") {
+        return install_gui(
+            request,
+            self_bytes,
+            o.get("listen").unwrap_or("127.0.0.1:0"),
+            !o.flag("no-open"),
+        );
+    }
+    let mode = if mode == "gui" { "apply" } else { mode };
     println!(
         "{}",
         serde_json::to_string_pretty(&install::run(mode, &request, &self_bytes)?).unwrap()
@@ -1023,6 +1032,243 @@ fn tray_stream(o: &Opts) -> Result<(), String> {
         sick = if busy { sick + 1 } else { 0 };
         std::thread::sleep(floor.saturating_sub(started.elapsed()));
     }
+}
+
+/// The visible walkthrough. It serves the same plan, apply, and
+/// status the CLI prints, over the dashboard's loopback server and
+/// guards, and it opens the system browser with a single-use code
+/// rather than the bearer token. `--yes` and the plain verbs stay
+/// the headless path, and nothing here loads a toolkit.
+fn install_gui(
+    request: install::Request,
+    self_bytes: Vec<u8>,
+    listen: &str,
+    open: bool,
+) -> Result<(), String> {
+    use std::sync::Mutex;
+    #[derive(Clone, Serialize)]
+    struct Step {
+        id: String,
+        label: String,
+        state: String,
+        detail: String,
+    }
+    #[derive(Clone, Serialize)]
+    struct Session {
+        schema: String,
+        phase: String,
+        steps: Vec<Step>,
+        report: Option<install::Report>,
+        health: Option<health::Health>,
+        error: String,
+    }
+    let plan = install::run("plan", &request, &self_bytes)?;
+    let labels = [
+        ("binary", "Copy farmd"),
+        ("client-config", "Write the client config"),
+        ("tray-unit", "Write the tray unit"),
+        ("tray-enabled-link", "Enable the tray"),
+        ("health", "Ask the farm how it is"),
+        ("setup", "Read the finished setup"),
+    ];
+    let session = Arc::new(Mutex::new(Session {
+        schema: "farmd/install-session/v1".into(),
+        phase: "planned".into(),
+        steps: labels
+            .iter()
+            .map(|(id, label)| Step {
+                id: (*id).into(),
+                label: (*label).into(),
+                state: if plan
+                    .actions
+                    .iter()
+                    .any(|a| a.kind == *id && a.action == "unchanged")
+                {
+                    "unchanged".into()
+                } else {
+                    "waiting".into()
+                },
+                detail: String::new(),
+            })
+            .collect(),
+        report: Some(plan),
+        health: None,
+        error: String::new(),
+    }));
+    let token = dashboard::mint_token()?;
+    let code = Arc::new(Mutex::new(Some((
+        dashboard::mint_token()?,
+        Instant::now() + Duration::from_secs(60),
+    ))));
+    let addr = dashboard::loopback(listen)?;
+    dashboard::serve_loopback(addr, "installer", move |bound| {
+        let handoff = code.lock().unwrap().as_ref().unwrap().0.clone();
+        let url = format!("http://{bound}/#code={handoff}");
+        println!(
+            "{}",
+            json!({"installer": format!("http://{bound}/"), "phase": "planned"})
+        );
+        let _ = std::io::stdout().flush();
+        if open {
+            // The code rides argv, and it's worth one race against
+            // the browser that's already starting. The token isn't.
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        } else {
+            println!("{}", json!({"installer_url": url}));
+            let _ = std::io::stdout().flush();
+        }
+        let host = bound.to_string();
+        Arc::new(move |req: &dashboard::Request| {
+            if let Err(r) = dashboard::guard(req, &host, &["GET", "POST"]) {
+                return r;
+            }
+            let page = |ct, body: &str| dashboard::Response {
+                status: 200,
+                content_type: ct,
+                body: body.as_bytes().to_vec(),
+            };
+            let given = match dashboard::header(req, "authorization") {
+                Ok(v) => v
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::to_string),
+                Err(status) => return dashboard::error(status, "bad-request"),
+            };
+            if req.path == "/api/handoff" && req.method == "POST" {
+                let mut held = code.lock().unwrap();
+                let ok = held.as_ref().is_some_and(|(c, until)| {
+                    Instant::now() < *until
+                        && given
+                            .as_deref()
+                            .is_some_and(|g| dashboard::token_matches(g, c))
+                });
+                if !ok {
+                    return dashboard::error(401, "unauthorized");
+                }
+                *held = None;
+                return page("application/json", &json!({"token": token}).to_string());
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/") => page("text/html; charset=utf-8", include_str!("install.html")),
+                ("GET", "/app.js") => {
+                    page("text/javascript; charset=utf-8", include_str!("install.js"))
+                }
+                ("GET", "/app.css") => {
+                    page("text/css; charset=utf-8", include_str!("dashboard.css"))
+                }
+                ("GET", "/favicon.ico") => dashboard::Response {
+                    status: 204,
+                    content_type: "image/x-icon",
+                    body: Vec::new(),
+                },
+                ("GET", "/api/install.json") | ("POST", "/api/apply") => {
+                    if !given
+                        .as_deref()
+                        .is_some_and(|g| dashboard::token_matches(g, &token))
+                    {
+                        return dashboard::error(401, "unauthorized");
+                    }
+                    if req.path == "/api/apply" {
+                        let mut s = session.lock().unwrap();
+                        if s.phase != "planned" {
+                            return dashboard::error(409, "already-running");
+                        }
+                        s.phase = "running".into();
+                        drop(s);
+                        let (session, request, self_bytes) =
+                            (session.clone(), request.clone(), self_bytes.clone());
+                        std::thread::spawn(move || {
+                            let mark = session.clone();
+                            let applied = install::run_progress(
+                                "apply",
+                                &request,
+                                &self_bytes,
+                                &move |kind| {
+                                    if let Some(step) =
+                                        mark.lock().unwrap().steps.iter_mut().find(|x| x.id == kind)
+                                    {
+                                        step.state = "done".into();
+                                    }
+                                },
+                            );
+                            let mut s = session.lock().unwrap();
+                            match applied {
+                                Err(e) => {
+                                    s.phase = "rolled-back".into();
+                                    s.error = dashboard::SNAPSHOT_FAILED.into();
+                                    eprintln!("farmd install: {e}");
+                                    for step in &mut s.steps {
+                                        if step.state == "waiting" {
+                                            step.state = "rolled-back".into();
+                                        }
+                                    }
+                                }
+                                Ok(report) => {
+                                    for a in &report.actions {
+                                        if let Some(step) =
+                                            s.steps.iter_mut().find(|x| x.id == a.kind)
+                                        {
+                                            step.state = if a.action == "unchanged" {
+                                                "unchanged".into()
+                                            } else {
+                                                "done".into()
+                                            };
+                                        }
+                                    }
+                                    s.report = Some(report);
+                                    drop(s);
+                                    // Real health through the config just
+                                    // written, then the finished setup.
+                                    let health = (|| -> Result<health::Health, String> {
+                                        let mut o = Opts::default();
+                                        o.0.insert(
+                                            "client-config".into(),
+                                            vec![request
+                                                .config_dir
+                                                .join("client.json")
+                                                .to_string_lossy()
+                                                .into_owned()],
+                                        );
+                                        let (timeout, cfg, choice) = live_source(&o)?;
+                                        Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0)
+                                    })();
+                                    let mut s = session.lock().unwrap();
+                                    match health {
+                                        Ok(h) => {
+                                            s.health = Some(h);
+                                            s.steps[4].state = "done".into();
+                                        }
+                                        Err(e) => {
+                                            s.steps[4].state = "failed".into();
+                                            s.steps[4].detail = dashboard::SNAPSHOT_FAILED.into();
+                                            eprintln!("farmd install health: {e}");
+                                        }
+                                    }
+                                    if let Ok(status) =
+                                        install::run("status", &request, &self_bytes)
+                                    {
+                                        s.steps[5].detail =
+                                            status.status.tray_autostart.state.clone();
+                                        s.report = Some(status);
+                                    }
+                                    s.steps[5].state = "done".into();
+                                    s.phase = "done".into();
+                                }
+                            }
+                        });
+                    }
+                    page(
+                        "application/json",
+                        &serde_json::to_string(&*session.lock().unwrap()).unwrap(),
+                    )
+                }
+                _ => dashboard::error(404, "not-found"),
+            }
+        })
+    })
 }
 
 /// `storage audit`: a config loads through the real loader, so a
