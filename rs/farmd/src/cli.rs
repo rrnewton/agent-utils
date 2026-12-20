@@ -1248,9 +1248,14 @@ fn install_gui(
                                     })();
                                     let mut s = session.lock().unwrap();
                                     match health {
-                                        Ok(h) => {
+                                        Ok(h) if h.backend.reachable => {
                                             s.health = Some(h);
                                             s.steps[4].state = "done".into();
+                                        }
+                                        Ok(h) => {
+                                            s.health = Some(h);
+                                            s.steps[4].state = "failed".into();
+                                            s.steps[4].detail = "backend-unreachable".into();
                                         }
                                         Err(e) => {
                                             s.steps[4].state = "failed".into();
@@ -1266,11 +1271,12 @@ fn install_gui(
                                         s.report = Some(status);
                                     }
                                     s.steps[5].state = "done".into();
-                                    s.phase = if s.health.is_some() {
-                                        "done".into()
-                                    } else {
-                                        "installed-health-failed".into()
-                                    };
+                                    s.phase =
+                                        if s.health.as_ref().is_some_and(|h| h.backend.reachable) {
+                                            "done".into()
+                                        } else {
+                                            "installed-health-failed".into()
+                                        };
                                 }
                             }
                         });

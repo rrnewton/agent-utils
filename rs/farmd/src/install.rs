@@ -376,6 +376,7 @@ fn actions(items: &[Artifact]) -> Vec<Action> {
 /// the last rename lands. `fail_at` is the test seam that proves a
 /// failure in the middle leaves no partial install.
 fn commit(
+    request: &Request,
     items: &[Artifact],
     fail_at: Option<usize>,
     progress: &(dyn Fn(&str) + Send + Sync),
@@ -481,16 +482,30 @@ fn commit(
         Ok(())
     })();
     if let Err(e) = result {
+        let mut rollback = Vec::new();
         for (i, a) in changed.iter().enumerate() {
-            if i < landed || backups[i].is_some() {
-                let _ = std::fs::remove_file(&a.path);
+            if (i < landed || backups[i].is_some()) && a.path.symlink_metadata().is_ok() {
+                if let Err(x) = std::fs::remove_file(&a.path) {
+                    rollback.push(format!("{}: {x}", a.path.display()));
+                }
             }
             if let Some(backup) = &backups[i] {
-                let _ = std::fs::rename(backup, &a.path);
+                if let Err(x) = std::fs::rename(backup, &a.path) {
+                    rollback.push(format!("{}: {x}", a.path.display()));
+                }
             }
         }
         cleanup(&staged);
-        let _ = std::fs::remove_file(&journal_path);
+        if !rollback.is_empty() {
+            // The journal stays exactly where the next apply will
+            // look for it, since this rollback didn't finish.
+            return Err(format!(
+                "{e}; rollback didn't finish ({}), and the journal stands for recovery",
+                rollback.join(", ")
+            ));
+        }
+        std::fs::remove_file(&journal_path)
+            .map_err(|x| format!("{e}; rolled back, but the journal wouldn't clear: {x}"))?;
         return Err(format!("{e}; the previous install stands unchanged"));
     }
     // The previous binary keeps the name install.sh taught people.
@@ -603,13 +618,15 @@ pub(crate) fn run_progress(
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Report, String> {
     validate(request)?;
+    let _lock;
     let items = artifacts(request, self_bytes)?;
+    if mode == "apply" {
+        _lock = install_lock(&request.config_dir)?;
+        recover(request, &items)?;
+    }
     let planned = actions(&items);
     let changed = planned.iter().any(|a| a.action != "unchanged");
     if mode == "apply" {
-        let _lock = install_lock(&request.config_dir)?;
-        recover(request, &items)?;
-        let items = artifacts(request, self_bytes)?;
         commit(request, &items, None, progress)?;
     } else if mode != "plan" && mode != "status" {
         return Err("usage: farmd install plan|apply|status --request FILE|-".into());
