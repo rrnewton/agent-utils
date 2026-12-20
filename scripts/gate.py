@@ -2473,6 +2473,10 @@ def _known_red_load() -> tuple[list[_KnownRedForm], str | None, str]:
     blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
     try:
         parsed = tomllib.loads(raw.decode("utf-8"))
+        # Exact shape, or a typo'd [[known_red]] would make the whole
+        # list vanish silently and land green under a narrow plan.
+        if parsed.get("version") != 2 or not set(parsed) <= {"version", "known-red"}:
+            raise ValueError(f"want version = 2 and [[known-red]] only, got {sorted(parsed)}")
         # A list with no entries is valid: nothing is known-red.
         entries = parsed.get("known-red", [])
         if not isinstance(entries, list):

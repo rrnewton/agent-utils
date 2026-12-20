@@ -3911,7 +3911,7 @@ def test_a_need_that_can_never_fit_admits_with_a_warning(
 
 def _known_red_file(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "known-red.toml"
-    path.write_text(body)
+    path.write_text(body if "version" in body else "version = 2\n" + body)
     return path
 
 
@@ -4981,7 +4981,7 @@ def test_known_red_row_hash_names_the_list_it_read(
     path = tmp_path / "known.toml"
     monkeypatch.setenv("GATE_KNOWN_RED", str(path))
     assert gate.known_red_decide({"a.step"}).blob == "none"
-    path.write_bytes(b"# a different list\n")
+    path.write_bytes(b"# a different list\nversion = 2\n")
     expected = subprocess.run(
         ["git", "hash-object", str(path)], capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -5208,3 +5208,15 @@ def test_the_real_known_red_list_loads(monkeypatch: pytest.MonkeyPatch) -> None:
     entries, problem = gate.known_red_entries()
     assert problem is None, problem
     assert all(isinstance(entry.get("step"), str) for entry in entries)
+
+
+def test_a_typod_known_red_table_refuses(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = _gate_module()
+    for body in ("version = 2\n[[known_red]]\nstep = \"x\"\n",
+                 "version = 99\n", "version = 2\njunk = 1\n", ""):
+        path = tmp_path / "known-red.toml"
+        path.write_text(body)
+        monkeypatch.setenv("GATE_KNOWN_RED", str(path))
+        entries, problem = gate.known_red_entries()
+        assert entries == [] and problem, body

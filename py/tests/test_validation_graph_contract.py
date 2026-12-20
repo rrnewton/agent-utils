@@ -3236,6 +3236,8 @@ def test_a_registry_runs_its_checker_not_everything(
     else:
         import tomli as tomllib
     known = tomllib.loads((REPO_ROOT / "validation/known-red.toml").read_text())
+    assert known.get("version") == 2
+    assert set(known) <= {"version", "known-red"}, sorted(known)
     for entry in known.get("known-red", []):
         assert entry["step"] in steps, entry
     for path in ("validation/known-red.toml", "validation/signal-targets.toml"):
@@ -3247,4 +3249,5 @@ def test_a_registry_runs_its_checker_not_everything(
         assert len(chosen) == 42, (path, sorted(chosen))
         assert "repository.hygiene.signal-targets" in chosen
         assert "python.repository-infrastructure.test" in chosen
+        assert "python.repository-infrastructure.validation-graph" in chosen
         assert not any(tag.startswith("vibe-talk.") for tag in chosen)
