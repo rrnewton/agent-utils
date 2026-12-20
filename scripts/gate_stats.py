@@ -22,8 +22,9 @@ Definitions (kept stable so days are comparable):
   verdict is ``pass``. A head is counted on the day of that first gate.
 * Flake: a step in a full gate's ``failed_steps`` where the same head later
   has a passing solo rerun (``kind=exclusive-rerun``, ``rerun_passed`` true).
-  Rerun rows do not name their steps, so this attributes the rerun's pass to
-  the failed steps of that head's gate; it is a proxy and is labelled as such.
+  Since #3246 this uses rerun flags and named passed steps where the
+  ledger carries them, with the old proxy counted as inferred — a
+  definition change, so regenerated pages can differ from published ones.
 * Red gate: a full gate whose verdict is ``fail`` (``partial`` is counted
   separately and is not green). Red-batch rate is null until batching writes
   batch records; the column is kept ready.
@@ -122,6 +123,7 @@ class FlakeStep(TypedDict):
 class Flakes(TypedDict):
     failed_step_instances: int
     flaky_step_instances: int
+    inferred: int
     flake_rate: float | None
     per_step: list[FlakeStep]
     top_flaky: list[FlakeStep]
@@ -316,14 +318,25 @@ def _first_try(ledger: list[Row], in_day: InDay) -> FirstTry:
 
 
 def _flakes(ledger: list[Row], in_day: InDay) -> Flakes:
-    reruns: dict[str, list[float]] = defaultdict(list)
+    # Exact where the ledger allows it (#3246): rerun=False isn't a
+    # rerun, and a rerun naming passed_steps credits only those. The
+    # proxy remains for historical rows that lack either flag, counted
+    # separately in the range report. Reruns are searched after the
+    # range too, since a cohort's reruns happen after its gates.
+    reruns: dict[str, list[tuple[float, set[str] | None]]] = defaultdict(list)
     for row in ledger:
-        if ledger_class(row) == "exclusive" and row.get("head_sha") and row.get("rerun_passed") is True:
-            ts = parse_iso(row.get("finished_utc")) or parse_iso(row.get("started_utc"))
-            if ts is not None:
-                reruns[str(row["head_sha"])].append(ts)
+        if ledger_class(row) != "exclusive" or not row.get("head_sha") \
+                or row.get("rerun_passed") is not True or row.get("rerun") is False:
+            continue
+        ts = parse_iso(row.get("finished_utc")) or parse_iso(row.get("started_utc"))
+        if ts is None:
+            continue
+        named = row.get("passed_steps")
+        reruns[str(row["head_sha"])].append((
+            ts, {x for x in named if isinstance(x, str)}
+            if isinstance(named, list) else None))
     per_step: dict[str, FlakeAcc] = {}
-    failed_total = flaky_total = 0
+    failed_total = flaky_total = inferred = 0
     for row in ledger:
         if ledger_class(row) != "shared" or not in_day(ledger_queued_ts(row)):
             continue
@@ -332,25 +345,29 @@ def _flakes(ledger: list[Row], in_day: InDay) -> Flakes:
             continue
         gate_ts = parse_iso(row.get("finished_utc")) or parse_iso(row.get("started_utc")) or 0.0
         head = str(row.get("head_sha") or "")
-        later_pass = any(ts >= gate_ts for ts in reruns.get(head, []))
-        for step in steps:
-            entry = per_step.setdefault(str(step), {"step": str(step), "failed": 0, "flaky": 0, "heads": set()})
+        for step in {str(x) for x in steps}:
+            entry = per_step.setdefault(step, {"step": step, "failed": 0, "flaky": 0, "heads": set()})
             entry["failed"] += 1
             failed_total += 1
-            if later_pass:
+            exact = any(ts >= gate_ts and named is not None and step in named
+                        for ts, named in reruns.get(head, []))
+            proxy = not exact and any(
+                ts >= gate_ts and named is None for ts, named in reruns.get(head, []))
+            if exact or proxy:
                 entry["flaky"] += 1
                 entry["heads"].add(head)
                 flaky_total += 1
-    rows: list[FlakeStep] = []
-    for entry in per_step.values():
-        rows.append({"step": entry["step"], "failed": entry["failed"], "flaky": entry["flaky"],
-                     "flake_rate": rate(entry["flaky"], entry["failed"]),
-                     "heads": len(entry["heads"])})
+                inferred += proxy
+    rows: list[FlakeStep] = [
+        {"step": e["step"], "failed": e["failed"], "flaky": e["flaky"],
+         "flake_rate": rate(e["flaky"], e["failed"]), "heads": len(e["heads"])}
+        for e in per_step.values()]
     rows.sort(key=lambda r: (-r["flaky"], -r["failed"], r["step"]))
     return {"failed_step_instances": failed_total, "flaky_step_instances": flaky_total,
+            "inferred": inferred,
             "flake_rate": rate(flaky_total, failed_total),
             "per_step": sorted(rows, key=lambda r: r["step"]),
-            "top_flaky": rows[:10]}
+            "top_flaky": [r for r in rows if r["flaky"]][:10]}
 
 
 def _as_float(value: object) -> float | None:
@@ -659,7 +676,9 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "host": host, "first_day": first, "last_day": last,
         "timezone": "America/New_York",
         "basis": "admitted rows by queued time, refusals by started time; "
-                 "unfinished runs can't appear",
+                 "unfinished runs can't appear; concurrency counts "
+                 "intervals overlapping the range, so its intervals can "
+                 "exceed records queued in it",
         "ledger_records": len(ledger), "records_in_range": len(rows),
         "malformed_lines": MALFORMED,
         "populations": {"gates": population(gates),
@@ -694,8 +713,8 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "gates_without_toolchain": sum(
             not isinstance(r.get("toolchain"), dict) or not r.get("toolchain")
             for r in gates),
-        "concurrency": _concurrency(gates + exclusive, window=(start, end)),
-        "queue_depth": _concurrency(gates + exclusive, queued=True, window=(start, end)),
+        "concurrency": _concurrency([r for r in ledger if r.get("kind") in ("gate", "exclusive-rerun")], window=(start, end)),
+        "queue_depth": _concurrency([r for r in ledger if r.get("kind") in ("gate", "exclusive-rerun")], queued=True, window=(start, end)),
         "flakes": _flakes(ledger, lambda ts: ts is not None and start <= ts < end),
         "local_validate": {
             "runs": len(local_rows := [r for r in (local or []) if inside(r)]),
@@ -738,7 +757,7 @@ def _concurrency(chosen: list[Row], *, queued: bool = False,
     Refusals never admitted, so they aren't here. Nested phases run
     inside a parent's interval by construction, which the report says
     rather than pretending this measures independent lanes. Queue depth
-    uses enqueue to finish instead, and rows without a queued time
+    uses enqueue to start instead, and rows without a queued time
     can't answer it.
     """
     events: list[tuple[float, int]] = []
@@ -749,7 +768,7 @@ def _concurrency(chosen: list[Row], *, queued: bool = False,
             else parse_iso(row.get("finished_utc"))
         if window is not None and begin is not None and finish is not None:
             begin, finish = max(begin, window[0]), min(finish, window[1])
-        if begin is None or finish is None or finish < begin:
+        if begin is None or finish is None or finish <= begin:
             continue
         intervals += 1
         events.extend([(begin, 1), (finish, -1)])
@@ -872,10 +891,10 @@ def render_timing(report: dict[str, object]) -> str:
                   f"{_fmt(x['wall']['sum_s'], 's')} |" for x in rows_ns] + [""]
     flakes = report.get("flakes")
     if isinstance(flakes, dict):
-        lines += [f"Flake proxy: {flakes['flaky_step_instances']}/"
+        lines += [f"Flakes: {flakes['flaky_step_instances']}/"
                   f"{flakes['failed_step_instances']} failed step instances later "
-                  "passed a same-head rerun; rerun rows don't name steps, so "
-                  "this credits that head's earlier failures.", ""]
+                  f"passed a same-head rerun ({flakes.get('inferred')} inferred "
+                  "from historical rows; reruns after the range count).", ""]
         top = flakes.get("top_flaky")
         if isinstance(top, list) and top:
             lines += ["| Step | Failed | Later passed |", "|---|---:|---:|"]
