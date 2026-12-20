@@ -127,3 +127,13 @@ def test_an_unnamed_cargo_test_step_fails_closed_to_full() -> None:
     plan: dict[str, object] = {"needs": {"rs_workspace": True}, "all_contract": False, "phases": {"main": ["x"]}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
     assert len(json.loads(ci_plan.decide(plan)["msrv_shards"])) == 6
     with pytest.raises(SystemExit): ci_plan.decide({**plan, "all_contract": "false"})
+
+
+def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
+    cases = {"cargo test -p farmd && cargo test --workspace": (["farmd"], True), "cargo test -p farmd --workspace": (["farmd"], True), "mkdir -p farmd && cargo test --workspace": ([], True), "cargo  test -p farmd": (["farmd"], False), "cargo +stable test -p farmd": (["farmd"], False), "cargo --color=always test --workspace": ([], True), "cargo -q test -p farmd | tee log": (["farmd"], False)}
+    for cmd, want in cases.items(): assert validate._cargo_test_packages("rust.new.test", cmd) == want, cmd
+    assert validate._cargo_test_packages("repository.check.new", "scripts/run-rust-tests.sh", "cargo-test") == ([], True)
+    plan: dict[str, object] = {"needs": {"rs_workspace": False}, "all_contract": False, "phases": {"main": ["x"]}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
+    d = ci_plan.decide(plan); assert d["rust"] == "true" and len(json.loads(d["msrv_shards"])) == 6
+    for graph in ({}, {"x": {"packages": []}}, {"x": {"packages": [], "unnamed_crates": "true"}}):
+        with pytest.raises(SystemExit): ci_plan.decide({**plan, "graph": graph})
