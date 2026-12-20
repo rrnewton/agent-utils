@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.11] - 2026-12-19
+
+### Fixed
+
+- Busy health starts its backoff one doubling further along than a failed poll, matching the dashboard's contract.
+
 ## [0.37.10] - 2026-12-19
 
 ### Fixed
