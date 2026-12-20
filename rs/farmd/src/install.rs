@@ -720,8 +720,7 @@ pub(crate) fn run_progress(
             install_lock(&request.prefix)?,
         );
         recover(request, &items).map_err(|message| Failure {
-            recovery_owed: request.config_dir.join("install-journal.json").exists()
-                && !message.contains("nothing was touched"),
+            recovery_owed: request.config_dir.join("install-journal.json").exists(),
             message,
         })?;
     }

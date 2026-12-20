@@ -235,10 +235,13 @@ pub(crate) fn run_loop_opening(
         };
         // Actions happen at click time; the floor governs fetches.
         let until = std::time::Instant::now() + delay;
+        let mut first = Some(delay);
         loop {
-            let left = until
-                .checked_duration_since(std::time::Instant::now())
-                .unwrap_or_default();
+            let left = first.take().unwrap_or_else(|| {
+                until
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_default()
+            });
             if left.is_zero() {
                 break;
             }

@@ -1208,7 +1208,7 @@ fn install_gui(
                             let mut s = session.lock().unwrap();
                             match applied {
                                 Err(e) => {
-                                    s.phase = if e.1 {
+                                    s.phase = if e.recovery_owed {
                                         "recovery-owed".into()
                                     } else {
                                         "rolled-back".into()
@@ -1588,7 +1588,5 @@ fn open_dashboard(args: &[String]) {
     {
         eprintln!("farmd tray: couldn't open the dashboard");
     }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    *OPEN.lock().unwrap() = Some((child, url.to_string()));
 }
