@@ -7313,23 +7313,27 @@ mod link_tests {
         stranger.wait().unwrap();
         // A shell holding a descriptor on a slot file isn't bare.
         let mut holder = std::process::Command::new("bash")
-            .args(["-c", "exec 3<run.log; read -r _line"])
+            .args(["-c", "exec 3<run.log; echo ready; read -r _line"])
             .current_dir(&slot)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         std::fs::remove_file(proc_root.join(shell.id().to_string())).unwrap();
         list(holder.id());
-        // The redirect lands before the read, but the census can still
-        // beat bash to it; wait for the descriptor itself.
-        for _ in 0..500 {
-            if std::path::Path::new(&format!("/proc/{}/fd/3", holder.id())).exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // The census can beat bash to the redirect, because a spawn
+        // returns at the exec and the script runs after it. Wait on
+        // bash's own line rather than polling the descriptor for a
+        // fixed spell: the line can't print before the redirect
+        // lands, and a hot host can't outrun it the way it could
+        // outrun a poll that gave up and judged anyway.
+        use std::io::BufRead as _;
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n", "the holder shell never opened run.log");
         let error = judge(Some(&shell_identity(holder.id()))).unwrap_err();
         assert!(error.contains("descriptor"), "{error}");
         holder.kill().unwrap();
