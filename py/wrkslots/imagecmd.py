@@ -1272,6 +1272,8 @@ def _cmd_wt_seed_eden_backing(args: argparse.Namespace) -> int:
     root = worktreesimage.eden_backing_root(mount_point)
     final = worktreesimage.eden_backing_path(mount_point, backing_entry)
     cachepath = worktreesimage.hgcache_path(mount_point)
+    if args.yes and not cachepath.exists() and not cachepath.is_symlink():
+        cachepath.mkdir(parents=True)
     staging_prefix = f".seeding-{name}-"
     staging_name = f"{staging_prefix}{secrets.token_hex(4)}"
     leftovers = (
@@ -2589,6 +2591,8 @@ def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Pa
     if entry is None:
         return False, cache
     lexical = root / entry.path
+    if not cache.exists() and not cache.is_symlink():
+        cache.mkdir()  # seeding never made it; a real directory is the repair
     for path, what in ((mount, "image mount"), (root, "Eden backing root"),
                        (lexical, "Eden backing"), (cache, "Eden cache")):
         if path.is_symlink() or not path.is_dir() or path.resolve() != path:

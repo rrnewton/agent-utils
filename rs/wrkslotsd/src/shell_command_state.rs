@@ -326,7 +326,6 @@ fn shell_launch(
                         .unwrap_or_default(),
                 )
                 .ok()?;
-                let _ = crate::active_state::configured_eden_backing_root(cfg, &b)?;
                 let root = cfg.eden_backing_root.clone()?;
                 root.parent().map(|m| m.join(".hgcache"))
             }),
