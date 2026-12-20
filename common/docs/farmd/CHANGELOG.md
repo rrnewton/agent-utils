@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.42.0] - 2026-12-20
+
+### Changed
+
+- Reordered the farmd portal (`rs/farmd/portal/ui.html`, `server.py`) so Step 1 puts Windows (`farmd.exe`) and static Linux (`farmd`) binary downloads (both with SHA-256 and install steps) first, followed by Step 2 worker registration and token minting. Added plain-language explanations for the pinned server public key, SSH tunnel endpoint, and SSH host fingerprint; rendered the SSH tunnel endpoint as plain text (never a link) and wrapped the page in `<!--email_off-->` so proxy email obfuscation cannot rewrite the header email or SSH target into broken `[email protected]` links; simplified the header to show just the signed-in email (#3105 farmd-tray-dashboard).
+
 ## [0.41.0] - 2026-12-20
 
 ### Added

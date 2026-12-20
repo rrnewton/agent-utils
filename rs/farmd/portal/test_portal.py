@@ -729,9 +729,20 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
 
         st, _, html_body = _http_request(base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_worker})
         assert st == 200
-        assert b"/downloads/farmd.exe" in html_body
-        assert expected_win_sha.encode("ascii") in html_body
-        assert b"/validate/" in html_body
+        html_text = html_body.decode("utf-8")
+        assert "/downloads/farmd.exe" in html_text
+        assert expected_win_sha in html_text
+        assert "/downloads/farmd" in html_text
+        assert hashlib.sha256(portal_env.fake_download.read_bytes()).hexdigest() in html_text
+        assert "/validate/" in html_text
+        # Page order: Step 1 (download) comes before Step 2 (register).
+        assert html_text.index("Step 1.") < html_text.index("Step 2.")
+        # Header shows just the signed-in email (no "Signed in as" prefix) and
+        # wraps body in Cloudflare email_off; SSH endpoint is plain text, never an <a>.
+        assert "Signed in as" not in html_text
+        assert "<!--email_off-->" in html_text
+        assert '<code id="coord-ssh-endpoint">farmd<span>&#64;</span>farm-server.example.com</code>' in html_text
+        assert "Ed25519 public key that <code>farmd</code> verifies" in html_text
 
         st, hdrs, dl_bytes = _http_request(
             base_url, "/downloads/farmd.exe", headers={"Cf-Access-Jwt-Assertion": tok_worker}

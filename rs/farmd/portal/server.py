@@ -408,37 +408,43 @@ class _PortalHandler(BaseHTTPRequestHandler):
                     '<a href="/bench/">Benchmarks (/bench/)</a>'
                     "</nav>"
                 )
-            windows_card = ""
-            windows_link = ""
             if cfg.farmd_windows_download_path is not None and cfg.farmd_windows_download_path.is_file():
                 win_sha = _sha256_file(cfg.farmd_windows_download_path)
                 win_size_kib = max(1, cfg.farmd_windows_download_path.stat().st_size // 1024)
-                windows_card = (
-                    '<section class="card windows-card">'
-                    "<h2>Windows Desktop Client &amp; Tray (<code>farmd.exe</code>)</h2>"
-                    "<p class=\"hint\">Download and double-click <code>farmd.exe</code> to open the local "
-                    "installer walkthrough and launch the Windows system tray. Because this preview build is "
-                    "unsigned, Windows SmartScreen may ask you to click <strong>More info &rarr; Run anyway</strong>. "
-                    "Copy the <strong>farmd Server Key</strong> below when the installer asks for it.</p>"
-                    '<div class="downloads" style="margin-bottom:0.85rem;">'
+                windows_dl_block = (
+                    '<div class="platform-actions">'
                     '<a class="dl-primary" href="/downloads/farmd.exe" id="dl-farmd-exe">'
                     f"Download farmd.exe ({win_size_kib:,} KiB)</a>"
                     "</div>"
-                    '<dl class="meta-grid" style="margin-bottom:0;">'
-                    f"<dt>Windows SHA-256</dt><dd id=\"win-sha256\">{html.escape(win_sha, quote=True)}</dd>"
-                    "</dl>"
-                    "</section>"
+                    '<div class="sha-row"><span class="sha-label">SHA-256:</span> '
+                    f'<code id="win-sha256">{html.escape(win_sha, quote=True)}</code></div>'
                 )
-                windows_link = (
-                    '<a class="dl-link" href="/downloads/farmd.exe">farmd.exe (Windows client &amp; tray)</a>'
+            else:
+                windows_dl_block = (
+                    '<p class="hint"><em>Windows binary not staged on this server.</em></p>'
+                )
+            if cfg.farmd_download_path is not None and cfg.farmd_download_path.is_file():
+                linux_sha = _sha256_file(cfg.farmd_download_path)
+                linux_size_kib = max(1, cfg.farmd_download_path.stat().st_size // 1024)
+                linux_dl_block = (
+                    '<div class="platform-actions">'
+                    '<a class="dl-primary secondary-dl" href="/downloads/farmd" id="dl-farmd-linux">'
+                    f"Download farmd ({linux_size_kib:,} KiB)</a>"
+                    "</div>"
+                    '<div class="sha-row"><span class="sha-label">SHA-256:</span> '
+                    f'<code id="linux-sha256">{html.escape(linux_sha, quote=True)}</code></div>'
+                )
+            else:
+                linux_dl_block = (
+                    '<p class="hint"><em>Linux binary not staged on this server.</em></p>'
                 )
             rendered = (
                 self.server.ui_template
                 .replace("__USER_EMAIL__", html.escape(user_email, quote=True))
                 .replace("__PORTAL_HOST__", html.escape(portal_host, quote=True))
                 .replace("__DASHBOARD_NAV__", dashboard_nav)
-                .replace("__WINDOWS_CLIENT_CARD__", windows_card)
-                .replace("__WINDOWS_DOWNLOAD_LINK__", windows_link)
+                .replace("__WINDOWS_DOWNLOAD_BLOCK__", windows_dl_block)
+                .replace("__LINUX_DOWNLOAD_BLOCK__", linux_dl_block)
                 .replace("__SSH_USER__", html.escape(cfg.ssh_user, quote=True))
                 .replace("__SSH_HOST__", html.escape(cfg.ssh_host, quote=True))
                 .replace(
