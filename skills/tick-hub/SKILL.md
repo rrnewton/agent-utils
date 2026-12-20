@@ -8,8 +8,8 @@ description: One scheduled tick that funnels many recurring responsibilities, ea
 A single scheduled "tick" (a cron job, coordinator loop, or systemd timer) checks every DUE
 reminder — plain timed, flag-gated, or shell-gated with captured values — plus file-freshness
 health checks, and emits a stable, line-oriented `HEALTH:` / `ACTION:` / `NOTE:` / `ERROR:` report.
-One loop carries every recurring responsibility instead of N separate timers. Reminders, gates, and
-health checks are all caller config; the engine is pure and deterministic given `now`. Each
+One loop carries every recurring responsibility instead of N separate timers. Common host checks activate by name under `checks:` (#3332), while reminders, gates, and
+freshness checks stay caller config; the engine is pure and deterministic given `now`. Each
 reminder's records open with a `[tick-hub: NAME · SCHEDULE]` line, so a record forwarded to an
 agent says which reminder sent it.
 

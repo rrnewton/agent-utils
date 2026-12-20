@@ -406,6 +406,191 @@ def _health_from(value: object, where: str) -> HealthCheck:
     )
 
 
+# --- the common health-check catalog (#3332 tick-hub-health-library) ---
+#
+# One line by name expands, in the loader, into the reminder the engine
+# already runs. Cadence, deadlines, ordering, no-result handling, and
+# fired-state therefore stay here rather than in each checker, and a
+# catalog entry can't quietly get weaker semantics than a hand-written
+# gate. Every wrapper exits 0 to fire, 1 when healthy, and 75 when it
+# couldn't check, which the engine renders as NO_RESULT before it ever
+# looks at `when`. A checker that couldn't check must not read healthy.
+
+_CATALOG_EXTERNAL = r"""
+import subprocess, sys
+mode, argv = sys.argv[1], sys.argv[2:]
+try:
+    run = subprocess.run(argv, capture_output=True, text=True)
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+lines = [line.strip() for line in (run.stdout + run.stderr).splitlines() if line.strip()]
+detail = " ".join((lines[0] if lines else "no output").split())[:240]
+print(f"exit={run.returncode}\ndetail={detail}")
+if run.returncode == 0:
+    raise SystemExit(1)
+fire = {"bridge": {1, 3}, "nonzero": None, "ready": None}[mode]
+raise SystemExit(0 if fire is None or run.returncode in fire else 75)
+"""
+
+_CATALOG_BTRFS = r"""
+import re, subprocess, sys
+mount, warn = sys.argv[1], int(sys.argv[2])
+try:
+    out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
+                         capture_output=True, text=True)
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+found = re.search(r"^Metadata,[^:]+: Size:(\d+), Used:(\d+)", out.stdout, re.M)
+free = re.search(r"Free \(estimated\):\s+(\d+)", out.stdout)
+if out.returncode or not found or not int(found.group(1)):
+    print("status=could-not-check\ndetail=btrfs usage gave no metadata row")
+    raise SystemExit(75)
+size, used = int(found.group(1)), int(found.group(2))
+pct = used * 100.0 / size
+print(f"metadata_pct={pct:.1f}")
+print(f"metadata_used_gib={used / 2**30:.1f}")
+print(f"free_gib={int(free.group(1)) / 2**30:.1f}" if free else "free_gib=unknown")
+raise SystemExit(0 if pct >= warn else 1)
+"""
+
+_CATALOG_EDEN = r"""
+import sys
+maximum = int(sys.argv[1])
+try:
+    mounts = open("/proc/mounts", encoding="utf-8", errors="replace").read()
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+points = [p[1] for line in mounts.splitlines()
+          if len(p := line.split()) > 2 and p[2] == "fuse.edenfs"]
+print(f"checkouts={len(points)}")
+print("mounts=" + (",".join(points[:8]) or "none"))
+raise SystemExit(0 if len(points) > maximum else 1)
+"""
+
+_CATALOG_DISK = r"""
+import json, subprocess, sys
+try:
+    run = subprocess.run([sys.executable, *sys.argv[1:]],
+                         capture_output=True, text=True)
+    report = json.loads(run.stdout)
+    teams = report["teams"]
+except Exception as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+gaps = [(t["team"], gap) for t in teams for gap in t.get("gaps", [])]
+print(f"teams={len(teams)}")
+print(f"gaps={len(gaps)}")
+print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
+raise SystemExit(0 if gaps else 1)
+"""
+
+
+def _catalog_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _catalog_cmd(script: str, *args: str) -> str:
+    return " ".join(["python3", "-c", _catalog_quote(script), *map(_catalog_quote, args)])
+
+
+def _catalog_str(obj: Mapping[str, object], key: str, where: str, default: str = "") -> str:
+    value = _opt_str(obj, key, default, where)
+    return _require_nonempty(value, key, where)
+
+
+def _check_from(value: object, where: str) -> Reminder:
+    obj = _as_obj(value, where)
+    use = _require_nonempty(_req_str(obj, "use", where), "use", where)
+    common = {"use", "name", "cadence_secs"}
+    specs: dict[str, tuple[frozenset[str], int, int]] = {
+        # name: (parameters, cadence, gate timeout). Cadences are slow on
+        # purpose: these are host conditions, not request paths, and a
+        # check that runs every tick teaches people to ignore it.
+        "btrfs-metadata": (frozenset({"mount", "warn_pct"}), 3600, 30),
+        "eden-checkouts": (frozenset({"max"}), 3600, 30),
+        "bridge-health": (frozenset({"registry", "bridge_state", "agentctl"}), 300, 60),
+        "agent-watch": (frozenset({"registry", "agentctl"}), 900, 300),
+        "slot-orphans": (frozenset({"project_root", "wrkslots"}), 21600, 600),
+        "vibe-talk-ready": (frozenset({"url"}), 300, 30),
+        "disk-nested-images": (frozenset({"checker", "teams"}), 21600, 300),
+    }
+    if use not in specs:
+        raise TickConfigError(
+            f"{where}: unknown check {use!r}; the catalog holds {', '.join(sorted(specs))}"
+        )
+    params, cadence, timeout = specs[use]
+    _reject_unknown(obj, frozenset(common | params), where)
+    name = _require_reminder_name(_opt_str(obj, "name", use, where), where)
+    cadence = _opt_nonnegative_int(obj, "cadence_secs", cadence, where)
+    note = False
+    if use == "btrfs-metadata":
+        # 75% leaves room to act. The host that prompted this died with
+        # metadata effectively full and data space to spare.
+        mount = _catalog_str(obj, "mount", where, "/data")
+        warn = _opt_int(obj, "warn_pct", 75, where)
+        if not 1 <= warn <= 99:
+            raise TickConfigError(f"{where}: field 'warn_pct' must be between 1 and 99")
+        cmd = _catalog_cmd(_CATALOG_BTRFS, mount, str(warn))
+        title = f"btrfs metadata on {mount} is {{metadata_pct}}% ({{metadata_used_gib}} GiB, {{free_gib}} GiB free)"
+    elif use == "eden-checkouts":
+        maximum = _opt_nonnegative_int(obj, "max", 5, where)
+        cmd = _catalog_cmd(_CATALOG_EDEN, str(maximum))
+        title = f"{{checkouts}} live Eden checkouts, over the {maximum} this host allows: {{mounts}}"
+    elif use == "bridge-health":
+        cmd = _catalog_cmd(
+            _CATALOG_EXTERNAL, "bridge", _catalog_str(obj, "agentctl", where, "agentctl"),
+            "--registry", _catalog_str(obj, "registry", where), "chat", "health",
+            "--bridge-state", _catalog_str(obj, "bridge_state", where),
+        )
+        title = "chat bridge isn't healthy (exit {exit}): {detail}"
+    elif use == "agent-watch":
+        cmd = _catalog_cmd(
+            _CATALOG_EXTERNAL, "nonzero", _catalog_str(obj, "agentctl", where, "agentctl"),
+            "--registry", _catalog_str(obj, "registry", where), "watch", "--once", "--check-only",
+        )
+        title = "agent watch didn't pass, could-not-check included (exit {exit}): {detail}"
+    elif use == "slot-orphans":
+        cmd = _catalog_cmd(
+            _CATALOG_EXTERNAL, "nonzero", _catalog_str(obj, "wrkslots", where, "wrkslots"),
+            "--project-root", _catalog_str(obj, "project_root", where), "audit", "--gate",
+        )
+        title = "slots need attention (exit {exit}): {detail}"
+    elif use == "vibe-talk-ready":
+        # readyz, never healthz: healthz is process liveness and passes
+        # while channel views answer 503.
+        cmd = _catalog_cmd(_CATALOG_EXTERNAL, "ready", "curl", "-fsS", "-m", "10",
+                           _catalog_str(obj, "url", where))
+        title = "vibe-talk isn't ready (curl exit {exit}): {detail}"
+    else:
+        # A reporter, not an alarm (#3330). The checker always exits 0,
+        # so this wrapper judges its JSON; deleted cgroup scopes vanish
+        # between samples and direct md0 writes include loop writeback,
+        # which is why the note says look rather than act.
+        teams = _opt_str_str_map(obj, "teams", where)
+        if not teams:
+            raise TickConfigError(f"{where}: field 'teams' must name at least one team")
+        args = [_catalog_str(obj, "checker", where)]
+        for team in sorted(teams):
+            args += ["--team", f"{team}={teams[team]}"]
+        cmd = _catalog_cmd(_CATALOG_DISK, *args)
+        title = ("strict disk report: {gaps} gaps over {teams} teams — {detail} "
+                 "(reporter only; deleted scopes and loop writeback limit it, #3330)")
+        note = True
+    emit = (
+        Emit(kind=EmitKind.NOTE, title=title)
+        if note
+        else Emit(kind=EmitKind.ACTION, title=title, skill="health-check",
+                  fields={"check": use})
+    )
+    return Reminder(
+        name=name, emit=emit, cadence_secs=cadence,
+        gate=Gate(cmd=cmd, when=GateWhen.SUCCESS, capture=True, timeout_secs=timeout),
+        max_duration_secs=timeout,
+    )
+
 def _reject_json_constant(token: str) -> NoReturn:
     """Reject JSON's non-standard ``Infinity`` / ``-Infinity`` / ``NaN`` literals.
 
@@ -458,7 +643,7 @@ def config_from_yaml(text: str) -> TickConfig:
 def _config_from_obj(raw: object) -> TickConfig:
     doc = _as_obj(raw, "<root>")
     _reject_unknown(
-        doc, frozenset({"reminders", "health_checks", "description", "deadline_secs"}), "<root>"
+        doc, frozenset({"reminders", "health_checks", "checks", "description", "deadline_secs"}), "<root>"
     )
     reminders: list[Reminder] = []
     if "reminders" in doc:
@@ -467,6 +652,12 @@ def _config_from_obj(raw: object) -> TickConfig:
             raise TickConfigError("<root>: 'reminders' must be a list")
         for i, entry in enumerate(reminders_raw):
             reminders.append(_reminder_from(entry, f"reminders[{i}]"))
+    if "checks" in doc:
+        checks_raw = doc["checks"]
+        if not isinstance(checks_raw, list):
+            raise TickConfigError("<root>: 'checks' must be a list")
+        for i, entry in enumerate(checks_raw):
+            reminders.append(_check_from(entry, f"checks[{i}]"))
     reminder_names = [reminder.name for reminder in reminders]
     if len(set(reminder_names)) != len(reminder_names):
         raise TickConfigError("<root>: reminder names must be unique")

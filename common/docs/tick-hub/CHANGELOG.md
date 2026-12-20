@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- Common health checks by name (#3332 tick-hub-health-library). `checks:` expands seven proven host checkers in the loader, both editions identical, with could-not-check as NO_RESULT and the strict disk checker kept a reporter under its #3330 limits.
+
 ## [0.2.2] - 2026-12-16
 
 ### Changed

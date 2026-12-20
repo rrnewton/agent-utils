@@ -740,14 +740,283 @@ fn health_from(value: &Value, where_: &str) -> Result<HealthCheck, TickConfigErr
     })
 }
 
+// The common health-check catalog (#3332), mirrored with the Python
+// edition. Expansion happens in the loader, so cadence, deadlines,
+// ordering, no-result handling, and fired-state stay in tick-hub.
+// Every wrapper exits 0 to fire, 1 when healthy, and 75 when it
+// couldn't check; the engine renders 75 as NO_RESULT before `when`.
+
+const CATALOG_EXTERNAL: &str = r#"
+import subprocess, sys
+mode, argv = sys.argv[1], sys.argv[2:]
+try:
+    run = subprocess.run(argv, capture_output=True, text=True)
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+lines = [line.strip() for line in (run.stdout + run.stderr).splitlines() if line.strip()]
+detail = " ".join((lines[0] if lines else "no output").split())[:240]
+print(f"exit={run.returncode}\ndetail={detail}")
+if run.returncode == 0:
+    raise SystemExit(1)
+fire = {"bridge": {1, 3}, "nonzero": None, "ready": None}[mode]
+raise SystemExit(0 if fire is None or run.returncode in fire else 75)
+"#;
+const CATALOG_BTRFS: &str = r#"
+import re, subprocess, sys
+mount, warn = sys.argv[1], int(sys.argv[2])
+try:
+    out = subprocess.run(["btrfs", "filesystem", "usage", "-b", mount],
+                         capture_output=True, text=True)
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+found = re.search(r"^Metadata,[^:]+: Size:(\d+), Used:(\d+)", out.stdout, re.M)
+free = re.search(r"Free \(estimated\):\s+(\d+)", out.stdout)
+if out.returncode or not found or not int(found.group(1)):
+    print("status=could-not-check\ndetail=btrfs usage gave no metadata row")
+    raise SystemExit(75)
+size, used = int(found.group(1)), int(found.group(2))
+pct = used * 100.0 / size
+print(f"metadata_pct={pct:.1f}")
+print(f"metadata_used_gib={used / 2**30:.1f}")
+print(f"free_gib={int(free.group(1)) / 2**30:.1f}" if free else "free_gib=unknown")
+raise SystemExit(0 if pct >= warn else 1)
+"#;
+const CATALOG_EDEN: &str = r#"
+import sys
+maximum = int(sys.argv[1])
+try:
+    mounts = open("/proc/mounts", encoding="utf-8", errors="replace").read()
+except OSError as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+points = [p[1] for line in mounts.splitlines()
+          if len(p := line.split()) > 2 and p[2] == "fuse.edenfs"]
+print(f"checkouts={len(points)}")
+print("mounts=" + (",".join(points[:8]) or "none"))
+raise SystemExit(0 if len(points) > maximum else 1)
+"#;
+const CATALOG_DISK: &str = r#"
+import json, subprocess, sys
+try:
+    run = subprocess.run([sys.executable, *sys.argv[1:]],
+                         capture_output=True, text=True)
+    report = json.loads(run.stdout)
+    teams = report["teams"]
+except Exception as error:
+    print(f"status=could-not-check\ndetail={error}")
+    raise SystemExit(75)
+gaps = [(t["team"], gap) for t in teams for gap in t.get("gaps", [])]
+print(f"teams={len(teams)}")
+print(f"gaps={len(gaps)}")
+print("detail=" + ("; ".join(f"{t}: {g}" for t, g in gaps[:4]) or "compliant")[:300])
+raise SystemExit(0 if gaps else 1)
+"#;
+
+fn catalog_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn catalog_cmd(script: &str, args: &[String]) -> String {
+    let mut parts = vec!["python3".to_string(), "-c".into(), catalog_quote(script)];
+    parts.extend(args.iter().map(|a| catalog_quote(a)));
+    parts.join(" ")
+}
+
+fn catalog_str(
+    object: &Map<String, Value>,
+    key: &str,
+    where_: &str,
+    default: &str,
+) -> Result<String, TickConfigError> {
+    let value = opt_str(object, key, default, where_)?;
+    if trim(&value).is_empty() {
+        return Err(TickConfigError(format!(
+            "{where_}: field '{key}' must be non-empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn check_from(value: &Value, where_: &str) -> Result<Reminder, TickConfigError> {
+    let object = as_obj(value, where_)?;
+    let use_ = catalog_str(object, "use", where_, "")?;
+    let specs: &[(&str, &[&str], i64, i64)] = &[
+        ("btrfs-metadata", &["mount", "warn_pct"], 3600, 30),
+        ("eden-checkouts", &["max"], 3600, 30),
+        (
+            "bridge-health",
+            &["registry", "bridge_state", "agentctl"],
+            300,
+            60,
+        ),
+        ("agent-watch", &["registry", "agentctl"], 900, 300),
+        ("slot-orphans", &["project_root", "wrkslots"], 21600, 600),
+        ("vibe-talk-ready", &["url"], 300, 30),
+        ("disk-nested-images", &["checker", "teams"], 21600, 300),
+    ];
+    let Some((_, params, default_cadence, timeout)) = specs.iter().find(|(n, _, _, _)| *n == use_)
+    else {
+        let names = specs.iter().map(|(n, _, _, _)| *n).collect::<BTreeSet<_>>();
+        return Err(TickConfigError(format!(
+            "{where_}: unknown check {use_:?}; the catalog holds {}",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    };
+    let mut allowed = vec!["use", "name", "cadence_secs"];
+    allowed.extend_from_slice(params);
+    reject_unknown(object, &allowed, where_)?;
+    let name = opt_str(object, "name", &use_, where_)?;
+    if trim(&name).is_empty()
+        || name.contains('=')
+        || name.chars().any(is_whitespace)
+        || name.starts_with(INTERNAL_STATE_PREFIX)
+    {
+        return Err(TickConfigError(format!(
+            "{where_}: field 'name' must not contain whitespace or '=' (it is a fired-state key)"
+        )));
+    }
+    let cadence = opt_nonnegative_int(object, "cadence_secs", *default_cadence, where_)?;
+    let mut note = false;
+    let (cmd, title) = match use_.as_str() {
+        "btrfs-metadata" => {
+            let mount = catalog_str(object, "mount", where_, "/data")?;
+            let warn = opt_int(object, "warn_pct", 75, where_)?;
+            if !(1..=99).contains(&warn) {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'warn_pct' must be between 1 and 99"
+                )));
+            }
+            (catalog_cmd(CATALOG_BTRFS, &[mount.clone(), warn.to_string()]),
+             format!("btrfs metadata on {mount} is {{metadata_pct}}% ({{metadata_used_gib}} GiB, {{free_gib}} GiB free)"))
+        }
+        "eden-checkouts" => {
+            let maximum = opt_nonnegative_int(object, "max", 5, where_)?;
+            (catalog_cmd(CATALOG_EDEN, &[maximum.to_string()]),
+             format!("{{checkouts}} live Eden checkouts, over the {maximum} this host allows: {{mounts}}"))
+        }
+        "bridge-health" => (
+            catalog_cmd(
+                CATALOG_EXTERNAL,
+                &[
+                    "bridge".into(),
+                    catalog_str(object, "agentctl", where_, "agentctl")?,
+                    "--registry".into(),
+                    catalog_str(object, "registry", where_, "")?,
+                    "chat".into(),
+                    "health".into(),
+                    "--bridge-state".into(),
+                    catalog_str(object, "bridge_state", where_, "")?,
+                ],
+            ),
+            "chat bridge isn't healthy (exit {exit}): {detail}".into(),
+        ),
+        "agent-watch" => (
+            catalog_cmd(
+                CATALOG_EXTERNAL,
+                &[
+                    "nonzero".into(),
+                    catalog_str(object, "agentctl", where_, "agentctl")?,
+                    "--registry".into(),
+                    catalog_str(object, "registry", where_, "")?,
+                    "watch".into(),
+                    "--once".into(),
+                    "--check-only".into(),
+                ],
+            ),
+            "agent watch didn't pass, could-not-check included (exit {exit}): {detail}".into(),
+        ),
+        "slot-orphans" => (
+            catalog_cmd(
+                CATALOG_EXTERNAL,
+                &[
+                    "nonzero".into(),
+                    catalog_str(object, "wrkslots", where_, "wrkslots")?,
+                    "--project-root".into(),
+                    catalog_str(object, "project_root", where_, "")?,
+                    "audit".into(),
+                    "--gate".into(),
+                ],
+            ),
+            "slots need attention (exit {exit}): {detail}".into(),
+        ),
+        "vibe-talk-ready" => (
+            catalog_cmd(
+                CATALOG_EXTERNAL,
+                &[
+                    "ready".into(),
+                    "curl".into(),
+                    "-fsS".into(),
+                    "-m".into(),
+                    "10".into(),
+                    catalog_str(object, "url", where_, "")?,
+                ],
+            ),
+            "vibe-talk isn't ready (curl exit {exit}): {detail}".into(),
+        ),
+        _ => {
+            // A reporter, not an alarm (#3330): deleted scopes vanish
+            // and direct writes include loop writeback.
+            let teams = opt_fields(object, "teams", where_)?;
+            if teams.is_empty() {
+                return Err(TickConfigError(format!(
+                    "{where_}: field 'teams' must name at least one team"
+                )));
+            }
+            let mut args = vec![catalog_str(object, "checker", where_, "")?];
+            let mut sorted: Vec<_> = teams.iter().collect();
+            sorted.sort();
+            for (team, root) in sorted {
+                args.push("--team".into());
+                args.push(format!("{team}={root}"));
+            }
+            note = true;
+            (catalog_cmd(CATALOG_DISK, &args),
+             "strict disk report: {gaps} gaps over {teams} teams — {detail} (reporter only; deleted scopes and loop writeback limit it, #3330)".into())
+        }
+    };
+    let emit = if note {
+        Emit::note(title)
+    } else {
+        let mut emit = Emit::action("health-check", title);
+        emit.fields.insert("check".into(), use_);
+        emit
+    };
+    Ok(Reminder {
+        name,
+        emit,
+        cadence_secs: cadence,
+        requires_flags: Vec::new(),
+        gate: Some(Gate {
+            cmd,
+            when: GateWhen::Success,
+            capture: true,
+            parallel: false,
+            timeout_secs: Some(*timeout),
+        }),
+        depends_on: Vec::new(),
+        cadence_offset_secs: None,
+        cadence_window_secs: None,
+        max_duration_secs: Some(*timeout),
+        after: Vec::new(),
+    })
+}
+
 fn config_from_value(raw: &Value) -> Result<TickConfig, TickConfigError> {
     let object = as_obj(raw, "<root>")?;
     reject_unknown(
         object,
-        &["reminders", "health_checks", "description", "deadline_secs"],
+        &[
+            "reminders",
+            "health_checks",
+            "checks",
+            "description",
+            "deadline_secs",
+        ],
         "<root>",
     )?;
-    let reminders = match object.get("reminders") {
+    let mut reminders = match object.get("reminders") {
         None => Vec::new(),
         Some(Value::Array(items)) => items
             .iter()
@@ -760,6 +1029,14 @@ fn config_from_value(raw: &Value) -> Result<TickConfig, TickConfigError> {
             ))
         }
     };
+    if let Some(checks) = object.get("checks") {
+        let items = checks
+            .as_array()
+            .ok_or_else(|| TickConfigError("<root>: 'checks' must be a list".to_string()))?;
+        for (index, value) in items.iter().enumerate() {
+            reminders.push(check_from(value, &format!("checks[{index}]"))?);
+        }
+    }
     let mut reminder_names = BTreeSet::new();
     for reminder in &reminders {
         if !reminder_names.insert(reminder.name.as_str()) {
@@ -1398,6 +1675,36 @@ mod tests {
             r#"{"reminders": [{"name": "a", "max_duration_secs": 0, "emit": {"skill": "s"}}]}"#,
             r#"{"deadline_secs": 0, "reminders": []}"#,
             r#"{"reminders": [{"name": "a", "after": ["b"], "emit": {"skill": "s"}}]}"#,
+        ] {
+            assert!(
+                config_from_json(doc).is_err(),
+                "expected refusal for: {doc}"
+            );
+        }
+    }
+    #[test]
+    fn catalog_checks_expand_and_unknown_names_refuse() {
+        let config = config_from_yaml(
+            "checks:\n  - {use: btrfs-metadata, mount: /data}\n  - {use: eden-checkouts, max: 5}\n  - use: disk-nested-images\n    checker: /skills/check.py\n    teams: {agent-utils: /r}\n",
+        )
+        .unwrap();
+        let names: Vec<_> = config.reminders.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["btrfs-metadata", "eden-checkouts", "disk-nested-images"]
+        );
+        // Disk reports; it never alarms (#3330).
+        assert_eq!(config.reminders[2].emit.kind, EmitKind::Note);
+        assert!(config.reminders[2].emit.title.contains("loop writeback"));
+        assert!(config
+            .reminders
+            .iter()
+            .all(|r| r.gate.as_ref().is_some_and(|g| g.capture)));
+        for doc in [
+            r#"{"checks":[{"use":"nope"}]}"#,
+            r#"{"checks":[{"use":"eden-checkouts","surprise":1}]}"#,
+            r#"{"checks":[{"use":"btrfs-metadata","warn_pct":100}]}"#,
+            r#"{"checks":[{"use":"bridge-health"}]}"#,
         ] {
             assert!(
                 config_from_json(doc).is_err(),
