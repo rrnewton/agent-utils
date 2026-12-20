@@ -1364,6 +1364,7 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
                 kache_store: None,
                 eden_checkout: None,
                 eden_backing: None,
+                eden_backing_writable: false,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -1556,6 +1557,7 @@ sys.stdout.write(render(rc))
                 kache_store: None,
                 eden_checkout: None,
                 eden_backing: None,
+                eden_backing_writable: false,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };

@@ -586,6 +586,9 @@ class SlotView:
     eden_checkout: Path | None = None
     #: The Eden checkout's host backing store, masked in the view.
     eden_backing: Path | None = None
+    #: True only for a configured in-image backing (#1567): bound
+    #: writable so Sapling works; a host backing stays masked.
+    eden_backing_writable: bool = False
     #: Other slots' ``.eden-state`` directories, masked in the view.
     eden_hidden: tuple[Path, ...] = ()
     #: Absolute path at which the Eden checkout is also bound inside the
@@ -1323,7 +1326,7 @@ def spec_masks(
         for relative in EDEN_SHARED_CONFIG_DIRS:
             masks += [str(base / relative) for base in aliases]
         masks += [str(path) for path in view.eden_hidden]
-        if view.eden_backing is not None:
+        if view.eden_backing is not None and not view.eden_backing_writable:
             masks.append(str(view.eden_backing))
     policy: dict[str, object] = {}
     if git_config_policy == "isolated":

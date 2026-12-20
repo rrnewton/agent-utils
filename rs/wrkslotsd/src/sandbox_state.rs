@@ -1164,6 +1164,7 @@ pub(crate) struct SlotView {
     pub(crate) kache_store: Option<PathBuf>,
     pub(crate) eden_checkout: Option<PathBuf>,
     pub(crate) eden_backing: Option<PathBuf>,
+    pub(crate) eden_backing_writable: bool,
     pub(crate) eden_hidden: Vec<PathBuf>,
     pub(crate) checkout_alias: Option<PathBuf>,
 }
@@ -1588,7 +1589,9 @@ pub(crate) fn spec_masks(
             masks.push(path.to_string_lossy().into_owned());
         }
         if let Some(backing) = &view.eden_backing {
-            masks.push(backing.to_string_lossy().into_owned());
+            if !view.eden_backing_writable {
+                masks.push(backing.to_string_lossy().into_owned());
+            }
         }
     }
     let mut git_masks: Vec<String> = Vec::new();
@@ -2727,6 +2730,7 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                     .then(|| root.join("kache-store")),
                 eden_checkout: None,
                 eden_backing: None,
+                eden_backing_writable: false,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -2945,6 +2949,7 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             kache_store: None,
             eden_checkout: None,
             eden_backing: None,
+            eden_backing_writable: false,
             eden_hidden: Vec::new(),
             checkout_alias: None,
         }
