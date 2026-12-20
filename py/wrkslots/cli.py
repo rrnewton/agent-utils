@@ -1506,6 +1506,13 @@ _AGENT_REMOVE_BATCH_GROUP_FRESH_SECONDS = 60.0
 # 0) between its group scan and its own finish.  Written as
 # x.min_wrkslots_version, so every older reader refuses it (#1124).
 _GROUPED_FINISH_MIN_VERSION = "0.10.0"
+# The release whose readers understand planned.attach_existing in a
+# create journal.  A journal that attaches a pre-existing local branch
+# carries it as x.min_wrkslots_version, so an older reader refuses by
+# version instead of calling the branch unrecorded or deleting it on
+# abort (#1124).  Ordinary create journals carry neither the field nor
+# the floor, so they keep the shape every older reader already reads.
+_CREATE_ATTACH_MIN_VERSION = "0.24.1"
 
 
 def _agent_remove_batch_item_seconds(
@@ -12505,6 +12512,42 @@ def _task_scope_from_obj(value: object, label: str) -> TaskScopeIdentity:
     return scope
 
 
+def _create_journal_task_scope(raw: Mapping[str, object]) -> TaskScopeIdentity | None:
+    """One create journal's task scope, where null means none was recorded.
+
+    The other edition's create writer wrote ``task_scope: null`` for an
+    unscoped create instead of omitting the key, so every interrupted
+    journal it left was unreadable to both editions.  Writers omit the
+    key now, and readers keep reading the null those journals carry.
+    Record and Eden journals never had the bug and stay strict.
+    """
+
+    value = raw.get("task_scope")
+    if value is None:
+        return None
+    return _task_scope_from_obj(value, "create journal.task_scope")
+
+
+def _assert_failed_create_hook_details(failure: Mapping[str, object]) -> None:
+    """A failed create hook carries its return code, and maybe its stderr.
+
+    Writers record only the return code now, as recycle always has.  One
+    create writer also journaled the hook's trimmed stderr as ``detail``,
+    so every hook-failure journal it left was unreadable to recovery;
+    readers keep accepting that string.  Recycle journals never had the
+    bug and stay strict.
+    """
+
+    returncode = failure.get("returncode")
+    if (
+        not isinstance(returncode, int)
+        or isinstance(returncode, bool)
+        or returncode == 0
+        or ("detail" in failure and not isinstance(failure["detail"], str))
+    ):
+        raise StateError("failed create hook has invalid completion details")
+
+
 def _assert_task_scope_matches_owner(
     scope: TaskScopeIdentity | None,
     owner: ProcessIdentity | None,
@@ -19637,11 +19680,7 @@ def _validate_journal_shape(
             minimum=1,
         )
         owner = _identity_from_obj(raw["owner"], "create journal.owner")
-        task_scope = (
-            None
-            if "task_scope" not in raw
-            else _task_scope_from_obj(raw["task_scope"], "create journal.task_scope")
-        )
+        task_scope = _create_journal_task_scope(raw)
         _assert_task_scope_matches_owner(task_scope, owner, "create journal.task_scope")
         if (
             _identity_from_obj(
@@ -19943,11 +19982,7 @@ def _completed_create_record(
     if heartbeat_ttl_seconds != config.heartbeat_ttl_seconds:
         raise StateError("create journal heartbeat TTL differs from configuration")
     owner = _identity_from_obj(raw["owner"], "create journal.owner")
-    task_scope = (
-        None
-        if "task_scope" not in raw
-        else _task_scope_from_obj(raw["task_scope"], "create journal.task_scope")
-    )
+    task_scope = _create_journal_task_scope(raw)
     _assert_task_scope_matches_owner(task_scope, owner, "create journal.task_scope")
     coordinator = _identity_from_obj(
         raw["coordinator_lease"], "create journal.coordinator_lease"
@@ -20472,14 +20507,7 @@ def _create_journal_items(
                     "running create hook records impossible completion details"
                 )
         elif failure_status == "failed":
-            returncode = failure.get("returncode")
-            if (
-                not isinstance(returncode, int)
-                or isinstance(returncode, bool)
-                or returncode == 0
-                or "detail" in failure
-            ):
-                raise StateError("failed create hook has invalid completion details")
+            _assert_failed_create_hook_details(failure)
         elif (
             "returncode" in failure
             or not _as_str(
@@ -20522,7 +20550,10 @@ def _create_journal_items(
                 raise StateError(
                     f"create journal has an unrecorded Git worktree at {destination}"
                 )
-            if vcs.branch_exists(repository, item.branch):
+            # An attach plan records the pre-existing branch itself, so
+            # its presence before the worktree exists is the journal's
+            # own state rather than something unrecorded.
+            if not item.attach_existing and vcs.branch_exists(repository, item.branch):
                 raise StateError(
                     f"create journal has an unrecorded branch {item.branch!r}"
                 )
@@ -57131,7 +57162,13 @@ def _assignments(values: Sequence[str] | None, label: str) -> dict[str, str]:
 
 
 def _planned_to_obj(item: PlannedCheckout) -> dict[str, object]:
-    return dataclasses.asdict(item)
+    value = dataclasses.asdict(item)
+    if not item.attach_existing:
+        # Only an attach is recorded.  Writing the field for ordinary
+        # checkouts too would make every create journal unreadable to
+        # readers older than _CREATE_ATTACH_MIN_VERSION.
+        del value["attach_existing"]
+    return value
 
 
 def _planned_from_obj(value: object, label: str) -> PlannedCheckout:
@@ -57146,7 +57183,16 @@ def _planned_from_obj(value: object, label: str) -> PlannedCheckout:
         "remote_url_sha256",
         "landed_ref",
     }
-    _exact_keys(raw, fields, set(), label)
+    # attach_existing is the one optional field.  Absent means the
+    # create makes the branch itself, as every journal before
+    # _CREATE_ATTACH_MIN_VERSION did; an explicit false is accepted
+    # too, because 0.24.0's Python writer wrote it on every planned
+    # checkout before any reader understood it.  Anything else
+    # unknown still refuses.
+    _exact_keys(raw, fields, {"attach_existing"}, label)
+    attach_existing = raw.get("attach_existing", False)
+    if not isinstance(attach_existing, bool):
+        raise StateError(f"{label}.attach_existing must be a boolean")
     item = PlannedCheckout(
         name=_as_str(raw["name"], f"{label}.name"),
         destination=_as_str(raw["destination"], f"{label}.destination"),
@@ -57158,6 +57204,7 @@ def _planned_from_obj(value: object, label: str) -> PlannedCheckout:
             raw["remote_url_sha256"], f"{label}.remote_url_sha256"
         ),
         landed_ref=_as_str(raw["landed_ref"], f"{label}.landed_ref"),
+        attach_existing=attach_existing,
     )
     _validate_name(item.name, "checkout name")
     _validate_remote(item.remote)
@@ -57444,6 +57491,34 @@ def _create_plan_repositories(config: Config, args: argparse.Namespace) -> tuple
     )
 
 
+def _assert_local_branch_attachable(
+    vcs: _GitVcs, repository: Path, branch: str, remote: str
+) -> str:
+    """Prove a pre-existing local branch may be reset to a recorded start.
+
+    Returns the branch's current local tip.  The branch must not be
+    checked out in any worktree, and its tip must already be contained
+    in a ref on the configured remote, so ``git worktree add -B`` can't
+    drop unpushed commits.  Create proves this while planning and
+    recovery proves it again before resuming, because either fact can
+    change while a journal sits interrupted.
+    """
+
+    for wt_record in vcs.worktree_records(repository):
+        if wt_record.get("branch") == f"refs/heads/{branch}":
+            raise Refusal(
+                f"cannot attach local branch {branch}: already checked out in another worktree"
+            )
+    local_sha = vcs.verify_ref(repository, f"refs/heads/{branch}", "local branch")
+    containing = vcs.remote_refs_containing(repository, remote, local_sha)
+    if not containing:
+        raise Refusal(
+            f"cannot attach local branch {branch}: tip {local_sha[:12]} is not "
+            f"contained in any ref on remote {remote!r}; push or inspect it first"
+        )
+    return local_sha
+
+
 def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tuple[PlannedCheckout, ...]:
     repositories = _assignments(args.repo, "repository")
     remotes = _assignments(args.remote, "remote")
@@ -57519,18 +57594,7 @@ def _create_plan(config: Config, args: argparse.Namespace, vcs: _GitVcs) -> tupl
         vcs.assert_remote_authority(repository, remote, remote_authority)
         attach_existing = False
         if branch_already_exists:
-            for wt_record in vcs.worktree_records(repository):
-                if wt_record.get("branch") == f"refs/heads/{branch}":
-                    raise Refusal(
-                        f"cannot attach local branch {branch}: already checked out in another worktree"
-                    )
-            local_sha = vcs.verify_ref(repository, f"refs/heads/{branch}", "local branch")
-            containing = vcs.remote_refs_containing(repository, remote, local_sha)
-            if not containing:
-                raise Refusal(
-                    f"cannot attach local branch {branch}: tip {local_sha[:12]} is not "
-                    f"contained in any ref on remote {remote!r}; push or inspect it first"
-                )
+            local_sha = _assert_local_branch_attachable(vcs, repository, branch, remote)
             remote_branch_ref = f"refs/remotes/{remote}/{branch}"
             if name in starts:
                 start = vcs.verify_ref(repository, starts[name], "start point")
@@ -58048,6 +58112,8 @@ def _create_journal_payload(
     reason = getattr(args, "harness_checkout_reason", None)
     if reason:
         value["harness_checkout_reason"] = reason
+    if any(item.attach_existing for item in plan):
+        value["x"] = {"min_wrkslots_version": _CREATE_ATTACH_MIN_VERSION}
     return value
 
 
@@ -103466,6 +103532,83 @@ def _record_proven_empty_bind(config: Config, slot: str, slot_path: Path) -> Non
     _refresh_owned_mounts(config)
 
 
+def _abort_must_keep_branch(
+    vcs: _GitVcs,
+    repository: Path,
+    item: PlannedCheckout,
+    journal_created_at: dt.datetime | None,
+) -> bool:
+    """Whether rolling a create back must leave its branch standing.
+
+    The abort deletes only a branch it can prove the create made.  A
+    recorded attach is the clear case the other way, since the create
+    didn't make that branch at all.  The journal that never recorded an
+    attach is the hard one: one writer left that shape, and where the
+    local branch was up to date, or the worktree add had already reset
+    it to the remote tip, nothing in the journal tells it apart from an
+    ordinary create whose branch sits exactly at its recorded start.
+    Remote evidence doesn't settle it either, because a merged branch
+    whose remote branch was deleted and pruned is contained only in the
+    landed ref, just as a provisional branch at that ref is.
+
+    The branch reflog is the provenance that survives.  A branch a
+    create made has exactly one entry, its creation at the recorded
+    start at or after the journal's own creation, while a pre-existing
+    branch carries the history it arrived
+    with and a reset one carries that reset as well.  The journal's
+    timestamp matters because a branch somebody made by hand at exactly
+    the recorded sha, and never committed to, otherwise leaves the same
+    single entry a create does; both clocks record whole seconds, so a
+    branch made in the journal's own second can't be told apart and
+    that residue is a name, never a commit.  A same-name
+    remote-tracking branch keeps the branch too, since a pushed local
+    branch has one even where its reflog happens to hold a single
+    creation entry.  Everything else stands: no reflog, an unreadable
+    one, extra entries a hook left behind.  Keeping a branch costs an
+    ordinary abort a leftover local ref, which the abort now names in
+    its output, and that's a far cheaper mistake than deleting
+    somebody's pushed branch.  Custody isn't the moved-branch contract,
+    though: only a recorded attach escapes that check, because its
+    branch legitimately sits at its own tip before the add, while an
+    unrecorded branch away from its recorded start still refuses the
+    abort and preserves everything for inspection.
+    """
+
+    if item.attach_existing:
+        return True
+    if not vcs.branch_exists(repository, item.branch):
+        return False
+    if vcs.ref_exists(repository, f"refs/remotes/{item.remote}/{item.branch}"):
+        return True
+    if journal_created_at is None:
+        return True
+    result = vcs._run(
+        repository,
+        [
+            "reflog",
+            "show",
+            "--date=unix",
+            "--format=%H%x09%gs%x09%gd",
+            f"refs/heads/{item.branch}",
+        ],
+        check=False,
+    )
+    if result.returncode != 0:
+        return True
+    entries = [line.split("\t") for line in result.stdout.splitlines() if line]
+    if len(entries) != 1 or len(entries[0]) != 3:
+        return True
+    head, subject, selector = entries[0]
+    stamp = re.fullmatch(r".*@\{([0-9]+)\}", selector)
+    proved_created = (
+        head == item.start_point
+        and subject == f"branch: Created from {item.start_point}"
+        and stamp is not None
+        and int(stamp.group(1)) >= int(journal_created_at.timestamp())
+    )
+    return not proved_created
+
+
 def _abort_create(
     config: Config,
     journal_path: Path,
@@ -103478,6 +103621,13 @@ def _abort_create(
     journal_payload: Mapping[str, object] | None = None,
 ) -> None:
     vcs = _GitVcs()
+    journal_created_at: dt.datetime | None = None
+    if journal_payload is not None and isinstance(
+        journal_payload.get("created_at"), str
+    ):
+        journal_created_at = _parse_timestamp(
+            cast(str, journal_payload["created_at"]), "create journal.created_at"
+        )
     recorded_by_name = {checkout.name: checkout for checkout in recorded_created}
     # #1337: only the checkout whose hook the journal holds at `running`
     # may carry that hook's partial submodule init into an abort.
@@ -103547,6 +103697,7 @@ def _abort_create(
             Checkout | None,
             tuple[CacheDirectory, ...],
             _EmptySubmoduleAdministration | None,
+            bool,
             bool,
             bool,
         ]
@@ -103637,7 +103788,8 @@ def _abort_create(
             submodule_administration = None
             verified_initialized = False
             forgiven_partial = False
-        if vcs.branch_exists(repository, item.branch):
+        keep_branch = _abort_must_keep_branch(vcs, repository, item, journal_created_at)
+        if not item.attach_existing and vcs.branch_exists(repository, item.branch):
             branch_head = vcs.verify_ref(
                 repository, f"refs/heads/{item.branch}", "created branch"
             )
@@ -103658,6 +103810,7 @@ def _abort_create(
                 submodule_administration,
                 verified_initialized,
                 forgiven_partial,
+                keep_branch,
             )
         )
     if empty_image_repository is not None:
@@ -103684,6 +103837,7 @@ def _abort_create(
         submodule_administration,
         verified_initialized,
         forgiven_partial,
+        _keep_branch,
     ) in preflight:
         if present:
             assert checkout is not None
@@ -103749,6 +103903,7 @@ def _abort_create(
                 force=verified_initialized or forgiven_partial,
             )
             _fsync_directory(slot_path.parent)
+    kept_branches: list[str] = []
     for (
         item,
         repository,
@@ -103760,7 +103915,17 @@ def _abort_create(
         _submodule_administration,
         _verified_initialized,
         _forgiven_partial,
+        keep_branch,
     ) in preflight:
+        # Either decision keeps the branch.  Removal can take a while,
+        # and a concurrent fetch --prune in that window would erase the
+        # remote-tracking evidence preflight saw, while a branch that
+        # gained protection in the same window shouldn't lose it to a
+        # stale preflight either.
+        if keep_branch or _abort_must_keep_branch(vcs, repository, item, journal_created_at):
+            if vcs.branch_exists(repository, item.branch):
+                kept_branches.append(item.branch)
+            continue
         vcs.delete_branch_at(repository, item.branch, expected_head)
     if empty_image_repository is not None:
         _assert_empty_create_image_storage(
@@ -103782,7 +103947,17 @@ def _abort_create(
         else _as_mapping(_read_json(journal_path, "create journal"), "create journal"),
         journal_path=journal_path,
     )
-    print(f"aborted incomplete create slot={slot}; removed provisional worktrees and branches")
+    kept = (
+        "; kept branch "
+        + ", ".join(kept_branches)
+        + " because the abort couldn't prove the create made it"
+        if kept_branches
+        else ""
+    )
+    print(
+        f"aborted incomplete create slot={slot}; removed provisional worktrees "
+        f"and branches{kept}"
+    )
 
 
 def _verify_created_checkouts(
@@ -104124,14 +104299,7 @@ def _recover_create(
                     "recover with --retry-running-hook to authorize another execution"
                 )
         elif hook_failure_status == "failed":
-            returncode = failure.get("returncode")
-            if (
-                not isinstance(returncode, int)
-                or isinstance(returncode, bool)
-                or returncode == 0
-                or "detail" in failure
-            ):
-                raise StateError("failed create hook has invalid completion details")
+            _assert_failed_create_hook_details(failure)
         elif (
             "returncode" in failure
             or not _as_str(
@@ -104215,11 +104383,7 @@ def _recover_create(
     if heartbeat_ttl_seconds != config.heartbeat_ttl_seconds:
         raise StateError("create journal heartbeat TTL differs from configuration")
     owner = _identity_from_obj(raw["owner"], "create journal.owner")
-    task_scope = (
-        None
-        if "task_scope" not in raw
-        else _task_scope_from_obj(raw["task_scope"], "create journal.task_scope")
-    )
+    task_scope = _create_journal_task_scope(raw)
     _assert_task_scope_matches_owner(task_scope, owner, "create journal.task_scope")
     coordinator_lease = _identity_from_obj(
         raw["coordinator_lease"], "create journal.coordinator_lease"
@@ -104325,9 +104489,19 @@ def _recover_create(
                 )
         else:
             if vcs.branch_exists(repository, item.branch):
-                raise Refusal(
-                    f"create recovery found branch {item.branch} without its registered path; "
-                    "preserve it for inspection"
+                if not item.attach_existing:
+                    raise Refusal(
+                        f"create recovery found branch {item.branch} without its registered path; "
+                        "preserve it for inspection"
+                    )
+                # The journal recorded an attach, so the branch
+                # standing without its worktree is exactly the crash
+                # window recovery exists for.  Prove the create-time
+                # guards again first: a branch checked out elsewhere
+                # or carrying unpushed commits since the journal was
+                # written must not be reset to the recorded start.
+                _assert_local_branch_attachable(
+                    vcs, repository, item.branch, item.remote
                 )
             head = vcs.add_worktree(
                 repository,

@@ -12,8 +12,11 @@ live registry before the edition cutover.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -223,12 +226,15 @@ def _rust_create(
     slot_type: str = "agent",
     attach_branch: bool = False,
     start: str | None = None,
+    path_prefix: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if fixture:
         env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
     else:
         env.pop("WRKSLOTSD_FIXTURE_WRITER", None)
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
     args = [
         str(rust_wrkslotsd()), "create", slot, "--slot-type", slot_type,
         "--agent", agent, "--task", "task-1", "--purpose", "testing",
@@ -352,7 +358,11 @@ def test_create_hook_failure_records_journal(tmp_path: Path) -> None:
     failure = cast(dict[str, object], journal["hook_failure"])
     assert failure["status"] == "failed"
     assert failure["hook_index"] == 0
-    assert "hook-broken" in str(failure["detail"])
+    assert failure["returncode"] == 3
+    # The hook's stderr belongs in the refusal, not the journal, where
+    # recovery refuses it as impossible completion details.
+    assert "detail" not in failure
+    assert "hook-broken" in result.stderr
     assert not (rust_root / "worktrees" / "ACTIVE.node-a.json").exists() or (
         "slot-b" not in json.loads((rust_root / "worktrees" / "ACTIVE.node-a.json").read_text())["slots"]
     )
@@ -982,3 +992,689 @@ def test_create_attach_branch_creates_new_branch_normally(tmp_path: Path) -> Non
     result = _rust_create(rust_root, branch="suite/brand-new", attach_branch=True)
     assert result.returncode == 0, result.stderr
     assert _active_doc(rust_root) == _active_doc(oracle_root)
+
+
+# Interrupted attach creates: the journal has to carry the attach across
+# editions, classification, resume and abort.  Each case stops a real
+# create at `git worktree add`, after its journal and event copies are
+# durable and before the worktree exists, because that's the crash
+# window where the pre-existing branch stands on its own.
+
+_JOURNAL_NAME = "CREATE.6.node-a.6.slot-b.journal"
+_OLD_PLANNED_KEYS = {
+    "name", "destination", "repository", "branch", "start_point",
+    "remote", "remote_url_sha256", "landed_ref",
+}
+
+
+def _journal_doc(root: Path) -> dict[str, object]:
+    doc: dict[str, object] = json.loads((root / "worktrees" / _JOURNAL_NAME).read_text())
+    return doc
+
+
+def _planned_doc(root: Path) -> dict[str, object]:
+    planned = cast(list[dict[str, object]], _journal_doc(root)["planned"])
+    assert len(planned) == 1
+    return planned[0]
+
+
+def _fail_worktree_add_bin(base: Path) -> Path:
+    """A git shim that refuses `worktree add` and delegates everything else."""
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bin_dir = base / "fail-add-bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "git").write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if any(args[i:i + 2] == ['worktree', 'add'] for i in range(len(args))):\n"
+        "    sys.stderr.write('fixture stopped create at git worktree add\\n')\n"
+        "    raise SystemExit(1)\n"
+        f"os.execv({real_git!r}, [{real_git!r}] + args)\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+    return bin_dir
+
+
+def _interrupted_python_create(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    branch: str,
+    attach_branch: bool = True,
+) -> None:
+    def stopped(
+        _self: object, *_args: object, attach_existing: bool = False
+    ) -> str:
+        raise wrkslots_cli.Refusal(
+            f"fixture stopped create at git worktree add attach={attach_existing}"
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wrkslots_cli._GitVcs, "add_worktree", stopped)
+        with pytest.raises(wrkslots_cli.Refusal, match="fixture stopped create"):
+            _python_create(root, branch=branch, attach_branch=attach_branch)
+    assert _journal_doc(root)["created"] == []
+
+
+def _classify_both(root: Path) -> None:
+    """Both editions classify the interrupted journal for another slot."""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        rc = wrkslots_cli.main(
+            [
+                "--project-root", str(root), "classify-create-journals",
+                "slot-c", "--agent", "agent-other", "--slot-type", "agent",
+                "--format", "json",
+            ]
+        )
+    assert rc == 0, buffer.getvalue()
+    result = subprocess.run(
+        [
+            str(rust_wrkslotsd()), "classify-create-journals", "slot-c",
+            "--agent", "agent-other", "--slot-type", "agent",
+            "--machine", "node-a", "--root", str(root), "--format", "json",
+        ],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False,
+        timeout=900, env=dict(os.environ),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _python_recover(root: Path, *, abort: bool = False) -> tuple[int, str]:
+    args = [
+        "--project-root", str(root), "recover", "--slot", "slot-b",
+        "--coordinator-pid", str(os.getpid()), "--coordinator-authorized",
+    ]
+    if abort:
+        args.append("--abort-create")
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = wrkslots_cli.main(args)
+    return rc, out.getvalue() + err.getvalue()
+
+
+def _rust_recover(root: Path, *, abort: bool = False) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    args = [
+        str(rust_wrkslotsd()), "recover", "--slot", "slot-b",
+        "--coordinator-pid", str(os.getpid()), "--coordinator-authorized",
+        "--machine", "node-a", "--root", str(root),
+    ]
+    if abort:
+        args.append("--abort-create")
+    return subprocess.run(
+        args, cwd=AU_ROOT, capture_output=True, text=True, check=False,
+        timeout=900, env=env,
+    )
+
+
+def _as_written_by_0_24_0(root: Path, edition: str) -> None:
+    """Rewrite a real interrupted journal as the 0.24.0 writers left it.
+
+    Python wrote ``attach_existing`` on every planned checkout and no
+    reader understood it.  Rust recorded no attach state at all, wrote
+    ``task_scope: null`` for an unscoped create, and journaled a failed
+    hook's stderr as ``detail`` beside its return code.  Neither wrote a
+    version floor.  The journal file and every event-log copy change
+    together, with the chain re-hashed, so provenance judges the
+    journal the old writer actually left rather than a tampered one.
+    """
+
+    def transform(journal: dict[str, object]) -> None:
+        journal.pop("x", None)
+        for item in cast(list[dict[str, object]], journal["planned"]):
+            if edition == "python":
+                item["attach_existing"] = item.get("attach_existing") is True
+            else:
+                item.pop("attach_existing", None)
+        if edition == "rust":
+            journal["task_scope"] = None
+            failure = journal.get("hook_failure")
+            if isinstance(failure, dict) and failure.get("status") == "failed":
+                failure["detail"] = "hook-broken"
+
+    path = root / "worktrees" / _JOURNAL_NAME
+    journal = _journal_doc(root)
+    transform(journal)
+    path.write_text(json.dumps(journal, indent=2, sort_keys=True) + "\n")
+    events = sorted((root / "worktrees" / "EVENTS.node-a").glob("*.json"))
+    previous = "0" * 64
+    for event_path in events:
+        event: dict[str, object] = json.loads(event_path.read_text())
+        payload = event.get("payload")
+        if isinstance(payload, dict):
+            embedded = payload.get("journal")
+            if isinstance(embedded, dict) and embedded.get("kind") == "create":
+                transform(cast(dict[str, object], embedded))
+        event["previous_sha256"] = previous
+        core = {k: v for k, v in event.items() if k != "sha256"}
+        event["sha256"] = wrkslots_cli._event_digest(core)
+        previous = str(event["sha256"])
+        event_path.write_text(json.dumps(event, indent=2, sort_keys=True) + "\n")
+
+
+def test_interrupted_attach_create_recovers_across_editions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rust writes the journal; both editions classify it and Python,
+    # which owns create resume, finishes the attach at the remote tip
+    # rather than the stale local one the branch still sits at.
+    rust_base = tmp_path / "rust"
+    rust_root, rust_tip = _setup_pushed_local_branch(rust_base, "suite/existing", stale=True)
+    stale = _git(rust_base / "upstream-repo", "rev-parse", "refs/heads/suite/existing")
+    assert stale != rust_tip
+    stopped = _rust_create(
+        rust_root, branch="suite/existing", attach_branch=True,
+        path_prefix=_fail_worktree_add_bin(rust_base),
+    )
+    assert stopped.returncode != 0, stopped.stdout
+    assert _journal_doc(rust_root)["created"] == []
+    assert _planned_doc(rust_root)["attach_existing"] is True
+    assert _journal_doc(rust_root)["x"] == {"min_wrkslots_version": "0.24.1"}
+    assert "task_scope" not in _journal_doc(rust_root)
+    assert not (rust_root / "worktrees" / "slot-b" / "repo").exists()
+    _classify_both(rust_root)
+    rc, text = _python_recover(rust_root)
+    assert rc == 0, text
+    assert _git(rust_root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == rust_tip
+    assert not (rust_root / "worktrees" / _JOURNAL_NAME).exists()
+
+    # The same crash window from the Python writer, read by Rust first.
+    oracle_base = tmp_path / "oracle"
+    oracle_root, oracle_tip = _setup_pushed_local_branch(
+        oracle_base, "suite/existing", stale=True
+    )
+    _interrupted_python_create(oracle_root, monkeypatch, branch="suite/existing")
+    assert _planned_doc(oracle_root)["attach_existing"] is True
+    assert _journal_doc(oracle_root)["x"] == {"min_wrkslots_version": "0.24.1"}
+    _classify_both(oracle_root)
+    rc, text = _python_recover(oracle_root)
+    assert rc == 0, text
+    assert (
+        _git(oracle_root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD")
+        == oracle_tip
+    )
+
+
+def test_ordinary_create_journal_keeps_the_old_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An older reader has to keep reading ordinary journals, so neither
+    # edition adds the field or the floor where no attach happened.
+    oracle_root = _empty_fixture(tmp_path / "oracle")
+    _interrupted_python_create(
+        oracle_root, monkeypatch, branch="suite/new", attach_branch=False
+    )
+    assert set(_planned_doc(oracle_root)) == _OLD_PLANNED_KEYS
+    assert "x" not in _journal_doc(oracle_root)
+    _classify_both(oracle_root)
+    rc, text = _python_recover(oracle_root)
+    assert rc == 0, text
+
+    rust_base = tmp_path / "rust"
+    rust_root = _empty_fixture(rust_base)
+    stopped = _rust_create(rust_root, path_prefix=_fail_worktree_add_bin(rust_base))
+    assert stopped.returncode != 0, stopped.stdout
+    assert set(_planned_doc(rust_root)) == _OLD_PLANNED_KEYS
+    assert "x" not in _journal_doc(rust_root)
+    assert "task_scope" not in _journal_doc(rust_root)
+    _classify_both(rust_root)
+    rc, text = _python_recover(rust_root)
+    assert rc == 0, text
+    assert (rust_root / "worktrees" / "slot-b" / "repo" / "file.txt").exists()
+
+
+def test_abort_never_deletes_a_pre_existing_pushed_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before the worktree add the stale branch still sits at its own
+    # tip, which isn't the recorded remote start.  Abort leaves the
+    # create's journal and slot behind and doesn't judge the branch.
+    base = tmp_path / "before-add"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    stale = _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing")
+    assert stale != tip
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert not (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert not (root / "worktrees" / "slot-b").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == stale
+
+    # After the worktree add, a failing hook leaves the checkout at the
+    # remote tip.  Rust refuses create abort outright and touches
+    # nothing; Python removes the worktree it made and leaves the
+    # branch the create didn't make standing at that tip.
+    base = tmp_path / "after-add"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "post_provision_hooks:\n  - 'echo hook-broken >&2; exit 3'\n"
+    )
+    result = _rust_create(root, branch="suite/existing", attach_branch=True)
+    assert result.returncode != 0
+    assert _planned_doc(root)["attach_existing"] is True
+    assert _git(root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == tip
+    _classify_both(root)
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert (root / "worktrees" / "slot-b" / "repo").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert not (root / "worktrees" / "slot-b").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+
+
+def test_attach_resume_reproves_the_branch_before_resetting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A branch that gained unpushed commits while the journal sat
+    # interrupted must not be reset to the recorded start.
+    base = tmp_path / "unpushed"
+    root, _tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    upstream = base / "upstream-repo"
+    tree = _git(upstream, "rev-parse", "refs/heads/suite/existing^{tree}")
+    unpushed = _git(
+        upstream, "commit-tree", tree, "-p", "refs/heads/suite/existing",
+        "-m", "unpushed",
+    )
+    _git(upstream, "update-ref", "refs/heads/suite/existing", unpushed)
+    rc, text = _python_recover(root)
+    assert rc != 0, text
+    assert "not contained in any ref on remote" in text
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert not (root / "worktrees" / "slot-b" / "repo").exists()
+    assert _git(upstream, "rev-parse", "refs/heads/suite/existing") == unpushed
+
+    # A branch checked out elsewhere in the meantime refuses the same way.
+    base = tmp_path / "checked-out"
+    root, _tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    _git(base / "upstream-repo", "checkout", "-q", "suite/existing")
+    rc, text = _python_recover(root)
+    assert rc != 0, text
+    assert "already checked out in another worktree" in text
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert not (root / "worktrees" / "slot-b" / "repo").exists()
+
+
+def test_0_24_0_journals_recover_or_refuse_without_guessing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The journal that broke main: 0.24.0's Python writer wrote
+    # attach_existing on an ordinary create, so neither edition could
+    # read any interrupted create it left.  It classifies and recovers now.
+    root = _empty_fixture(tmp_path / "python-ordinary")
+    _interrupted_python_create(root, monkeypatch, branch="suite/new", attach_branch=False)
+    _as_written_by_0_24_0(root, "python")
+    assert _planned_doc(root)["attach_existing"] is False
+    _classify_both(root)
+    rc, text = _python_recover(root)
+    assert rc == 0, text
+    assert (root / "worktrees" / "slot-b" / "repo" / "file.txt").exists()
+
+    # Its attach journal recorded the state, just without a floor, so
+    # that one resumes the attach rather than merely parsing.
+    base = tmp_path / "python-attach"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    _as_written_by_0_24_0(root, "python")
+    assert _planned_doc(root)["attach_existing"] is True
+    assert "x" not in _journal_doc(root)
+    _classify_both(root)
+    rc, text = _python_recover(root)
+    assert rc == 0, text
+    assert _git(root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == tip
+
+    # 0.24.0's Rust writer recorded no attach state, so its attach
+    # journal is indistinguishable from an ordinary create whose branch
+    # appeared.  Resume refuses it fail-closed instead of guessing that
+    # a reset is safe, and abort refuses it too while the branch sits at
+    # its stale tip rather than the recorded start, because custody
+    # isn't the moved-branch contract.
+    base = tmp_path / "rust-attach"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    stale = _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing")
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    _as_written_by_0_24_0(root, "rust")
+    assert "attach_existing" not in _planned_doc(root)
+    assert _journal_doc(root)["task_scope"] is None
+    rc, text = _python_recover(root)
+    assert rc != 0, text
+    assert "without its registered path" in text
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert not (root / "worktrees" / "slot-b" / "repo").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == stale
+    assert stale != tip
+    rc, text = _python_recover(root, abort=True)
+    assert rc != 0, text
+    assert "moved from" in text
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == stale
+
+    # A stateless ordinary journal from that writer isn't collateral:
+    # the null task scope reads as none recorded and the create resumes.
+    root = _empty_fixture(tmp_path / "rust-ordinary")
+    _interrupted_python_create(root, monkeypatch, branch="suite/new", attach_branch=False)
+    _as_written_by_0_24_0(root, "rust")
+    _classify_both(root)
+    rc, text = _python_recover(root)
+    assert rc == 0, text
+
+    # Its hook-failure journals journaled the hook's stderr beside the
+    # return code, which recovery used to refuse outright.  The writer
+    # doesn't do that any more, and the journals it left still abort.
+    root = _empty_fixture(tmp_path / "rust-hook")
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "post_provision_hooks:\n  - 'echo hook-broken >&2; exit 3'\n"
+    )
+    assert _rust_create(root).returncode != 0
+    _as_written_by_0_24_0(root, "rust")
+    failure = cast(dict[str, object], _journal_doc(root)["hook_failure"])
+    assert failure["detail"] == "hook-broken"
+    _classify_both(root)
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert not (root / "worktrees" / "slot-b").exists()
+
+
+def test_planned_attach_field_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    base: dict[str, object] = {
+        "name": "repo",
+        "destination": "worktrees/slot-b/repo",
+        "repository": "../upstream-repo",
+        "branch": "suite/existing",
+        "start_point": "a" * 40,
+        "remote": "origin",
+        "remote_url_sha256": "b" * 64,
+        "landed_ref": "refs/remotes/origin/main",
+    }
+    # Old journal, broken-main explicit false, and a recorded attach.
+    assert not wrkslots_cli._planned_from_obj(base, "planned").attach_existing
+    assert not wrkslots_cli._planned_from_obj(
+        {**base, "attach_existing": False}, "planned"
+    ).attach_existing
+    assert wrkslots_cli._planned_from_obj(
+        {**base, "attach_existing": True}, "planned"
+    ).attach_existing
+    # Exact keys stay exact: only this one known boolean is optional.
+    for bad in ("yes", 1, None):
+        with pytest.raises(wrkslots_cli.StateError, match="must be a boolean"):
+            wrkslots_cli._planned_from_obj({**base, "attach_existing": bad}, "planned")
+    with pytest.raises(wrkslots_cli.StateError, match="unknown future_field"):
+        wrkslots_cli._planned_from_obj({**base, "future_field": True}, "planned")
+    # Writers record an attach and nothing else.
+    ordinary = wrkslots_cli._planned_from_obj(base, "planned")
+    assert set(wrkslots_cli._planned_to_obj(ordinary)) == _OLD_PLANNED_KEYS
+    attach = wrkslots_cli._planned_from_obj({**base, "attach_existing": True}, "planned")
+    assert wrkslots_cli._planned_to_obj(attach)["attach_existing"] is True
+    # A reader at 0.24.0 refuses an attach journal by version, naming
+    # both versions, before exact keys can misclassify it.
+    monkeypatch.setattr(wrkslots_cli, "VERSION", "0.24.0")
+    with pytest.raises(
+        wrkslots_cli.StateError, match=r"requires wrkslots 0\.24\.1 or later"
+    ):
+        wrkslots_cli._journal_forward_compatible(
+            {"x": {"min_wrkslots_version": wrkslots_cli._CREATE_ATTACH_MIN_VERSION}},
+            "create journal",
+        )
+    wrkslots_cli._journal_forward_compatible({}, "create journal")
+
+
+def test_stateless_attach_abort_keeps_an_up_to_date_pushed_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold-review probes: no journal evidence tells these apart.
+
+    An up-to-date branch before the worktree add, and a stale one the
+    add already reset to the remote tip, both sit exactly at the
+    recorded start in a journal that never recorded an attach.  The
+    same-name remote-tracking branch is the surviving evidence that
+    the local branch was pushed, so abort keeps it in both cases.
+    Rust refuses create abort outright and touches nothing first.
+    """
+
+    # Up to date, before the add: local, remote-tracking and the
+    # recorded start are one commit.
+    base = tmp_path / "up-to-date"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing")
+    _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+    _as_written_by_0_24_0(root, "rust")
+    assert "attach_existing" not in _planned_doc(root)
+    assert _planned_doc(root)["start_point"] == tip
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+    # Resume still won't guess that resetting the branch is safe.
+    rc, text = _python_recover(root)
+    assert rc != 0, text
+    assert "without its registered path" in text
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert not (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert not (root / "worktrees" / "slot-b").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+
+    # Stale, after the add: a failing hook leaves the checkout at the
+    # remote tip, with the broken writer's null scope and hook detail.
+    base = tmp_path / "after-add"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "post_provision_hooks:\n  - 'echo hook-broken >&2; exit 3'\n"
+    )
+    assert _rust_create(root, branch="suite/existing", attach_branch=True).returncode != 0
+    _as_written_by_0_24_0(root, "rust")
+    assert "attach_existing" not in _planned_doc(root)
+    assert _planned_doc(root)["start_point"] == tip
+    assert _git(root / "worktrees" / "slot-b" / "repo", "rev-parse", "HEAD") == tip
+    _classify_both(root)
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    assert (root / "worktrees" / "slot-b" / "repo").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert not (root / "worktrees" / "slot-b").exists()
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+
+    # The guard is the remote-tracking branch, not a blanket refusal to
+    # clean up: an ordinary provisional branch with no same-name remote
+    # branch still goes away with its aborted create.
+    base = tmp_path / "ordinary"
+    root = _empty_fixture(base)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "post_provision_hooks:\n  - 'echo hook-broken >&2; exit 3'\n"
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="post-provision hook"):
+        _python_create(root, branch="suite/new", attach_branch=False)
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    gone = subprocess.run(
+        ["git", "-C", str(base / "upstream-repo"), "show-ref", "--verify", "--quiet",
+         "refs/heads/suite/new"],
+        capture_output=True, text=True, check=False,
+    )
+    assert gone.returncode == 1
+
+
+def test_abort_deletes_only_a_branch_it_can_prove_the_create_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custody, where remote evidence alone can't settle it.
+
+    A merged branch whose remote branch was deleted and pruned is
+    contained only in the landed ref, exactly as a provisional branch
+    there is, so the reflog carries the proof instead.  A prune during
+    removal mustn't erase protection preflight already saw, and an
+    ordinary collision the abort keeps gets named rather than left
+    silently for the retry to trip over.
+    """
+
+    def contained_only(base: Path) -> tuple[Path, str]:
+        root, tip = _setup_pushed_local_branch(base, "suite/existing")
+        upstream = base / "upstream-repo"
+        _git(upstream, "checkout", "-q", "main")
+        _git(upstream, "merge", "-q", "--ff-only", "suite/existing")
+        (upstream / "file.txt").write_text("two\n")
+        _git(upstream, "add", "file.txt")
+        _git(upstream, "commit", "-q", "-m", "two")
+        _git(upstream, "push", "-q", "origin", "main")
+        _git(upstream, "push", "-q", "origin", "--delete", "suite/existing")
+        _git(upstream, "fetch", "-q", "--prune", "origin")
+        return root, tip
+
+    def failing_hook(root: Path) -> None:
+        config = root / ".wrkslots.yml"
+        config.write_text(
+            config.read_text()
+            + "post_provision_hooks:\n  - 'echo hook-broken >&2; exit 3'\n"
+        )
+
+    for label, after_add in (("contained-before", False), ("contained-after", True)):
+        base = tmp_path / label
+        root, tip = contained_only(base)
+        if after_add:
+            failing_hook(root)
+            with pytest.raises(wrkslots_cli.Refusal, match="post-provision hook"):
+                _python_create(root, branch="suite/existing", attach_branch=True)
+        else:
+            _interrupted_python_create(root, monkeypatch, branch="suite/existing")
+        _as_written_by_0_24_0(root, "rust")
+        assert "attach_existing" not in _planned_doc(root)
+        assert _planned_doc(root)["start_point"] == tip
+        refused = _rust_recover(root, abort=True)
+        assert refused.returncode != 0
+        assert "Python edition" in refused.stderr
+        rc, text = _python_recover(root, abort=True)
+        assert rc == 0, text
+        assert "kept branch suite/existing" in text
+        assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+
+    # A concurrent fetch --prune during worktree removal erases the
+    # remote-tracking branch preflight saw.  Either decision keeps the
+    # branch, so the prune changes nothing.
+    base = tmp_path / "pruned-mid-abort"
+    root, tip = _setup_pushed_local_branch(base, "suite/existing", stale=True)
+    failing_hook(root)
+    assert _rust_create(root, branch="suite/existing", attach_branch=True).returncode != 0
+    _as_written_by_0_24_0(root, "rust")
+    original = wrkslots_cli._GitVcs.remove_worktree
+
+    def pruned(
+        _self: wrkslots_cli._GitVcs, repository: Path, destination: Path, **kw: bool
+    ) -> None:
+        original(_self, repository, destination, **kw)
+        _git(repository, "update-ref", "-d", "refs/remotes/origin/suite/existing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wrkslots_cli._GitVcs, "remove_worktree", pruned)
+        rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert "kept branch suite/existing" in text
+    assert _git(base / "upstream-repo", "rev-parse", "refs/heads/suite/existing") == tip
+
+    # An ordinary create whose name the remote already carried: the
+    # abort keeps the local branch, since a pushed branch would look
+    # the same, and it says so instead of leaving the retry to guess.
+    base = tmp_path / "collision"
+    root, _tip = _setup_pushed_local_branch(base, "suite/existing")
+    upstream = base / "upstream-repo"
+    main = _git(upstream, "rev-parse", "refs/remotes/origin/main")
+    _git(upstream, "branch", "-D", "suite/existing")
+    failing_hook(root)
+    assert _rust_create(root, branch="suite/existing").returncode != 0
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert "kept branch suite/existing" in text
+    assert _git(upstream, "rev-parse", "refs/heads/suite/existing") == main
+
+
+def test_abort_keeps_a_branch_made_by_hand_at_the_recorded_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One reflog entry isn't proof on its own: the journal dates it.
+
+    A branch somebody made by hand at exactly the recorded sha, and
+    never committed to, leaves the same single creation entry a create
+    does.  It still predates the journal, so the abort keeps it.
+    """
+
+    base = tmp_path / "hand"
+    root = _empty_fixture(base)
+    upstream = base / "upstream-repo"
+    remote = base / "origin.git"
+    _git(base, "init", "--bare", "-q", str(remote))
+    _git(upstream, "remote", "set-url", "origin", str(remote))
+    _git(upstream, "push", "-q", "origin", "main")
+    _git(upstream, "fetch", "-q", "--prune", "origin")
+    main = _git(upstream, "rev-parse", "refs/remotes/origin/main")
+    env = dict(os.environ)
+    env["GIT_COMMITTER_DATE"] = "2000-01-01T00:00:00Z"
+    subprocess.run(
+        ["git", "-C", str(upstream), "branch", "suite/hand", main],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    _interrupted_python_create(root, monkeypatch, branch="suite/hand")
+    _as_written_by_0_24_0(root, "rust")
+    assert _planned_doc(root)["start_point"] == main
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    rc, text = _python_recover(root, abort=True)
+    assert rc == 0, text
+    assert "kept branch suite/hand" in text
+    assert _git(upstream, "rev-parse", "refs/heads/suite/hand") == main
+
+
+def test_abort_refuses_a_moved_unrecorded_branch_before_destroying_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custody decides deletion; a moved tip still refuses the abort.
+
+    Every accepted custody probe sits exactly at its recorded start,
+    after-add, collision, pruned and contained-only included, so none
+    of them needs a narrower rule.  A branch away from that start is
+    the standing contract instead, and the journal, slot and branch
+    all survive for inspection.  Rust refuses create abort outright.
+    """
+
+    base = tmp_path / "moved"
+    root = _empty_fixture(base)
+    _interrupted_python_create(
+        root, monkeypatch, branch="suite/new", attach_branch=False
+    )
+    upstream = base / "upstream-repo"
+    (upstream / "later.txt").write_text("later\n")
+    _git(upstream, "add", "later.txt")
+    _git(upstream, "commit", "-q", "-m", "later")
+    later = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "branch", "suite/new", "HEAD")
+    assert later != _planned_doc(root)["start_point"]
+    refused = _rust_recover(root, abort=True)
+    assert refused.returncode != 0
+    assert "Python edition" in refused.stderr
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    rc, text = _python_recover(root, abort=True)
+    assert rc != 0, text
+    assert "moved from" in text
+    assert (root / "worktrees" / _JOURNAL_NAME).exists()
+    assert (root / "worktrees" / "slot-b").exists()
+    assert _git(upstream, "rev-parse", "refs/heads/suite/new") == later

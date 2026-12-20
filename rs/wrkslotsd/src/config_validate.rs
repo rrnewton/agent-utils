@@ -22,9 +22,16 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.24.0";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.24.1";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
+/// The release whose readers understand `planned.attach_existing` in a
+/// create journal, as Python's `_CREATE_ATTACH_MIN_VERSION`. A journal
+/// that attaches a pre-existing local branch carries it as
+/// `x.min_wrkslots_version`, so an older reader refuses by version
+/// instead of calling the branch unrecorded (#1124). Ordinary create
+/// journals carry neither the field nor the floor.
+pub(crate) const CREATE_ATTACH_MIN_VERSION: &str = "0.24.1";
 /// Untracked per-host override beside the tracked configuration
 /// (#3081 wrkslots-host-override), as the Python edition names it.
 /// Only the host keys below may differ per host.

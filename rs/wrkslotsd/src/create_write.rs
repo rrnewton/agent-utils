@@ -589,7 +589,7 @@ struct PlanItem {
 }
 
 fn plan_obj(item: &PlanItem) -> Value {
-    json!({
+    let mut value = json!({
         "name": item.name,
         "destination": item.destination,
         "repository": item.repository,
@@ -598,7 +598,15 @@ fn plan_obj(item: &PlanItem) -> Value {
         "remote": item.remote,
         "remote_url_sha256": item.remote_url_sha256,
         "landed_ref": item.landed_ref,
-    })
+    });
+    if item.attach_existing {
+        // Only an attach is recorded. Writing the field for ordinary
+        // checkouts too would make every create journal unreadable to
+        // readers older than CREATE_ATTACH_MIN_VERSION, while omitting
+        // it here left an interrupted attach with no state to resume.
+        value["attach_existing"] = Value::Bool(true);
+    }
+    value
 }
 
 fn checkout_obj(item: &PlanItem, head: &str) -> Value {
@@ -1568,10 +1576,15 @@ fn create_slot_inner(
             "post_provision_hooks": hooks,
             "hook_progress": hook_progress,
             "hook_failure": hook_failure.clone(),
-            "task_scope": task_scope.clone().unwrap_or(Value::Null),
             "failure_policy": "leave-for-inspection",
             "operation_id": op_id,
         });
+        if let Some(scope) = &task_scope {
+            // An unscoped create omits the key, as Python does. Writing
+            // null here made every interrupted journal this writer left
+            // unreadable to both editions.
+            journal["task_scope"] = scope.clone();
+        }
         if let Some(reason) = harness_checkout_reason.filter(|text| !text.is_empty()) {
             if let Some(object) = journal.as_object_mut() {
                 object.insert(
@@ -1579,6 +1592,11 @@ fn create_slot_inner(
                     Value::String(reason.to_string()),
                 );
             }
+        }
+        if plan.iter().any(|item| item.attach_existing) {
+            journal["x"] = json!({
+                "min_wrkslots_version": crate::config_validate::CREATE_ATTACH_MIN_VERSION,
+            });
         }
         journal
     };
@@ -1718,30 +1736,39 @@ fn create_slot_inner(
                 .env("WRKSLOTS_CHECKOUT_NAME", &checkout_name)
                 .env("WRKSLOTS_SLOT_TYPE", slot_type)
                 .output();
+            // A failed hook journals only its return code, as Python
+            // and recycle do; its stderr belongs in the refusal, not
+            // the journal, where recovery rightly refused it as
+            // impossible completion details.
+            use std::os::unix::process::ExitStatusExt as _;
             let failed = match &output {
                 Ok(output) if output.status.success() => None,
-                Ok(output) => Some(json!({
-                    "checkout": checkout_name,
-                    "hook_index": hook_index,
-                    "command": hook,
-                    "status": "failed",
-                    "returncode": output.status.code().unwrap_or(-1),
-                    "detail": String::from_utf8_lossy(&output.stderr).trim().chars().take(512).collect::<String>(),
-                })),
-                Err(error) => Some(json!({
-                    "checkout": checkout_name,
-                    "hook_index": hook_index,
-                    "command": hook,
-                    "status": "failed-to-start",
-                    "detail": error.to_string(),
-                })),
+                Ok(output) => Some((
+                    json!({
+                        "checkout": checkout_name,
+                        "hook_index": hook_index,
+                        "command": hook,
+                        "status": "failed",
+                        "returncode": output.status.code().map(i64::from).unwrap_or_else(|| -i64::from(output.status.signal().unwrap_or(0))),
+                    }),
+                    String::from_utf8_lossy(&output.stderr)
+                        .trim()
+                        .chars()
+                        .take(512)
+                        .collect::<String>(),
+                )),
+                Err(error) => Some((
+                    json!({
+                        "checkout": checkout_name,
+                        "hook_index": hook_index,
+                        "command": hook,
+                        "status": "failed-to-start",
+                        "detail": error.to_string(),
+                    }),
+                    error.to_string(),
+                )),
             };
-            if let Some(failure) = failed {
-                let detail = failure
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+            if let Some((failure, detail)) = failed {
                 write_journal(
                     &cfg,
                     &make_journal(&created, &heartbeat_at, progress, &failure),
