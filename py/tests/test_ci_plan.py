@@ -204,3 +204,18 @@ def test_cheap_cargo_shapes_stay_honest() -> None:
     assert validate._cargo_test_packages(
         "rust.x.test", "cargo test -p farmd && scripts/run-more",
         "cargo-test") == (["farmd"], True)
+
+
+def test_only_a_cd_command_suppresses_rs_tests() -> None:
+    cases = {
+        "# cd vibe-talk\ncargo test --workspace": ([], True),
+        "cargo test -p farmd -- cd vibe-talk && cargo test --workspace":
+            (["farmd"], True),
+        "(cd vibe-talk && cargo test -p vibe-talk) && cargo test -p farmd":
+            (["farmd"], False),
+    }
+    for cmd, want in cases.items():
+        assert validate._cargo_test_packages(
+            "repository.check.new", cmd, "cargo-test") == want, cmd
+    assert validate._cargo_test_packages(
+        "repository.check.new", "cd vibe-talk && cargo miri test") == ([], False)
