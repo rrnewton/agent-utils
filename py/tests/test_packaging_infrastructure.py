@@ -461,6 +461,27 @@ def test_artifact_doc_linters_reject_suite_language_sibling_and_template_leaks()
         assert any("template" in error for error in errors)
 
 
+def test_user_repository_hook_paths_are_not_source_tree_leaks() -> None:
+    """`scripts/git-hooks` is the default inside the user's own repository,
+    and `scripts/setup-hooks.sh` is that repository's installer. Neither
+    exists here, so documenting them isn't a standalone leak; a real
+    source-tree script still is."""
+    python_check = _load_script("check_python_packages")
+    rust_check = _load_script("check_rust_packages")
+    guide = "hashes hooks against a ref's `source_dir` (default `scripts/git-hooks`)"
+    for errors in (
+        python_check._doc_violations(python_check.PROJECTS[0], guide),
+        rust_check._doc_violations(rust_check.CRATES[0], guide),
+    ):
+        assert not any("source-tree" in error for error in errors), errors
+    leak = guide + "; see `scripts/validate.py` and `scripts/git-hooks-extra`"
+    for errors in (
+        python_check._doc_violations(python_check.PROJECTS[0], leak),
+        rust_check._doc_violations(rust_check.CRATES[0], leak),
+    ):
+        assert any("source-tree path" in error for error in errors), errors
+
+
 def test_python_doc_lint_exemption_cannot_hide_a_later_foreign_term() -> None:
     python_check = _load_script("check_python_packages")
     project = next(

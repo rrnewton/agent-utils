@@ -248,13 +248,16 @@ _COMMON_DOC_TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unrelated project", re.compile(r"\b(?:DeepScry|Hermit)\b", re.IGNORECASE)),
     ("source-tree docs path", re.compile(r"common/docs/", re.IGNORECASE)),
     ("source-tree script", re.compile(r"scripts/embed_userguides\.py", re.IGNORECASE)),
-    # scripts/setup-hooks.sh is not a path in this source tree (there is no such
-    # file here): it is the installer wrkslots runs inside the user's own
-    # repository, and its guide documents that file name and the output naming it.
+    # scripts/setup-hooks.sh and scripts/git-hooks aren't paths in this source
+    # tree (neither exists here): the first is the installer a tool runs inside
+    # the user's own repository, and the second is tick-hub's default hook
+    # directory inside that repository. Their guides have to name both, since
+    # a default nobody can read isn't documented. The exemption stays exact, so
+    # scripts/git-hooks-extra and every real script still refuse.
     (
         "source-tree path",
         re.compile(
-            r"(?:^|[ (`])(?:py/|rs/|cross/|scripts/(?!setup-hooks\.sh\b))",
+            r"(?:^|[ (`])(?:py/|rs/|cross/|scripts/(?!(?:setup-hooks\.sh|git-hooks)(?![\w-])))",
             re.IGNORECASE | re.MULTILINE,
         ),
     ),
