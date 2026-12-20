@@ -265,7 +265,17 @@ Run `farmd help <command>` for each command's exact options.
   `job.json`, `job.log`, or another artifact refuses the same way
   rather than quietly keeping one of them. Names that differ only in
   the spelling of a shared directory collect fine, because Windows
-  merges the directory and keeps both files.
+  merges the directory and keeps both files. A component shaped like
+  an 8.3 short name refuses as well, a directory component included,
+  because the filesystem may already be using it as the alias of a
+  longer name. Where short names are on, `JOB~1.JSO` commonly answers
+  for the `job.json` collect wrote first, and a `LONGFI~1.TXT` beside
+  `longfilename.txt` is the same hole between two artifacts. There's
+  nothing sound to predict there, since which file won `~1` depends on
+  the volume's settings and on what the directory contained when each
+  file arrived, unrelated files included. Only the shape refuses, so
+  an ordinary tilde stays ordinary: `notes~draft.txt`,
+  `verylongname~1.txt`, and `backup~1.json` all collect fine.
 - `dashboard [--listen 127.0.0.1:0] [--config FILE]` serves a read-only
   loopback page from one health snapshot, behind a per-process token in the
   printed URL; `--fixture FILE` replays a saved snapshot under a banner.
