@@ -2576,24 +2576,26 @@ def _resolved_slot_type(record: "cli.ActiveRecord", slot: str, requested: str | 
 
 
 def _writable_eden(config: "cli.Config", backing: Path | None) -> tuple[bool, Path | None]:
-    """One answer: a configured backing with no symlink escape, plus its cache."""
+    """One answer from the lexical mount, whatever spelling arrived."""
     from wrkslots import cli, worktreesimage
-    if backing is None:
+    settings = config.worktrees_image
+    if backing is None or settings is None or not settings.eden_backing_repos:
         return False, None
-    root = cli._configured_eden_backing_root(config, backing)
-    if root is None:
+    mount = settings.mount_point(config.control, config.worktrees)
+    root = worktreesimage.eden_backing_root(mount)
+    cache = worktreesimage.hgcache_path(mount)
+    if root.is_symlink() or not root.is_dir():
+        return False, cache
+    if not any(backing == root / e.path or backing.resolve() == (root / e.path).resolve()
+               for e in settings.eden_backing_repos):
         return False, None
     try:
-        cli._ensure_no_symlink_components(root.parent, backing, "Eden backing")
-    except Exception:
-        return False, None
-    if backing.resolve() != backing or root.resolve() not in backing.resolve().parents:
-        return False, None
-    cache = worktreesimage.hgcache_path(root.parent)
-    if cache.is_symlink() or (cache.exists() and cache.resolve().parent != root.parent.resolve()):
-        return True, None
+        cli._ensure_no_symlink_components(mount, root / backing.resolve().relative_to(root.resolve()), "Eden backing")
+    except (cli.Refusal, cli.StateError, OSError, ValueError):
+        return False, cache
+    if not backing.is_dir() or root.resolve() not in backing.resolve().parents:
+        return False, cache
     return True, cache
-
 
 def slot_view(
     config: "cli.Config", slot: str, slot_type: str | None, *, isolated_git: bool = False
@@ -3155,8 +3157,8 @@ def _shell_launch(config: object, record: object, isolation: str, alias: str | N
             representation="shell-command",
             eden_checkout=checkout,
             eden_backing=(b := cli._eden_backing_repository(eden[0].repository) if eden else None),
-            eden_backing_writable=_writable_eden(config, b)[0],
-            eden_cache=_writable_eden(config, b)[1],
+            eden_backing_writable=(w := _writable_eden(config, b))[0],  # type: ignore[arg-type]
+            eden_cache=w[1],
             eden_hidden=_other_eden_state_dirs(config, slot_path) if eden else (),  # type: ignore[arg-type]
             checkout_alias=Path(alias),
         )

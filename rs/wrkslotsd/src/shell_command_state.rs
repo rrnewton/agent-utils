@@ -319,7 +319,16 @@ fn shell_launch(
                 )
                 .is_ok_and(|b| crate::active_state::configured_eden_backing_root(cfg, &b).is_some())
             }),
-            eden_cache: None,
+            eden_cache: eden.first().and_then(|held| {
+                let b = eden_backing_repository(
+                    held.get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
+                .ok()?;
+                let root = crate::active_state::configured_eden_backing_root(cfg, &b)?;
+                root.parent().map(|m| m.join(".hgcache"))
+            }),
             eden_hidden: if eden.is_empty() {
                 Vec::new()
             } else {

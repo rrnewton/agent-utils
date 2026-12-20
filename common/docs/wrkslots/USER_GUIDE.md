@@ -5187,9 +5187,7 @@ other slot's
 `.eden-state`, and the checkout's host backing store are masked, so the lane sees only its own
 checkout and its own `.eden-state`; the backing store's mask leaves a bare shared-directory
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
-`sl root` still works, while no host store file can be read; Sapling commands that read the store
-— status, diffs, commits — therefore don't work in this view yet (#1567), which is what `cgroup`
-is for. The namespace is also re-rooted on a
+`sl root` still works, while no host store file can be read; A configured in-image backing and its lazy cache bind writable instead, so Sapling works there; a host backing stays masked, and `cgroup` is still the answer for it. The namespace is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same
 way: Sapling walks those ancestors checking that each is owned by the user or by root, a check a
