@@ -152,7 +152,7 @@ from dagrun.cgroup import (
 from dagrun.teardown import reap
 from dagrun.viz import to_ascii, to_ascii_groups, to_dot, to_dot_groups
 
-__version__: str = "0.23.0"
+__version__: str = "0.24.0"
 
 __all__ = [
     "__version__",
