@@ -411,6 +411,20 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("reviews/", frozenset()),
     ("skills/", frozenset()),
     ("bin/", frozenset()),
+    # A tool's launcher link belongs to that tool (#1253). Most are symlinks
+    # to the resolver, and the editions hygiene plus dispatch-wiring tests
+    # that judge a link arrive through always-on hygiene and
+    # repository-infrastructure's ownership of the directory. Three files
+    # stay global below: the resolver every tool dispatches through, the
+    # dagrun link validate itself runs, and the source fingerprint every
+    # Rust snapshot trusts. A new launcher falls through to them too.
+    *((f"common/bin/{name}", frozenset()) for name in (
+        "agent-scratch", "agentctl", "cpuset-alloc", "dirsize", "herdr-agent",
+        "herdr-chat", "herdr-run", "herdr-subagents", "local-ci-hub",
+        "parallel-experiment-runner", "pr-landing-planner", "run-agent-prompt",
+        "tick-hub", "wrkslots", "wrkslots-soak", "wrkviz")),
+    # Python without a suffix, so the language lane has to be named.
+    ("common/bin/wrkslots-shadow", frozenset({PYTHON})),
     ("common/bin/", frozenset(GROUPS)),
     ("Makefile", frozenset(GROUPS)),
     ("setup", frozenset(GROUPS)),
@@ -3974,8 +3988,8 @@ def self_test() -> int:
     )
     expect(
         ["common/bin/local-ci-hub"],
-        set(ALL_GROUPS),
-        "an exact launcher keeps the shared launcher infrastructure",
+        set(),
+        "an exact launcher selects its tool and the dispatch infrastructure",
         {"local-ci-hub", "repository-infrastructure"},
     )
     expect([], set(), "no changes selects nothing by path")
