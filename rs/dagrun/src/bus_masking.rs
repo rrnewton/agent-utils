@@ -375,9 +375,15 @@ mod tests {
             "bus-masking-mountinfo"
         );
         for raw in [
-            &b"garbage\n"[..],
-            b"1 0 / / rw - \n",
-            b"1 0 0:1 / rw - tmpfs t rw\n",
+            &b"1 0 0:1 / / rw - tmpfs t rw
+garbage
+"[..],
+            b"1 0 0:1 / / rw - tmpfs t rw
+1 0 / / rw - 
+",
+            b"1 0 0:1 / / rw - tmpfs t rw
+1 0 0:1 / - tmpfs t rw
+",
         ] {
             assert_eq!(parse_mounts(raw).unwrap_err(), "bus-masking-mountinfo");
         }

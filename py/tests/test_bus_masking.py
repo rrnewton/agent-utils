@@ -88,7 +88,7 @@ def test_init_sibling_import() -> None:
     except PidNamespaceUnavailable as unavailable:
         pytest.skip(f"pid namespaces unavailable: {unavailable.detail}")
 
-    def run(masked: bool, paths: list[str], uid: str | None = None) -> tuple[int, str, str]:
+    def run(masked: bool, paths: list[str], uid: str | None = None, gid: str | None = None) -> tuple[int, str, str]:
         channel = StepEnvChannel()
         assert channel.read_fd is not None
         env = {"PATH": os.environ["PATH"]}
@@ -97,7 +97,7 @@ def test_init_sibling_import() -> None:
                 {
                     "DAGRUN_BUS_MASK_RUNTIME": str(root),
                     "DAGRUN_BUS_JOB_UID": uid or str(os.getuid()),
-                    "DAGRUN_BUS_JOB_GID": str(os.getgid()),
+                    "DAGRUN_BUS_JOB_GID": gid or str(os.getgid()),
                 }
             )
         code = (
@@ -147,6 +147,8 @@ def test_init_sibling_import() -> None:
     for bad_uid in ("0", "4294967295", "9" * 5000):
         rc, stdout, stderr = run(True, names, uid=bad_uid)
         assert rc == 1 and "bus-masking-identity" in stderr and stdout == ""
+    rc, stdout, stderr = run(True, names, gid="4294967295")
+    assert rc == 1 and "bus-masking-identity" in stderr and stdout == ""
 
 def _tree(root: Path) -> list[socket.socket]:
     socks = []
@@ -293,7 +295,7 @@ def test_path_and_mountinfo_refusals() -> None:
     for bad in ("/run//user", "/run/../run", "/run/./user"):
         with pytest.raises(OSError, match="bus-masking-path:"):
             apply_mask(bad)
-    for raw in (b"", b"1 0 0:1 / /x rw - tmpfs t rw\n", b"garbage\n", b"1 0 / / rw - \n", b"1 0 0:1 / rw - tmpfs t rw\n"):
+    for raw in (b"", b"1 0 0:1 / /x rw - tmpfs t rw\n", b"1 0 0:1 / / rw - tmpfs t rw\ngarbage\n", b"1 0 0:1 / / rw - tmpfs t rw\n1 0 / / rw - \n", b"1 0 0:1 / / rw - tmpfs t rw\n1 0 0:1 / - tmpfs t rw\n"):
         with pytest.raises(OSError, match="bus-masking-mountinfo"):
             _parse_mounts(raw)
 
@@ -301,6 +303,7 @@ def test_job_identity_matrix() -> None:
     from dagrun.pid_namespace_init import _valid_job_id
     for bad in (b"",b"0",b"4294967295",b"4294967296",b"+1",b"1x",b"00000000001",b"9"*5000):
         assert not _valid_job_id(bad, uid=True), bad
-    assert _valid_job_id(b"1", uid=True)
+    for good in (b"1",b"1000000000",b"4294967294",b"0000000001"):
+        assert _valid_job_id(good, uid=True) and _valid_job_id(good, uid=False)
     assert _valid_job_id(b"0", uid=False)
     assert not _valid_job_id(b"4294967295", uid=False)

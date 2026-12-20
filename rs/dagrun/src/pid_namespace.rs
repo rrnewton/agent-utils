@@ -820,7 +820,9 @@ mod tests {
         ] {
             assert!(!valid_job_id(bad, true), "{bad}");
         }
-        assert!(valid_job_id("1", true));
+        for good in ["1", "1000000000", "4294967294", "0000000001"] {
+            assert!(valid_job_id(good, true) && valid_job_id(good, false));
+        }
         assert!(valid_job_id("0", false));
         assert!(!valid_job_id("4294967295", false));
     }
