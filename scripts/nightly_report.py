@@ -165,8 +165,36 @@ def _read_json(path: Path) -> dict[str, object]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _strings_of(value: object) -> list[str]:
-    return sorted(x for x in value if isinstance(x, str)) if isinstance(value, list) else []
+def _string_list(value: object) -> list[str] | None:
+    """A list of tags exactly as written, or None when it isn't one."""
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        return None
+    return sorted(set(value))
+
+
+def _lane_complete(
+    planned: list[str], verdict: object, exit_code: object, failed: list[str],
+    no_result: list[str] | None, not_launched: list[str] | None,
+) -> bool:
+    """Whether one lane measured its plan, tonight or last night (#3244).
+
+    Both sides answer to this one standard. A previous report that merely
+    claims `complete` used to pass, so a pre-fix passing lane with a
+    stranded step made tonight's red read as a new regression, and a pass
+    with exit 1 measured clean. A failed lane may name stranded
+    dependents, since that's what a failure does; a passing one may not,
+    and no step sits in two lists at once.
+    """
+    if not planned or no_result is None or not_launched is None or no_result:
+        return False
+    if type(exit_code) is not int:
+        return False
+    tags, red, unrun = set(planned), set(failed), set(not_launched)
+    if not red <= tags or not unrun <= tags or red & unrun:
+        return False
+    if verdict == "pass":
+        return exit_code == 0 and not red and not unrun
+    return verdict == "failed" and exit_code != 0 and bool(red)
 
 
 def report(evidence: list[str], previous: str | None) -> dict[str, object]:
@@ -211,6 +239,10 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                          or (all(isinstance(x, str) for x in failed)
                              and set(failed) <= set(tags)))
         failed_tags = sorted(failed) if well and isinstance(failed, list) else []
+        # Older evidence hasn't got these fields; a present one that's
+        # malformed isn't evidence at all.
+        no_result = _string_list(records.get("no_result_steps", []))
+        not_launched = _string_list(records.get("not_launched", []))
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -225,13 +257,11 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # A plan and a verdict, not merely a non-empty records file.
             # Partial means some planned step never ran, and nothing yet
             # says which, so that lane can't prove a fix (#3244).
-            "no_result": _strings_of(records.get("no_result_steps")),
-            "not_launched": _strings_of(records.get("not_launched")),
-            "complete": (bool(tags) and well and not records.get("no_result_steps")
-                         and records.get("verdict") in ("pass", "failed")
-                         and bool(failed_tags) == (records.get("verdict") == "failed")
-                         and not (records.get("verdict") == "pass"
-                                  and records.get("not_launched"))),
+            "no_result": no_result or [],
+            "not_launched": not_launched or [],
+            "complete": (well and isinstance(failed, list) and _lane_complete(
+                tags, records.get("verdict"), records.get("exit_code"),
+                failed_tags, no_result, not_launched)),
         })
     before: set[str] = set()
     measured = bool(lanes) and all(
@@ -264,16 +294,25 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
                 f"{x['name']}/{t}" for x in parsed
                 for t in (x["planned"] if isinstance(x.get("planned"), list) else [])
                 if isinstance(t, str)}
-            # The previous report has to agree with itself.
+            # The previous report has to agree with itself, and with the
+            # standard tonight answers to. Its own `complete` claim isn't
+            # evidence, and a report written before the unrun fields
+            # existed can't prove its passing lanes ran everything.
+            def previous_complete(x: dict[str, object]) -> bool:
+                planned_old = _string_list(x.get("planned"))
+                failed_old = _string_list(x.get("failed"))
+                return (planned_old is not None and failed_old is not None
+                        and x.get("complete") is True
+                        and x.get("failed_steps_known") is True
+                        and _lane_complete(
+                            planned_old, x.get("verdict"), x.get("exit_code"),
+                            failed_old, _string_list(x.get("no_result")),
+                            _string_list(x.get("not_launched"))))
+
             well_formed = (
                 before == {t for x in parsed
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
-                and all(isinstance(x.get("planned"), list)
-                        and set(x["failed"]) <= set(t for t in x["planned"] if isinstance(t, str))
-                        and x.get("complete") is True
-                        and bool(x["failed"]) == (x.get("verdict") == "failed")
-                        and x.get("verdict") in ("pass", "failed")
-                        and x.get("failed_steps_known") is True for x in parsed))
+                and all(previous_complete(x) for x in parsed))
         passed_before = {str(x["name"]) for x in parsed if x.get("verdict") == "pass"}
         if not measured:
             reason = "tonight has an unmeasured lane"
