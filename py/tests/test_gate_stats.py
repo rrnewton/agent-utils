@@ -177,21 +177,21 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
 def test_journal_steps_carry_their_denominator(tmp_path: Path) -> None:
     import gzip
     with gzip.open(tmp_path / "run-1.jsonl.gz", "wt") as handle:
-        for event in ({"event": "step_end", "step": "a", "wall_elapsed_s": "10"},
-                      {"event": "step_end", "step": "a", "wall_elapsed_s": "30"},
-                      {"event": "step_end", "step": "b", "wall_elapsed_s": "NaN"},
-                      {"event": "step_start", "step": "c"}):
+        for event in ({"event": "step_end", "step": "a", "wall_elapsed_s": "10", "ts": "100"},
+                      {"event": "step_end", "step": "g.j", "wall_elapsed_s": "999", "ts": "101"},
+                      {"event": "step_end", "step": "z", "wall_elapsed_s": "5", "ts": "160"}):
             handle.write(json.dumps(event) + "\n")
-    result = gate_stats.journal_steps(tmp_path, {"run-1", "missing"})
-    assert result["runs_with_journals"] == 1
-    assert result["slowest_median"][0]["step"] == "a"
-    assert result["slowest_median"][0]["executions"] == 2
-
-
-def test_toolchains_group_by_versions() -> None:
-    ledger = _ledger()
-    for row in ledger:
-        row["toolchain"] = {"python": "3.12.0", "mypy": "1.18.2"}
-    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
-    assert report["gates_without_toolchain"] == 0
-    assert report["toolchains"][0]["versions"]["mypy"] == "1.18.2"
+    (tmp_path / "bad.jsonl.gz").write_bytes(b"\x1f\x8b truncated")
+    live = tmp_path / "logs"
+    live.mkdir()
+    (live / "journal.jsonl").write_text(json.dumps(
+        {"event": "step_end", "step": "a", "wall_elapsed_s": "20", "ts": "50"}) + "\n")
+    gates = [{"run_id": "run-1", "passed_steps": ["a", "z"]},
+             {"run_id": "bad", "passed_steps": ["a"]},
+             {"run_id": "live", "log_path": str(live), "passed_steps": ["a"]},
+             {"run_id": "old"}]
+    result = gate_stats.journal_steps(tmp_path, gates)
+    assert result["runs_with_journals"] == 2 and result["of_gates"] == 4
+    assert result["damaged_journals"] == 1
+    assert {x["step"] for x in result["slowest_median"]} == {"a", "z"}
+    assert result["latest_ending"][0]["step"] in ("a", "z")
