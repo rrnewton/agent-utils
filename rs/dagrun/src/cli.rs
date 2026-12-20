@@ -97,6 +97,9 @@ use crate::{PROG, VERSION};
 /// and "the runner never reported" stay distinct.
 const NO_RESULT_FILE_ENV: &str = "DAGRUN_NO_RESULT_FILE";
 /// The failed steps as JSON, for a consumer that routes reds (#3244).
+/// The object also names what never launched, aborted steps and runtime
+/// skips with their reasons; no-result steps keep their own file. Mirrors
+/// the other edition.
 const FAILED_FILE_ENV: &str = "DAGRUN_FAILED_FILE";
 
 /// Write the NO_RESULT step tags to `$DAGRUN_NO_RESULT_FILE` when set (#2207).
@@ -123,12 +126,8 @@ const DEFAULT_PROFILE_DIR: &str = ".dagrun/profiles";
 const CGROUP_SETUP_ENVIRONMENT_ERROR: &str = "ENVIRONMENT: managed cgroup scope could not \
 quiesce and delegate per-step controllers; no DAG node started and no product build started";
 
-/// Write failed steps with their reasons to `$DAGRUN_FAILED_FILE`.
-/// Aborted and no-result steps aren't failures, so they stay out.
-fn write_failed_file(result: &crate::model::RunResult) {
-    let Ok(path) = std::env::var(FAILED_FILE_ENV) else {
-        return;
-    };
+/// The failed-step report as JSON text; both editions write this shape.
+fn failed_file_body(result: &crate::model::RunResult) -> String {
     let failed: Vec<serde_json::Value> = result
         .outcomes
         .iter()
@@ -141,19 +140,37 @@ fn write_failed_file(result: &crate::model::RunResult) {
             })
         })
         .collect();
-    let mut not_launched: Vec<&String> =
-        result.not_launched.iter().chain(result.skipped.iter()).collect();
+    let mut not_launched: Vec<&String> = result
+        .not_launched
+        .iter()
+        .chain(result.skipped.iter())
+        .collect();
     not_launched.sort();
     not_launched.dedup();
-    let body = serde_json::to_string_pretty(&serde_json::json!({
+    let mut aborted: Vec<&String> = result
+        .outcomes
+        .iter()
+        .filter(|o| o.aborted)
+        .map(|o| &o.tag)
+        .collect();
+    aborted.sort();
+    serde_json::to_string_pretty(&serde_json::json!({
         "failed": failed,
         "not_launched": not_launched,
-        "aborted": result.outcomes.iter().filter(|o| o.aborted)
-            .map(|o| &o.tag).collect::<Vec<_>>(),
+        "aborted": aborted,
         "runtime_skips": result.runtime_skips.iter()
             .map(|(t, r)| serde_json::json!({"tag": t, "reason": r})).collect::<Vec<_>>(),
-    })).unwrap_or_else(|_| "{}".to_string());
-    if let Err(error) = std::fs::write(&path, body + "\n") {
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+        + "\n"
+}
+
+/// Write failed steps with their reasons to `$DAGRUN_FAILED_FILE`.
+fn write_failed_file(result: &crate::model::RunResult) {
+    let Ok(path) = std::env::var(FAILED_FILE_ENV) else {
+        return;
+    };
+    if let Err(error) = std::fs::write(&path, failed_file_body(result)) {
         eprintln!("{PROG}: cannot write failed file {path}: {error}");
     }
 }
@@ -6077,6 +6094,50 @@ mod tests {
         assert_eq!(run_exit_code(false, 0), 1);
         assert_eq!(run_exit_code(true, 2), 3);
         assert_eq!(run_exit_code(false, 2), 1);
+    }
+
+    #[test]
+    fn the_failed_file_names_reds_and_what_never_ran() {
+        // #3244: the same shape the Python edition pins, sorted aborted included.
+        use super::failed_file_body;
+        let outcome = |tag: &str| {
+            let mut o = StepOutcome::passed(tag.into(), 1.5, String::new(), Some(7), None, None);
+            o.ok = false;
+            o.reason = "exit 7".into();
+            o
+        };
+        let mut z = outcome("g.z");
+        z.aborted = true;
+        let mut a = outcome("g.a");
+        a.aborted = true;
+        let mut unmeasured = outcome("g.unmeasured");
+        unmeasured.no_result = true;
+        let mut green = outcome("g.green");
+        green.ok = true;
+        green.returncode = Some(0);
+        green.reason.clear();
+        let result = crate::model::RunResult {
+            ok: false,
+            wall_s: 2.0,
+            outcomes: vec![z, outcome("g.red"), a, unmeasured, green],
+            skipped: vec!["g.dependent".into()],
+            not_launched: vec!["g.dependent".into(), "g.late".into()],
+            runtime_skips: vec![("setup.node22".into(), "host node too old".into())],
+            ..Default::default()
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&failed_file_body(&result)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "failed": [{"tag": "g.red", "reason": "exit 7", "returncode": 7,
+                            "timed_out": false, "cpu_timed_out": false,
+                            "oomed": false, "duration_s": 1.5}],
+                "not_launched": ["g.dependent", "g.late"],
+                "aborted": ["g.a", "g.z"],
+                "runtime_skips": [{"tag": "setup.node22",
+                                   "reason": "host node too old"}],
+            })
+        );
     }
 
     #[test]
