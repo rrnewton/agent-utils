@@ -38,6 +38,11 @@ import signal
 import sys
 import time
 from types import FrameType
+from typing import Protocol, cast
+
+
+class _BusMasking(Protocol):
+    def apply_mask(self, runtime: str) -> None: ...
 
 POLL_SECONDS = 0.01
 TERM_GRACE_SECONDS = 1.0
@@ -168,16 +173,40 @@ def run_init(argv: list[str]) -> int:
         return 1
     # Neither a fork-to-exec handler window nor PEP 475's restarted blocking
     # wait may discard cancellation. The loop below uses nonblocking waits.
-    runtime=step_env.get(b"DAGRUN_BUS_MASK_RUNTIME")
-    if runtime:
+    runtime = step_env.get(b"DAGRUN_BUS_MASK_RUNTIME")
+    job_ids: tuple[str, str] | None = None
+    if runtime is not None:
         import importlib.util
+
+        uid = step_env.get(b"DAGRUN_BUS_JOB_UID", b"")
+        gid = step_env.get(b"DAGRUN_BUS_JOB_GID", b"")
+        if not uid.isdigit() or not gid.isdigit():
+            print("bus-masking-identity", file=sys.stderr)
+            return 1
+        job_ids = (uid.decode(), gid.decode())
         try:
-            spec = importlib.util.spec_from_file_location("bus_masking", os.path.join(os.path.dirname(__file__), "bus_masking.py"))
-            if spec is None or spec.loader is None: return 1
-            mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+            spec = importlib.util.spec_from_file_location(
+                "bus_masking", os.path.join(os.path.dirname(__file__), "bus_masking.py")
+            )
+            if spec is None or spec.loader is None:
+                print("bus-masking-loader: no spec", file=sys.stderr)
+                return 1
+            loaded = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(loaded)
+            mod = cast(_BusMasking, loaded)
+        except Exception as error:
+            print(f"bus-masking-loader: {type(error).__name__}", file=sys.stderr)
+            return 1
+        try:
             mod.apply_mask(runtime.decode())
-        except Exception:
-            print("bus-masking-refused", file=sys.stderr); return 1
+        except OSError as error:
+            # The mask's own name, so an operator can tell a dummy from
+            # an ordinary host shape from a broken deployment.
+            print(error.strerror or "bus-masking-refused", file=sys.stderr)
+            return 1
+        except Exception as error:
+            print(f"bus-masking-loader: {type(error).__name__}", file=sys.stderr)
+            return 1
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
     try:
         primary = os.fork()
@@ -190,9 +219,13 @@ def run_init(argv: list[str]) -> int:
             signal.signal(signum, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         try:
-            if runtime:
-                uid=step_env.get(b"DAGRUN_BUS_JOB_UID",b"1000").decode(); gid=step_env.get(b"DAGRUN_BUS_JOB_GID",b"1000").decode()
-                os.execve("/usr/bin/unshare",["unshare","--user",f"--map-user={uid}",f"--map-group={gid}","--",*command],step_env)
+            if job_ids is not None:
+                os.execve(
+                    "/usr/bin/unshare",
+                    ["unshare", "--user", f"--map-user={job_ids[0]}",
+                     f"--map-group={job_ids[1]}", "--", *command],
+                    step_env,
+                )
             os.execve(command[0], command, step_env)
         except OSError as error:
             print(

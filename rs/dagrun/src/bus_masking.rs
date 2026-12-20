@@ -1,4 +1,14 @@
 //! Dark bus-masking contract; no run enables it yet.
+//!
+//! The mask binds /dev/null over five manager sockets inside a step's
+//! mount namespace. It validates every path before mounting anything:
+//! relevant mounts (points between a trusted base and a socket, or the
+//! socket itself), symlink ancestors, hardlinks, and socket type. A leaf
+//! that's already the parent run's /dev/null mask stays as it is, so
+//! nested runs work, while unrelated submounts such as a container tmpfs
+//! under the runtime don't refuse an ordinary host.
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
 /// Contract version.
 pub const VERSION: u64 = 1;
 /// Runtime sockets.
@@ -10,59 +20,166 @@ pub const SYSTEM: [&str; 2] = [
 ];
 /// Masked paths.
 pub fn masked_paths(runtime: &str) -> Vec<String> {
+    let runtime = runtime.trim_end_matches('/');
     SOCKETS
         .iter()
         .map(|x| format!("{runtime}/{x}"))
         .chain(SYSTEM.iter().map(|x| x.to_string()))
         .collect()
 }
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\' && i + 4 <= field.len() {
+            if let Ok(s) = std::str::from_utf8(&field[i + 1..i + 4]) {
+                if let Ok(n) = u8::from_str_radix(s, 8) {
+                    out.push(n);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(field[i]);
+        i += 1;
+    }
+    out
+}
+fn mounts() -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+    let raw =
+        std::fs::read("/proc/self/mountinfo").map_err(|_| "bus-masking-mountinfo".to_string())?;
+    let mut out = Vec::new();
+    for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let sep = line
+            .windows(3)
+            .position(|w| w == b" - ")
+            .ok_or("bus-masking-mountinfo")?;
+        let fields: Vec<_> = line[..sep].split(|b| *b == b' ').collect();
+        let fstype = line[sep + 3..]
+            .split(|b| *b == b' ')
+            .next()
+            .filter(|x| !x.is_empty())
+            .ok_or("bus-masking-mountinfo")?;
+        if fields.len() < 5 {
+            return Err("bus-masking-mountinfo".into());
+        }
+        out.push((unescape(fields[3]), unescape(fields[4]), fstype.to_vec()));
+    }
+    Ok(out)
+}
+fn contains(point: &[u8], path: &[u8]) -> bool {
+    path == point
+        || (path.len() > point.len()
+            && &path[..point.len()] == point
+            && (point.ends_with(b"/") || path[point.len()] == b'/'))
+}
+fn is_null(path: &str) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_char_device() && m.rdev() == libc::makedev(1, 3))
+        .unwrap_or(false)
+}
 /// Apply mask in namespace.
 pub fn apply_mask(runtime: &str) -> Result<(), String> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    if info
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(4))
-        .any(|p| p.starts_with(&format!("{runtime}/")))
-    {
-        return Err("bus-masking-bind".into());
-    }
-    apply_paths(&masked_paths(runtime))
+    apply_mask_with(runtime, &SYSTEM, "/run")
 }
-fn apply_paths(paths: &[String]) -> Result<(), String> {
-    for path in paths {
-        use std::os::unix::fs::MetadataExt;
+pub(crate) fn apply_mask_with(
+    runtime: &str,
+    system: &[&str],
+    system_base: &str,
+) -> Result<(), String> {
+    if runtime.is_empty() {
+        return Err("bus-masking-runtime-absent".into());
+    }
+    let runtime = if runtime.trim_end_matches('/').is_empty() {
+        "/"
+    } else {
+        runtime.trim_end_matches('/')
+    };
+    if !runtime.starts_with('/') {
+        return Err(format!("bus-masking-path: {runtime}"));
+    }
+    let runtime_base = if runtime.starts_with("/run/") {
+        "/run".to_string()
+    } else {
+        std::path::Path::new(runtime)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/".into())
+    };
+    let mut targets: Vec<(String, String)> = SOCKETS
+        .iter()
+        .map(|x| (format!("{runtime}/{x}"), runtime_base.clone()))
+        .collect();
+    targets.extend(
+        system
+            .iter()
+            .map(|x| (x.to_string(), system_base.to_string())),
+    );
+    let mounts = mounts()?;
+    let mut todo = Vec::new();
+    for (path, base) in &targets {
+        let mut nested = false;
+        for (root, point, fstype) in &mounts {
+            if !contains(point, path.as_bytes()) || !contains(base.as_bytes(), point) {
+                continue;
+            }
+            if point == base.as_bytes() {
+                continue;
+            }
+            if point == runtime.as_bytes() {
+                if fstype != b"tmpfs" || root != b"/" {
+                    return Err(format!("bus-masking-bind: {path}"));
+                }
+                continue;
+            }
+            if point == path.as_bytes() && root == b"/null" && is_null(path) {
+                nested = true;
+                continue;
+            }
+            return Err(format!("bus-masking-bind: {path}"));
+        }
+        if nested {
+            continue;
+        }
         for a in std::path::Path::new(path).ancestors().skip(1) {
-            if std::fs::symlink_metadata(a)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-                && a.as_os_str() != "/"
+            if a.as_os_str() != "/"
+                && std::fs::symlink_metadata(a)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
             {
                 return Err(format!("bus-masking-alias: {path}"));
             }
         }
         let md =
             std::fs::symlink_metadata(path).map_err(|_| format!("bus-masking-absent: {path}"))?;
-        if md.nlink() != 1 || md.file_type().is_symlink() {
+        if md.file_type().is_symlink() || md.nlink() != 1 {
             return Err(format!("bus-masking-alias: {path}"));
         }
-        if !std::path::Path::new(&path).exists() {
-            return Err(format!("bus-masking-absent: {path}"));
+        if !md.file_type().is_socket() {
+            return Err(format!("bus-masking-type: {path}"));
         }
+        todo.push(path.clone());
+    }
+    apply_paths(&todo)
+}
+fn apply_paths(paths: &[String]) -> Result<(), String> {
+    for path in paths {
+        let src = std::ffi::CString::new("/dev/null").unwrap();
+        let dst = std::ffi::CString::new(path.as_str()).map_err(|_| "bus-masking-path")?;
+        if unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        } != 0
         {
-            let src = std::ffi::CString::new("/dev/null").unwrap();
-            let dst = std::ffi::CString::new(path.as_str()).map_err(|_| "bus-masking-path")?;
-            if unsafe {
-                libc::mount(
-                    src.as_ptr(),
-                    dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND,
-                    std::ptr::null(),
-                )
-            } != 0
-            {
-                return Err(format!("bus-masking-refused: {path}"));
-            }
+            return Err(format!(
+                "bus-masking-refused: {path} ({})",
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            ));
         }
     }
     Ok(())
@@ -89,31 +206,77 @@ pub fn preflight(allow: bool, expected: u64) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn tree(root: &std::path::Path) -> Vec<std::os::unix::net::UnixListener> {
+        for d in ["r/systemd", "s/dbus", "s/systemd"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        [
+            "r/bus",
+            "r/systemd/private",
+            "r/systemd/io.systemd.Manager",
+            "s/dbus/system_bus_socket",
+            "s/systemd/io.systemd.Manager",
+        ]
+        .iter()
+        .map(|x| std::os::unix::net::UnixListener::bind(root.join(x)).unwrap())
+        .collect()
+    }
+    fn apply(root: &std::path::Path) -> Result<(), String> {
+        let a = root.join("s/dbus/system_bus_socket").display().to_string();
+        let b = root
+            .join("s/systemd/io.systemd.Manager")
+            .display()
+            .to_string();
+        apply_mask_with(
+            &root.join("r").display().to_string(),
+            &[&a, &b],
+            &root.join("s").display().to_string(),
+        )
+    }
     #[test]
     fn real_sockets_masked() {
         if let Ok(root) = std::env::var("BUS_TEST_ROOT") {
-            apply_paths(
-                &SOCKETS
-                    .iter()
-                    .map(|x| format!("{root}/{x}"))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
-            for x in SOCKETS {
-                assert!(std::os::unix::net::UnixStream::connect(format!("{root}/{x}")).is_err());
+            let root = std::path::Path::new(&root);
+            std::fs::create_dir_all(root.join("r/libpod")).unwrap();
+            // An unrelated tmpfs under the runtime must not refuse.
+            let d = std::ffi::CString::new(root.join("r/libpod").display().to_string()).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::mount(
+                        c"tmpfs".as_ptr(),
+                        d.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            apply(root).unwrap();
+            apply(root).unwrap(); // nested: parent's mask recognised
+            for x in [
+                "r/bus",
+                "r/systemd/private",
+                "r/systemd/io.systemd.Manager",
+                "s/dbus/system_bus_socket",
+                "s/systemd/io.systemd.Manager",
+            ] {
+                let p = root.join(x);
+                assert!(is_null(&p.display().to_string()), "{x}");
+                assert_eq!(
+                    std::os::unix::net::UnixStream::connect(&p)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(111)
+                );
             }
             return;
         }
-        let root = std::env::temp_dir().join(format!("b{}", std::process::id()));
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("b{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("systemd")).unwrap();
-        let _socks: Vec<_> = SOCKETS
-            .iter()
-            .map(|x| std::os::unix::net::UnixListener::bind(root.join(x)).unwrap())
-            .collect();
-        for x in SOCKETS {
-            std::os::unix::net::UnixStream::connect(root.join(x)).unwrap();
-        }
+        let _socks = tree(&root);
         let status = std::process::Command::new("unshare")
             .args([
                 "--user",
@@ -134,28 +297,30 @@ mod tests {
         assert!(status.success());
         let _ = std::fs::remove_dir_all(&root);
     }
-}
-#[cfg(test)]
-mod link_tests {
-    use super::*;
     #[test]
     fn intermediate_symlink_refuses() {
-        let root = std::env::temp_dir().join(format!("l{}", std::process::id()));
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("l{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("real/systemd")).unwrap();
-        let _s: Vec<_> = SOCKETS
-            .iter()
-            .map(|x| std::os::unix::net::UnixListener::bind(root.join("real").join(x)).unwrap())
-            .collect();
-        std::os::unix::fs::symlink(root.join("real"), root.join("run")).unwrap();
-        assert!(apply_paths(
-            &SOCKETS
-                .iter()
-                .map(|x| format!("{}/run/{x}", root.display()))
-                .collect::<Vec<_>>()
+        let _socks = tree(&root.join("real"));
+        std::os::unix::fs::symlink(root.join("real/r"), root.join("link")).unwrap();
+        let a = root
+            .join("real/s/dbus/system_bus_socket")
+            .display()
+            .to_string();
+        let b = root
+            .join("real/s/systemd/io.systemd.Manager")
+            .display()
+            .to_string();
+        let e = apply_mask_with(
+            &root.join("link").display().to_string(),
+            &[&a, &b],
+            &root.join("real/s").display().to_string(),
         )
-        .unwrap_err()
-        .contains("bus-masking-alias"));
+        .unwrap_err();
+        assert!(e.starts_with("bus-masking-alias:"), "{e}");
+        assert_eq!(apply_mask("").unwrap_err(), "bus-masking-runtime-absent");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

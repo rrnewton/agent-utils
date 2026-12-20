@@ -660,7 +660,24 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
         .iter()
         .find(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME")
     {
-        if crate::bus_masking::apply_mask(&runtime.to_string_lossy()).is_err() {
+        let identity = ["DAGRUN_BUS_JOB_UID", "DAGRUN_BUS_JOB_GID"]
+            .iter()
+            .all(|n| {
+                step_env
+                    .iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, v)| {
+                        let v = v.to_string_lossy();
+                        !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .unwrap_or(false)
+            });
+        if !identity {
+            eprintln!("bus-masking-identity");
+            return 1;
+        }
+        if let Err(error) = crate::bus_masking::apply_mask(&runtime.to_string_lossy()) {
+            eprintln!("{error}");
             return 1;
         }
     }
