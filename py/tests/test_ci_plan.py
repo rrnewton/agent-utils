@@ -90,8 +90,7 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     import yaml
     jobs = yaml.safe_load((Path(__file__).resolve().parents[2]
                            / ".github" / "workflows" / "cross-dagrun.yml").read_text())["jobs"]
-    for name in ("validate_args", "crates", "full", "rust", "python", "browser",
-                 "contract"):
+    for name in ("validate_args", "crates", "full", "rust", "python", "browser"):
         assert jobs["plan"]["outputs"][name] == f"${{{{ steps.select.outputs.{name} }}}}"
     assert jobs["rust-msrv"]["needs"] == "plan"
     assert jobs["rust-msrv"]["if"] == "needs.plan.outputs.rust == 'true'"
@@ -118,8 +117,10 @@ def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -
     validate_steps = jobs["validate"]["steps"]
     assert jobs["validate"]["needs"] == "plan"
     conditions = {s.get("name"): s.get("if") for s in validate_steps}
-    assert conditions["install the vibe-talk contract tools"] == \
-        "needs.plan.outputs.contract == 'true'"
+    # The graph brings its own contract tools and stamps the pin, so a
+    # workflow npm ci only bought the same install twice.
+    assert not any("npm ci --prefix vibe-talk/contract" in str(s.get("run", ""))
+                   for s in validate_steps)
     assert conditions["install Chromium only when the selected graph needs it"] == \
         "needs.plan.outputs.browser == 'true'"
     run_step = next(s for s in validate_steps

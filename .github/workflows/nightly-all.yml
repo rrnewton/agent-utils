@@ -120,15 +120,16 @@ jobs:
       - name: install the tooling the contract runs on
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
 
-      # vibe-talk's generated wire contract is checked for staleness and voice.js is type-checked
-      # against it, both with the generator's pinned, lockfile-installed tools (Ajv, TypeScript).
-      - name: install the vibe-talk contract tools
-        run: npm ci --prefix vibe-talk/contract --no-audit --no-fund
+      # No contract-tools install here: vibe-talk.setup.contract-tools brings
+      # the pinned tools and stamps the pin, so an unstamped workflow npm ci
+      # only bought the same install twice, in every shard.
 
-      # The timeline's browser checks drive a real Chromium, so the runner needs the browser and
-      # the suite's dependencies before the contract reaches them. Named as its own step so a
+      # Two shards drive a real Chromium, and only they need the browser and
+      # its system libraries before the contract reaches them (#3244). The graph installs the
+      # pinned packages itself; --with-deps is the part only the runner can do. Named as its own step so a
       # download failure reads as a download failure rather than as a test failure.
-      - name: browser for the timeline suite
+      - name: Chromium only for a shard that opens one
+        if: matrix.shard.browser == 'true'
         working-directory: py/tests/js/browser
         run: |
           # `npm install`, not `npm ci`: this directory deliberately tracks no lockfile and no
@@ -172,7 +173,7 @@ jobs:
       # Same reasoning as the per-push workflow: the gate is a completely-broken detector, so the
       # value of the nightly run is the SERIES, and a series has to be kept to be a series.
       - name: keep the benchmark measurements
-        if: always()
+        if: always() && matrix.shard.browser == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: timeline-redraw-benchmark-nightly-${{ matrix.shard.name }}-${{ github.run_id }}
