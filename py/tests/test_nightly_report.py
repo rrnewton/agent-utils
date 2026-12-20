@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
@@ -196,3 +198,10 @@ def test_a_failed_lane_cannot_show_a_step_is_no_longer_red(tmp_path: Path) -> No
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{truncated")
     assert nightly_report.report([f"lane={tmp_path / 'b'}"], str(corrupt))["comparable"] is False
+
+
+def test_a_slash_in_a_lane_name_refuses(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        nightly_report.report([f"hosted/portable={tmp_path}"], None)
+    (tmp_path / "plan.json").write_bytes(b'{"phases": {"main": ["caf\xc3')
+    assert nightly_report._read_json(tmp_path / "plan.json") == {}
