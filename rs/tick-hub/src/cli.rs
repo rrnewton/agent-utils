@@ -55,7 +55,7 @@ fn banner(c: Palette) -> String {
         "{} {}\n\
 A single scheduled tick that funnels many recurring responsibilities, each on its own\n\
 cadence, and emits machine-readable HEALTH/ACTION/NOTE/ERROR lines for a coordinator or\n\
-automation to dispatch. Reminders, gates, and health checks are all caller config.",
+automation to dispatch. Common host checks activate by name; reminders and gates stay caller config.",
         c.bold(PROG),
         c.dim(&format!("v{VERSION}"))
     )
@@ -782,7 +782,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.2.2\n"));
+        assert!(version.starts_with("tick-hub 0.3.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
