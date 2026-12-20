@@ -1,0 +1,407 @@
+//! A headless lane's wrkslots slot (`#3328 headless-slot-box`).
+//!
+//! Only the harness child sits inside the box. The wrapper stays outside
+//! it, because it owns the registry directory — the queue it's the sole
+//! drainer of, the control socket, the event log, approvals — and a slot
+//! box binds all of that read-only. That one seam is why the unit, the
+//! console, restore, revive and turnover need no boxed command line of
+//! their own: each of them relaunches `run-headless` against the same
+//! record, and the record is where the slot lives, in the same five
+//! fields a pane lane records.
+//!
+//! The harness keeps the pid the wrapper spawned, and that rests on
+//! two promises wrkslots now makes rather than on agentctl hoping.
+//! `shell-command` renders the whole boxed argv, real interpreter
+//! included, so no forking launcher ever stands in front of it; and
+//! `--require-in-place` makes `run` refuse at spawn when it can't
+//! place itself in its scope, instead of falling back to a
+//! `systemd-run --scope` monitor that never execs the harness. Under
+//! userns and cgroup `run` then execs at every step, which is what
+//! makes this safe rather than clever: the harness keeps its process
+//! group too, and reads its protocol from the same stdin pipe, while
+//! the box writes its own lines to stderr, where the wrapper already
+//! keeps a tail. Root isolation doesn't keep the pid, so
+//! [`resolve_headless_box_isolation`] refuses it by name.
+
+use super::*;
+
+/// A recorded slot, re-proved through the slot manager for one launch.
+pub(super) struct RecordedSlot {
+    /// The launch as recorded, with wrkslots filled in.
+    pub(super) launch: SlotLaunch,
+    /// The effective isolation, which must be the recorded one.
+    pub(super) isolation: String,
+    /// The wrkslots executable that answered, and that runs the box.
+    pub(super) wrkslots: PathBuf,
+    /// The project root the record names.
+    pub(super) project: PathBuf,
+    /// Where the proof landed the lane.
+    pub(super) cwd: PathBuf,
+    /// The slot directory the proof named.
+    pub(super) slot_path: PathBuf,
+}
+
+/// The argv the slot manager rendered, checked against what was asked
+/// for and where the proof landed the lane.
+///
+/// Agentctl doesn't rebuild or splice these words, but it does read
+/// them. A manager that accepted `--require-in-place` or a
+/// `--read-write` path and then dropped either one would hand back a
+/// box that quietly changes the harness pid, or one a turnover can't
+/// write its handoff from, and neither failure would say so. The
+/// command must also stay last, behind the one separator, because the
+/// wrapper appends the adapter's launch arguments after it at every
+/// spawn and `run` has to hand those to the harness.
+fn rendered_boxed_argv(
+    slot: &RecordedSlot,
+    shell: &SlotShell,
+    read_write: &[PathBuf],
+    command: &[String],
+) -> Result<Vec<String>> {
+    let same = |left: &Path, right: &Path| {
+        fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf())
+            == fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf())
+    };
+    if shell.isolation != slot.isolation
+        || !same(&shell.cwd, &slot.cwd)
+        || !same(&shell.slot_path, &slot.slot_path)
+    {
+        return Err(fail(format!(
+            "the recorded slot of this lane changed between its proof and its boxed command: \
+             the proof answered {} isolation working in {} (slot directory {}), and \
+             shell-command now answers {} isolation working in {} (slot directory {}); \
+             refusing to run the harness somewhere the record doesn't name",
+            slot.isolation,
+            slot.cwd.display(),
+            slot.slot_path.display(),
+            shell.isolation,
+            shell.cwd.display(),
+            shell.slot_path.display()
+        )));
+    }
+    let argv = boxed_slot_argv(shell, &slot.launch.slot)?;
+    let tail: Vec<String> = std::iter::once("--".to_owned())
+        .chain(command.iter().cloned())
+        .collect();
+    let refused = |what: &str| {
+        fail(format!(
+            "wrkslots shell-command '{}' rendered an argv that {what}: {argv:?}; refusing \
+             to spawn a boxed command agentctl can't account for",
+            slot.launch.slot
+        ))
+    };
+    if command.is_empty() || !argv.ends_with(&tail) {
+        return Err(refused(
+            "doesn't end in `--` and the harness command it was asked for",
+        ));
+    }
+    let head = &argv[..argv.len() - tail.len()];
+    if !head.iter().any(|word| word == "--require-in-place") {
+        return Err(refused(
+            "dropped --require-in-place, so a failed scope placement would change the \
+             harness pid",
+        ));
+    }
+    for path in read_write {
+        let pair = ["--read-write".to_owned(), path.display().to_string()];
+        if !head.windows(2).any(|words| words == pair) {
+            return Err(refused(&format!("dropped --read-write {}", path.display())));
+        }
+    }
+    Ok(argv)
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// The wrkslots a headless launch asks: the test seam where one
+    /// stands, else the project's configured one, else the environment
+    /// (`slot_shell_command` fills that last step in itself).
+    pub(super) fn headless_wrkslots(&self) -> Result<Option<PathBuf>> {
+        #[cfg(test)]
+        if self.revive_wrkslots_executable.is_some() {
+            return Ok(self.revive_wrkslots_executable.clone());
+        }
+        revive::configured_wrkslots(&self.registry)
+    }
+
+    /// Re-prove `record`'s slot through the slot manager, or `None` when
+    /// it holds none.
+    ///
+    /// This runs before the wrapper exists, on every `run-headless`, so a
+    /// slot that's gone, moved, unmounted or differently isolated refuses
+    /// the launch by name instead of starting a harness in a bare mount
+    /// point or quietly outside its box. It matters most at boot, where
+    /// the headless unit has no ordering against restore and can start
+    /// before any remount: asking the slot manager here is what closes
+    /// that window, since a wrkslots command remounts image slots on load
+    /// and `shell-command` refuses a reservation slot whose image identity
+    /// fails. A recorded slot with a field missing refuses too, as revive
+    /// already refuses one.
+    pub(super) fn recorded_headless_slot(
+        &self,
+        record: &AgentRecord,
+    ) -> Result<Option<RecordedSlot>> {
+        let Some(slot) = record.slot.as_ref() else {
+            // A coordinator box is interactive-only, and start refuses it
+            // for headless; a record naming one wasn't written by a start
+            // this build knows, and running it unboxed isn't an option.
+            if record.extra.contains_key("project_box") {
+                return Err(fail(format!(
+                    "headless agent {:?} records a coordinator project box, which a headless \
+                     lane doesn't support (#3328); refusing to run it unboxed",
+                    record.name
+                )));
+            }
+            return Ok(None);
+        };
+        let isolation = record
+            .slot_isolation
+            .clone()
+            .ok_or_else(|| fail("recorded slot isolation is unknown"))?;
+        // Judged before the slot manager is asked, so a hand-edited or
+        // newer record naming root gets the reason rather than whatever
+        // wrkslots says about a box agentctl won't enter.
+        resolve_headless_box_isolation(&record.harness, &isolation, true, false)?;
+        let project = PathBuf::from(
+            record
+                .slot_project
+                .as_ref()
+                .ok_or_else(|| fail("recorded slot project is unknown"))?,
+        );
+        let launch = SlotLaunch {
+            slot: slot.clone(),
+            isolation: Some(isolation.clone()),
+            project: Some(project.clone()),
+            executable: self.headless_wrkslots()?,
+            checkout_alias: record.slot_checkout_alias.clone().map(PathBuf::from),
+            ..SlotLaunch::default()
+        };
+        let cwd = PathBuf::from(&record.cwd);
+        let resolved = resolve_slot_launch(&self.registry, &launch, &cwd, &record.harness, true)?;
+        // The lane lands where the record says, or not at all: a slot that
+        // moved, a mount that came back elsewhere, or an isolation the
+        // project changed under the record all refuse here, as revive
+        // refuses them for a pane.
+        let recorded_cwd = fs::canonicalize(&cwd).ok();
+        if resolved.isolation != isolation
+            || recorded_cwd.as_ref() != Some(&resolved.cwd)
+            || record.slot_path.as_deref().is_some_and(|path| {
+                fs::canonicalize(path).ok().as_ref() != Some(&resolved.slot_path)
+            })
+        {
+            return Err(fail(format!(
+                "the recorded slot of {:?} changed: the record names slot {slot:?} under \
+                 {isolation} isolation working in {}, and the slot manager now answers \
+                 {} isolation working in {} (slot directory {}); refusing to run the harness \
+                 somewhere the record doesn't name",
+                record.name,
+                record.cwd,
+                resolved.isolation,
+                resolved.cwd.display(),
+                resolved.slot_path.display()
+            )));
+        }
+        let wrkslots = resolved
+            .launch
+            .executable
+            .clone()
+            .or_else(wrkslots_executable)
+            .ok_or_else(|| {
+                fail(
+                    "--slot needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, \"wrkslots\" in the project's .agentctl/profiles.json, or the team folder's bin/wrkslots (PATH is never consulted)",
+                )
+            })?;
+        Ok(Some(RecordedSlot {
+            launch: resolved.launch,
+            isolation: resolved.isolation,
+            wrkslots,
+            project: resolved.recorded_project,
+            cwd: resolved.cwd,
+            slot_path: resolved.slot_path,
+        }))
+    }
+
+    /// Box `command` to `slot` for one wrapper launch, creating the
+    /// turnover handoffs directory the box leaves writable.
+    ///
+    /// The slot manager renders the whole argv in one call, with the
+    /// harness command after `--` and the isolation, checkout alias
+    /// and writable path this lane needs. Agentctl spawns what comes
+    /// back, which carries no leading `exec` — that's a shell builtin,
+    /// and the line a pane types is these same words behind it. It
+    /// isn't the proof's call reused, because the proof has to run
+    /// before the harness command exists: the isolation it answers
+    /// for is what decides whether Muse needs its runtime form. So
+    /// this call is checked against that proof, and a slot that moved
+    /// in between refuses instead of launching.
+    ///
+    /// The handoffs directory is the one extra writable path a pane
+    /// never asks for: turnover asks the agent itself to write
+    /// `REGISTRY/.lineage/NAME/handoffs/N.md`, which sits outside
+    /// every writable root a slot box has by default. Without it an
+    /// asked turnover would time out on a file the agent couldn't
+    /// write, and look exactly like a silent agent. Cgroup isolation
+    /// builds no view, so it needs no extra path and gets none.
+    pub(super) fn boxed_headless_command(
+        &self,
+        record: &AgentRecord,
+        slot: &RecordedSlot,
+        command: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let read_write: Vec<PathBuf> = if slot.isolation == "cgroup" {
+            Vec::new()
+        } else {
+            vec![crate::lineage::handoffs_directory(&self.registry, &record.name).map_err(fail)?]
+        };
+        let mut launch = slot.launch.clone();
+        launch.isolation = Some(slot.isolation.clone());
+        launch.executable = Some(slot.wrkslots.clone());
+        let shell =
+            slot_shell_command_request(&launch, &slot.project, &command, true, &read_write)?;
+        rendered_boxed_argv(slot, &shell, &read_write, &command)
+    }
+
+    /// The harness command a namespace launch runs (#2163, #3328): Muse's
+    /// runtime beside its launcher, with its own shell sandbox off, since
+    /// the launcher dies setting its effective UID to root in a namespace
+    /// with no inner root and the box is the sandbox.
+    ///
+    /// `named` is the binary as the launch named it — bare `muse` by
+    /// default, or the `--claude-bin` override. A bare name resolves to
+    /// its fixed install location first, because `muse.real` isn't on
+    /// PATH beside the symlink that is: the masked form used to hand the
+    /// wrapper a bare `muse.real` nothing could find. A missing runtime
+    /// refuses by name, as a boxed pane launch refuses one, rather than
+    /// falling back to a launcher that would die on every spawn.
+    pub(super) fn namespace_harness_binary(&self, harness: &str, named: &str) -> Result<String> {
+        if harness != "muse" {
+            return Ok(named.to_owned());
+        }
+        let launcher = if Path::new(named).is_absolute() {
+            PathBuf::from(named)
+        } else if named == "muse" {
+            self.client
+                .harness_executable("muse")
+                .map_err(|error| fail(error.to_string()))?
+        } else {
+            // A relative override names what it names; only the default
+            // binary gets resolved for it.
+            PathBuf::from(named)
+        };
+        let Some(runtime) = crate::harness::muse::boxed_runtime(&launcher) else {
+            return Ok(named.to_owned());
+        };
+        if !runtime.is_file() {
+            return Err(fail(format!(
+                "boxed muse launch needs its runtime at {}, beside the launcher {}; \
+                 the slot box replaces the harness sandbox, so no launcher fallback is safe",
+                runtime.display(),
+                launcher.display()
+            )));
+        }
+        Ok(runtime.display().to_string())
+    }
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Bind one spawned harness as its slot's owner, waiting for it to
+    /// actually be in the box first.
+    ///
+    /// At spawn the child is still `wrkslots run` itself, placing itself
+    /// in the slot's scope and building the view; a transfer asked then
+    /// would refuse a process that isn't in the box yet. The wait is
+    /// condition-based on the child's own cgroup, with a generous
+    /// backstop, because box entry under load is exactly when it takes
+    /// longest (#1403). A child that never shows the slice still gets
+    /// its transfer asked — wrkslots is the judge of its own box, and
+    /// agentctl's reading of a cgroup path must not become a second,
+    /// stricter gate — but only once the slice has had its chance, so a
+    /// slow entry isn't recorded owed for arriving late.
+    pub(super) fn bind_headless_slot_owner(
+        &self,
+        name: &str,
+        token: &str,
+        slot: &RecordedSlot,
+        pid: u32,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) {
+        // The session this bind belongs to, read before the wait: a
+        // turnover can switch it while a transfer sits behind a busy
+        // registry lock, and that bind must note nothing (#3328).
+        let session = self
+            .load(name)
+            .ok()
+            .and_then(|record| record.headless_session().ok());
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut asked_early = false;
+        let started = Instant::now();
+        loop {
+            if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                || !Path::new(&format!("/proc/{pid}")).exists()
+            {
+                return;
+            }
+            let in_box = crate::relay::slice_slot(&crate::relay::cgroup_path(pid)).as_deref()
+                == Some(slot.launch.slot.as_str());
+            if in_box || Instant::now() >= deadline {
+                break;
+            }
+            if !asked_early && started.elapsed() >= Duration::from_secs(3) {
+                // No slice after three seconds: ask wrkslots rather than
+                // holding the bind for the whole backstop on a cgroup
+                // spelling this reading doesn't recognise.
+                asked_early = true;
+                if self.transfer_headless_slot(name, token, session.as_deref(), slot, pid, stopped)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.transfer_headless_slot(name, token, session.as_deref(), slot, pid, stopped);
+    }
+
+    /// One transfer attempt with its outcome recorded; true when the
+    /// slot is bound.
+    fn transfer_headless_slot(
+        &self,
+        name: &str,
+        token: &str,
+        session: Option<&str>,
+        slot: &RecordedSlot,
+        pid: u32,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        match crate::restore::bind_slot_owner(
+            &crate::restore::SystemHost,
+            &slot.wrkslots,
+            &slot.project,
+            &slot.launch.slot,
+            name,
+            u64::from(pid),
+        ) {
+            Ok(_) => {
+                if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.note_slot_owner_bind_for(name, Some(token), session, None);
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "agentctl: {name}: slot {} owner bind refused for harness \
+                     pid {pid}: {error}; the lane keeps running unbound - redo it with \
+                     `agentctl rebind-slot {name}`",
+                    slot.launch.slot
+                );
+                if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.note_slot_owner_bind_for(
+                        name,
+                        Some(token),
+                        session,
+                        Some(&error.to_string()),
+                    );
+                }
+                false
+            }
+        }
+    }
+}

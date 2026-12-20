@@ -152,6 +152,7 @@ pub(crate) struct PlaceOnlyGiven {
     pub(crate) git_config_policy: bool,
     pub(crate) expect_masks: bool,
     pub(crate) closed_set: bool,
+    pub(crate) require_in_place: bool,
 }
 
 fn run_refusal(message: &str) -> (i32, String, String) {
@@ -321,6 +322,7 @@ pub(crate) fn run_place_only(
         ("--git-config-policy", given.git_config_policy),
         ("--expect-masks", given.expect_masks),
         ("--closed-set", given.closed_set),
+        ("--require-in-place", given.require_in_place),
     ] {
         if is_given {
             return run_refusal(&format!("--place-only runs nothing and takes no {option}"));
@@ -401,6 +403,16 @@ pub(crate) fn place_in_scope_argv(unit: &str, slice_unit: &str, pid: u32) -> Vec
         slice_unit.to_string(),
         "0".to_string(),
     ]
+}
+
+/// Why `--require-in-place` refuses instead of taking the fallback
+/// below, mirroring Python `sandbox.run` (#3328). `run` stays with
+/// the Python edition at dispatch, so this is the text a later Rust
+/// entry owes, kept beside the argv it replaces.
+pub(crate) fn require_in_place_refusal(unit: &str, slice_unit: &str) -> String {
+    format!(
+        "--require-in-place: the systemd user manager's D-Bus API couldn't place this process in scope {unit} in {slice_unit} in place, so wrkslots won't fall back to `systemd-run --scope`, whose monitor would change the process ID; restore the user manager's D-Bus (busctl --user) and retry"
+    )
 }
 
 /// The fallback when the D-Bus path is unavailable, mirroring
@@ -586,6 +598,7 @@ pub(crate) struct InScopeGiven {
     pub(crate) git_config_policy: String,
     pub(crate) closed_set: bool,
     pub(crate) no_protect_system: bool,
+    pub(crate) require_in_place: bool,
 }
 
 /// Host facts for the in-scope plan.
@@ -662,6 +675,12 @@ pub(crate) fn run_in_scope_print(
     facts: &InScopeFacts,
 ) -> (i32, String, String) {
     use crate::sandbox_state::{build_spec, mask_report, planned_private_sources, writable_set};
+    if given.require_in_place {
+        return refusal_for(
+            "--require-in-place doesn't apply with --in-scope: that entry creates no scope, since the caller already stands in its own, so there's no `systemd-run --scope` fallback to refuse",
+            "run",
+        );
+    }
     if given.unit.is_none() || given.expect_slices.is_none() {
         return refusal_for("--in-scope and --expect-slices are given together", "run");
     }
@@ -968,6 +987,13 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             scope_fallback_argv("u.scope", "wrkslots.slice", &[], &["/bin/true".to_string()]);
         assert_eq!(fallback[6], "--slice=wrkslots.slice");
         assert_eq!(fallback[7..], ["--", "/bin/true"]);
+        // --require-in-place takes this refusal instead (#3328).
+        let refusal = require_in_place_refusal("u.scope", "wrkslots.slice");
+        assert!(refusal.starts_with("--require-in-place: "), "{refusal}");
+        assert!(
+            refusal.contains("won't fall back to `systemd-run --scope`"),
+            "{refusal}"
+        );
         let literal = scope_fallback_argv(
             "u.scope",
             "wrkslots.slice",
@@ -1586,6 +1612,7 @@ sys.stdout.write(render(rc))
                 git_config_policy: "inherit".to_string(),
                 closed_set: false,
                 no_protect_system: false,
+                require_in_place: false,
             };
             let outcome = match case {
                 "missing-expect" => run_in_scope_print(
@@ -1698,6 +1725,13 @@ sys.stdout.write(render(rc))
                     ..Default::default()
                 },
                 "--closed-set",
+            ),
+            (
+                PlaceOnlyGiven {
+                    require_in_place: true,
+                    ..Default::default()
+                },
+                "--require-in-place",
             ),
         ] {
             let (exit, stdout, stderr) =
