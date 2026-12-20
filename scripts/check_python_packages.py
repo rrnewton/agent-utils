@@ -570,6 +570,12 @@ def _doc_violations(project: Project, text: str, *, document_name: str | None = 
             "agent-utils/run-agent-prompt.toml",
         ):
             common_checked_text = common_checked_text.replace(value, " " * len(value))
+    if project.distribution == "tick-hub":
+        # The git-hooks-drift default names a directory in the repository
+        # being checked; this source tree has no such path. Exempt that
+        # exact value, not other scripts/ references.
+        value = "`scripts/git-hooks`"
+        common_checked_text = common_checked_text.replace(value, " " * len(value))
     for foreign in _FOREIGN_DOC_TERMS.finditer(checked_text):
         # The unified operator guide deliberately names the distributions whose
         # supported adapters differ. This does not waive public API/README lint.
