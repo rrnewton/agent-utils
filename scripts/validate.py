@@ -97,6 +97,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import copy
 import functools
 import hashlib
 import io
@@ -4319,10 +4320,12 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                 expected_cross=expected,
                 expected_timing=expected_timing,
         )
+        json_plan = copy.deepcopy(plan) if args.json else plan
         if args.json:
-            # --json only: the evidence plan is a closed schema another
-            # tool parses strictly, so new fields don't ride into it.
-            plan["needs"] = {
+            # --json only, and on a copy: the evidence plan is a closed
+            # schema another tool parses strictly, and gate.py appends an
+            # evidence directory to a gated --json run by itself.
+            json_plan["needs"] = {
                 "rs_workspace": any(
                     tag.startswith(("rust.", "rust-packages.", "cross."))
                     or tag in ("repository.check.rust-clippy", "repository.format.rust",
@@ -4333,18 +4336,18 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                                for tag in final_chosen),
                 "components": sorted(components),
             }
-            graph = plan.get("graph")
+            graph = json_plan.get("graph")
             if isinstance(graph, dict):
                 for tag, step in graph.items():
                     raw = graph_steps[str(tag)].get("labels")
                     step["labels"] = sorted(
                         x for x in raw if isinstance(x, str)) if isinstance(raw, list) else []
         if args.json:
-            plan["change"] = (None if change is None else {
+            json_plan["change"] = (None if change is None else {
                 "before": change.before, "target": change.target,
                 "description": change.description})
         if args.json and json_stream is not None:
-            print(json.dumps(plan, indent=2, sort_keys=True), file=json_stream)
+            print(json.dumps(json_plan, indent=2, sort_keys=True), file=json_stream)
         if evidence is None:
             plan = {}
         try:
