@@ -1239,7 +1239,13 @@ pub(crate) mod testrepo {
         write(dir, "README", "base\n");
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "base"]);
-        Git::new(dir)
+        // The fixture's own git calls carry an identity in their
+        // environment, and the product runner needs one too. Without
+        // it, commit-tree depends on whatever identity the host happens
+        // to configure, which a hosted runner hasn't got.
+        let mut git = Git::new(dir);
+        git.identity = Some(("Test".to_owned(), "test@example.com".to_owned()));
+        git
     }
 
     /// Write a file relative to `dir`.
