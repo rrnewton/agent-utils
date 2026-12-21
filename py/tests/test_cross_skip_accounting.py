@@ -1688,7 +1688,7 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    lines, skipped, unreadable, missing, by_kind, measured = validate.cross_coverage_report(
+    lines, skipped, unreadable, missing, by_kind, measured, obligations, passed = validate.cross_coverage_report(
         tmp_path,
         [
             "cross.tick-hub.differential",
@@ -1700,16 +1700,16 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
     assert skipped == 4
     assert measured == ()
     assert by_kind == (("boxing", 1), ("delegated-live-scope", 2), ("malformed", 1))
-    assert unreadable == 2
+    assert unreadable == 3  # truncated, wrong shape, mixed malformed
     assert missing == []
-    assert len(lines) == 4
+    assert len(lines) == 5
     assert lines[0] == (
         "  cross.dagrun.cpuset-differential (cpuset-alloc, PARTIAL): 53 check(s) ran; 2 skipped "
         "[delegated-live-scope 2]: run:signal-status, interop:py-then-rs"
     )
     assert lines[1].startswith("  unreadable cross coverage record truncated.json:")
     assert lines[2] == "  malformed cross coverage record wrong-shape.json: []"
-    assert lines[3] == (
+    assert lines[4] == (
         "  cross.dagrun.differential (dagrun, PARTIAL): 17 check(s) ran; 2 skipped "
         "[boxing 1, malformed 1]: profile-timeseries, 'not-a-dict'"
     )
