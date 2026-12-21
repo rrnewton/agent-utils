@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **agentctl**
+- agentctl 0.47.9: verify Antigravity headless conversation IDs from structured print results.
 - agentctl 0.47.8: allow Python Codex and agy headless starts without unsupported structured effort.
 - agentctl 0.47.7: takeover drops three needless borrows that clippy under the newer compiler refuses (#3328 headless-slot-box).
 - agentctl 0.47.6: the headless slot's comments stand alone in the published package, because the farm cleared the Python docstrings at 0.47.5 and then found eight rustdoc lines the stack had written behind that first stop; `--claude-bin` help says "despite this flag's name" instead of citing history, four private explanations drop the history or the other edition's name, and the notes whose banned word is the subject — legacy adoption's stop guards and the test helper that wants the real interpreter — are plain comments now rather than public rustdoc (#3328 headless-slot-box).
