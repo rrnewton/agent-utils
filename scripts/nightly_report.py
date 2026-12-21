@@ -363,7 +363,8 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
             well_formed = (
                 before == {t for x in parsed
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
-                and all(previous_complete(x) for x in parsed))
+                and all(previous_complete(x) for x in parsed)
+                and {(x[0],x[1]) for l in parsed for x in (l.get("cross_owed") or [])} <= {(x[0],x[1]) for l in parsed for x in (l.get("cross_passed") or [])})
         passed_before = {str(x["name"]) for x in parsed if x.get("verdict") == "pass"}
         if not measured:
             reason = "tonight has an unmeasured lane"
