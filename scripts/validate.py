@@ -246,14 +246,13 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # Two graph steps invoke its targets (see PATH_STEPS); the focused
     # workflow triggers on the whole directory and runs container-smoke.
     ("vibe-talk/Makefile", frozenset()),
-    # No graph step builds the image. The focused workflow triggers on
-    # the directory, builds it and runs container-smoke, so the suite
-    # wasn't proving a Containerfile edit locally either.
+    # The focused workflow builds the image; a unit test reads the file.
     ("vibe-talk/Containerfile", frozenset()),
     # Prose hygiene judges, plus two files unit tests read (PATH_STEPS).
     *((f"vibe-talk/{name}", frozenset()) for name in (
         "README.md", "SETUP.md", "CHANGELOG.md", "RELATED_WORK.md",
-        "QUICKSTART.md", "AGENTS.md", "docs/", "systemd/",
+        "QUICKSTART.md", "AGENTS.md", "docs/ui-rules.md",
+        "systemd/vibe-talk-local-tts.service.example",
         "vibe-talk.example.toml", "vibe-talk.env.example")),
     ("vibe-talk/", frozenset({VIBE_TALK})),
     # The root container-context filter exists only for the vibe-talk image build.
@@ -286,7 +285,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("rustfmt.toml", frozenset()),
     (
         "py/pyproject.toml",
-        frozenset({PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS, PYTHON_PACKAGES}),
+        frozenset({PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS}),
     ),
     # These are imported by tests across component and lifecycle lanes. No single tool owns their
     # effects, so use the conservative all-workspace test boundary.
@@ -554,8 +553,15 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     "vibe-talk/Makefile": (
         "vibe-talk.check.contract", "vibe-talk.check.scripts",
         "python.repository-infrastructure.validation-graph"),
-    "vibe-talk/README.md": ("vibe-talk.test.unit",),
+    # The other two mypy invocations that read the shared config.
+    "py/pyproject.toml": ("cross.check.mypy", "vibe-talk.check.scripts"),
+    "vibe-talk/README.md": ("vibe-talk.test.unit",
+        *(f"vibe-talk.test.page-{i}" for i in range(6))),
     "vibe-talk/vibe-talk.example.toml": ("vibe-talk.test.unit",),
+    "vibe-talk/Containerfile": ("vibe-talk.test.unit",),
+    "vibe-talk/QUICKSTART.md": ("vibe-talk.test.unit",),
+    "vibe-talk/vibe-talk.env.example": ("vibe-talk.test.unit",),
+    "vibe-talk/CHANGELOG.md": ("vibe-talk.test.unit",),
 }
 
 #: Paths whose named step's dependents also observe the change.
@@ -3817,8 +3823,8 @@ def self_test() -> int:
     )
     expect(
         ["py/pyproject.toml"],
-        {PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS, PYTHON_PACKAGES},
-        "the Python workspace manifest affects Python checks, tests, and package archives",
+        {PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS},
+        "shared mypy and pytest config, while packages carry their own manifests",
         {"repository-infrastructure"},
     )
     expect(
