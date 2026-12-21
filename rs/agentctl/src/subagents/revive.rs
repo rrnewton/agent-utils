@@ -4712,8 +4712,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Slot ownership for a live-skip plan (#1130 restore-slot-rebind): read
-    /// the slot's status row and compare its owner pid with the live
-    /// harness pid. A pane lane's pin names that harness, since the plan
+    /// the slot's status row through the record's own manager and ask
+    /// whether wrkslots judges the live harness its live owner
+    /// generation, since a reused pid matches a dead owner exactly.
+    /// A pane lane's pin names that harness, since the plan
     /// just proved the pinned process alive; a headless lane's doesn't,
     /// because only a spawn rewrites the pin and a wrapper in backoff
     /// still pins the harness that died into it. `wrapper_child` carries
@@ -4756,10 +4758,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "slot {slot} ownership is unverified: the record names no slot project"
             ));
         };
-        let Some(wrkslots) = project_wrkslots(&self.registry) else {
-            return owed(format!(
-                "slot {slot} ownership is unverified: no wrkslots found"
-            ));
+        let wrkslots = match self.record_slot_wrkslots(record) {
+            Ok(Some(wrkslots)) => wrkslots,
+            Ok(None) => {
+                return owed(format!(
+                    "slot {slot} ownership is unverified: no wrkslots found"
+                ));
+            }
+            // A pin that isn't a manager leaves ownership unverified
+            // by name; asking the project instead could answer for a
+            // different slot that happens to share this name.
+            Err(error) => return owed(format!("slot {slot} ownership is unverified: {error}")),
         };
         match crate::restore::slot_row(
             &crate::restore::SystemHost,
@@ -4767,7 +4776,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Path::new(project),
             slot,
         ) {
-            Ok(row) if row["owner"]["pid"].as_u64() == Some(pid) => Some(json!("already-owned")),
+            Ok(row) if crate::restore::slot_owned_by(&row, pid) => Some(json!("already-owned")),
+            Ok(row) if row["owner"]["pid"].as_u64() == Some(pid) => owed(format!(
+                "slot {slot} still names pid {pid}, but wrkslots doesn't judge that owner \
+                 generation live (owner_state {}), so the pid match alone doesn't prove \
+                 the live harness owns it",
+                crate::restore::slot_owner_state(&row)
+            )),
             Ok(row) => owed(format!(
                 "slot {slot} is owned by {}, not by the live harness pid {pid}",
                 row["owner"]["pid"]
@@ -6200,7 +6215,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(PathBuf::from)
             .or_else(|| discovered_slot_project(Path::new(&record.cwd)))
             .ok_or_else(|| fail(format!("slot {slot} has no project root to recycle in")))?;
-        let executable = project_wrkslots(&self.registry)
+        let executable = self
+            .record_slot_wrkslots(record)?
             .ok_or_else(|| fail("no wrkslots found to recycle the slot"))?;
         // A local status read, never slot-blockers: that command fetches,
         // and recycle does no network (#3137). The shared helper spells

@@ -125,6 +125,43 @@ const WRKSLOTS_IDENTITY_ENV: [&str; 8] = [
     "WRKSLOTS_SLOT_REPRESENTATION",
 ];
 
+/// What a wrapper unsets at every harness spawn: the profile's own
+/// list, plus the box identity above when the lane holds a slot.
+///
+/// A detached launch scrubs the wrapper it spawns, but a wrapper run
+/// by hand is this process, so nothing scrubbed it (#3328 review).
+/// The mount-view guard rightly lets a cgroup caller proceed, since
+/// its box built no view, and then a cgroup coordinator's
+/// `WRKSLOTS_BOX` made wrkslots refuse every userns spawn the
+/// wrapper asked for. That failed closed, but it turned a supported
+/// launch form into a crash loop. The wrapper's spawn is the right
+/// place rather than this process's own environment, which other
+/// threads are reading: `unset_env` already runs at each spawn, the
+/// box restamps its own identity on the harness, and the proof and
+/// bind calls a cgroup identity reaches judge it as no box at all.
+/// A slotless lane keeps exactly the list its profile declared.
+pub(super) fn boxed_unset_env(mut unset: Vec<String>, slotted: bool) -> Vec<String> {
+    if slotted {
+        for key in WRKSLOTS_IDENTITY_ENV {
+            if !unset.iter().any(|name| name == key) {
+                unset.push(key.to_owned());
+            }
+        }
+    }
+    unset
+}
+
+/// Scrub the box identity from a child this process spawns whole: a
+/// detached wrapper, or a takeover holder's boxed session. The
+/// mount-view guard promises a cgroup caller's launch proceeds with
+/// the identity scrubbed where one is spawned, so every spawn form
+/// has to keep that promise rather than only the detached one.
+fn scrub_box_identity(command: &mut std::process::Command) {
+    for key in WRKSLOTS_IDENTITY_ENV {
+        command.env_remove(key);
+    }
+}
+
 /// Which launch is asking to stand inside a mount view (#3328 review).
 #[derive(Clone, Copy)]
 pub(super) enum SlotLaunchForm {
@@ -2163,9 +2200,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // WRKSLOTS_BOX would make wrkslots refuse the wrapper's
             // first userns spawn (#3328 review). A slotless wrapper
             // keeps the environment it was launched in, as before.
-            for key in WRKSLOTS_IDENTITY_ENV {
-                command.env_remove(key);
-            }
+            scrub_box_identity(&mut command);
         }
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
@@ -2486,7 +2521,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(slot) = &slot {
             config.command = self.boxed_headless_command(&record, slot, config.command)?;
         }
-        config.unset_env = self.profile_unset_env(&record);
+        // A wrapper run by hand wasn't spawned by anyone who could
+        // scrub it, so its own spawn drops the caller's box identity
+        // beside the profile's list (#3328 review).
+        config.unset_env = boxed_unset_env(self.profile_unset_env(&record), slot.is_some());
         // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
         // revive — refuses when the recorded harness args lack the bypass.
         if record.harness == "claude" {

@@ -7,6 +7,34 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.3] - 2026-12-21
+
+### Fixed
+
+- A reused pid no longer proves a lane owns its slot
+  (#3328 headless-slot-box, review fixes). Restore compared pids
+  alone where it drops a reboot hold and again where it decides a
+  lane needs no hold, while a live revive plan did the same in both
+  editions, so a harness that reused the previous boot's owner pid
+  before its bind landed looked like the owner while wrkslots still
+  judged that generation dead. Ownership now takes wrkslots' own
+  `live` answer for the recorded generation beside the pid, and the
+  report names the state it got instead of repeating one number.
+- The remedy reaches the manager the record pinned. Launches, a
+  stop, takeover and the wrapper's bind already used it, while a
+  live plan, a slot recycle and `rebind-slot` itself still resolved
+  the project, so a shell-only lane whose bind failed was told to
+  run a command that couldn't find its manager. A cgroup caller's
+  box identity doesn't reach a boxed spawn either: a wrapper run by
+  hand drops it at each harness spawn, as a detached launch and a
+  takeover holder drop it from the child they start, rather than
+  turning a supported launch into a userns crash loop.
+- The two review tests prove what they were written for. The stop
+  rejudgement fake stands where the explicit launch pinned its
+  manager, with the team copy refusing by name, and both handover
+  archive collisions are built private, since the
+  private-directory refusal arrived before the collision.
+
 ## [0.47.2] - 2026-12-21
 
 ### Fixed

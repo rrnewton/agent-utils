@@ -16454,8 +16454,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         else {
             return Err(fail(format!("{agent_name} has no recorded slot to rebind")));
         };
-        let wrkslots = project_wrkslots(&self.registry).ok_or_else(|| {
-            fail("no wrkslots found (AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or the team folder's bin/wrkslots; PATH is never consulted)")
+        // The record's own manager first (#3328 review), as every
+        // launch and stop resolves it: this command is the remedy a
+        // failed bind prints, so it has to reach a shell-only manager
+        // the calling shell knows nothing about.
+        let wrkslots = self.record_slot_wrkslots(&record)?.ok_or_else(|| {
+            fail("no wrkslots found (AGENTCTL_WRKSLOTS_BIN, the manager the lane's record pins, profiles.json \"wrkslots\", or the team folder's bin/wrkslots; PATH is never consulted)")
         })?;
         let project = PathBuf::from(project);
         match self
@@ -25853,7 +25857,7 @@ its drain would also type, so it was not queued",
                 record.slot_path.as_deref().unwrap_or(&record.cwd),
             ))
         });
-        let executable = self.slot_stop_wrkslots(record)?;
+        let executable = self.record_slot_wrkslots(record)?;
         let (Some(executable), Some(project)) = (executable, project) else {
             return Err(fail(format!(
                 "refusing to stop {:?}: it holds wrkslots slot {slot:?} but the slot's \

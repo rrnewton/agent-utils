@@ -4817,7 +4817,7 @@ fn revive_fake_wrkslots(fixture: &Fixture, owner_pid: u64, refuse: bool) -> (Pat
     }
     let status = json!({"active": [{
         "slot": "existing_slot", "generation": 3, "agent": "slot-agent",
-        "owner": {"pid": owner_pid},
+        "owner": {"pid": owner_pid}, "owner_state": "live",
     }]})
     .to_string();
     let shell = json!({
@@ -8529,6 +8529,7 @@ fn headless_slot_project(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
     let calls = fixture.root.join("headless-wrkslots-calls");
     let owner = fixture.root.join("headless-slot-owner");
+    let owner_state = fixture.root.join("headless-slot-owner-state");
     let hold = fixture.root.join("headless-slot-hold");
     let bin_directory = fixture.root.join("bin");
     fs::create_dir_all(&bin_directory).unwrap();
@@ -8558,10 +8559,12 @@ if "shell-command" in argv:
                        "slot_path": {slot:?}, "slot_type": "agent", "cwd": {slot:?}, "isolation": value("--isolation", "cgroup")}}))
 elif "status" in argv:
     owner = int(open({owner:?}).read()) if os.path.exists({owner:?}) else None
+    state = open({owner_state:?}).read().strip() if os.path.exists({owner_state:?}) else ("live" if owner else "indeterminate")
     hold = open({hold:?}).read() if os.path.exists({hold:?}) else None
     print(json.dumps({{"active": [{{"slot": "lane1", "generation": 3, "agent": "lane1",
                                     "hold_reason": hold,
-                                    "owner": {{"pid": owner}} if owner else None}}]}}))
+                                    "owner": {{"pid": owner}} if owner else None,
+                                    "owner_state": state}}]}}))
 elif "transfer-owner" in argv:
     print("transferred")
 elif "unhold" in argv:
@@ -8579,6 +8582,7 @@ else:
             calls = calls.display().to_string(),
             slot = slot_path.display().to_string(),
             owner = owner.display().to_string(),
+            owner_state = owner_state.display().to_string(),
             hold = hold.display().to_string(),
         ),
     );
@@ -9027,6 +9031,22 @@ fn a_shell_only_slot_manager_survives_in_the_record_and_a_configured_one_isnt_pi
         "the recorded manager answered the slot proof"
     );
 
+    // The plan and the remedy reach that manager too (#3328 review).
+    // Both resolved the project, so a shell-only lane's live plan read
+    // ownership unverified and the `rebind-slot` a failed bind told
+    // the operator to run couldn't find a manager at all. There's
+    // still no variable, seam or team copy here, so only the pin can
+    // answer either call.
+    fs::write(fixture.root.join("headless-slot-owner"), "222").unwrap();
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(plan["slot_owner"], "already-owned", "{plan}");
+    let bound = manager.rebind_slot("lead").unwrap();
+    assert_eq!(bound["action"], "transferred", "{bound}");
+    assert_eq!(bound["owner_pid"], 222, "{bound}");
+    let logged = fs::read_to_string(&calls).unwrap();
+    assert!(logged.contains("transfer-owner lane1"), "{logged}");
+
     // A hand-edited pin refuses by name rather than falling through to
     // a manager that might keep a different slot under this name.
     let mut record = manager.load("lead").unwrap();
@@ -9040,6 +9060,17 @@ fn a_shell_only_slot_manager_survives_in_the_record_and_a_configured_one_isnt_pi
         .to_string();
     assert!(error.contains("wrkslots_bin"), "{error}");
     assert!(error.contains("absolute"), "{error}");
+    // The remedy refuses the same way, and the plan leaves ownership
+    // unverified by name instead of asking somebody else.
+    let error = manager.rebind_slot("lead").unwrap_err().to_string();
+    assert!(error.contains("wrkslots_bin"), "{error}");
+    let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
+    assert!(
+        plan["slot_owner"]["owed"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("wrkslots_bin")),
+        "{plan}"
+    );
 
     // A team manager isn't pinned, since the project's own choice
     // shouldn't freeze into every lane it started.
@@ -9072,10 +9103,18 @@ fn a_shell_only_slot_manager_survives_in_the_record_and_a_configured_one_isnt_pi
 
 #[test]
 fn slot_ownership_follows_the_child_the_wrapper_names_not_the_pin() {
-    // The pin is pid 777 in both cases, as it stays until a spawn
+    // The pin is pid 777 in every case, as it stays until a spawn
     // rewrites it; the wrapper names pid 999 as its child. Only the
-    // slot's owner moves, and the answer has to move with it.
-    for (owner, settled) in [("999", true), ("777", false)] {
+    // slot's owner moves, and the answer has to move with it. The
+    // third case is #3328's reused pid: the child holds the number a
+    // dead owner generation still carries, which a pid comparison
+    // called already-owned while no bind had ever landed.
+    for (owner, state, settled) in [
+        ("999", "live", true),
+        ("777", "live", false),
+        ("999", "dead", false),
+        ("999", "indeterminate", false),
+    ] {
         let fixture = Fixture::new();
         dead_slotted_headless(&fixture);
         let manager = fixture.manager();
@@ -9083,6 +9122,7 @@ fn slot_ownership_follows_the_child_the_wrapper_names_not_the_pin() {
         record.harness_identity = Some(headless_identity(HEADLESS_NEW_BOOT, 777));
         manager.save(&record).unwrap();
         fs::write(fixture.root.join("headless-slot-owner"), owner).unwrap();
+        fs::write(fixture.root.join("headless-slot-owner-state"), state).unwrap();
         super::headless::serve_fake_wrapper(
             &manager.directory("lead").unwrap(),
             json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 999,
@@ -9090,14 +9130,25 @@ fn slot_ownership_follows_the_child_the_wrapper_names_not_the_pin() {
         );
         let plan = manager.revive("lead", true, None, TIMEOUT).unwrap();
         if settled {
-            assert_eq!(plan["slot_owner"], "already-owned", "{plan}");
+            assert_eq!(
+                plan["slot_owner"], "already-owned",
+                "{owner}/{state}: {plan}"
+            );
         } else {
             assert!(
-                plan["slot_owner"]["owed"]
-                    .as_str()
-                    .is_some_and(|reason| reason.contains("999")),
-                "{plan}"
+                plan["slot_owner"]["owed"].as_str().is_some_and(
+                    |reason| reason.contains("999") && reason.contains("rebind-slot lead")
+                ),
+                "{owner}/{state}: {plan}"
             );
+            if owner == "999" {
+                assert!(
+                    plan["slot_owner"]["owed"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains(&format!("owner_state {state}"))),
+                    "{owner}/{state}: {plan}"
+                );
+            }
         }
     }
 }
