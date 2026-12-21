@@ -466,7 +466,9 @@ which isn't an uninstall of anything else.
 
 `farmd health` prints one bounded, read-only `farmd/health/v1` JSON
 snapshot: exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all
-three, and 1 for usage only, on stderr with no JSON. It is test-proven,
+three, and 1 for usage only — on stderr alone, or as one
+`farmd/error/v1` document under `farmd --json health ...`, with the
+snapshot and its codes unchanged either way. It is test-proven,
 not live-pool-proven. A tray ships on Linux and Windows, and it's a
 view for the person at that machine rather than monitoring: no daemon
 or alerting ships, nothing pages anybody, and a red icon on a laptop

@@ -1,5 +1,9 @@
 //! Bounded hand-rolled CLI: `quickstart`, `userguide`, `--help`, and
-//! per-subcommand help, per repository convention.
+//! per-subcommand help, per repository convention. One command table
+//! drives both platforms' usage, the Windows client-only refusals, the
+//! subcommand lists in usage errors, which commands have help, and how
+//! each command answers the global `--json`, because hand-written lists
+//! beside the parser are how the help drifted from it in the first place.
 
 use crate::scheduler::{ReferenceScheduler, Scheduler};
 use crate::*;
@@ -7,108 +11,261 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[cfg(not(windows))]
-const USAGE: &str = "\
-farmd -- trusted-machine pull-worker job farm
+/// Who a command is for. Grouping says which commands are yours without
+/// moving any of them: every name stays at the top level, and tiering is
+/// a later decision than saying so honestly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    Submit,
+    Machine,
+    Operators,
+    Learn,
+}
 
-Whole runs spread over workers that only dial out. Each worker decides
-admission from its config, veto file, current accounting, and, for governed
-profiles, foreground presence. Jobs name a worker-configured profile,
-never a command. The reference server listens on numeric loopback or a
-Unix socket, and can optionally serve an authenticated HTTPS API bridge
-(--http-listen behind a TLS reverse proxy, pinned Ed25519 key + bearer
-token, with one-time farmd1_ connection codes). HTCondor is the
-wide-area-shaped backend (HTCONDOR.md). Host or pinned-container profiles.
+/// How a command answers `farmd --json <command> ...`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonClass {
+    /// One JSON document on stdout, whether it always printed one or a
+    /// text answer grew a document beside it. A failure is the one
+    /// `farmd/error/v1` document, unless the command already printed
+    /// its own document and carries the verdict in its exit code.
+    Answers,
+    /// No JSON form exists, for the stated reason. The flag refuses
+    /// before the command does anything, so a script can try it and
+    /// read the answer instead of guessing.
+    Refuses(&'static str),
+    /// The command answers, but the named subcommands don't: a minted
+    /// token is a secret shown once, and a browser wizard isn't an
+    /// answer. Each pair is the subcommand and its reason.
+    RefusesSome(&'static [(&'static str, &'static str)]),
+}
 
-Usage: farmd <command> [options]     (farmd help <command> for details)
-  quickstart   install and run the local demo, limits first
-  userguide    detailed rules, defaults, limits, and non-claims
-  token        mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)
-  identity     print the server public key clients pin (--server-key)
-  serve        queue server on numeric loopback or unix:/abs/path (+ --http-listen)
-  worker       pull worker from a strict JSON config
-  doctor       runtime discovery: version, rootless, storage, pinned image, gaps
-  submit       submit a whole run (optional git bundle at an exact commit)
-  status       one job plus why it waits
-  queue        all visible jobs and workers (reasons always included)
-  cancel       cancel a queued job or tombstone a running one
-  hold         hold a queued job
-  release      return a held job to the queue (keygen|sign for offline updates)
-  reorder      set a queued or held job's priority
-  wait         poll until terminal (exit 0 only on succeeded)
-  collect      write job.json, the log, and hashed artifacts to a directory
-  ping         connectivity and identity for any role (claims nothing)
-  health       bounded read-only health JSON for a tray poll (exit 0/2/3)
-  dashboard    local dark-theme web dashboard and Full/Light/Pause controls
-  tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
-  machine-service  run the machine-wide client bridge service (for --scope machine)
-  mode         switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume
-  config       get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits
-  install      plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]
-  uninstall    stop the tray/service and remove installed farmd files, config, and autostart
-  governor     probe|status for a governed worker config
-  storage      audit: bounded read-only present bytes by tier (no mount)
-  accept-cache prove a custody journal against its slot and destination
-  htcondor     wrapper|attrs|pool-templates|pool-check: execute-box and pool provisioning
-  unit-templates  print-only systemd user units (server, tunnel, worker)
-  --version    version, and the source commit when the build named one
+/// One row of the command table.
+struct Command {
+    name: &'static str,
+    audience: Audience,
+    linux: &'static str,
+    /// `None` is what makes a command client-only on Windows, so the
+    /// usage a Windows user reads and the refusal they meet can't name
+    /// different sets.
+    windows: Option<&'static str>,
+    subcommands: &'static [&'static str],
+    hidden: bool,
+    json: JsonClass,
+}
 
-Client options on submit/status/queue/cancel/hold/release/reorder/wait/collect/health/dashboard/tray: either
-  --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
-or the reference server's (ping and worker take these only):
-  --server ADDR       https://host/farm-api/v1, numeric loopback (default
-                      127.0.0.1:7411), or unix:/abs/path
-  --token-file FILE   mode-600 token file (required, never argv; keep it in
-                      ~/.local/state/farmd/credentials/, mode 700)
-  --server-key HEX    pinned server public key (required; farmd identity)
+const fn row(
+    name: &'static str,
+    audience: Audience,
+    linux: &'static str,
+    windows: Option<&'static str>,
+    subcommands: &'static [&'static str],
+    hidden: bool,
+    json: JsonClass,
+) -> Command {
+    Command {
+        name,
+        audience,
+        linux,
+        windows,
+        subcommands,
+        hidden,
+        json,
+    }
+}
+
+const DOCUMENT: JsonClass = JsonClass::Refuses("it's a document, and prose is the answer");
+const DAEMON: JsonClass =
+    JsonClass::Refuses("it runs until it's stopped, so there's no one answer to print");
+
+/// Every command the dispatch runs, in the order the usage has always
+/// listed them. The renderer groups by audience and keeps this order
+/// inside each group, so grouping a command doesn't also shuffle it
+/// past its neighbours. `health` and `htcondor` carry a verdict or a
+/// retry bit in their exit code and the rest mostly don't, which used
+/// to put them in a dispatch of their own; the dispatch returns a code
+/// for everybody now, and there's one match to keep beside this table.
+const COMMANDS: &[Command] = &[
+    row("quickstart", Audience::Learn, "install and run the local demo, limits first", Some("the demo and the Windows client, limits first"), &[], false, DOCUMENT),
+    row("userguide", Audience::Learn, "detailed rules, defaults, limits, and non-claims", Some("detailed rules, defaults, limits, and non-claims"), &[], false, DOCUMENT),
+    row("token", Audience::Operators, "mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)", None, &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"], false, JsonClass::RefusesSome(&[("mint", "a minted token is a secret shown once in plain form, and it doesn't acquire a second machine-readable copy of itself here")])),
+    row("identity", Audience::Operators, "print the server public key clients pin (--server-key)", None, &[], false, JsonClass::Answers),
+    row("serve", Audience::Operators, "queue server on numeric loopback or unix:/abs/path (+ --http-listen)", None, &[], false, DAEMON),
+    row("worker", Audience::Operators, "pull worker from a strict JSON config", None, &[], false, DAEMON),
+    row("doctor", Audience::Machine, "runtime discovery: version, rootless, storage, pinned image, gaps", None, &[], false, JsonClass::Answers),
+    row("submit", Audience::Submit, "submit a whole run (optional git bundle at an exact commit)", Some("submit a whole run (optional git bundle at an exact commit)"), &[], false, JsonClass::Answers),
+    row("status", Audience::Submit, "one job plus why it waits; also graph, queue health, local status", Some("one job plus why it waits; also queue health and local status"), &[], false, JsonClass::Answers),
+    row("queue", Audience::Submit, "all visible jobs and workers (reasons always included)", Some("all visible jobs and workers (reasons always included)"), &[], false, JsonClass::Answers),
+    row("cancel", Audience::Submit, "cancel a queued job or tombstone a running one", Some("cancel a queued job or tombstone a running one"), &[], false, JsonClass::Answers),
+    row("hold", Audience::Submit, "hold a queued job", Some("hold a queued job"), &[], false, JsonClass::Answers),
+    row("release", Audience::Submit, "return a held job to the queue (keygen|sign for offline updates)", Some("return a held job to the queue"), &["keygen", "sign"], false, JsonClass::Answers),
+    row("reorder", Audience::Submit, "set a queued or held job's priority", Some("set a queued or held job's priority"), &[], false, JsonClass::Answers),
+    row("wait", Audience::Submit, "poll until terminal (exit 0 only on succeeded)", Some("poll until terminal (exit 0 only on succeeded)"), &[], false, JsonClass::Answers),
+    row("collect", Audience::Submit, "write job.json, the log, and hashed artifacts to a directory", Some("write job.json, the log, and hashed artifacts to a directory"), &[], false, JsonClass::Answers),
+    row("ping", Audience::Submit, "connectivity and identity for any role (claims nothing)", Some("connectivity and identity for any role (claims nothing)"), &[], false, JsonClass::Answers),
+    row("health", Audience::Machine, "bounded read-only health JSON for a tray poll (exit 0/2/3)", Some("bounded read-only health JSON for a tray poll (exit 0/2/3)"), &[], false, JsonClass::Answers),
+    row("dashboard", Audience::Machine, "local dark-theme web dashboard and Full/Light/Pause controls", Some("local web dashboard with Full/Light/Pause controls"), &[], false, JsonClass::Refuses("it serves a page until it's stopped, and health is the bounded JSON read of the state it shows")),
+    row("tray", Audience::Machine, "run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it", Some("run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it"), &[], false, JsonClass::Refuses("the tray runs until it's stopped, and its --once and --stream forms already print their own JSON without the flag")),
+    row("machine-service", Audience::Machine, "run the machine-wide client bridge service (for --scope machine)", Some("run the machine-wide client bridge service (for --scope machine)"), &[], false, DAEMON),
+    row("mode", Audience::Machine, "switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume", Some("switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume"), &["full", "light", "pause", "resume"], false, JsonClass::Answers),
+    row("config", Audience::Machine, "get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits", Some("get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits"), &["get", "set"], false, JsonClass::Answers),
+    row("install", Audience::Machine, "plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]", Some("plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]"), &["plan", "apply", "status", "gui"], false, JsonClass::RefusesSome(&[("gui", "the browser wizard serves a page until it's done, and install plan, apply, and status already print JSON")])),
+    row("uninstall", Audience::Machine, "stop the tray/service and remove installed farmd files, config, and autostart", Some("stop the tray/service and remove installed farmd files, config, and autostart"), &[], false, JsonClass::Answers),
+    row("governor", Audience::Operators, "probe|status for a governed worker config", None, &["probe", "status"], false, JsonClass::Answers),
+    row("storage", Audience::Operators, "audit: bounded read-only present bytes by tier (no mount)", None, &["audit"], false, JsonClass::Answers),
+    row("accept-cache", Audience::Operators, "prove a custody journal against its slot and destination", None, &[], false, JsonClass::Answers),
+    row("htcondor", Audience::Operators, "wrapper|attrs|pool-templates|capacity-ad|launcher|launch|pool-check", None, &["wrapper", "attrs", "pool-templates", "capacity-ad", "launcher", "launch", "pool-check"], false, JsonClass::Refuses("its surface is class advertisements, pool templates, and a wrapper and launcher that other programs start, and pool-check already prints JSON without the flag")),
+    row("unit-templates", Audience::Operators, "print-only systemd user units (server, tunnel, worker)", None, &[], false, JsonClass::Refuses("it prints systemd units, which are another system's documents")),
+    row("--version", Audience::Learn, "version, and the source commit when the build named one", Some("version, and the source commit when the build named one"), &[], false, JsonClass::Answers),
+    // Not usage rows: the Usage line already teaches `help`, and the
+    // helpers are things other programs start, with argv for a wire
+    // format that doesn't change here at all.
+    row("help", Audience::Learn, "print a command's help", Some("print a command's help"), &[], true, DOCUMENT),
+    row("__cgroup-hook", Audience::Operators, "hidden cgroup delegation hook", None, &[], true, JsonClass::Refuses("it's a hidden helper whose arguments belong to whoever spawned it")),
+    row("__exec", Audience::Operators, "hidden executor helper", None, &[], true, JsonClass::Refuses("it's a hidden helper whose arguments belong to whoever spawned it")),
+];
+
+/// The table row for a name the dispatch accepts. `version` is the one
+/// alias, spelled beside `--version` since the first CLI; `--help` and
+/// `-h` aren't commands, and the help position judges them before any
+/// lookup needs them.
+fn command(name: &str) -> Option<&'static Command> {
+    let name = if name == "version" { "--version" } else { name };
+    COMMANDS.iter().find(|c| c.name == name)
+}
+
+/// A command's subcommands as a usage error lists them, so an error
+/// can't name three verbs where the parser runs five.
+fn subcommand_list(name: &str) -> String {
+    command(name)
+        .map(|c| c.subcommands.join("|"))
+        .unwrap_or_default()
+}
+
+/// Why `--json` refuses this call, when it does. The check reads the
+/// command and, where only some subcommands refuse, the first argument
+/// in subcommand position; nothing has run yet, so a refused mint
+/// mints nothing and a refused daemon binds nothing.
+fn json_refusal(cmd: &Command, rest: &[String]) -> Option<String> {
+    match cmd.json {
+        JsonClass::Answers => None,
+        JsonClass::Refuses(why) => Some(json_unsupported(cmd.name, why)),
+        JsonClass::RefusesSome(some) => {
+            let sub = rest.first().map(|s| s.as_str())?;
+            some.iter()
+                .find(|(name, _)| *name == sub)
+                .map(|(name, why)| json_unsupported(&format!("{} {name}", cmd.name), why))
+        }
+    }
+}
+
+const HELP_AND_JSON: &str = "\
+--json before the command makes a failure one farmd/error/v1 document on
+stdout, with the message still on stderr and the exit code unchanged;
+commands that already print JSON don't change, and documents, daemons,
+and a few others refuse the flag by name before doing anything.
+--help works in command position only -- farmd --help, farmd <command>
+--help, farmd help <command> -- so a --help later in the line belongs to
+the command, as an option's value or an unknown option.
 ";
 
-/// The Windows build is a client, so its usage lists a client. Listing
-/// the farm's own commands and letting each one refuse would read as a
-/// farm with some commands broken; the refusals are still there, and
-/// `farmd help <command>` still documents them, because documentation
-/// about the Linux farm is worth having on the machine that watches it.
-#[cfg(windows)]
-const USAGE: &str = "\
+/// The usage for one platform, rendered from the table. Both render
+/// everywhere, because a Windows row nobody can test on Linux is a row
+/// that drifts again; only the preamble and the footer prose stay per
+/// platform, since the two builds have different things to explain.
+/// Group headings stand at the margin, apart from the two-space command
+/// rows a script may already be reading, and a group with no commands
+/// on this platform doesn't print a heading over nothing.
+fn usage_for(windows: bool) -> String {
+    let mut out = String::from(if windows {
+        "\
 farmd -- trusted-machine pull-worker job farm, Windows client
 
-This is the tray, dashboard, installer, and job client for a farm that runs
-on Linux. There's no Windows worker and no Windows server, and no HTCondor
-backend either, so this machine runs no jobs and holds no queue. The client
-connects directly over HTTPS using a one-time farmd1_ connection code from
-your farm portal (pinned Ed25519 server key + private bearer token), or over
-numeric loopback TCP through an SSH forward as an advanced option. Jobs name
-a worker-configured profile, never a command, and Linux workers decide
+This is an experimental trusted-machine prototype; the user guide says
+what's proven and what isn't. This is the tray, dashboard, installer,
+and job client for a farm that runs on Linux. There's no Windows worker
+and no Windows server, and no HTCondor backend either, so this machine
+runs no jobs and holds no queue. The client connects directly over HTTPS
+using a one-time farmd1_ connection code from your farm portal (pinned
+Ed25519 server key + private bearer token), or over numeric loopback TCP
+through an SSH forward as an advanced option. Jobs name a
+worker-configured profile, never a command, and Linux workers decide
 admission.
 
-Usage: farmd <command> [options]     (farmd help <command> for details)
-  quickstart   the demo and the Windows client, limits first
-  userguide    detailed rules, defaults, limits, and non-claims
-  submit       submit a whole run (optional git bundle at an exact commit)
-  status       one job plus why it waits
-  queue        all visible jobs and workers (reasons always included)
-  cancel       cancel a queued job or tombstone a running one
-  hold         hold a queued job
-  release      return a held job to the queue
-  reorder      set a queued or held job's priority
-  wait         poll until terminal (exit 0 only on succeeded)
-  collect      write job.json, the log, and hashed artifacts to a directory
-  ping         connectivity and identity for any role (claims nothing)
-  health       bounded read-only health JSON for a tray poll (exit 0/2/3)
-  dashboard    local web dashboard with Full/Light/Pause controls
-  tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
-  machine-service  run the machine-wide client bridge service (for --scope machine)
-  mode         switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume
-  config       get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits
-  install      plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]
-  uninstall    stop the tray/service and remove installed farmd files, config, and autostart
-  --version    version, and the source commit when the build named one
+Usage: farmd [--json] <command> [options]  (farmd help <command> for details)
+"
+    } else {
+        "\
+farmd -- trusted-machine pull-worker job farm
 
-The farm's own commands -- serve, worker, doctor, token, identity,
-governor, storage, accept-cache, htcondor, unit-templates -- refuse by
-name as windows-client-only. Their help still works, with that refusal
-first, because it documents the farm this client watches.
+This is an experimental trusted-machine prototype; the user guide says
+what's proven and what isn't. Whole runs spread over workers that only
+dial out. Each worker decides admission from its config, veto file,
+current accounting, and, for governed profiles, foreground presence.
+Jobs name a worker-configured profile, never a command. The reference
+server listens on numeric loopback or a Unix socket, and can optionally
+serve an authenticated HTTPS API bridge (--http-listen behind a TLS
+reverse proxy, pinned Ed25519 key + bearer token, with one-time farmd1_
+connection codes). HTCondor is the wide-area-shaped backend
+(HTCONDOR.md). Host or pinned-container profiles.
 
+Usage: farmd [--json] <command> [options]  (farmd help <command> for details)
+"
+    });
+    for (audience, heading) in [
+        (Audience::Submit, "Submit work"),
+        (Audience::Machine, "Run a machine"),
+        (Audience::Operators, "Operate a farm"),
+        (Audience::Learn, "Learn more"),
+    ] {
+        let rows: Vec<(&Command, &str)> = COMMANDS
+            .iter()
+            .filter(|c| c.audience == audience && !c.hidden)
+            .filter_map(|c| {
+                if windows {
+                    c.windows.map(|s| (c, s))
+                } else {
+                    Some((c, c.linux))
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{heading}\n"));
+        for (c, summary) in rows {
+            // The rows have always started their summary in the same
+            // column, with two spaces after a name too long for it.
+            let name = if c.name.len() >= 13 {
+                format!("{}  ", c.name)
+            } else {
+                format!("{:<13}", c.name)
+            };
+            out.push_str(&format!("  {name}{summary}\n"));
+        }
+    }
+    out.push('\n');
+    out.push_str(HELP_AND_JSON);
+    if windows {
+        // The Windows build is a client, so its usage lists a client
+        // above. Listing the farm's own commands as rows and letting
+        // each one refuse would read as a farm with some commands
+        // broken; naming them here, from the same rows that refuse,
+        // says what this build hasn't got. Their help still works,
+        // since documentation about the Linux farm is worth having on
+        // the machine that watches it.
+        let absent: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| !c.hidden && c.windows.is_none())
+            .map(|c| c.name)
+            .collect();
+        out.push_str(&format!(
+            "\nThe farm's own commands refuse by name as windows-client-only:\n{}.\n\
+             Their help still works, with that refusal first, because it\n\
+             documents the farm this client watches.\n\n",
+            absent.join(", ")
+        ));
+        out.push_str("\
 Client options on ping/submit/status/queue/cancel/hold/release/reorder/wait/collect/health/dashboard/tray:
   --server ADDR       https://host/farm-api/v1 (direct HTTPS) or numeric
                       loopback TCP (default 127.0.0.1:7411, e.g. SSH forward)
@@ -119,7 +276,27 @@ Client options on ping/submit/status/queue/cancel/hold/release/reorder/wait/coll
                       on the Linux server prints it)
 health, dashboard, and tray also take --client-config FILE instead,
 which is the client.json the installer writes.
-";
+");
+    } else {
+        out.push('\n');
+        out.push_str("\
+Client options on submit/status/queue/cancel/hold/release/reorder/wait/collect/health/dashboard/tray: either
+  --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
+or the reference server's (ping and worker take these only):
+  --server ADDR       https://host/farm-api/v1, numeric loopback (default
+                      127.0.0.1:7411), or unix:/abs/path
+  --token-file FILE   mode-600 token file (required, never argv; keep it in
+                      ~/.local/state/farmd/credentials/, mode 700)
+  --server-key HEX    pinned server public key (required; farmd identity)
+");
+    }
+    out
+}
+
+/// This build's usage.
+fn usage() -> String {
+    usage_for(cfg!(windows))
+}
 
 /// An executable file of this name on `PATH` (an empty entry is the
 /// current directory, as exec would have it). Doctor is the one
@@ -133,27 +310,17 @@ fn on_path(name: &str) -> bool {
     })
 }
 
-/// The commands the Windows client doesn't carry, hidden helpers
-/// included. One list drives both the refusal and the note that
-/// stands in front of their help, so a command can't refuse in one
-/// place and read as available in the other. It compiles under
-/// `test` as well, which is what lets the Linux suite pin the
-/// refusal's wording.
+/// Whether the Windows client doesn't carry a command, hidden
+/// helpers included: a table row with no Windows summary. The refusal,
+/// the note that stands in front of their help, and the usage's list of
+/// absent commands all read that one row, so a command can't refuse in
+/// one place and read as available in another. It compiles under
+/// `test` as well, which is what lets the Linux suite pin the refusal's
+/// wording and both platforms' rows.
 #[cfg(any(windows, test))]
-const CLIENT_ONLY: [&str; 12] = [
-    "serve",
-    "worker",
-    "doctor",
-    "token",
-    "identity",
-    "governor",
-    "storage",
-    "accept-cache",
-    "htcondor",
-    "unit-templates",
-    "__cgroup-hook",
-    "__exec",
-];
+fn client_only(cmd: &str) -> bool {
+    command(cmd).is_some_and(|c| c.windows.is_none())
+}
 
 /// The one refusal for a command this build hasn't got. It names the
 /// command and then the scope, under the prefix the installer uses
@@ -176,7 +343,7 @@ fn windows_client_only(cmd: &str) -> String {
 /// finding out.
 fn print_help(cmd: &str, text: &str) {
     #[cfg(windows)]
-    if CLIENT_ONLY.contains(&cmd) {
+    if client_only(cmd) {
         println!(
             "{}\n\nWhat follows documents the Linux farm, not this build.\n",
             windows_client_only(cmd)
@@ -187,63 +354,91 @@ fn print_help(cmd: &str, text: &str) {
     print!("{text}");
 }
 
-fn help(cmd: &str) -> Option<&'static str> {
-    Some(match cmd {
-        "token" => "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
-        "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
-        "release" => "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n",
-        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n",
-        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
-  build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
-        "doctor" => "farmd doctor [--config FILE]\n  Runs no job, pulls nothing, starts no container; a governed config's
+/// Every command's help text, as a list rather than match arms, so a
+/// test can walk the keys and hold them against the table. Six commands
+/// carry a reading per platform, since what a Windows client can do
+/// with a socket, a unit, or an output name isn't what Linux does.
+const HELP: &[(&str, &str)] = &[
+        ("token", "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|client|admin\nfarmd token mint-pairing --state DIR --id ID --role ROLE [--ttl-secs 900]\n  Mint-pairing prints one JSON single-use pairing token with its expiry;\n  the installer redeems it once for a long-lived credential.\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n"),
+        ("identity", "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n"),
+        ("release", "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n"),
+        ("serve", "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n"),
+        ("worker", "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
+  build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n"),
+        ("doctor", "farmd doctor [--config FILE]\n  Runs no job, pulls nothing, starts no container; a governed config's
   ext4-image quota is proved by mounting one minimum-size image under
   state_dir, O_TRUNC probe included, then removing it (an absent
   state_dir is created mode 700, as the worker would; an existing
   wider one is named state-permissions, neither chmodded nor probed
   under, and the verdict is nonzero), so a FUSE stack
-  that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), a subordinate identity's ranges and TMPDIR\n  ancestry read on the host beside its FUSE /work and bounding-set\n  caveats, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. With a config it also prints\n  read-only storage lines before any governed probe: state_dir,\n  bundles (quota or off), attempts, and each distinct profile\n  storage_root, present or missing (never created by these lines; a\n  missing tier's filesystem is its nearest existing ancestor's, said\n  as such) with st_dev and statvfs capacity/available bytes, a podman or\n  docker profile without a storage_root named as the runtime's\n  resolved store (that profile's report names it when the runtime\n  answers), shared and unbounded, an oci-runner's store not\n  configured and not resolved by farmd (unbounded; jobs refuse\n  anyway), and the worst-case arithmetic once\n  (governed bounded disk_bytes + bundle_cache_bytes, checkout/setup/\n  log and the image store outside it; ungoverned no hard disk quota,\n  retention 20 directories of any size). Available bytes under the\n  bounded worst case are a named finding, not a failure; nothing\n  walks attempts or bundles, and there is no compiler-cache or\n  environment line. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n",
-        "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n",
-        "status" => "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n",
-        "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\nfarmd queue [--explain] --client-config FILE\n  A paired client sees the same machine jobs as its dashboard.\n  Submitters and administrators see the regular queue.\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
-        "hold" => "farmd hold --job ID [farm connection options]\n  Hold the queued job with ID from farmd queue.\n  Example: farmd hold --job job-000042 --backend-config farm.json\n",
-        "reorder" => "farmd reorder --job ID --priority INTEGER [farm connection options]\n  Set the signed 32-bit queue priority of a queued or held job. Higher\n  priority comes first among otherwise comparable jobs.\n  Example: farmd reorder --job job-000042 --priority 50 --backend-config farm.json\n",
-        "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
-        "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
+  that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), a subordinate identity's ranges and TMPDIR\n  ancestry read on the host beside its FUSE /work and bounding-set\n  caveats, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. With a config it also prints\n  read-only storage lines before any governed probe: state_dir,\n  bundles (quota or off), attempts, and each distinct profile\n  storage_root, present or missing (never created by these lines; a\n  missing tier's filesystem is its nearest existing ancestor's, said\n  as such) with st_dev and statvfs capacity/available bytes, a podman or\n  docker profile without a storage_root named as the runtime's\n  resolved store (that profile's report names it when the runtime\n  answers), shared and unbounded, an oci-runner's store not\n  configured and not resolved by farmd (unbounded; jobs refuse\n  anyway), and the worst-case arithmetic once\n  (governed bounded disk_bytes + bundle_cache_bytes, checkout/setup/\n  log and the image store outside it; ungoverned no hard disk quota,\n  retention 20 directories of any size). Available bytes under the\n  bounded worst case are a named finding, not a failure; nothing\n  walks attempts or bundles, and there is no compiler-cache or\n  environment line. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n"),
+        ("submit", "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n"),
+        ("status", "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n"),
+        ("queue", "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\nfarmd queue [--explain] --client-config FILE\n  A paired client sees the same machine jobs as its dashboard.\n  Submitters and administrators see the regular queue.\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n"),
+        ("hold", "farmd hold --job ID [farm connection options]\n  Hold the queued job with ID from farmd queue.\n  Example: farmd hold --job job-000042 --backend-config farm.json\n"),
+        ("reorder", "farmd reorder --job ID --priority INTEGER [farm connection options]\n  Set the signed 32-bit queue priority of a queued or held job. Higher\n  priority comes first among otherwise comparable jobs.\n  Example: farmd reorder --job job-000042 --priority 50 --backend-config farm.json\n"),
+        ("cancel", "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n"),
+        ("wait", "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n"),
         #[cfg(not(windows))]
-        "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
+        ("collect", "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n"),
         #[cfg(windows)]
-        "collect" => "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success, and\n  < > \" | ? * can't appear in a name at all. The whole set is judged\n  together, because Windows folds case: JOB.JSON is the record collect\n  writes itself, and Out/a.txt beside out/a.txt is one file, so a\n  collision with job.json, job.log, or another artifact refuses the\n  same way rather than quietly keeping one of them. A component\n  shaped like an 8.3 short name refuses too, directory included,\n  since Windows may already be using it as the alias of a longer\n  name: JOB~1.JSO commonly answers for the job.json collect just\n  wrote, and which file won ~1 depends on the volume and on what\n  the directory held first, so there's nothing sound to predict.\n  An ordinary tilde stays ordinary, and notes~draft.txt,\n  verylongname~1.txt, and backup~1.json all collect fine. Collect\n  that job on Linux, or declare the output under another name.\n",
+        ("collect", "farmd collect --job ID --out DIR --server 127.0.0.1:7411 --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record. A declared name\n  Windows can't hold inside DIR refuses as output-path-unsupported: before\n  anything is written, because the wire keeps its Unix vocabulary: a colon\n  (a drive, or an alternate data stream) would leave DIR altogether or hide\n  the bytes in a stream, a trailing dot or space is stripped and would land\n  on another file, and a device name such as NUL or COM1 would swallow an\n  artifact while the summary still called the collect a success, and\n  < > \" | ? * can't appear in a name at all. The whole set is judged\n  together, because Windows folds case: JOB.JSON is the record collect\n  writes itself, and Out/a.txt beside out/a.txt is one file, so a\n  collision with job.json, job.log, or another artifact refuses the\n  same way rather than quietly keeping one of them. A component\n  shaped like an 8.3 short name refuses too, directory included,\n  since Windows may already be using it as the alias of a longer\n  name: JOB~1.JSO commonly answers for the job.json collect just\n  wrote, and which file won ~1 depends on the volume and on what\n  the directory held first, so there's nothing sound to predict.\n  An ordinary tilde stays ordinary, and notes~draft.txt,\n  verylongname~1.txt, and backup~1.json all collect fine. Collect\n  that job on Linux, or declare the output under another name.\n"),
         #[cfg(not(windows))]
-        "ping" => "farmd ping --server URL|ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  Accepts an HTTPS API URL (https://host/farm-api/v1), numeric loopback\n  TCP, or unix:/abs/path.\n",
+        ("ping", "farmd ping --server URL|ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  Accepts an HTTPS API URL (https://host/farm-api/v1), numeric loopback\n  TCP, or unix:/abs/path.\n"),
         #[cfg(windows)]
-        "ping" => "farmd ping --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  --server accepts an HTTPS API URL (direct WAN connection with pinned\n  Ed25519 key verification) or numeric loopback TCP (such as an SSH forward\n  to the farm). A unix: address refuses as unix-socket-unsupported.\n",
+        ("ping", "farmd ping --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n  --server accepts an HTTPS API URL (direct WAN connection with pinned\n  Ed25519 key verification) or numeric loopback TCP (such as an SSH forward\n  to the farm). A unix: address refuses as unix-socket-unsupported.\n"),
         #[cfg(not(windows))]
-        "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
+        ("health", "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr, with a farmd/error/v1 document on\n  stdout under the global --json and no JSON without it. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n"),
         #[cfg(windows)]
-        "health" => "farmd health [--format json] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: the farm's job and\n  worker counts, storage, and limits, named problems, and a tray\n  icon/summary/read-only action ids. The local section is always\n  not-configured, since there's no worker on this machine to describe, and\n  that isn't a problem. --format is json only (the default); --timeout-ms is\n  the overall bound in milliseconds, 100..=10000. Exit 0 ok, 2 degraded, 3\n  unavailable, JSON on stdout in all three; 1 is usage only, on stderr with\n  no JSON. --config and --backend-config are usage here, refusing by name as\n  windows-client-only: because a worker config and an HTCondor backend are\n  both things this client hasn't got, and a client.json naming either one\n  refuses the same way when it's read, as one naming a unix: server refuses\n  as unix-socket-unsupported. A unix: server on\n  argv is different on purpose: the fetch refuses it as\n  unix-socket-unsupported, so health comes back as a red unavailable\n  snapshot rather than a usage error, which is what a tray needs to show.\n  Read-only: no sweep, retention, reconcile, or probe. Poll no oftener than\n  every 5 s, never overlap polls, back off on backend-busy/backend-timeout.\n  It does not prove a job can run, image presence, or worker-process\n  liveness. Example:\n    farmd health --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
+        ("health", "farmd health [--format json] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server 127.0.0.1:7411 --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: the farm's job and\n  worker counts, storage, and limits, named problems, and a tray\n  icon/summary/read-only action ids. The local section is always\n  not-configured, since there's no worker on this machine to describe, and\n  that isn't a problem. --format is json only (the default); --timeout-ms is\n  the overall bound in milliseconds, 100..=10000. Exit 0 ok, 2 degraded, 3\n  unavailable, JSON on stdout in all three; 1 is usage only, on stderr,\n  with a farmd/error/v1 document on stdout under the global --json and\n  no JSON without it. --config and --backend-config are usage here, refusing by name as\n  windows-client-only: because a worker config and an HTCondor backend are\n  both things this client hasn't got, and a client.json naming either one\n  refuses the same way when it's read, as one naming a unix: server refuses\n  as unix-socket-unsupported. A unix: server on\n  argv is different on purpose: the fetch refuses it as\n  unix-socket-unsupported, so health comes back as a red unavailable\n  snapshot rather than a usage error, which is what a tray needs to show.\n  Read-only: no sweep, retention, reconcile, or probe. Poll no oftener than\n  every 5 s, never overlap polls, back off on backend-busy/backend-timeout.\n  It does not prove a job can run, image presence, or worker-process\n  liveness. Example:\n    farmd health --server 127.0.0.1:7411 --server-key HEX \\\n      --token-file admin.token\n  See farmd userguide, Health and tray polling.\n"),
         #[cfg(not(windows))]
-        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls, CPU\n  and RAM usage, workers, and storage. --timeout-ms is the backend health\n  bound in milliseconds, 100..=10000 (default 2000); local storage probes\n  get their own two-second deadline. The server owns the poll contract\n  (5 s floor, backing off to 60 s while failing); a tab that stops hearing\n  from farmd shows a disconnected banner.\n  --listen is numeric loopback only (127.0.0.1 or [::1]); port 0 picks a\n  free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --server https://farm.example.com/farm-api/v1 \\\n      --server-key HEX --token-file client.token\n  See farmd userguide, Dashboard and tray.\n",
+        ("dashboard", "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls, CPU\n  and RAM usage, workers, and storage. --timeout-ms is the backend health\n  bound in milliseconds, 100..=10000 (default 2000); local storage probes\n  get their own two-second deadline. The server owns the poll contract\n  (5 s floor, backing off to 60 s while failing); a tab that stops hearing\n  from farmd shows a disconnected banner.\n  --listen is numeric loopback only (127.0.0.1 or [::1]); port 0 picks a\n  free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --server https://farm.example.com/farm-api/v1 \\\n      --server-key HEX --token-file client.token\n  See farmd userguide, Dashboard and tray.\n"),
         #[cfg(windows)]
-        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls,\n  workers, and storage. The tray keeps one dashboard server on a stable\n  loopback port for its lifetime and mints fresh one-time handoff codes.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract (5 s floor, backing off\n  to 60 s while failing); a tab that stops hearing from farmd shows a\n  disconnected banner. --listen is numeric loopback only (127.0.0.1 or\n  [::1]); port 0 picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
+        ("dashboard", "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000]\n             (--client-config FILE |\n              --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  Embedded local web dashboard on numeric loopback: shows farm state, live\n  running and queued jobs with a log viewer, Full/Light/Pause controls,\n  workers, and storage. The tray keeps one dashboard server on a stable\n  loopback port for its lifetime and mints fresh one-time handoff codes.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000\n  (default 2000). The server owns the poll contract (5 s floor, backing off\n  to 60 s while failing); a tab that stops hearing from farmd shows a\n  disconnected banner. --listen is numeric loopback only (127.0.0.1 or\n  [::1]); port 0 picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential (the token rides the fragment and is stripped from\n  history once read). --fixture replays a saved /api/dashboard.json under a\n  non-live banner. Example:\n    farmd dashboard --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n"),
         #[cfg(not(windows))]
-        "tray" => "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title,\n  status, Open farmd dashboard, Full now, the Full/Light away policy, Pause\n  (1h/4h/until resumed), Start on login, Uninstall farmd..., and Quit farmd.\n  Full now lasts until you're away 10 min by default. Use farmd mode full --now\n  or farmd tray --invoke mode-full-now.\n  --config adds this machine's local governor and no storage tier is probed.\n  --once prints farmd/tray/v1 JSON (Exit 0 whenever a state prints, red included);\n  --dump-menu prints the menu and theme; --invoke ACTION executes an action;\n  --stream [--polls N] prints JSON lines per poll; --fixture replays a\n  saved snapshot. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  See farmd userguide, Dashboard and tray.\n",
+        ("tray", "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title,\n  status, Open farmd dashboard, Full now, the Full/Light away policy, Pause\n  (1h/4h/until resumed), Start on login, Uninstall farmd..., and Quit farmd.\n  Full now lasts until you're away 10 min by default. Use farmd mode full --now\n  or farmd tray --invoke mode-full-now.\n  --config adds this machine's local governor and no storage tier is probed.\n  --once prints farmd/tray/v1 JSON (Exit 0 whenever a state prints, red included);\n  --dump-menu prints the menu and theme; --invoke ACTION executes an action;\n  --stream [--polls N] prints JSON lines per poll; --fixture replays a\n  saved snapshot. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  See farmd userguide, Dashboard and tray.\n"),
         #[cfg(windows)]
-        "tray" => "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Full now, the Full/Light\n  away policy, Pause (1h/4h/until resumed), Start on login, Uninstall\n  farmd..., and Quit farmd. Full now lasts until you're away 10 min by\n  default. Use farmd mode full --now or farmd tray --invoke mode-full-now.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n",
+        ("tray", "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Full now, the Full/Light\n  away policy, Pause (1h/4h/until resumed), Start on login, Uninstall\n  farmd..., and Quit farmd. Full now lasts until you're away 10 min by\n  default. Use farmd mode full --now or farmd tray --invoke mode-full-now.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  See farmd userguide, Dashboard and tray.\n"),
         #[cfg(not(windows))]
-        "install" => "Headless CLI install / upgrade (no browser, no TTY):\n  farmd install apply --yes --code-file FILE [--client] [--worker]\n                      [--prefix DIR] [--config-dir DIR] [--units-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                [--client] [--worker] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n                [--request FILE|-] [--listen 127.0.0.1:0] [--yes] [--no-open]\n                [--launch-tray] [--uninstall]\n\n  `install apply --yes --code-file FILE` installs or upgrades farmd in place,\n  redeems the one-time farmd1_ connection code from FILE (deleting FILE on\n  success unless --keep-code-file), writes the client config and systemd user\n  units, starts them, verifies a live round trip to the farm, prints a JSON\n  result, and exits 0. Pass --client (default) for the desktop tray/dashboard\n  client and/or --worker to install and start the worker service.\n  `install gui` opens the optional local browser wizard; --no-open prints an\n  installer_url line carrying the single-use code. Apply is transactional\n  (rolling back partial failures); overlapping directories refuse as\n  install-path-collision. Use `farmd uninstall` or `farmd install gui --uninstall`\n  to remove an installation.\n",
+        ("install", "Headless CLI install / upgrade (no browser, no TTY):\n  farmd install apply --yes --code-file FILE [--client] [--worker]\n                      [--prefix DIR] [--config-dir DIR] [--units-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                [--client] [--worker] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n                [--request FILE|-] [--listen 127.0.0.1:0] [--yes] [--no-open]\n                [--launch-tray] [--uninstall]\n\n  `install apply --yes --code-file FILE` installs or upgrades farmd in place,\n  redeems the one-time farmd1_ connection code from FILE (deleting FILE on\n  success unless --keep-code-file), writes the client config and systemd user\n  units, starts them, verifies a live round trip to the farm, prints a JSON\n  result, and exits 0. Pass --client (default) for the desktop tray/dashboard\n  client and/or --worker to install and start the worker service.\n  `install gui` opens the optional local browser wizard; --no-open prints an\n  installer_url line carrying the single-use code. Apply is transactional\n  (rolling back partial failures); overlapping directories refuse as\n  install-path-collision. Use `farmd uninstall` or `farmd install gui --uninstall`\n  to remove an installation.\n"),
         #[cfg(windows)]
-        "install" => "Headless CLI install / upgrade (no browser, no TTY):\n  farmd.exe install apply --yes --code-file FILE [--prefix DIR] [--config-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd.exe install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                    [--prefix DIR] [--config-dir DIR] [--request FILE|-]\n                    [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n\n  Installs or upgrades the Windows farmd client, tray, and per-user Apps &\n  Features uninstall entry (no admin elevation required). Run `install apply\n  --yes --code-file FILE --launch-tray` for a full unattended install/upgrade\n  that redeems the one-time farmd1_ connection code from FILE (deleting FILE\n  on success unless --keep-code-file), verifies a live HTTPS connection to\n  the farm, prints JSON, and exits 0. Double-clicking farmd.exe opens the\n  optional local browser wizard (--no-open prints an installer_url line).\n  farmd stops any running older tray or dashboard, stores the long-lived\n  credential with an owner-only DACL, writes prefix\\bin\\farmd.exe,\n  config_dir\\client.json, config_dir\\farmd-tray.cmd, and the per-user\n  Startup stub, and exits cleanly on Finish / Close installer or idle timeout.\n  Apply is transactional (rolling back on failure; overlapping directories\n  refuse as install-path-collision; paths with % or ! refuse as\n  install-batch-path when autostart is on). Status is read-only (note Task\n  Manager's StartupApproved switch is separate, and token_file_mode is null\n  on Windows because DACLs replace Unix modes). Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n",
-        "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
-        "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
-        "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\n  A pinned envelope's whole manifest claim is re-derived from\n  the one config load just before the plan; a mismatch is a typed\n  giveback and spawns nothing. No submit path pins one yet.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name. An unpinned job still spends\n  that Condor start, while a pinned claim the box can't prove\n  gives back typed at either readiness gate; no submit path pins\n  one yet, so nothing live changes. Podman work only.\n  A pinned manifest claim is judged before anything is displaced,\n  though the wrapper's own check stays the authority.\n  A slow thread also publishes capacity/manifests.json: one\n  hermetic claim or its reason per profile, bound to the config\n  bytes it judged.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store. The launcher's manifest\n  claims ride beside it (FarmManifests, empty where the fact is\n  missing or doesn't judge whole); nothing matches on a claim yet.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
-        "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
-        "mode" => "farmd mode full [--now] | light | pause [1h|4h|forever] | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Use full --now to allow Full\n  during the current presence session (until you're away 10 min by default).\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n",
-        "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
-        "uninstall" => "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n",
-        "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground] [--manage-wsl-priority]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n  --manage-wsl-priority opts the elevated SCM service into WSL VM priority\n  changes. The standard install leaves this off.\n",
-        "accept-cache" => "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n",
-        _ => return None,
-    })
+        ("install", "Headless CLI install / upgrade (no browser, no TTY):\n  farmd.exe install apply --yes --code-file FILE [--prefix DIR] [--config-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd.exe install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                    [--prefix DIR] [--config-dir DIR] [--request FILE|-]\n                    [--listen 127.0.0.1:0] [--yes] [--no-open] [--launch-tray] [--uninstall]\n\n  Installs or upgrades the Windows farmd client, tray, and per-user Apps &\n  Features uninstall entry (no admin elevation required). Run `install apply\n  --yes --code-file FILE --launch-tray` for a full unattended install/upgrade\n  that redeems the one-time farmd1_ connection code from FILE (deleting FILE\n  on success unless --keep-code-file), verifies a live HTTPS connection to\n  the farm, prints JSON, and exits 0. Double-clicking farmd.exe opens the\n  optional local browser wizard (--no-open prints an installer_url line).\n  farmd stops any running older tray or dashboard, stores the long-lived\n  credential with an owner-only DACL, writes prefix\\bin\\farmd.exe,\n  config_dir\\client.json, config_dir\\farmd-tray.cmd, and the per-user\n  Startup stub, and exits cleanly on Finish / Close installer or idle timeout.\n  Apply is transactional (rolling back on failure; overlapping directories\n  refuse as install-path-collision; paths with % or ! refuse as\n  install-batch-path when autostart is on). Status is read-only (note Task\n  Manager's StartupApproved switch is separate, and token_file_mode is null\n  on Windows because DACLs replace Unix modes). Use `farmd uninstall` or\n  `farmd install gui --uninstall` to remove an installation.\n"),
+        ("governor", "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n"),
+        ("unit-templates", "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n"),
+        ("htcondor", "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\n  A pinned envelope's whole manifest claim is re-derived from\n  the one config load just before the plan; a mismatch is a typed\n  giveback and spawns nothing. No submit path pins one yet.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name. An unpinned job still spends\n  that Condor start, while a pinned claim the box can't prove\n  gives back typed at either readiness gate; no submit path pins\n  one yet, so nothing live changes. Podman work only.\n  A pinned manifest claim is judged before anything is displaced,\n  though the wrapper's own check stays the authority.\n  A slow thread also publishes capacity/manifests.json: one\n  hermetic claim or its reason per profile, bound to the config\n  bytes it judged.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store. The launcher's manifest\n  claims ride beside it (FarmManifests, empty where the fact is\n  missing or doesn't judge whole); nothing matches on a claim yet.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n"),
+        ("storage", "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n"),
+        ("mode", "farmd mode full [--now] | light | pause [1h|4h|forever] | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Use full --now to allow Full\n  during the current presence session (until you're away 10 min by default).\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n"),
+        ("config", "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n"),
+        ("uninstall", "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n"),
+        ("machine-service", "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground] [--manage-wsl-priority]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n  --manage-wsl-priority opts the elevated SCM service into WSL VM priority\n  changes. The standard install leaves this off.\n"),
+        ("accept-cache", "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n"),
+];
+
+fn help(cmd: &str) -> Option<&'static str> {
+    HELP.iter()
+        .find(|(name, _)| *name == cmd)
+        .map(|(_, text)| *text)
+}
+
+/// The one refusal for a call that hasn't got a JSON form.
+fn json_unsupported(spelling: &str, why: &str) -> String {
+    format!("json-unsupported: farmd {spelling} hasn't got a --json form: {why}")
+}
+
+/// Whether `--help` or `-h` stands where it asks for documentation:
+/// immediately after the command, or immediately after one of its
+/// known subcommands, which prints the same command help. Anywhere
+/// else the flag belongs to the parser that's already running, so
+/// `--label --help` is a label and a flag late in the line is an
+/// unknown option. The hidden helpers never reach this check, since
+/// their arguments belong to whoever spawned them.
+fn help_in_command_position(cmd: &Command, rest: &[String]) -> bool {
+    let flag = |arg: Option<&String>| matches!(arg.map(|s| s.as_str()), Some("--help" | "-h"));
+    flag(rest.first())
+        || (rest
+            .first()
+            .is_some_and(|sub| cmd.subcommands.contains(&sub.as_str()))
+            && flag(rest.get(1)))
 }
 
 #[derive(Default)]
@@ -457,102 +652,152 @@ fn print(v: &serde_json::Value) {
 }
 
 /// Entry point; returns the process exit code.
+///
+/// `--json` stands only before the command, and what it mostly buys is
+/// a failure a caller doesn't have to parse prose for: one
+/// `farmd/error/v1` document on stdout beside the same message on
+/// stderr, with the exit code where it was, as agentctl has it. This
+/// keys off `Err`, never off the exit code. A command that prints its
+/// own document and then reports a verdict -- an unhealthy `doctor`, a
+/// `wait` over a job that didn't succeed, `health` at 2 or 3, the
+/// HTCondor wrapper's 75 -- returns `Ok(code)`, and an error envelope
+/// after its document would destroy the answer a caller came for.
 pub fn main(args: Vec<String>) -> i32 {
-    match run(&args) {
+    let (json, args) = match args.split_first() {
+        Some((first, rest)) if first == "--json" => (true, rest.to_vec()),
+        _ => (false, args),
+    };
+    let name = args.first().cloned();
+    match run(&args, json) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("farmd: {e}");
+            if json {
+                print(&json!({"schema": "farmd/error/v1", "command": name, "error": e}));
+            }
             1
         }
     }
 }
 
-/// `health` carries a verdict in its exit code (0/2/3, usage still
-/// an error) and the HTCondor wrapper its retry bit (75 for a
-/// written could-not-run, #3068 htcondor-setup-retry); every other
-/// command is success or an error. Only health needs the special case
-/// on Windows, where htcondor falls through to the client-only
-/// refusal in `run_rest` and still answers `--help`.
-fn run(args: &[String]) -> Result<i32, String> {
-    if !args
-        .get(1..)
-        .unwrap_or(&[])
-        .iter()
-        .any(|a| a == "--help" || a == "-h")
-    {
-        match args.first().map(|s| s.as_str()) {
-            Some("health") => return health_cli(&args[1..]),
-            #[cfg(not(windows))]
-            Some("htcondor") => return htcondor_cli(&args[1..]),
-            _ => {}
-        }
-    }
-    run_rest(args).map(|()| 0)
+/// A command that is only success or an error, as a code.
+fn done(result: Result<(), String>) -> Result<i32, String> {
+    result.map(|()| 0)
 }
 
-fn run_rest(args: &[String]) -> Result<(), String> {
+/// The dispatch, returning the process exit code. `health` carries a
+/// verdict in its code (0/2/3, usage still an error), the HTCondor
+/// wrapper its retry bit (75 for a written could-not-run, #3068
+/// htcondor-setup-retry, with `launch` and `pool-check` carrying codes
+/// of their own), and `doctor` and `wait` print their answer before
+/// they fail; everybody else is success or an error, and they all sit
+/// in the one match beside the table now.
+fn run(args: &[String], json: bool) -> Result<i32, String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        if json {
+            return Err("missing command (see farmd --help)".into());
+        }
         #[cfg(windows)]
         if crate::win32::launched_from_shell() {
-            return windows_double_click();
+            return done(windows_double_click());
         }
-        print!("{USAGE}");
-        return Ok(());
+        print!("{}", usage());
+        return Ok(0);
     };
     let rest = &args[1..];
     // The hidden helpers run before help is looked for, since their
-    // arguments belong to whoever spawned them. On Windows they refuse
-    // in that same place: they aren't documentation, and printing the
-    // usage at a container hook would say nothing it could use.
-    #[cfg(not(windows))]
-    {
-        if cmd == "__cgroup-hook" {
-            return crate::executor::cgroup_hook();
-        }
-        if cmd == "__exec" {
-            return governor::exec_helper(rest);
-        }
-    }
-    #[cfg(windows)]
+    // arguments belong to whoever spawned them and a `--help` among
+    // them is theirs. On Windows they refuse in that same place: they
+    // aren't documentation, and printing the usage at a container hook
+    // would say nothing it could use. A global `--json` in front of one
+    // isn't part of its argv, though, and it refuses as a protocol
+    // surface rather than wrapping whatever the helper does.
     if matches!(cmd, "__cgroup-hook" | "__exec") {
+        let refusal = if json {
+            command(cmd).and_then(|c| json_refusal(c, rest))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            return Err(why);
+        }
+        #[cfg(not(windows))]
+        {
+            if cmd == "__cgroup-hook" {
+                return done(crate::executor::cgroup_hook());
+            }
+            return done(governor::exec_helper(rest));
+        }
+        #[cfg(windows)]
         return Err(windows_client_only(cmd));
     }
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        match help(cmd) {
-            Some(text) => print_help(cmd, text),
-            None => print!("{USAGE}"),
+    // Help in command position, in its three spellings. `--json
+    // --help` refuses with the other documents, since prose wrapped in
+    // a string would help nobody.
+    if matches!(cmd, "--help" | "-h" | "help") {
+        if json {
+            return Err(json_unsupported(
+                cmd,
+                "it's a document, and prose is the answer",
+            ));
         }
-        return Ok(());
+        match rest.first() {
+            Some(c) => print_help(c, help(c).ok_or(format!("no help for {c}"))?),
+            None => print!("{}", usage()),
+        }
+        return Ok(0);
+    }
+    let Some(row) = command(cmd) else {
+        return Err(format!("unknown command {cmd}\n{}", usage()));
+    };
+    if help_in_command_position(row, rest) {
+        if json {
+            return Err(json_unsupported(
+                &format!("{cmd} --help"),
+                "it's a document, and prose is the answer",
+            ));
+        }
+        match help(row.name) {
+            Some(text) => print_help(row.name, text),
+            // The guides and the version have no per-command help; the
+            // usage is what their `--help` has always printed.
+            None => print!("{}", usage()),
+        }
+        return Ok(0);
     }
     // Everything the farm runs, refused in one place rather than in
     // an arm each. The arms below are gated too, because the modules
     // they'd call aren't built here, but this is what gives the
     // refusal its name; without it they'd read as unknown commands.
+    // It stands before the `--json` refusal, since a build that hasn't
+    // got a command at all has the more useful thing to say about it.
     #[cfg(windows)]
-    if CLIENT_ONLY.contains(&cmd) {
+    if client_only(cmd) {
         return Err(windows_client_only(cmd));
     }
+    let refusal = if json { json_refusal(row, rest) } else { None };
+    if let Some(why) = refusal {
+        return Err(why);
+    }
     match cmd {
-        "--help" | "-h" | "help" => {
-            match rest.first() {
-                Some(c) => print_help(c, help(c).ok_or(format!("no help for {c}"))?),
-                None => print!("{USAGE}"),
-            }
-            Ok(())
-        }
         "quickstart" => {
             print!("{}", include_str!("embedded_quickstart.md"));
-            Ok(())
+            Ok(0)
         }
         "userguide" => {
             print!("{}", include_str!("embedded_userguide.md"));
-            Ok(())
+            Ok(0)
         }
         #[cfg(not(windows))]
         "identity" => {
             let o = parse_opts(rest, &["state"], &[])?;
-            println!("{}", server::identity(Path::new(o.req("state")?))?);
-            Ok(())
+            let key = server::identity(Path::new(o.req("state")?))?;
+            if json {
+                print(&json!({"schema": "farmd/identity/v1", "server_key": key}));
+            } else {
+                println!("{key}");
+            }
+            Ok(0)
         }
         #[cfg(not(windows))]
         "token" => {
@@ -580,12 +825,25 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 }
                 Some("bind-worker-view") => {
                     let o = parse_opts(&rest[1..], &["state", "id", "worker"], &[])?;
-                    server::bind_worker_view(Path::new(o.req("state")?), o.req("id")?, o.req("worker")?)?;
+                    let (id, worker) = (o.req("id")?, o.req("worker")?);
+                    server::bind_worker_view(Path::new(o.req("state")?), id, worker)?;
+                    if json {
+                        print(&json!({"schema": "farmd/token-bind-worker-view/v1", "id": id, "worker": worker}));
+                    }
                 }
                 Some("list") => {
                     let o = parse_opts(&rest[1..], &["state"], &[])?;
-                    for (id, role) in server::token_list(Path::new(o.req("state")?))? {
-                        println!("{id}\t{role}");
+                    let tokens = server::token_list(Path::new(o.req("state")?))?;
+                    if json {
+                        let rows: Vec<_> = tokens
+                            .iter()
+                            .map(|(id, role)| json!({"id": id, "role": role}))
+                            .collect();
+                        print(&json!({"schema": "farmd/token-list/v1", "tokens": rows}));
+                    } else {
+                        for (id, role) in &tokens {
+                            println!("{id}\t{role}");
+                        }
                     }
                 }
                 Some("revoke") => {
@@ -611,16 +869,20 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                             o.get("condor-reconfig").map(Path::new),
                         )?;
                     }
-                    println!("revoked {id}");
+                    if json {
+                        print(&json!({"schema": "farmd/token-revoke/v1", "id": id, "revoked": true}));
+                    } else {
+                        println!("revoked {id}");
+                    }
                 }
                 _ => {
-                    return Err(
-                        "usage: farmd token mint|list|revoke --state DIR [--id ID] [--role ROLE]"
-                            .into(),
-                    )
+                    return Err(format!(
+                        "usage: farmd token {} --state DIR [--id ID] [--role ROLE]",
+                        subcommand_list("token")
+                    ))
                 }
             }
-            Ok(())
+            Ok(0)
         }
         #[cfg(not(windows))]
         "release" if matches!(rest.first().map(String::as_str), Some("keygen" | "sign")) => {
@@ -633,7 +895,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                         "key_file": out.display().to_string(),
                         "public_key": pub_hex,
                     }));
-                    Ok(())
+                    Ok(0)
                 }
                 Some("sign") => {
                     let o = parse_opts(&rest[1..], &["key", "dir", "version", "platform-file"], &[])?;
@@ -649,30 +911,37 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     }
                     let summary = self_update::sign_releases_dir(&key, &dir, version, &pairs)?;
                     print(&summary);
-                    Ok(())
+                    Ok(0)
                 }
                 _ => Err("usage: farmd release keygen --out FILE | sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...".into()),
             }
         }
         "--version" | "version" => {
-            println!("farmd {}", env!("CARGO_PKG_VERSION"));
             // The crate version alone cannot tell two commits apart.
             // rs/farmd/install.sh names the source it built in these
             // variables (a plain Cargo build may set them too); no
             // build script reads Git, so a build that named none says
-            // so rather than looking like a release.
-            match option_env!("FARMD_SOURCE_COMMIT") {
-                Some(commit) if !commit.is_empty() => println!(
-                    "commit {commit}{}",
-                    if option_env!("FARMD_SOURCE_DIRTY") == Some("1") {
-                        " dirty"
-                    } else {
-                        ""
+            // so rather than looking like a release, and the document
+            // carries a null commit for the same reason.
+            let commit = option_env!("FARMD_SOURCE_COMMIT").filter(|c| !c.is_empty());
+            let dirty = commit.is_some() && option_env!("FARMD_SOURCE_DIRTY") == Some("1");
+            if json {
+                print(&json!({
+                    "schema": "farmd/version/v1",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "commit": commit,
+                    "dirty": dirty,
+                }));
+            } else {
+                println!("farmd {}", env!("CARGO_PKG_VERSION"));
+                match commit {
+                    Some(commit) => {
+                        println!("commit {commit}{}", if dirty { " dirty" } else { "" })
                     }
-                ),
-                _ => println!("commit unknown (this build named none)"),
+                    None => println!("commit unknown (this build named none)"),
+                }
             }
-            Ok(())
+            Ok(0)
         }
         "ping" => {
             // Provisioning, not a Scheduler verb: any role, claims and
@@ -682,19 +951,20 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             let o = parse_opts(rest, &CLIENT[..3], &[])?;
             let (addr, token, key) = client(&o)?;
             print(&request(&addr, &key, Some(&token), "ping", json!({}), &[])?.0);
-            Ok(())
+            Ok(0)
         }
+        "health" => health_cli(rest),
         #[cfg(not(windows))]
-        "governor" => governor_cli(rest),
-        "dashboard" => dashboard_cli(rest),
-        "tray" => tray_cli(rest),
-        "machine-service" => machine_service_cli(rest),
-        "mode" => mode_cli(rest),
-        "config" => config_cli(rest),
-        "install" => install_cli(rest),
-        "uninstall" => uninstall_cli(rest),
+        "governor" => done(governor_cli(rest)),
+        "dashboard" => done(dashboard_cli(rest)),
+        "tray" => done(tray_cli(rest)),
+        "machine-service" => done(machine_service_cli(rest)),
+        "mode" => done(mode_cli(rest)),
+        "config" => done(config_cli(rest)),
+        "install" => done(install_cli(rest)),
+        "uninstall" => done(uninstall_cli(rest)),
         #[cfg(not(windows))]
-        "storage" => storage_cli(rest),
+        "storage" => done(storage_cli(rest, json)),
         #[cfg(not(windows))]
         "accept-cache" => {
             let o = parse_opts(rest, &["journal", "slot", "store"], &[])?;
@@ -703,12 +973,12 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 Path::new(o.req("slot")?),
                 Path::new(o.req("store")?),
             )?);
-            Ok(())
+            Ok(0)
         }
         #[cfg(not(windows))]
-        "htcondor" => htcondor_cli(rest).map(|_| ()),
+        "htcondor" => htcondor_cli(rest),
         #[cfg(not(windows))]
-        "unit-templates" => unit_templates(rest),
+        "unit-templates" => done(unit_templates(rest)),
         #[cfg(not(windows))]
         "serve" => {
             let o = parse_opts(
@@ -765,7 +1035,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     v.parse().map_err(|_| format!("--class-credit {c:?}"))?,
                 );
             }
-            server::serve(cfg, o.get("listen").unwrap_or("127.0.0.1:7411"))
+            done(server::serve(cfg, o.get("listen").unwrap_or("127.0.0.1:7411")))
         }
         #[cfg(not(windows))]
         "worker" => {
@@ -776,7 +1046,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             }
             let token_file = o.get("token-file").map(PathBuf::from);
             let (addr, token, key) = client(&o)?;
-            worker::run_with_token_file(addr, key, token, token_file, cfg)
+            done(worker::run_with_token_file(addr, key, token, token_file, cfg))
         }
         #[cfg(not(windows))]
         "doctor" => {
@@ -821,22 +1091,38 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                         .collect(),
                 };
             let mut healthy = true;
+            // Under `--json` the report collects into one document,
+            // and collecting is also what keeps a partway failure
+            // clean: a governor config that won't resolve errors
+            // after the storage lines, and lines printed already
+            // would leave the error document trailing prose. Without
+            // the flag each line prints as its probe finishes, as it
+            // always did. The probes run in the same order either
+            // way, so a missing tier is still the state as found.
+            let mut collected: Vec<String> = Vec::new();
+            let mut emit = |line: String| {
+                if json {
+                    collected.push(line);
+                } else {
+                    println!("{line}");
+                }
+            };
             if let Some(f) = o.get("config") {
                 let cfg = worker::load_config(Path::new(f))?;
                 if cfg.bundle_cache_bytes == 0 {
-                    println!("bundle-cache: off (bundle_cache_bytes 0; every attempt fetches its bundle)");
+                    emit("bundle-cache: off (bundle_cache_bytes 0; every attempt fetches its bundle)".into());
                 } else {
-                    println!(
+                    emit(format!(
                         "bundle-cache: quota {} bytes under {}/bundles (plaintext bundles persist until evicted or purged; checkouts and running setup are still outside job disk declarations)",
                         cfg.bundle_cache_bytes,
                         cfg.state_dir.display()
-                    );
+                    ));
                 }
                 // Read-only, and before the governed probe below may
                 // create an absent state_dir: a missing tier is the
                 // state as found, and no finding here is a failure.
                 for line in doctor_storage::storage_lines(&cfg) {
-                    println!("{line}");
+                    emit(line);
                 }
                 if let Some(g) = &cfg.governor {
                     let (lines, ok) = governor::doctor_lines(
@@ -848,7 +1134,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     );
                     healthy &= ok;
                     for line in lines {
-                        println!("{line}");
+                        emit(line);
                     }
                 }
             }
@@ -856,8 +1142,8 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 let cfg = worker::load_config(Path::new(f))?;
                 for n in cfg.profiles.keys() {
                     match manifest::manifest_claim(&cfg, n) {
-                        Ok(c) => println!("profile {n}: manifest claim {} leased={} fingerprint={} (from config now; a running worker may differ until restart)", c.mode, c.leased, c.fingerprint),
-                        Err(e) => println!("profile {n}: no manifest claim: {e} (from config now; a running worker may differ until restart)"),
+                        Ok(c) => emit(format!("profile {n}: manifest claim {} leased={} fingerprint={} (from config now; a running worker may differ until restart)", c.mode, c.leased, c.fingerprint)),
+                        Err(e) => emit(format!("profile {n}: no manifest claim: {e} (from config now; a running worker may differ until restart)")),
                     }
                 }
             }
@@ -865,16 +1151,23 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 let (lines, ok) = ex.doctor(&label, &network, cpuset, governed);
                 healthy &= ok;
                 for line in lines {
-                    println!("{line}");
+                    emit(line);
                 }
             }
+            if json {
+                print(&json!({"schema": "farmd/doctor/v1", "healthy": healthy, "lines": collected}));
+            }
             if healthy {
-                Ok(())
+                Ok(0)
             } else {
-                Err("doctor: a runtime above cannot run jobs (named in its report)".into())
+                // The report is the answer, so the verdict rides in
+                // the code rather than in an error that would print a
+                // second document after it.
+                eprintln!("farmd: doctor: a runtime above cannot run jobs (named in its report)");
+                Ok(1)
             }
         }
-        "submit" => submit(rest),
+        "submit" => done(submit(rest)),
         "status" => {
             let o = parse_opts(
                 rest,
@@ -918,15 +1211,15 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 let q = backend(&o)?.queue()?;
                 let qh = scheduler::evaluate_queue_health(&q, &policy, now_ms());
                 print(&serde_json::to_value(&qh).unwrap());
-                return Ok(());
+                return Ok(0);
             }
             if let Some(graph_id) = o.get("graph") {
                 print(&backend(&o)?.graph_status(graph_id)?);
-                return Ok(());
+                return Ok(0);
             }
             if let Some(job) = o.get("job") {
                 print(&backend(&o)?.status(job)?);
-                return Ok(());
+                return Ok(0);
             }
             // Local client status (no --job): version, install state, tray
             // running, control mode, live user presence, and farm reachability.
@@ -990,13 +1283,13 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 }))
                 .unwrap()
             );
-            Ok(())
+            Ok(0)
         }
         #[cfg(windows)]
         "release" if matches!(rest.first().map(String::as_str), Some("keygen" | "sign")) => {
             Err(windows_client_only("release keygen/sign"))
         }
-        "hold" | "release" | "reorder" => queue_control(cmd, rest),
+        "hold" | "release" | "reorder" => done(queue_control(cmd, rest)),
         "cancel" => {
             let o = parse_opts(
                 rest,
@@ -1005,7 +1298,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             )?;
             let job = o.req("job")?.to_string();
             print(&backend(&o)?.cancel(&job)?);
-            Ok(())
+            Ok(0)
         }
         "queue" => {
             let mut options = CLIENT.to_vec();
@@ -1021,7 +1314,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                 choice => scheduler_for(choice)?.queue()?,
             };
             print(&result);
-            Ok(())
+            Ok(0)
         }
         "wait" => {
             let o = parse_opts(
@@ -1041,13 +1334,23 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             print(&body);
             let state = body["job"]["state"].as_str().unwrap_or("");
             if state == "succeeded" {
-                Ok(())
+                Ok(0)
             } else {
-                Err(format!("job {job} ended {state}"))
+                // The job is already on stdout, so this can't also be
+                // an error: under `--json` an error document after it
+                // would make stdout unparseable exactly when a caller
+                // most needs the job. The message and the code are
+                // where they always were.
+                eprintln!("farmd: job {job} ended {state}");
+                Ok(1)
             }
         }
-        "collect" => collect(rest),
-        other => Err(format!("unknown command {other}\n{USAGE}")),
+        "collect" => done(collect(rest)),
+        // The table already refused an unknown name, and help and the
+        // hidden helpers answered above, so this is the backstop for a
+        // row nobody gave an arm: it reads as unknown rather than
+        // doing nothing quietly.
+        other => Err(format!("unknown command {other}\n{}", usage())),
     }
 }
 
@@ -1157,7 +1460,8 @@ fn collect(rest: &[String]) -> Result<(), String> {
 /// `farmd health`: diagnosis outside the `Scheduler` trait. Usage
 /// (flags, format, timeout range, backend selection, an unreadable
 /// `--config`/`--backend-config`, or either of those on Windows) is an
-/// error with no JSON; a failed backend fetch is an unavailable
+/// error, which the global `--json` turns into the error document
+/// and nothing else; a failed backend fetch is an unavailable
 /// snapshot, never a propagated raw error.
 fn health_cli(rest: &[String]) -> Result<i32, String> {
     let o = parse_opts(
@@ -2625,9 +2929,10 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
         ("pause", Some("4h" | "240m" | "240")) | ("pause-4h", None) => "pause-4h",
         (a, b) => {
             return Err(format!(
-                "unknown mode {:?}{} (want: full, light, pause [1h|4h|forever], resume)",
+                "unknown mode {:?}{} (want: {}, pause taking [1h|4h|forever])",
                 a,
-                b.map(|s| format!(" {s}")).unwrap_or_default()
+                b.map(|s| format!(" {s}")).unwrap_or_default(),
+                subcommand_list("mode")
             ));
         }
     };
@@ -2798,7 +3103,10 @@ fn config_cli(rest: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err("usage: farmd config get [KEY] | farmd config set KEY VALUE".into()),
+        _ => Err(format!(
+            "usage: farmd config {} (get [KEY] | set KEY VALUE)",
+            subcommand_list("config")
+        )),
     }
 }
 
@@ -3061,11 +3369,11 @@ fn apply_machine_install(
 /// argv or browser DOM.
 fn install_cli(rest: &[String]) -> Result<(), String> {
     let mode = rest.first().map(|s| s.as_str()).unwrap_or("");
-    if !matches!(mode, "plan" | "apply" | "status" | "gui") {
-        return Err(
-            "usage: farmd install plan|apply|status|gui [--request FILE|-] [--code-file FILE] [--yes] [--launch-tray]"
-                .into(),
-        );
+    if !command("install").is_some_and(|c| c.subcommands.contains(&mode)) {
+        return Err(format!(
+            "usage: farmd install {} [--request FILE|-] [--code-file FILE] [--yes] [--launch-tray]",
+            subcommand_list("install")
+        ));
     }
     let o = parse_opts(
         &rest[1..],
@@ -5443,7 +5751,7 @@ fn install_gui(
 
 // The farm's own commands, gated whole rather than branch by
 // branch: the modules they call aren't built for the Windows
-// client, and `run_rest` has already refused their names.
+// client, and the dispatch has already refused their names.
 
 /// `storage audit`: a config loads through the real loader, so a
 /// config the worker would refuse is refused here by the same name
@@ -5451,9 +5759,12 @@ fn install_gui(
 /// the report, not a usage error, because sizing a farm that does
 /// not exist yet is an ordinary question.
 #[cfg(not(windows))]
-fn storage_cli(rest: &[String]) -> Result<(), String> {
+fn storage_cli(rest: &[String], json: bool) -> Result<(), String> {
     if rest.first().map(|s| s.as_str()) != Some("audit") {
-        return Err("usage: farmd storage audit [--state DIR] [--config FILE]".into());
+        return Err(format!(
+            "usage: farmd storage {} [--state DIR] [--config FILE]",
+            subcommand_list("storage")
+        ));
     }
     let o = parse_opts(&rest[1..], &["state", "config"], &[])?;
     if o.get("state").is_none() && o.get("config").is_none() {
@@ -5466,8 +5777,13 @@ fn storage_cli(rest: &[String]) -> Result<(), String> {
         .get("config")
         .map(|f| worker::load_config(Path::new(f)))
         .transpose()?;
-    for line in doctor_storage::audit_lines(cfg.as_ref(), o.get("state").map(Path::new)) {
-        println!("{line}");
+    let lines = doctor_storage::audit_lines(cfg.as_ref(), o.get("state").map(Path::new));
+    if json {
+        print(&json!({"schema": "farmd/storage-audit/v1", "lines": lines}));
+    } else {
+        for line in &lines {
+            println!("{line}");
+        }
     }
     Ok(())
 }
@@ -5502,7 +5818,10 @@ fn governor_cli(rest: &[String]) -> Result<(), String> {
             print(&v);
             Ok(())
         }
-        _ => Err("usage: farmd governor probe|status --config FILE".into()),
+        _ => Err(format!(
+            "usage: farmd governor {} --config FILE",
+            subcommand_list("governor")
+        )),
     }
 }
 
@@ -5656,8 +5975,15 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
                 &["config", "node", "socket", "execute-root", "log"],
                 &[],
             )?;
-            let wcfg=worker::load_config(Path::new(o.req("config")?))?;
-            if wcfg.governor.is_some() && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref()==Ok("disposable") { governor::ensure_scope(&wcfg.state_dir,&std::env::args().skip(1).collect::<Vec<_>>())?; }
+            let wcfg = worker::load_config(Path::new(o.req("config")?))?;
+            if wcfg.governor.is_some()
+                && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() == Ok("disposable")
+            {
+                governor::ensure_scope(
+                    &wcfg.state_dir,
+                    &std::env::args().skip(1).collect::<Vec<_>>(),
+                )?;
+            }
             // The environment the wrapper runs in, adopted before the
             // launcher starts a thread. The pool's `run_wrapper`
             // strips every inherited `CONTAINERS_*` from the wrapper,
@@ -5713,7 +6039,10 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
             println!("{}", serde_json::to_string_pretty(&check).unwrap());
             Ok(if check["ready"] == true { 0 } else { 1 })
         }
-        _ => Err("usage: farmd htcondor wrapper|attrs|pool-templates|capacity-ad|launcher|launch|pool-check (see farmd htcondor --help)".into()),
+        _ => Err(format!(
+            "usage: farmd htcondor {} (see farmd htcondor --help)",
+            subcommand_list("htcondor")
+        )),
     }
 }
 
@@ -6028,7 +6357,31 @@ mod tests {
 
     #[test]
     fn the_client_only_refusal_names_every_command_it_covers() {
-        for cmd in CLIENT_ONLY {
+        // The set the table derives, spelled out once so a row that
+        // gains or loses a Windows summary has to say so here too.
+        let absent: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| client_only(c.name))
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            absent,
+            [
+                "token",
+                "identity",
+                "serve",
+                "worker",
+                "doctor",
+                "governor",
+                "storage",
+                "accept-cache",
+                "htcondor",
+                "unit-templates",
+                "__cgroup-hook",
+                "__exec"
+            ]
+        );
+        for cmd in absent {
             let refusal = windows_client_only(cmd);
             assert!(
                 refusal.starts_with(&format!("windows-client-only: farmd {cmd} ")),
@@ -6060,15 +6413,16 @@ mod tests {
             "tray",
             "install",
         ] {
-            assert!(!CLIENT_ONLY.contains(&cmd), "{cmd} is a client command");
+            assert!(!client_only(cmd), "{cmd} is a client command");
         }
     }
 
     /// The command rows, read the way `scheduler_quarantine` reads
-    /// them: two spaces, then a word that isn't an option.
-    fn usage_rows() -> Vec<&'static str> {
-        USAGE
-            .lines()
+    /// them: two spaces, then a word that isn't an option. Group
+    /// headings stand at the margin, so they don't read as commands
+    /// here or to a script that learned these rows before the groups.
+    fn usage_rows(text: &str) -> Vec<&str> {
+        text.lines()
             .filter_map(|l| l.strip_prefix("  "))
             .filter(|l| !l.starts_with(' ') && !l.starts_with('-'))
             .filter_map(|l| l.split_whitespace().next())
@@ -6076,67 +6430,299 @@ mod tests {
     }
 
     #[test]
-    fn the_usage_lists_what_this_build_actually_runs() {
-        let rows = usage_rows();
+    fn the_usage_lists_what_each_build_actually_runs() {
+        // Both usages render here, whatever this build is, in grouped
+        // order with the table's order kept inside each group.
+        let linux = usage_for(false);
+        assert_eq!(
+            usage_rows(&linux),
+            [
+                "submit",
+                "status",
+                "queue",
+                "cancel",
+                "hold",
+                "release",
+                "reorder",
+                "wait",
+                "collect",
+                "ping",
+                "doctor",
+                "health",
+                "dashboard",
+                "tray",
+                "machine-service",
+                "mode",
+                "config",
+                "install",
+                "uninstall",
+                "token",
+                "identity",
+                "serve",
+                "worker",
+                "governor",
+                "storage",
+                "accept-cache",
+                "htcondor",
+                "unit-templates",
+                "quickstart",
+                "userguide"
+            ]
+        );
+        let windows = usage_for(true);
+        assert_eq!(
+            usage_rows(&windows),
+            [
+                "submit",
+                "status",
+                "queue",
+                "cancel",
+                "hold",
+                "release",
+                "reorder",
+                "wait",
+                "collect",
+                "ping",
+                "health",
+                "dashboard",
+                "tray",
+                "machine-service",
+                "mode",
+                "config",
+                "install",
+                "uninstall",
+                "quickstart",
+                "userguide"
+            ]
+        );
+        for heading in [
+            "Submit work",
+            "Run a machine",
+            "Operate a farm",
+            "Learn more",
+        ] {
+            assert!(
+                linux.contains(&format!("\n{heading}\n")),
+                "{heading}: {linux}"
+            );
+            assert!(!usage_rows(&linux).contains(&heading));
+        }
+        // A client has no farm to operate, and a heading over nothing
+        // would say it had.
+        assert!(!windows.contains("Operate a farm"), "{windows}");
+        // The bare tray is the tray, so the row has to say so rather
+        // than listing only the ways to print its state.
+        assert!(linux.contains("run the tray;"), "{linux}");
+        assert!(linux.contains("\n  --version    version,"), "{linux}");
+        assert!(windows.contains("\n  --version    version,"), "{windows}");
+        // The same maturity claim the guides make, and the two rules a
+        // reader meets before any command's own help.
+        for text in [&linux, &windows] {
+            assert!(
+                text.contains("experimental trusted-machine prototype"),
+                "{text}"
+            );
+            assert!(text.contains("Usage: farmd [--json] <command>"), "{text}");
+            assert!(
+                text.contains("--help works in command position only"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("__exec") && !text.contains("__cgroup-hook"),
+                "{text}"
+            );
+        }
+        assert!(windows.contains("no Windows worker") && windows.contains("no Windows server"));
+        assert!(windows.contains("SSH forward") && windows.contains("DACL"));
+        assert!(!windows.contains("mode-600") && !windows.contains("unix:/"));
+        // The absent commands are named from the rows that refuse.
+        for c in COMMANDS.iter().filter(|c| !c.hidden && client_only(c.name)) {
+            assert!(windows.contains(c.name), "{} not named: {windows}", c.name);
+        }
+        assert_eq!(usage(), usage_for(cfg!(windows)));
+    }
+
+    #[test]
+    fn the_table_the_help_and_the_usage_name_one_surface() {
+        // What this holds: every table command has help or is a guide,
+        // the version, or hidden; every help text belongs to a table
+        // command, once; the usage rows are the visible commands for
+        // each platform; and a command's subcommands all appear in its
+        // help and its Linux row, which is the check that would have
+        // caught htcondor listing four verbs where seven run and
+        // token's help missing mint-pairing. What it can't reach is a
+        // dispatch arm nobody added a row for, because match arms
+        // aren't values a test can walk. The dispatch refuses a name
+        // the table hasn't got and answers a row nobody gave an arm as
+        // unknown, so that drift fails when somebody types it rather
+        // than staying quiet, but this test doesn't prove the arm set.
+        let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "a command is in the table twice");
+        let mut keys: Vec<&str> = HELP.iter().map(|(name, _)| *name).collect();
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(
+            keys.len(),
+            count,
+            "a command has two help texts in this build"
+        );
+        for key in &keys {
+            assert!(
+                command(key).is_some(),
+                "help for {key}, which isn't a command"
+            );
+        }
+        for c in COMMANDS {
+            let exempt = c.hidden || matches!(c.name, "quickstart" | "userguide" | "--version");
+            assert_eq!(help(c.name).is_some(), !exempt, "{} help", c.name);
+            assert!(!c.linux.is_empty(), "{} has no Linux summary", c.name);
+            if let Some(text) = help(c.name) {
+                for &sub in c.subcommands {
+                    assert!(text.contains(sub), "{} help doesn't name {sub}", c.name);
+                    assert!(c.linux.contains(sub), "{} row doesn't name {sub}", c.name);
+                }
+            }
+            if let JsonClass::RefusesSome(some) = c.json {
+                for (sub, _) in some {
+                    assert!(
+                        c.subcommands.contains(sub),
+                        "{} refuses --json for {sub}, which it hasn't got",
+                        c.name
+                    );
+                }
+            }
+        }
+        // The two lists that had already drifted, spelled out.
+        assert_eq!(
+            command("htcondor").unwrap().subcommands,
+            &[
+                "wrapper",
+                "attrs",
+                "pool-templates",
+                "capacity-ad",
+                "launcher",
+                "launch",
+                "pool-check"
+            ][..]
+        );
+        assert_eq!(
+            command("token").unwrap().subcommands,
+            &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"][..]
+        );
+        assert_eq!(
+            command("install").unwrap().subcommands,
+            &["plan", "apply", "status", "gui"][..]
+        );
+        // Rows are the visible table for the platform, the version
+        // aside, since an option-shaped row isn't a command row to
+        // the reader above.
+        for windows in [false, true] {
+            let text = usage_for(windows);
+            let mut rows = usage_rows(&text);
+            rows.sort_unstable();
+            let mut visible: Vec<&str> = COMMANDS
+                .iter()
+                .filter(|c| !c.hidden && c.name != "--version")
+                .filter(|c| !windows || c.windows.is_some())
+                .map(|c| c.name)
+                .collect();
+            visible.sort_unstable();
+            assert_eq!(rows, visible, "windows={windows}");
+        }
+        // Health's exit codes were already documented; the usage error
+        // beside them is what changed, in whichever reading this build
+        // carries.
+        let health = help("health").unwrap();
+        assert!(health.contains("Exit 0 ok, 2 degraded, 3"), "{health}");
+        assert!(health.contains("farmd/error/v1"), "{health}");
+    }
+
+    #[test]
+    fn help_stands_in_command_position_only() {
+        let args = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let asks =
+            |cmd: &str, rest: &[&str]| help_in_command_position(command(cmd).unwrap(), &args(rest));
+        assert!(asks("submit", &["--help"]));
+        assert!(asks("submit", &["-h"]));
+        assert!(asks("health", &["--help"]));
+        assert!(asks("htcondor", &["--help"]));
+        // Immediately after a known subcommand is the same command help.
+        assert!(asks("token", &["mint", "--help"]));
+        assert!(asks("htcondor", &["wrapper", "-h"]));
+        assert!(asks("install", &["gui", "--help"]));
+        assert!(asks("release", &["keygen", "--help"]));
+        // A value is a value, and a flag late in the line belongs to
+        // the parser that's already running.
+        assert!(!asks("submit", &["--label", "--help"]));
+        assert!(!asks("submit", &["--profile", "p", "--help"]));
+        assert!(!asks("health", &["--format", "json", "--help"]));
+        assert!(!asks("token", &["mint", "--state", "d", "--help"]));
+        assert!(!asks("token", &["bogus", "--help"]));
+        // The wrapper's trailing arguments are HTCondor's, ignored by
+        // design; help doesn't reach into them either.
+        assert!(!asks(
+            "htcondor",
+            &["wrapper", "--config", "w.json", "--node", "n", "--help"]
+        ));
+        assert!(!asks("submit", &[]));
+    }
+
+    #[test]
+    fn json_refuses_documents_daemons_and_the_secret() {
+        let args = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let refusal = |cmd: &str, rest: &[&str]| json_refusal(command(cmd).unwrap(), &args(rest));
         for cmd in [
             "quickstart",
             "userguide",
-            "submit",
-            "status",
-            "queue",
-            "cancel",
-            "hold",
-            "release",
-            "reorder",
-            "wait",
-            "collect",
-            "ping",
-            "health",
+            "help",
+            "serve",
+            "worker",
             "dashboard",
             "tray",
-            "mode",
-            "config",
-            "install",
+            "machine-service",
+            "unit-templates",
+            "htcondor",
+            "__exec",
+            "__cgroup-hook",
         ] {
-            assert!(rows.contains(&cmd), "{cmd} not in {rows:?}");
-        }
-        // The bare tray is the tray, so the row has to say so rather
-        // than listing only the ways to print its state.
-        assert!(USAGE.contains("run the tray;"), "{USAGE}");
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                rows,
-                [
-                    "quickstart",
-                    "userguide",
-                    "submit",
-                    "status",
-                    "queue",
-                    "cancel",
-                    "hold",
-                    "release",
-                    "reorder",
-                    "wait",
-                    "collect",
-                    "ping",
-                    "health",
-                    "dashboard",
-                    "tray",
-                    "machine-service",
-                    "mode",
-                    "config",
-                    "install",
-                    "uninstall"
-                ]
+            let why = refusal(cmd, &[]).unwrap_or_else(|| panic!("{cmd} answers --json"));
+            assert!(
+                why.starts_with(&format!("json-unsupported: farmd {cmd} ")),
+                "{why}"
             );
-            assert!(USAGE.contains("no Windows worker and no Windows server"));
-            assert!(USAGE.contains("SSH forward") && USAGE.contains("DACL"));
-            assert!(!USAGE.contains("mode-600") && !USAGE.contains("unix:/"));
         }
-        #[cfg(not(windows))]
-        for cmd in CLIENT_ONLY.iter().filter(|c| !c.starts_with("__")) {
-            assert!(rows.contains(cmd), "{cmd} not in {rows:?}");
+        // pool-check already prints JSON without the flag, and the
+        // protocol around it doesn't acquire a second form.
+        assert!(refusal("htcondor", &["pool-check"]).is_some());
+        let mint = refusal("token", &["mint"]).unwrap();
+        assert!(
+            mint.contains("farmd token mint") && mint.contains("shown once"),
+            "{mint}"
+        );
+        assert!(refusal("install", &["gui"]).is_some());
+        // Everything a caller reads answers, mint-pairing and the rest
+        // of install included.
+        for (cmd, rest) in [
+            ("token", &["mint-pairing"][..]),
+            ("token", &["list"][..]),
+            ("token", &["revoke"][..]),
+            ("token", &["bind-worker-view"][..]),
+            ("install", &["plan"][..]),
+            ("install", &["apply"][..]),
+            ("install", &["status"][..]),
+            ("submit", &[][..]),
+            ("health", &[][..]),
+            ("doctor", &[][..]),
+            ("storage", &["audit"][..]),
+            ("--version", &[][..]),
+            ("identity", &[][..]),
+            ("wait", &[][..]),
+        ] {
+            assert!(refusal(cmd, rest).is_none(), "{cmd} {rest:?}");
         }
     }
 

@@ -813,6 +813,401 @@ fn cli_help_quickstart_userguide() {
     }
 }
 
+/// A throwaway directory for CLI cases that don't need a farm.
+struct CliDir(PathBuf);
+impl Drop for CliDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn cli_dir(name: &str) -> CliDir {
+    let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let p = Path::new(&base).join(format!(
+        "farmd-cli-{}-{name}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    CliDir(p)
+}
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(BIN).args(args).output().unwrap()
+}
+/// Stdout as exactly one JSON document: `from_slice` refuses trailing
+/// bytes, so an error document after a report, or prose beside either,
+/// fails here rather than reading as a document with company.
+fn one_doc(out: &std::process::Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout isn't one JSON document: {e}: {} / {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+fn error_doc(out: &std::process::Output, command: Value) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = one_doc(out);
+    assert_eq!(doc["schema"], "farmd/error/v1", "{doc}");
+    assert_eq!(doc["command"], command, "{doc}");
+    let message = doc["error"].as_str().unwrap().to_string();
+    // The person watching still gets the message, where it always was.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&message),
+        "stderr lost {message:?}"
+    );
+    message
+}
+
+#[test]
+fn cli_help_stands_in_command_position_only() {
+    let usage = run_cli(&["--help"]);
+    assert!(usage.status.success());
+    let usage = String::from_utf8(usage.stdout).unwrap();
+    for heading in [
+        "Submit work",
+        "Run a machine",
+        "Operate a farm",
+        "Learn more",
+    ] {
+        assert!(
+            usage.contains(&format!("\n{heading}\n")),
+            "{heading}: {usage}"
+        );
+    }
+    assert!(
+        usage.contains("experimental trusted-machine prototype"),
+        "{usage}"
+    );
+    // The row names every htcondor verb the parser runs.
+    for verb in [
+        "wrapper",
+        "attrs",
+        "pool-templates",
+        "capacity-ad",
+        "launcher",
+        "launch",
+        "pool-check",
+    ] {
+        assert!(usage.contains(verb), "{verb}: {usage}");
+    }
+    // Immediately after a command or a known subcommand, and through
+    // `help`: the spellings the installer, the skills, and the older
+    // tests already used.
+    for (args, needle) in [
+        (vec!["submit", "--help"], "--max-attempts 3"),
+        (vec!["submit", "-h"], "--max-attempts 3"),
+        (vec!["token", "mint", "--help"], "mint-pairing"),
+        (vec!["htcondor", "wrapper", "--help"], "capacity-ad"),
+        (vec!["help", "token"], "mint-pairing"),
+        (vec!["health", "--help"], "Exit 0 ok, 2 degraded, 3"),
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(needle),
+            "{args:?}: {} / {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // A value is a value. The label reaches submit's own refusal about
+    // the next thing it needs, rather than printing documentation over
+    // the rest of the command.
+    let out = run_cli(&["submit", "--label", "--help"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing --idempotency-key"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Late in the line, where an option belongs, it's an unknown one.
+    for args in [
+        vec!["submit", "--profile", "p", "--help"],
+        vec!["health", "--format", "json", "--help"],
+        vec!["token", "mint", "--state", "d", "--help"],
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unknown option --help"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_json_errors_documents_and_refusals() {
+    let dir = cli_dir("json");
+    let d = &dir.0;
+    // Missing, unknown, usage, and runtime failures each answer one
+    // document, with no command named only where there wasn't one.
+    assert!(error_doc(&run_cli(&["--json"]), Value::Null).contains("missing command"));
+    assert!(
+        error_doc(&run_cli(&["--json", "frobnicate"]), json!("frobnicate"))
+            .contains("unknown command frobnicate")
+    );
+    assert!(
+        error_doc(&run_cli(&["--json", "submit", "--bogus"]), json!("submit"))
+            .contains("unknown option --bogus")
+    );
+    let state = d.join("state");
+    let state_s = state.to_string_lossy().into_owned();
+    assert!(error_doc(
+        &run_cli(&["--json", "token", "revoke", "--state", &state_s, "--id", "nope"]),
+        json!("token")
+    )
+    .contains("token-unknown"));
+    // A subcommand usage error names every verb, from the table.
+    let why = error_doc(&run_cli(&["--json", "token", "bogus"]), json!("token"));
+    for verb in ["mint", "mint-pairing", "list", "revoke", "bind-worker-view"] {
+        assert!(why.contains(verb), "{verb}: {why}");
+    }
+    // Without the flag, errors stay on stderr alone.
+    let plain = run_cli(&["submit", "--bogus"]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(plain.stdout.is_empty());
+
+    // Health: a usage error is the error document at 1, and a verdict
+    // keeps its own document and code rather than gaining an envelope.
+    assert!(error_doc(
+        &run_cli(&["--json", "health", "--format", "text"]),
+        json!("health")
+    )
+    .contains("bad-format"));
+    // A token file that isn't there is an unavailable snapshot before
+    // anything connects, so this needs no server and no clock.
+    let token = d.join("absent.token");
+    let key = "a".repeat(64);
+    let out = run_cli(&[
+        "--json",
+        "health",
+        "--server",
+        "127.0.0.1:7411",
+        "--server-key",
+        &key,
+        "--token-file",
+        token.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(one_doc(&out)["schema"], "farmd/health/v1");
+
+    // The text readers answer documents carrying what their text did.
+    let out = run_cli(&["--json", "--version"]);
+    assert!(out.status.success());
+    let doc = one_doc(&out);
+    assert_eq!(doc["schema"], "farmd/version/v1");
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        doc.get("commit").is_some() && doc["dirty"].is_boolean(),
+        "{doc}"
+    );
+    // The alias answers the same document.
+    assert_eq!(one_doc(&run_cli(&["--json", "version"])), doc);
+
+    let minted = run_cli(&[
+        "token", "mint", "--state", &state_s, "--id", "w1", "--role", "worker",
+    ]);
+    assert!(
+        minted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let out = run_cli(&["--json", "token", "list", "--state", &state_s]);
+    let doc = one_doc(&out);
+    assert_eq!(doc["schema"], "farmd/token-list/v1");
+    assert_eq!(doc["tokens"], json!([{"id": "w1", "role": "worker"}]));
+    // No secret rides in the listing, in either form.
+    let secret = String::from_utf8(minted.stdout).unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(secret.trim()));
+    let text = run_cli(&["identity", "--state", &state_s]);
+    let out = run_cli(&["--json", "identity", "--state", &state_s]);
+    let doc = one_doc(&out);
+    assert_eq!(doc["schema"], "farmd/identity/v1");
+    assert_eq!(
+        doc["server_key"].as_str().unwrap(),
+        String::from_utf8(text.stdout).unwrap().trim()
+    );
+    let out = run_cli(&["--json", "storage", "audit", "--state", &state_s]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = one_doc(&out);
+    assert_eq!(doc["schema"], "farmd/storage-audit/v1");
+    assert!(!doc["lines"].as_array().unwrap().is_empty(), "{doc}");
+    let out = run_cli(&[
+        "--json", "token", "revoke", "--state", &state_s, "--id", "w1",
+    ]);
+    assert_eq!(one_doc(&out)["schema"], "farmd/token-revoke/v1");
+
+    // A command that already printed JSON prints the same bytes, so
+    // the flag is something a caller adds for the error form.
+    let control = d.join("control.json");
+    let control_s = control.to_string_lossy().into_owned();
+    let plain = run_cli(&[
+        "config",
+        "get",
+        "away_after_mins",
+        "--control-file",
+        &control_s,
+    ]);
+    let flagged = run_cli(&[
+        "--json",
+        "config",
+        "get",
+        "away_after_mins",
+        "--control-file",
+        &control_s,
+    ]);
+    assert!(plain.status.success() && flagged.status.success());
+    assert_eq!(plain.stdout, flagged.stdout);
+    // mint-pairing keeps the JSON it already had.
+    let out = run_cli(&[
+        "--json",
+        "token",
+        "mint-pairing",
+        "--state",
+        &state_s,
+        "--id",
+        "paired",
+        "--role",
+        "client",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = one_doc(&out);
+    assert!(
+        doc["pairing_token"].is_string() && doc["expires_ms"].is_number(),
+        "{doc}"
+    );
+
+    // Refusals land before any effect, and the refusal is the document.
+    let fresh = d.join("never-minted");
+    let fresh_s = fresh.to_string_lossy().into_owned();
+    let why = error_doc(
+        &run_cli(&[
+            "--json", "token", "mint", "--state", &fresh_s, "--id", "w2", "--role", "worker",
+        ]),
+        json!("token"),
+    );
+    assert!(
+        why.contains("json-unsupported") && why.contains("shown once"),
+        "{why}"
+    );
+    assert!(!fresh.exists(), "a refused mint created state");
+    let served = d.join("never-served");
+    let served_s = served.to_string_lossy().into_owned();
+    assert!(error_doc(
+        &run_cli(&["--json", "serve", "--state", &served_s]),
+        json!("serve")
+    )
+    .contains("json-unsupported"));
+    assert!(!served.exists(), "a refused daemon created state");
+    for (args, cmd) in [
+        (vec!["--json", "quickstart"], "quickstart"),
+        (vec!["--json", "userguide"], "userguide"),
+        (vec!["--json", "--help"], "--help"),
+        (vec!["--json", "help", "submit"], "help"),
+        (vec!["--json", "submit", "--help"], "submit"),
+        (vec!["--json", "htcondor", "pool-check"], "htcondor"),
+        (vec!["--json", "unit-templates"], "unit-templates"),
+        (vec!["--json", "dashboard"], "dashboard"),
+        (vec!["--json", "install", "gui"], "install"),
+    ] {
+        assert!(
+            error_doc(&run_cli(&args), json!(cmd)).contains("json-unsupported"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_json_doctor_and_wait_print_one_document_then_fail() {
+    // A runtime on PATH that can't answer is an unhealthy report, with
+    // nothing to contact and no container started.
+    let dir = cli_dir("doctor");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("podman"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(BIN)
+        .args(["--json", "doctor"])
+        .env("PATH", &bin)
+        .env_remove("CONTAINER_HOST")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = one_doc(&out);
+    assert_eq!(doc["schema"], "farmd/doctor/v1", "{doc}");
+    assert_eq!(doc["healthy"], false, "{doc}");
+    let lines = doc["lines"].as_array().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("executor host"))
+            && lines
+                .iter()
+                .any(|l| l.as_str().unwrap().contains("executor podman")),
+        "{doc}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot run jobs"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Without the flag the same report is lines, at the same code.
+    let plain = Command::new(BIN)
+        .arg("doctor")
+        .env("PATH", &bin)
+        .env_remove("CONTAINER_HOST")
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("executor podman"));
+
+    // Wait over a job that didn't succeed prints the job and nothing
+    // after it. A queued job cancelled before any worker exists ends
+    // cancelled at once, so nothing here waits on a clock.
+    let f = Farm::new("json-wait", &[]);
+    let id = f.submit(spec("jw", "check"), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    let out = f.cli(&[
+        "--json",
+        "wait",
+        "--job",
+        &id,
+        "--server",
+        &f.addr,
+        "--server-key",
+        &f.key,
+        "--token-file",
+        f.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = one_doc(&out);
+    assert_eq!(doc["job"]["id"].as_str().unwrap(), id, "{doc}");
+    assert_eq!(doc["job"]["state"], "cancelled", "{doc}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ended cancelled"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn bound_desktop_sees_only_its_workers_job_metadata() {
     let mut f = Farm::new("worker-view", &[]);

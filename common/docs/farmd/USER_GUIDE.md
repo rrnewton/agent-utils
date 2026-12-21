@@ -52,7 +52,87 @@ it's describing Linux unless it says otherwise.
 
 ## Commands and defaults
 
-Run `farmd help <command>` for each command's exact options.
+`farmd --help` groups the commands this build carries by who they're for —
+submitting work, running a machine, operating a farm, and learning more —
+so a person joining a machine doesn't have to sort the token verbs out of
+the job verbs first. Nothing is tiered away behind the grouping: every
+command keeps its name at the top level, and the Windows client lists only
+a client's commands while the farm's own still refuse by name. One command
+table drives both platforms' usage, the client-only refusals, the
+subcommand lists in usage errors, and which commands have help, so those
+surfaces can't name different sets. `farmd help <command>` has each
+command's exact options.
+
+Help stands in command position only. `farmd --help`, `farmd <command>
+--help` with the flag immediately after the command or after a known
+subcommand (so `farmd token mint --help` works, and `-h` serves in either
+place), and `farmd help <command>` print documentation. Anywhere else the
+flag belongs to the command that's already parsing: `--label --help`
+submits a job labelled `--help`, and a `--help` late in the line, where an
+option belongs, refuses as an unknown option instead of printing help over
+the rest of the command. Appending `--help` to a long line to see what it
+would have taken doesn't work; ask for the command's help on its own.
+
+### `--json`, before the command
+
+`--json` is global, and it stands only before the command:
+`farmd --json status --job ID ...`, never after it. What it mostly buys is
+a failure you don't have to parse prose for. Under `--json`, a usage error
+or a runtime failure prints exactly one JSON document on stdout —
+
+```json
+{"schema": "farmd/error/v1", "command": "status", "error": "..."}
+```
+
+— with the same message still on stderr. `command` names the command that
+failed, and it's `null` where there wasn't one, as with a bare
+`farmd --json`. Exit codes don't change: an error is 1, `health` keeps 0,
+2 and 3 for its verdicts with a usage error still 1, and the HTCondor
+wrapper's retry bit isn't part of this at all. Without `--json`, errors
+stay where they were, on stderr alone.
+
+Success output changes only where it was text. A command that already
+printed JSON — the job verbs, `health`, `token mint-pairing`, and their
+kin — prints the same document byte for byte, so `--json` is something you
+add for the error form rather than a second shape to learn. `--version`
+answers `farmd/version/v1`, and `identity`, `token list`, `token revoke`,
+`token bind-worker-view`, `doctor` and `storage audit` answer one
+versioned document each (`farmd/identity/v1`, `token-list/v1`,
+`token-revoke/v1`, `token-bind-worker-view/v1`, `doctor/v1`,
+`storage-audit/v1`), carrying what their text carried. One document means one, including where farmd prints and
+then fails: `wait` over a job that didn't succeed prints the job and
+nothing after it, and `doctor` over a runtime that can't run jobs prints
+its report, with the exit code carrying the verdict in both cases rather
+than a second document trailing the first.
+
+Some commands haven't got a JSON form, and each one refuses `--json` before
+it does anything, with the refusal itself as the `farmd/error/v1` document:
+
+- **Documents** — `quickstart`, `userguide`, `help`, and `--json --help`
+  with them. Prose is the answer, and wrapping it in a string would help
+  nobody.
+- **Things that run until they're stopped** — `serve`, `worker`,
+  `dashboard`, `tray` and `machine-service`. There's no one answer to
+  print at the end, and `health` is the bounded JSON read of the state
+  they hold; the tray's own `--once` and `--stream` keep the output they
+  already had, without the global flag.
+- **Another system's documents** — `unit-templates`, which prints systemd
+  units, and `htcondor`, whose surface is mostly class advertisements,
+  pool templates, and a wrapper and launcher that other programs start.
+- **The installer wizard** — `install gui`, `--yes` included. It serves
+  a page and can print more than one line, one of which may carry a
+  single-use installer URL, so there's no one document to promise.
+  `install plan`, `apply` and `status` already answer JSON.
+- **A secret shown once** — `token mint`. A minted token prints in plain
+  form to the one file you're putting it in, and it doesn't acquire a
+  second machine-readable copy of itself here. The refusal lands before
+  the mint, so a refused call mints nothing and leaves the ID free.
+  `mint-pairing` isn't in this list, since a pairing code is something a
+  program asked for and it already answered JSON.
+
+A refusal isn't a partial run. Nothing is minted or started, and nothing
+prints beyond the one error document, so a script can try `--json` and
+read the answer instead of guessing which commands take it.
 
 - `token mint --state DIR --id ID --role submitter|worker|admin` prints a
   256-bit token once and stores only its SHA-256 in `DIR/tokens/<id>.json`.
@@ -1560,7 +1640,10 @@ snapshot. `--format` is `json` only, and `--timeout-ms` (100..=10000) is
 the overall bound. Exit 0 is ok, 2 degraded, and 3 unavailable, with JSON
 on stdout in all three; exit 1 is usage only (bad flags, format, timeout
 range, backend selection, or an unreadable `--config`/`--backend-config`),
-on stderr with no JSON, so a tray treats it as its own bug. There is no
+on stderr alone, or as one `farmd/error/v1` document on stdout under the
+global `farmd --json health ...`. Either way a tray treats it as its own
+bug, since a snapshot never arrived. `--format json` stays as it was, and
+the global flag doesn't change the snapshot or its codes. There is no
 separate `stats` and no text renderer: `queue` remains the human view and
 the JSON carries `tray.summary`. Health is diagnosis outside the six
 scheduler verbs, because uptime, storage, and freshness differ by backend.

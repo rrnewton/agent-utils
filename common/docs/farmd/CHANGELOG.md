@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.61.0] - 2026-12-21
+
+### Added
+
+- The global `--json` stands before the command, and a usage or runtime failure under it prints one `{"schema":"farmd/error/v1","command":<name or null>,"error":<message>}` document on stdout with the message still on stderr, so a caller doesn't parse prose on the unhappy path (#3352 farmd-cli-slice1). Exit codes don't move — an error is 1, `health` keeps 0/2/3 with a usage error still 1 and now carrying the error document instead of no JSON, and the HTCondor wrapper's retry bit stays outside this. A command that already printed JSON prints the same document byte for byte; `--version` answers `farmd/version/v1`, while `identity`, `token list`/`revoke`/`bind-worker-view`, `doctor` and `storage audit` answer one versioned document each, including where farmd prints and then fails, since an unhealthy `doctor` and a `wait` over a job that didn't succeed each print their document and nothing after it. Documents, daemons and long-running surfaces, `unit-templates`, `htcondor`, `install gui` and `token mint` haven't got a JSON form and refuse the flag before any effect, with the refusal as the error document — a refused mint mints nothing, because a secret shown once doesn't acquire a second machine-readable copy of itself, while `mint-pairing` keeps the JSON it already had.
+
+### Changed
+
+- Breaking: `--help` and `-h` work in command position only. `farmd --help`, `farmd <command> --help` immediately after the command or a known subcommand, and `farmd help <command>` still print documentation, but the flag anywhere else now belongs to the parser that's already running, so `--label --help` is a job labelled `--help` and a `--help` late in the line refuses as an unknown option rather than printing help over the rest of the command. Anyone who learned to append `--help` to a long line gets an error naming the option instead; the installer's probe and the existing `submit --help` callers already used the command position and didn't change.
+- One command table drives both platforms' usage rows, the Windows client-only refusals, the subcommand lists in usage errors, and which commands have help, with a test that renders and judges both usages on Linux. The help groups commands by audience — submitting work, running a machine, operating a farm, learning more — without renaming or moving any of them, and the stale counts are gone: `htcondor` lists its seven subcommands where the usage named four, and a `token` usage error names five verbs instead of three. The hidden helpers stay hidden with their arguments untouched.
+- Maturity reads the same on every surface a new user meets first. Both platforms' usage now says what the quickstart and user guide already said, and the registration portal, which claimed nothing at all while walking a stranger through enrolling a machine, carries the same experimental trusted-machine prototype line. Nothing about state, the wire, credentials, classification or profiles changed, and there's no `adv`, prefix matching or alias here; tiering is a later slice.
+
 ## [0.60.11] - 2026-12-21
 
 ### Fixed

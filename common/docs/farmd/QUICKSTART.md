@@ -338,5 +338,18 @@ exact rules.
   instead of staying green. A bare `farmd tray` draws that state in the
   Linux session bus tray or the Windows notification area, and
   `--once`/`--stream` print it instead (above).
+- `farmd --help` groups this build's commands by who they're for —
+  submitting work, running a machine, operating a farm, learning more —
+  and says the same thing this page does about maturity. Help stands in
+  command position only, so `farmd <command> --help` works while a
+  `--help` late in a line is an unknown option and `--label --help` is
+  simply a label. For a script, the global `--json` stands before the
+  command (`farmd --json status ...`) and turns a usage or runtime
+  failure into one `farmd/error/v1` document on stdout, with exit codes
+  unchanged and commands that already printed JSON printing the same
+  document. Documents, daemons, `unit-templates`, `htcondor`, `install gui` and
+  `token mint` haven't got a JSON form and refuse the flag before doing
+  anything, so a refused mint mints nothing; the user guide has the list
+  and the reasons.
 - `farmd userguide` has the detailed rules, defaults, limits, and
   non-claims. `farmd help <command>` has the exact options for one command.
