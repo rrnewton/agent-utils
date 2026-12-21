@@ -8,11 +8,6 @@ from pathlib import Path
 
 import sys
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the tomli package provides the same API
-    import tomli as tomllib
-
 
 class ConfigError(ValueError):
     """Raised when local-ci-hub.toml is invalid or incomplete."""
@@ -90,8 +85,23 @@ def load(path: Path | None, root: Path | None = None) -> Config:
                       ledger_dir=base / "ci-ledger", state_dir=base / "ignored/local-ci-hub")
     path = Path(path)
     root = root or path.parent
+    # The TOML reader loads here, not at module scope, so the
+    # command starts on Python 3.10 even where its declared
+    # tomli dependency is absent; the defaults above need no
+    # reader at all, and a present config without one is a
+    # config error naming what's missing.
     try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            import tomli as tomllib
         data = tomllib.loads(path.read_text())
+    except ModuleNotFoundError as exc:
+        raise ConfigError(
+            f"reading {path} on Python 3.10 requires tomli, but that "
+            "package is not installed; repair this installation with: "
+            "python3 -m pip install 'tomli>=2'"
+        ) from exc
     except Exception as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
     proj = data.get("project", {})

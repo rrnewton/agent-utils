@@ -110,3 +110,50 @@ def test_missing_yaml_is_actionable_not_a_traceback(
     assert "PyYAML" in combined and "pip install" in combined, (
         f"{module} {argv} message is not actionable:\n{combined}"
     )
+
+
+# Python 3.10 has no stdlib tomllib, so the tools that read TOML declare tomli there. A declared
+# dependency still isn't a startup dependency: the wheel contract installs each distribution alone
+# without dependencies and asks for help, version and the guide, and that lane died on local-ci-hub
+# importing tomli at module scope, with wrkslots queued behind it in the same fail-fast check (and
+# not declaring tomli at all). The bootstrap blocks tomli and reports 3.10 before the tool imports,
+# so the guard holds on interpreters whose stdlib would otherwise hide the import.
+_BLOCK_TOMLI_310_BOOT = (
+    "import sys, runpy\n"
+    "sys.modules['tomli'] = None\n"  # any `import tomli` now raises ModuleNotFoundError
+    "sys.version_info = (3, 10, 22, 'final', 0)\n"
+    "mod = sys.argv[1]\n"
+    "sys.argv = [mod] + sys.argv[2:]\n"
+    "runpy.run_module(mod, run_name='__main__', alter_sys=True)\n"
+)
+
+
+def _run_tomli_blocked(module: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", _BLOCK_TOMLI_310_BOOT, module, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("module", ["local_ci_hub", "wrkslots"])
+@pytest.mark.parametrize("flag", ["--help", "--version", "--userguide"])
+def test_toml_tools_start_on_310_without_tomli(module: str, flag: str) -> None:
+    """Help, version and the guide need no TOML reader, even on Python 3.10 without tomli."""
+    result = _run_tomli_blocked(module, [flag])
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, f"{module} {flag} exited {result.returncode}:\n{combined[-2000:]}"
+    assert "Traceback (most recent call last)" not in combined
+    assert "ModuleNotFoundError" not in combined
+
+
+def test_missing_tomli_is_actionable_not_a_traceback(tmp_path: Path) -> None:
+    """Reading a real config without tomli names the install that repairs it, and exits 2."""
+    config = tmp_path / "local-ci-hub.toml"
+    config.write_text('[project]\nname = "example"\n')
+    result = _run_tomli_blocked("local_ci_hub", ["--config", str(config), "doctor"])
+    combined = result.stdout + result.stderr
+    assert result.returncode == 2, combined
+    assert "Traceback (most recent call last)" not in combined
+    assert "tomli" in combined and "pip install" in combined, combined

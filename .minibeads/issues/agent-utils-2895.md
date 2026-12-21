@@ -5,7 +5,7 @@ priority: 2
 issue_type: task
 external_ref: gh-336
 created_at: 2026-12-08T13:00:00+00:00
-updated_at: 2026-12-08T13:00:00+00:00
+updated_at: 2026-12-21T06:15:00+00:00
 ---
 
 # Description
@@ -27,3 +27,18 @@ Classify each hosted failure as runner-environment (skip with the environment pr
 # Notes
 
 GitHub #336 (the owner, 2026-11-16). Related: GitHub #134 nightly tracker, GitHub #337 JSON semantics (fixed in 4bf94d0de), and #1594.
+
+[galaxy-preview wrkbox] Two product bugs from hosted run 50735119203 are fixed on
+`wrkbox/hosted-compatibility-reds`, and neither was a runner-environment gap. The
+Rust 1.85 lane couldn't compile wrkslotsd because its create writer compared the
+string git printed with a `PathBuf`, an impl newer than the declared MSRV; it
+compares paths now, as the Python edition did. The Python 3.10 wheel lane died
+asking local-ci-hub for help in an environment that installed the distribution
+alone without dependencies, because the tool imported its declared `tomli` at
+module scope. Surveying the rest of that fail-fast check found wrkslots queued
+right behind it with the same import and no declaration at all, so both tools now
+declare `tomli` on 3.10 and load it only where a TOML file is read, pinned by a
+startup test that blocks tomli and reports 3.10. What's left is the rest of this
+issue: the 3.10 test shards in that run still timed out with namespace, census
+and frozen-checkout failures, and #3243 ci-compatibility-selection owns how much
+those lanes run for a given change.

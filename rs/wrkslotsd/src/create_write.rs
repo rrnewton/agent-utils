@@ -1305,7 +1305,10 @@ fn create_slot_inner(
         let (stored_repository, repository, _resolved) =
             crate::active_state::stored_repository_parts(&cfg, raw_repository)?;
         let top = git(&repository, &["rev-parse", "--show-toplevel"])?;
-        if top != repository {
+        // Compare paths, not the string git printed: String == PathBuf
+        // is newer than the declared 1.85 MSRV, and the Python
+        // edition judges Path against Path here too.
+        if Path::new(&top) != repository {
             return Err(format!(
                 "repository path is not its Git worktree root: {}",
                 repository.display()
