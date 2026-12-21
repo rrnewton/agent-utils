@@ -153,6 +153,8 @@ jobs:
         # runtime deps. All three must be installed for the repository-wide strict mypy gate.
         # One pin file names every tool (#3251), so hosted and local runs cannot drift.
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
+      - name: fetch locked Rust dependencies
+        run: cargo fetch --locked --manifest-path rs/Cargo.toml
       # No contract-tools install here: the graph brings and stamps them.
       - name: install Chromium only when the selected graph needs it
         if: needs.plan.outputs.browser == 'true'
@@ -245,6 +247,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-python@v6
         with:
